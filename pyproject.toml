@@ -1,0 +1,165 @@
+[project]
+name = "keel-runtime"
+version = "0.1.0"
+description = "Guardrails for AI agents: spend caps, writes that happen once, permissions, approvals and a record of every run."
+readme = "PACKAGE.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Hou Man" }]
+keywords = [
+    "ai-agents",
+    "agents",
+    "llm",
+    "guardrails",
+    "durable execution",
+    "checkpointing",
+    "spend cap",
+    "human-in-the-loop",
+    "approvals",
+    "audit",
+    "workflows",
+]
+# The licence is the SPDX expression above (License-Expression in the metadata). PEP 639
+# forbids a "License ::" classifier beside it, so there is none.
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Framework :: AsyncIO",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+    "httpx>=0.27,<1",
+]
+
+[project.optional-dependencies]
+# keel serve: the HTTP API and the dashboard, whose pages are Jinja2 templates.
+serve = [
+    "jinja2>=3.1,<4",
+]
+temporal = [
+    "temporalio>=1.36,<2",
+]
+postgres = [
+    "psycopg[binary]>=3.2,<4",
+]
+anthropic = [
+    "anthropic>=0.40,<3",
+]
+openai = [
+    "openai>=1.100,<4",
+]
+# The agent SDK adapters in keel.integrations. Each lower bound is the version the tests ran on.
+pydantic-ai = [
+    "pydantic-ai-slim>=2.82,<3",
+]
+langgraph = [
+    "langgraph>=1.3,<2",
+    "langchain-core>=1.9,<2",
+    # langchain.agents.create_agent, the agent LangGraph 1.x points to.
+    "langchain>=1.7,<2",
+]
+openai-agents = [
+    "openai-agents>=0.28,<1",
+]
+# keel.telemetry: spans and metrics through OpenTelemetry, and the OTLP exporter over HTTP.
+# The lower bound is the version the tests ran on.
+otel = [
+    "opentelemetry-api>=1.46,<2",
+    "opentelemetry-sdk>=1.46,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.46,<2",
+]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "pytest-timeout>=2.3",
+    "pytest-xdist>=3.6",
+    # The masking invariant is a property test (tests/masking/test_approval_view.py).
+    "hypothesis>=6.100",
+    "ruff>=0.8",
+    "mypy>=2.4",
+    "hatchling>=1.26",
+    "build>=1.2,<2",
+]
+
+[project.urls]
+Homepage = "https://github.com/hwennnn/keel"
+Documentation = "https://hwennnn.github.io/keel/docs"
+Repository = "https://github.com/hwennnn/keel"
+Issues = "https://github.com/hwennnn/keel/issues"
+Changelog = "https://github.com/hwennnn/keel/blob/main/CHANGELOG.md"
+
+[project.scripts]
+keel = "keel.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/keel"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["src/keel", "PACKAGE.md", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]
+# A hung test ends the session with every thread's stack, naming the test,
+# instead of running out the CI job. The slowest test takes about 10 s.
+# The thread method also stops a test blocked outside Python, where a
+# signal would not land. faulthandler dumps the stacks a minute earlier.
+timeout = 300
+timeout_method = "thread"
+faulthandler_timeout = 240
+markers = [
+    "packaging: offline wheel install (PIP_NO_INDEX=1, --no-deps); set KEEL_TEST_PACKAGING=1",
+    "soak: the long chaos soak on real worker processes; set KEEL_TEST_SOAK=1",
+]
+# A store, ledger or connection left open fails the test that leaked it. A store warns from
+# __del__, where Python cannot raise, so pytest reports it as an unraisable exception.
+filterwarnings = [
+    "error::ResourceWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+]
+
+# The package, the typed-usage file in tests/typing and the README's first example must
+# pass. psycopg and temporalio are imported for their types, so the check needs the
+# postgres and temporal extras installed. Nothing is skipped with ignore_missing_imports.
+[tool.mypy]
+python_version = "3.11"
+files = ["src/keel", "tests/typing"]
+# The agent SDK adapters subclass SDK types, and the SDKs are optional extras the lint install
+# does not have. Nothing else imports these three modules, so they are left out of this check.
+# The adapters job in .github/workflows/ci.yml checks them with the SDKs installed.
+exclude = ['src/keel/integrations/(pydantic_ai|langgraph|openai_agents)\.py$']
+strict = true
+enable_error_code = ["ignore-without-code", "truthy-bool"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+# ASYNC251: no time.sleep inside an async function.
+select = ["E", "F", "I", "UP", "B", "ASYNC251"]
+
+[tool.ruff.lint.per-file-ignores]
+# The quickstart's Keel lines carry their own import, so the excerpt the docs show is whole.
+"examples/email_loop.py" = ["E402"]
+# The README program keeps the stand-ins and the Keel names on two import lines, so the
+# second line reads as what Keel adds.
+"docs/snippets/readme_loop.py" = ["I001"]

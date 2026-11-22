@@ -1,0 +1,27 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+.coverage
+.env
+.env.*
+.DS_Store
+
+# Local agent worktrees and settings
+.claude/
+
+# Stores and side-effect files the examples keep between runs
+examples/.data/
+*.effects
+*.effects.calls
+*.ready
