@@ -1,0 +1,1726 @@
+"""A spend file that outlives the process.
+
+The path comes from ``KEEL_LEDGER_PATH``, defaulting to ``keel_spend.sqlite`` in
+the working directory so a smoke run still leaves a receipt.
+
+A reservation is written before the HTTP call and counts against the caps at once. Settling
+replaces the estimate with the provider's token counts; releasing a failed call zeros it. A crash
+between reservation and response leaves the estimate in place, spending the cap early rather
+than forgetting the call.
+
+``reserve_within`` reads the totals and inserts the row in one ``BEGIN IMMEDIATE`` transaction,
+so a second caller waits for the first commit and sees its row instead of both passing the cap.
+Every settle and release goes through ``SpendLedger._transition``, one guarded ``UPDATE``.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import sqlite3
+import threading
+import time
+import weakref
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+from keel._clock import epoch, utcnow
+from keel._money import usd_over_cap
+from keel._scope import local_table
+from keel.errors import BudgetExceeded, KeelError
+from keel.errors import HoldLost as HoldLost
+from keel.spend.caps import (
+    TENANT_HEAD,
+    bound_tenant_cap,
+    cap_name,
+    cap_parts,
+    cap_window,
+    exceeds_cap,
+    provider_cap_name,
+    usd,
+    window_params,
+    window_since,
+    window_words,
+)
+from keel.spend.hold_beat import Hold, HoldBeat, HoldBeats
+from keel.store.catalog import migrate_conn
+from keel.store.db import open_mode
+from keel.store.dialect import KEY_STARTS, counted_since, is_postgres, prefix_range, redact_dsn
+from keel.store.forks import StoreLock, keep_copied, refuse_fork_locked, working
+from keel.store.idempotency import WriteGuard
+from keel.store.names import (
+    SqliteConnection,
+    bind_sqlite,
+    reopen_sqlite,
+    resolve_schema,
+    rollback,
+    take_connection,
+)
+from keel.store.owned import OwnsConnection
+from keel.store.renewal import RENEW_MARGIN, lock_busy, lock_deadline, lock_wait_until
+from keel.store.types import Conn, Cursor
+from keel.telemetry import hooks as telemetry
+
+if TYPE_CHECKING:
+    from keel.policy import Policy
+
+    # psycopg is an optional extra, so the Postgres module is imported only when a URL asks.
+    from keel.store.pgconn import PgConnection
+
+
+# UPDATE ... RETURNING arrived in SQLite 3.35.
+_SQLITE_RETURNING = sqlite3.sqlite_version_info >= (3, 35, 0)
+
+
+def _unique_step(err: BaseException) -> bool:
+    text = str(err).lower()
+    return "unique" in text or "duplicate" in text
+
+
+def _migrate_mode(policy: Policy | None) -> str:
+    """``open_store``'s mode for ``policy``, refused here when the policy does not allow it."""
+
+    mode = open_mode(policy)
+    if policy is not None:
+        policy.require_migrate(mode)
+    return mode
+
+
+class StepHeld(KeelError, RuntimeError):
+    """This step already has a live reservation."""
+
+    retryable = True
+
+
+# A durable tool with no ``cost=`` still needs one live owner, so it takes a zero-cost row on the
+# spend lease columns. Every spend total skips this provider.
+HOLD_PROVIDER = "hold"
+# A reservation an operator released by hand (``release_stuck_hold``). It counts toward no cap
+# and no total, as ``released`` does, but its call may still answer: a settle that finds it
+# records the charge anyway, marked ``late_billed``, and from then on it counts.
+ABANDONED = "abandoned"
+# How often a loose call's reservation (no step, so no lease) is marked as still live while
+# its call runs, so it is never listed as stuck and counts in every cap window meanwhile.
+LOOSE_RENEW_SECONDS = 600.0
+# The longest a loose call's reservation is marked live, from its reservation. A call still
+# running then is taken as hung: its reservation is renewed no more, counts as a stuck hold an
+# hour after its last renewal (``UNLEASED_HOLD``), and ``keel runs release-hold`` takes it. So
+# no loose reservation stays out of an operator's reach for more than about five hours.
+LOOSE_MAX_SECONDS = 4 * 3600.0
+
+
+@dataclass(frozen=True)
+class SpendRow:
+    """One ledger line; ``status`` is reserved, settled, released, or abandoned (released by an
+    operator, ``release_stuck_hold``).
+
+    ``late_billed`` marks a call that returned after its owner token was lost (an empty
+    ``step_key`` is not that mark).
+    """
+
+    id: int
+    run_id: str
+    provider: str
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+    status: str
+    step_key: str | None = None
+    late_billed: bool = False
+    claims: int = 0
+
+
+class Reserved(NamedTuple):
+    """A step's reserved row, as ``SpendLedger.reserved`` reads it."""
+
+    id: int
+    provider: str
+    cost_usd: float
+    lease_expires_at: object
+
+
+# (store path, run id) -> {owner token: fence} for holds this task took.
+_HELD_HOLDS: ContextVar[dict[tuple[str, str], dict[str, int]] | None] = ContextVar(
+    "keel_held_holds", default=None
+)
+_HELD_STAMP: ContextVar[object | None] = ContextVar("keel_held_holds_stamp", default=None)
+
+
+# The tail of the key a provider's bill for a failed call is written under.
+BILLED_TAIL = "#billed"
+
+
+def billed_key(step_key: str | None) -> str | None:
+    """The key of a provider's bill for a failed call made under ``step_key``.
+
+    The step's try is charged for it, and ``step_charged`` still reads only the step's own
+    key, so the bill does not pass for the step's paid reply. None without a step.
+    """
+
+    return step_key + BILLED_TAIL if step_key else None
+
+
+# The tail of the key Keel's own estimate for a failed try is written under: a try that was
+# sent and may have been billed, and did not say what it cost. It ends in ``BILLED_TAIL``, so it
+# counts wherever a bill does; ``void_billed_charge`` voids only a row under this tail.
+ESTIMATE_TAIL = "#est" + BILLED_TAIL
+
+
+def estimate_key(step_key: str | None, row_id: int) -> str:
+    """The key of Keel's estimate for a failed try of the call reserved on ``row_id``.
+
+    Under the call's step, ``{step}#est#billed``; a call with no step (``SpendGuard.authorized``)
+    is named by its reservation, ``loose:{row_id}#est#billed``. A provider's
+    reported bill keeps ``billed_key``, so the two are told apart.
+    """
+
+    return (step_key or f"loose:{row_id}") + ESTIMATE_TAIL
+
+
+def late_key(step_key: str) -> str:
+    """The key of a late bill for a call that ran after another worker took ``step_key``'s row.
+
+    The step's try is charged for it, and ``step_charged`` still reads only the step's own key,
+    so the row stays with the worker that took the step over.
+    """
+
+    return step_key + "#late"
+
+
+@dataclass(frozen=True)
+class LateBill:
+    """A bill for a call that returned after its row was lost, inserted already settled."""
+
+    run_id: str
+    provider: str
+    model: str
+    step_key: str
+    cost_usd: float
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    def insert(self, conn: Conn) -> None:
+        """Insert the bill on ``conn``, inside the caller's transaction."""
+
+        conn.execute(
+            "INSERT INTO spend("
+            "at, run_id, provider, model, input_tokens, output_tokens, cost_usd, status, "
+            "late_billed, step_key"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, 'settled', 1, ?)",
+            (
+                utcnow().isoformat(),
+                self.run_id,
+                self.provider,
+                self.model,
+                self.input_tokens,
+                self.output_tokens,
+                self.cost_usd,
+                self.step_key,
+            ),
+        )
+
+
+# Writes a late bill in the transaction that records the try of the run() step it belongs to,
+# so no process can die between the two and leave a bill no try lists.
+RecordLate = Callable[[LateBill], None]
+
+
+def bill_late(ledger: SpendLedger, bill: LateBill, record: RecordLate | None) -> None:
+    """Insert ``bill`` settled: with its step's try through ``record``, or alone on ``ledger``.
+
+    Either way it is one commit, so a process that dies right after leaves nothing reserved.
+    """
+
+    if record is not None:
+        record(bill)
+        return
+    ledger.reserve(
+        run_id=bill.run_id,
+        provider=bill.provider,
+        model=bill.model,
+        input_tokens=bill.input_tokens,
+        output_tokens=bill.output_tokens,
+        cost_usd=bill.cost_usd,
+        late=True,
+        step_key=bill.step_key,
+    )
+
+
+def held_holds(path: str, run_id: str) -> list[tuple[str, int]]:
+    """``(owner_token, fence)`` pairs this task still owns for ``run_id``."""
+
+    found = local_table(_HELD_HOLDS, _HELD_STAMP).get((str(path), run_id))
+    if not found:
+        return []
+    return list(found.items())
+
+
+def forget_holds(path: str, run_id: str) -> None:
+    local_table(_HELD_HOLDS, _HELD_STAMP).pop((str(path), run_id), None)
+
+
+def _remember_hold(path: str, run_id: str, token: str | None, fence: int) -> None:
+    if not token:
+        return
+    table = local_table(_HELD_HOLDS, _HELD_STAMP)
+    key = (str(path), run_id)
+    owned = table.get(key)
+    if owned is None:
+        owned = {}
+        table[key] = owned
+    owned[token] = int(fence)
+
+
+def subtree_sql(mark: str = "?") -> str:
+    """A ``WITH`` clause naming ``subtree``: the run bound to ``mark`` and every run below it.
+
+    ``UNION`` drops a run already listed, so a cycle of corrupt ``run_parent`` rows ends the
+    recursion. Follow it with the statement that reads ``subtree``.
+    """
+
+    return (
+        f"WITH RECURSIVE subtree(run_id) AS (SELECT CAST({mark} AS TEXT) UNION "
+        "SELECT p.run_id FROM run_parent AS p JOIN subtree AS s ON p.parent_run_id = s.run_id) "
+    )
+
+
+def _and_fence(sql: str, params: list[object], fence: int | None) -> tuple[str, list[object]]:
+    if fence is None:
+        return sql, params
+    return sql + " AND fence = ?", [*params, int(fence)]
+
+
+class SpendLedger(OwnsConnection):
+    """Spend file with one connection and one lock, shaped like ``Store``.
+
+    A file path opens SQLite; a ``postgresql://`` URL opens the database ``Store`` uses, so
+    workers share the ledger rows.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        schema: str | None = None,
+        # A ``sqlite3`` or psycopg connection, or a function that returns one; psycopg is an
+        # optional extra, so its type cannot be named here.
+        connection: Any = None,
+        clock: Callable[[], float] | None = None,
+        policy: Policy | None = None,
+    ) -> None:
+        raw = path if isinstance(path, str) else str(path)
+        self._lock = StoreLock(raw)
+        # Loose reservations (no lease) whose call is running: one thread marks them live.
+        self._loose = HoldBeat(
+            self._renew_loose,
+            LOOSE_RENEW_SECONDS * 3,
+            name="keel-loose-renewal",
+            ended=_loose_ended,
+        )
+        self._loose_held: dict[int, Hold] = {}
+        # A forked child has no renewal threads and none of the parent's calls.
+        self._beats = HoldBeats(
+            self.renew_holds, also=(self._loose,), forked=self._loose_held.clear
+        )
+        # The hold beat's own connection and lock (``renew_holds``), opened on its
+        # first renewal, and the process that opened it.
+        self._beat_conn: SqliteConnection | PgConnection | None = None
+        self._beat_pid = 0
+        self._beat_lock = threading.Lock()
+        self._own_beat_conn = False
+        self._conn: SqliteConnection | PgConnection
+        self.schema: str | None
+        self._fences: dict[int, int] = {}
+        self.policy = policy
+        migrate = _migrate_mode(policy)
+        # Tests pass an epoch-seconds callable; production uses the database clock so two
+        # processes agree.
+        self._clock = clock
+        postgres = is_postgres(raw)
+        factory, connection, owned = take_connection(connection)
+        # A caller's own connection is the only one there is: its beats renew on it.
+        self._own_beat_conn = owned and raw != ":memory:"
+        if postgres:
+            from keel.store.pgconn import open_postgres  # imports psycopg
+
+            self.path = raw
+            self._conn = open_postgres(
+                raw,
+                migrate=migrate,
+                schema=resolve_schema(schema),
+                connection=connection,
+                owned=owned,
+                factory=factory,
+            )
+            self.schema = self._conn.schema
+            self._owns_open = owned
+            if owned:
+                self._lock.reopen_with(self._reopen)
+            return
+        self.path = raw
+        refuse_fork_locked(raw)
+        # Held while the catalog is read or created, so a fork meanwhile refuses this file in
+        # the child (``keel.store.forks``).
+        with self._lock:
+            if connection is None:
+                connection = sqlite3.connect(
+                    self.path, check_same_thread=False, isolation_level=None
+                )
+            try:
+                self._conn = bind_sqlite(connection, owned=owned)
+                self.schema = None
+                # Wait on another connection's reserved lock instead of failing (the race test
+                # opens one connection per thread).
+                self._conn.execute("PRAGMA busy_timeout = 5000")
+                migrate_conn(self._conn, mode=migrate, postgres=False)
+            except Exception:
+                if owned:
+                    connection.close()
+                raise
+        self._owns_open = owned
+        if owned and raw != ":memory:":
+            self._lock.reopen_with(self._reopen)
+
+    def _reopen(self) -> None:
+        """Open a connection of this process's own in a child forked from a quiet parent.
+
+        The parent's fences go with its holds, which the child does not renew either.
+        """
+
+        self._fences = {}
+        if isinstance(self._conn, SqliteConnection):
+            copied = self._conn
+            self._conn = reopen_sqlite(self.path)
+            keep_copied(copied)
+        else:
+            self._conn.reopen()
+
+    def __repr__(self) -> str:
+        return f"SpendLedger({redact_dsn(self.path)!r})"
+
+    def __enter__(self) -> SpendLedger:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _close_connection(self) -> None:
+        self._beats.stop()
+        self._loose.stop(1.0)
+        self._loose_held.clear()
+        with self._beat_lock:
+            beat_conn, self._beat_conn = self._beat_conn, None
+            if beat_conn is not None and self._beat_pid == os.getpid():
+                beat_conn.close()
+        with self._lock:
+            self._owns_open = False
+            self._conn.close()
+
+    def _require_write(self) -> None:
+        if self.policy is not None:
+            self.policy.require_write()
+
+    def reserve(
+        self,
+        *,
+        run_id: str,
+        provider: str,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        cost_usd: float,
+        late: bool = False,
+        settled: bool = False,
+        step_key: str | None = None,
+    ) -> int:
+        """Insert a row with no cap check and return its id.
+
+        A reader or migrator policy is refused before the insert. ``settled`` bills a call
+        that already happened: the row is inserted settled, in the one statement, so a
+        process that dies right after cannot leave it reserved with no lease, held for good.
+        ``late`` is such a bill for a call that returned after its owner token was lost.
+        ``step_key`` names the step the row is charged to.
+        """
+
+        self._require_write()
+        settled = settled or late
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT INTO spend("
+                "at, run_id, provider, model, input_tokens, output_tokens, cost_usd, status, "
+                "late_billed, step_key"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    utcnow().isoformat(),
+                    run_id,
+                    provider,
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    cost_usd,
+                    "settled" if settled else "reserved",
+                    1 if late else 0,
+                    step_key,
+                ),
+            )
+            row_id = _new_id(cursor)
+        self._tell_reserved(
+            row_id, run_id, provider, model, cost_usd, input_tokens, output_tokens, settled, late
+        )
+        return row_id
+
+    def reserve_within(
+        self,
+        *,
+        account_cap: float,
+        spend_cap: float,
+        run_id: str,
+        provider: str,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        cost_usd: float,
+        provider_cap: float | None = None,
+        step_key: str | None = None,
+        owner_token: str | None = None,
+        lease_seconds: float | None = None,
+        refuse_settled: bool = False,
+        settled: bool = False,
+        guard: WriteGuard | None = None,
+        keep_alive: object = None,
+        replacing: tuple[int, str] | None = None,
+    ) -> int:
+        """Insert a reservation only if the caps still have room. Every reservation goes here.
+
+        Reads and insert share one ``BEGIN IMMEDIATE`` transaction, so a second connection
+        blocks, then sums the row this one committed. ``provider_cap`` also caps rows of this
+        ``provider``. A ``HOLD_PROVIDER`` row (a tool that does not spend) costs nothing and
+        is checked against no cap: it only takes the step. ``settled`` bills a call that
+        already happened, inserting the row settled. ``refuse_settled`` raises ``StepHeld``
+        when the step has a settled charge. ``replacing`` is ``(row_id, owner_token)`` of a
+        claimed row with no outcome: it is released in the same transaction, so no other
+        session can reserve the step between the two writes, and ``HoldLost`` is raised when
+        that token no longer holds it. The insert carries ``guard`` in its own statement:
+        when it does not hold, nothing is written and ``guard.refuse`` raises. ``keep_alive``
+        is for a loose reservation (no step, no lease): an object the call holds while it
+        runs, which ``keep_loose`` ties the reservation's renewal to.
+        """
+
+        self._require_write()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if replacing is not None:
+                    released = self._conn.execute(
+                        "UPDATE spend SET status = 'released' "
+                        "WHERE id = ? AND owner_token = ? AND status = 'reserved'",
+                        replacing,
+                    )
+                    if released.rowcount != 1:
+                        raise HoldLost(replacing[0])
+                if step_key and self._step_reserved(run_id, step_key):
+                    # The unique index would reject the insert; say so before the cap check
+                    # counts that row and reports a full cap.
+                    raise StepHeld(step_key)
+                if refuse_settled and self._step_settled(run_id, step_key):
+                    raise StepHeld(step_key or "")
+                if provider != HOLD_PROVIDER:
+                    self._check_caps(
+                        run_id, provider, cost_usd, account_cap, spend_cap, provider_cap
+                    )
+                deadline_sql, deadline_params = _lease_deadline(
+                    self.path, lease_seconds, self._now()
+                )
+                rows, guarded = _guarded_row(f"?, ?, ?, ?, ?, ?, ?, ?, ?, ?, {deadline_sql}", guard)
+                try:
+                    cursor = self._conn.execute(
+                        "INSERT INTO spend("
+                        "at, run_id, provider, model, input_tokens, output_tokens, "
+                        "cost_usd, status, step_key, owner_token, lease_expires_at"
+                        f") {rows}",
+                        (
+                            utcnow().isoformat(),
+                            run_id,
+                            provider,
+                            model,
+                            input_tokens,
+                            output_tokens,
+                            cost_usd,
+                            "settled" if settled else "reserved",
+                            step_key,
+                            owner_token,
+                            *deadline_params,
+                            *guarded,
+                        ),
+                    )
+                except Exception as err:
+                    if _unique_step(err):
+                        raise StepHeld(step_key or "") from err
+                    raise
+                if guard is not None and cursor.rowcount != 1:
+                    guard.refuse()
+                row_id = _new_id(cursor)
+                self._fences[row_id] = 0
+                _remember_hold(self.path, run_id, owner_token, 0)
+                self._conn.execute("COMMIT")
+            except BaseException:
+                rollback(self._conn)
+                raise
+        loose = not settled and step_key is None and owner_token is None and not lease_seconds
+        if loose and keep_alive is not None:
+            # No lease: this process marks it live while its call does.
+            self.keep_loose(row_id, keep_alive)
+        if provider != HOLD_PROVIDER:
+            self._tell_reserved(
+                row_id, run_id, provider, model, cost_usd, input_tokens, output_tokens, settled
+            )
+        return row_id
+
+    def _check_caps(
+        self,
+        run_id: str,
+        provider: str,
+        cost_usd: float,
+        account_cap: float,
+        spend_cap: float,
+        provider_cap: float | None,
+    ) -> None:
+        """Raise ``BudgetExceeded`` when ``cost_usd`` does not fit. Caller holds the lock."""
+
+        self._check_account(self._account_spent(account_cap), cost_usd, account_cap)
+        root = self._root_id(run_id)
+        self._check_run(root, self._sum_tree(root), cost_usd, spend_cap)
+        self._check_tenant(cost_usd)
+        if provider_cap is None:
+            return
+        scoped = self._sum(provider=provider)
+        if exceeds_cap(scoped, cost_usd, provider_cap):
+            shown = usd_over_cap(scoped, cost_usd, provider_cap)
+            raise BudgetExceeded(
+                f"{provider} spend {shown[0]} plus {shown[1]} exceeds "
+                f"{provider_cap_name(provider)} {shown[2]}",
+                holder=f"{provider} spend",
+                cap=f"{provider_cap_name(provider)} ({usd(provider_cap)})",
+                kind="provider",
+                spent=scoped,
+                amount=float(cost_usd),
+                limit=float(provider_cap),
+            )
+
+    def _transition(
+        self,
+        row_id: int,
+        *,
+        cost: float | None,
+        tokens: tuple[int, int] | None = None,
+        owner: str | None = None,
+        live: bool = False,
+        left_behind: bool = False,
+        late: bool | None = False,
+        holds: str = "settle",
+        was: str = "reserved",
+    ) -> bool:
+        """Move one row out of ``was``: settled at ``cost``, or released (zeroed) when None.
+
+        Every settle and release is this one statement; True when it matched. ``owner`` must
+        hold the row with this ledger's fence. ``left_behind`` matches a row a stored outcome
+        left: one whose lease ran out, or one ``owner`` holds; a live row under another token
+        is a call a second worker took over and is still making. ``live`` refuses a lease
+        that ran out: the cap stopped counting it, so settling would charge twice. ``late``
+        True marks a late bill; None marks one once the lease ran out, since a reservation
+        made meanwhile may have taken its room. ``holds`` is what a ``HOLD_PROVIDER`` row
+        does: ``settle`` (a priced one becomes provider ``tool`` in the same update, so the
+        charge cannot hide), ``skip``, or ``drop`` (deleted: a hold carries no charge).
+        """
+
+        self._require_write()
+        due_sql, due_params = _lease_due(self.path, self._now())
+        match = "id = ? AND status = ?"
+        params: list[object] = [row_id, was]
+        if left_behind:
+            match += f" AND ({due_sql}" + ("" if owner is None else " OR owner_token = ?") + ")"
+            params += [*due_params, *([] if owner is None else [owner])]
+        elif owner is not None:
+            match, params = _and_fence(
+                match + " AND owner_token = ?", [*params, owner], self._fences.get(row_id)
+            )
+        if live:
+            match += f" AND (lease_expires_at IS NULL OR NOT ({due_sql}))"
+            params += due_params
+        values: list[object] = []
+        if cost is None:
+            sets = "cost_usd = 0, status = 'released'"
+        else:
+            sets = (
+                "cost_usd = ?, status = 'settled', at = ?, "
+                "provider = CASE WHEN provider = ? AND ? > 0 THEN 'tool' ELSE provider END"
+            )
+            values = [float(cost), _stamp(), HOLD_PROVIDER, float(cost)]
+            if tokens is not None:
+                sets += ", input_tokens = ?, output_tokens = ?"
+                values += list(tokens)
+            if late is True:
+                sets += ", late_billed = 1"
+            elif late is None:
+                sets += (
+                    ", late_billed = CASE WHEN lease_expires_at IS NOT NULL AND "
+                    f"{due_sql} THEN 1 ELSE late_billed END"
+                )
+                values += due_params
+        with self._lock:
+            if holds == "drop":
+                dropped = self._conn.execute(
+                    f"DELETE FROM spend WHERE provider = ? AND {match}", (HOLD_PROVIDER, *params)
+                )
+                if dropped.rowcount == 1:
+                    return True
+            if holds != "settle":
+                match += " AND provider <> ?"
+                params.append(HOLD_PROVIDER)
+            cursor = self._conn.execute(
+                f"UPDATE spend SET {sets} WHERE {match}", (*values, *params)
+            )
+            changed = cursor.rowcount == 1
+        if changed and cost is not None:
+            counts = (None, None) if tokens is None else tokens
+            self._tell_settled(row_id, cost, *counts, late=late is True)
+        return changed
+
+    def settle(
+        self,
+        row_id: int,
+        *,
+        input_tokens: int,
+        output_tokens: int,
+        cost_usd: float,
+        owner_token: str | None = None,
+    ) -> None:
+        """Replace the estimate with the provider's usage, while the lease is live.
+
+        With ``owner_token``, a row this caller lost raises ``HoldLost`` instead of being
+        cleared. Without one, a row an operator released while its call ran (``abandoned``)
+        is settled anyway, marked late: the call answered and was paid for.
+        """
+
+        self.stop_loose(row_id)
+        tokens = (input_tokens, output_tokens)
+        if self._transition(row_id, cost=cost_usd, tokens=tokens, owner=owner_token, live=True):
+            return
+        if owner_token is not None:
+            raise HoldLost(row_id)
+        self._transition(row_id, cost=cost_usd, tokens=tokens, late=True, was=ABANDONED)
+
+    def settle_late(
+        self,
+        row_id: int,
+        *,
+        cost_usd: float,
+        owner_token: str | None = None,
+        tokens: tuple[int, int] | None = None,
+    ) -> bool:
+        """Settle a reserved row as late-billed, even past its lease; False when not reserved.
+
+        With ``owner_token``, only while that token and this ledger's fence hold it: the one
+        charge for a call that already returned. Without one, whatever token holds it: for a
+        call that returned after its row was claimed, when its outcome is the one the step
+        stored, so the claimer can only be replaying that outcome and its settle finds the row
+        settled. Holds are left alone. ``tokens`` left as None keeps the counts on the row.
+        """
+
+        return self._transition(
+            row_id, cost=cost_usd, tokens=tokens, owner=owner_token, late=True, holds="skip"
+        )
+
+    def settle_stored(
+        self,
+        row_id: int,
+        *,
+        owner_token: str | None,
+        cost_usd: float,
+        tokens: tuple[int, int] | None = None,
+        any_owner: bool = False,
+        late: bool | None = None,
+    ) -> bool:
+        """Settle a reserved row at ``cost_usd`` once its step stored the outcome; delete a hold.
+
+        The stored outcome proves the call finished and was paid for, so a row whose lease
+        ran out is settled too, billed late. Only a row it left behind (``_transition``),
+        unless ``any_owner``: then any reserved row of the step is the stored call's, also a
+        live one whose worker died after the checkpoint, and a hold is settled, not deleted.
+        Of two racing updates, one matches. ``late`` False keeps a row whose lease ran out
+        off the late bills.
+        """
+
+        if any_owner:
+            return self._transition(row_id, cost=cost_usd, tokens=tokens, late=late)
+        return self._transition(
+            row_id,
+            cost=cost_usd,
+            tokens=tokens,
+            owner=owner_token,
+            left_behind=True,
+            late=late,
+            holds="drop",
+        )
+
+    def release_failed(self, row_id: int, *, owner_token: str | None) -> bool:
+        """Free a reserved row whose step stored a failure: delete a hold, zero a priced row.
+
+        Only a row it left behind (``_transition``). The stored failure proves the failing call
+        ended, and a cost it noted is billed on a row of its own, so the row holds no charge.
+        """
+
+        return self._transition(
+            row_id, cost=None, owner=owner_token, left_behind=True, holds="drop"
+        )
+
+    def release(self, row_id: int, *, owner_token: str | None = None) -> None:
+        """Zero the estimate of a call that never reached the provider; delete a hold.
+
+        With ``owner_token``, a row this caller lost raises ``HoldLost``; its own settled row is
+        left alone, since a settled charge is never zeroed.
+        """
+
+        self.stop_loose(row_id)
+        if self._transition(row_id, cost=None, owner=owner_token, holds="drop"):
+            return
+        if owner_token is not None and self.row_state(row_id)[:2] != ("settled", owner_token):
+            raise HoldLost(row_id)
+
+    def row_state(self, row_id: int) -> tuple[str | None, str | None, bool]:
+        """``(status, owner_token, late_billed)`` of a row; ``(None, None, False)`` when gone."""
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status, owner_token, late_billed FROM spend WHERE id = ?", (row_id,)
+            ).fetchone()
+        if row is None:
+            return None, None, False
+        return str(row["status"]), row["owner_token"], bool(row["late_billed"])
+
+    def charge_stored(self, bill: LateBill) -> None:
+        """Make ``bill`` its step's charge, late, for a call whose outcome the step stored.
+
+        For a call whose own row went before it could settle it. A settled row on the step is
+        already the stored outcome's charge, since every other settle on the step's own key
+        charges that outcome. A reserved row is a replay of the outcome, or a call that lost to
+        it; it is taken as the charge, and its holder's settle finds it settled. With neither,
+        ``bill`` is inserted under the step's own key. One transaction, so a replay that
+        reserves meanwhile waits and then finds the step charged.
+        """
+
+        self._require_write()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._step_settled(bill.run_id, bill.step_key):
+                    cursor = self._conn.execute(
+                        "UPDATE spend SET status = 'settled', late_billed = 1, cost_usd = ?, "
+                        "at = ?, input_tokens = ?, output_tokens = ? WHERE run_id = ? "
+                        "AND step_key = ? AND status = 'reserved' AND provider <> ?",
+                        (
+                            float(bill.cost_usd),
+                            _stamp(),
+                            bill.input_tokens,
+                            bill.output_tokens,
+                            bill.run_id,
+                            bill.step_key,
+                            HOLD_PROVIDER,
+                        ),
+                    )
+                    if cursor.rowcount == 0:
+                        bill.insert(self._conn)
+                self._conn.execute("COMMIT")
+            except BaseException:
+                rollback(self._conn)
+                raise
+
+    def _tell_reserved(
+        self,
+        row_id: int,
+        run_id: str,
+        provider: str,
+        model: str,
+        cost_usd: float,
+        input_tokens: int,
+        output_tokens: int,
+        settled: bool = False,
+        late: bool = False,
+    ) -> None:
+        telemetry.event(
+            "spend.reserved",
+            ledger=self,
+            row_id=row_id,
+            run_id=run_id,
+            provider=provider,
+            model=model,
+            cost_usd=cost_usd,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            settled=settled,
+            late=late,
+        )
+
+    def _tell_settled(
+        self,
+        row_id: int,
+        cost_usd: float,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        *,
+        late: bool = False,
+    ) -> None:
+        """Report one row that became settled to telemetry. Called outside the lock."""
+
+        telemetry.event(
+            "spend.settled",
+            ledger=self,
+            row_id=row_id,
+            cost_usd=cost_usd,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            late=late,
+        )
+
+    def bill_unknown(self, row_id: int, *, owner_token: str | None) -> bool:
+        """Charge a failed call that may have been billed at its estimate, and free its step.
+
+        For a call that was sent and then timed out, lost its connection or was cancelled. Its
+        reserved row is released and a settled row of the same cost is inserted under
+        ``estimate_key`` (``{step}#est#billed``, or ``loose:{row_id}#est#billed`` for a row
+        without a step): the money stays counted, the step is not charged with a reply, so it
+        can be called again, and an operator can void the estimate (``void_billed_charge``)
+        when the provider's usage shows no bill. One transaction, and
+        only while ``owner_token`` holds the row: False when another worker took it, or it
+        is no longer reserved.
+
+        A row an operator released by hand (``abandoned``, ``release_stuck_hold``) is charged
+        too, marked ``late_billed``, as a late settle of it is: releasing frees cap room but
+        never loses a charge. The settled row is reported to telemetry (``spend.settled``),
+        as every settle is.
+        """
+
+        self._require_write()
+        self.stop_loose(row_id)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                sql = "SELECT * FROM spend WHERE id = ? AND status IN ('reserved', ?)"
+                params: list[object] = [row_id, ABANDONED]
+                if owner_token is not None:
+                    sql += " AND owner_token = ?"
+                    params.append(owner_token)
+                    sql, params = _and_fence(sql, params, self._fences.get(row_id))
+                row = self._conn.execute(sql, params).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT")
+                    return False
+                late = 1 if row["status"] == ABANDONED or row["late_billed"] else 0
+                self._conn.execute(
+                    "UPDATE spend SET cost_usd = 0, status = 'released' WHERE id = ?",
+                    (row_id,),
+                )
+                cursor = self._conn.execute(
+                    "INSERT INTO spend(at, run_id, provider, model, input_tokens, "
+                    "output_tokens, cost_usd, status, late_billed, step_key) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'settled', ?, ?)",
+                    (
+                        _stamp(),
+                        row["run_id"],
+                        row["provider"],
+                        row["model"],
+                        row["input_tokens"],
+                        row["output_tokens"],
+                        row["cost_usd"],
+                        late,
+                        estimate_key(row["step_key"], row_id),
+                    ),
+                )
+                settled_id = _new_id(cursor)
+                self._conn.execute("COMMIT")
+            except BaseException:
+                rollback(self._conn)
+                raise
+        # The ``#billed`` row is new to telemetry, so it carries what its reservation told.
+        telemetry.event(
+            "spend.settled",
+            ledger=self,
+            row_id=settled_id,
+            cost_usd=float(row["cost_usd"]),
+            input_tokens=row["input_tokens"],
+            output_tokens=row["output_tokens"],
+            late=bool(late),
+            run_id=row["run_id"],
+            provider=row["provider"],
+            model=row["model"],
+        )
+        return True
+
+    def _step_reserved(self, run_id: str, step_key: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM spend WHERE run_id = ? AND step_key = ? AND status = 'reserved'",
+            (run_id, step_key),
+        ).fetchone()
+        return row is not None
+
+    def step_charged(self, run_id: str, step_key: str) -> bool:
+        """True when this step already has a settled charge, so resume must not settle it again.
+
+        A late-billed row is the charge for a call that already returned, so it counts. A
+        ``hold`` row does not: totals skip that provider, and a settled hold must not hide a
+        later priced call.
+        """
+
+        if not run_id or not step_key:
+            return False
+        with self._lock:
+            return self._step_settled(run_id, step_key)
+
+    def _step_settled(self, run_id: str, step_key: str | None) -> bool:
+        if not step_key:
+            return False
+        row = self._conn.execute(
+            "SELECT 1 FROM spend WHERE run_id = ? AND step_key = ? "
+            "AND status = 'settled' AND provider <> ?",
+            (run_id, step_key, HOLD_PROVIDER),
+        ).fetchone()
+        return row is not None
+
+    def _sum(
+        self,
+        run_id: str | None = None,
+        *,
+        provider: str | None = None,
+        since: str | None = None,
+    ) -> float:
+        """Reserved plus settled dollars. Caller holds the connection.
+
+        A reserved row with an expired lease is skipped, so a crash nobody resumes cannot block
+        later calls; live and lease-less reservations count. ``since`` (an ISO time in UTC)
+        is a cap's window (``window_since``): every live reservation counts in it, one with
+        no lease for its first hour, and a settled row counts when it settled at or after
+        ``since`` (``counted_since``).
+        """
+
+        due_sql, due_params = _lease_due(self.path, self._now())
+        sql = (
+            "SELECT COALESCE(SUM(cost_usd), 0) AS n FROM spend "
+            "WHERE status NOT IN ('released', 'abandoned') "
+            "AND NOT (status = 'reserved' AND lease_expires_at IS NOT NULL AND " + due_sql + ")"
+        )
+        params: list[object] = list(due_params)
+        if provider != HOLD_PROVIDER:
+            sql += " AND provider <> ?"
+            params.append(HOLD_PROVIDER)
+        if run_id is not None:
+            sql += " AND run_id = ?"
+            params.append(run_id)
+        if provider is not None:
+            sql += " AND provider = ?"
+            params.append(provider)
+        if since is not None:
+            window, window_given = self._window(since)
+            sql += " AND " + window
+            params.extend(window_given)
+        rows = self._conn.execute(sql, params).fetchall()
+        return float(rows[0]["n"])
+
+    def _window(self, since: str) -> tuple[str, list[object]]:
+        """SQL true for a row that counts in the cap window from ``since``, and its parameters.
+
+        ``counted_since``, and also every loose reservation this ledger marks live
+        (``keep_loose``) while its call runs here: its money is in flight in every window, also
+        between two of its renewals, and also after ``LOOSE_MAX_SECONDS`` stopped renewing a
+        call that hangs, so a new day's window still counts it until it is settled or released.
+        """
+
+        sql = counted_since(is_postgres(self.path))
+        params: list[object] = list(window_params(since))
+        # A row another ledger settled or released, or whose call is gone, is counted by its
+        # time like any other.
+        live = sorted(row_id for row_id, hold in list(self._loose_held.items()) if hold.in_flight())
+        if live:
+            marks = ", ".join("?" for _ in live)
+            sql = f"({sql} OR (id IN ({marks}) AND status = 'reserved'))"
+            params.extend(live)
+        return sql, params
+
+    def _account_spent(self, account_cap: float) -> float:
+        """The account's spend for a cap check, or zero when ``account_cap`` is no cap.
+
+        The account's sum reads every row of the ledger, inside the transaction that holds the
+        store's write lock. ``+inf`` is the cap of an account with none (``exceeds_cap``), and
+        no sum can pass it, so the read is skipped. A cap with a window (``Cap(per="day")``)
+        counts the rows written in the current window. Caller holds the connection.
+        """
+
+        if account_cap == math.inf:
+            return 0.0
+        return max(self._sum(since=window_since(part)) for part in cap_parts(account_cap))
+
+    def link_parent(self, run_id: str, parent_run_id: str) -> None:
+        """Record that ``run_id`` spends against ``parent_run_id``'s cap.
+
+        Repeating the same parent is fine; a different parent or a cycle raises ``ValueError``.
+        The caller must not hold a ledger transaction.
+        """
+
+        if not parent_run_id or parent_run_id == run_id:
+            raise ValueError("a run cannot parent itself")
+        self._require_write()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._link_parent(run_id, parent_run_id)
+                self._conn.execute("COMMIT")
+            except BaseException:
+                rollback(self._conn)
+                raise
+
+    def _link_parent(self, run_id: str, parent_run_id: str) -> None:
+        existing = self._conn.execute(
+            "SELECT parent_run_id FROM run_parent WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if existing is not None:
+            if str(existing["parent_run_id"]) != parent_run_id:
+                raise ValueError(f"run {run_id} already has a parent")
+            return
+        seen: set[str] = set()
+        cursor: str | None = parent_run_id
+        while cursor and cursor not in seen:
+            if cursor == run_id:
+                raise ValueError(f"run {run_id} would cycle through {parent_run_id}")
+            seen.add(cursor)
+            row = self._conn.execute(
+                "SELECT parent_run_id FROM run_parent WHERE run_id = ?",
+                (cursor,),
+            ).fetchone()
+            cursor = None if row is None else str(row["parent_run_id"])
+        self._conn.execute(
+            "INSERT INTO run_parent(run_id, parent_run_id) VALUES (?, ?)",
+            (run_id, parent_run_id),
+        )
+
+    def _root_id(self, run_id: str) -> str:
+        """The run whose cap this id spends against. Caller holds the connection.
+
+        A run on a cycle of corrupt ``run_parent`` rows has no root and spends against its own.
+        """
+
+        row = self._conn.execute(
+            "WITH RECURSIVE above(run_id) AS (SELECT CAST(? AS TEXT) UNION "
+            "SELECT p.parent_run_id FROM run_parent AS p JOIN above AS a ON p.run_id = a.run_id "
+            "WHERE p.parent_run_id <> '') "
+            "SELECT a.run_id FROM above AS a WHERE NOT EXISTS (SELECT 1 FROM run_parent AS p "
+            "WHERE p.run_id = a.run_id AND p.parent_run_id <> '')",
+            (run_id,),
+        ).fetchone()
+        return run_id if row is None else str(row["run_id"])
+
+    def _sum_tree(self, root: str) -> float:
+        """``_sum`` over ``root`` and every run below it. Caller holds the connection."""
+
+        due_sql, due_params = _lease_due(self.path, self._now())
+        sql = (
+            subtree_sql() + "SELECT COALESCE(SUM(cost_usd), 0) AS n FROM spend "
+            "WHERE status NOT IN ('released', 'abandoned') "
+            "AND provider <> ? "
+            "AND NOT (status = 'reserved' AND lease_expires_at IS NOT NULL AND " + due_sql + ") "
+            "AND run_id IN (SELECT run_id FROM subtree)"
+        )
+        rows = self._conn.execute(sql, (root, HOLD_PROVIDER, *due_params)).fetchall()
+        return float(rows[0]["n"])
+
+    def _sum_tenant(self, tenant_id: str, since: str | None = None) -> float:
+        """``_sum`` over every run marked with this tenant, in the window from ``since`` when
+        given (``counted_since``). Caller holds the connection."""
+
+        head = TENANT_HEAD + tenant_id + "|"
+        due_sql, due_params = _lease_due(self.path, self._now())
+        sql = (
+            "SELECT COALESCE(SUM(cost_usd), 0) AS n FROM spend "
+            "WHERE status NOT IN ('released', 'abandoned') "
+            "AND provider <> ? "
+            "AND NOT (status = 'reserved' AND lease_expires_at IS NOT NULL AND " + due_sql + ") "
+            f"AND run_id IN (SELECT substr(key, ?) FROM idempotency WHERE {KEY_STARTS})"
+        )
+        params: tuple[object, ...] = (
+            HOLD_PROVIDER,
+            *due_params,
+            len(head) + 1,
+            *prefix_range(head),
+        )
+        if since is not None:
+            window, window_given = self._window(since)
+            sql += " AND " + window
+            params = (*params, *window_given)
+        rows = self._conn.execute(sql, params).fetchall()
+        return float(rows[0]["n"])
+
+    def total(self, run_id: str | None = None, *, provider: str | None = None) -> float:
+        """Reserved plus settled dollars, skipping released rows and expired leases."""
+
+        with self._lock:
+            return self._sum(run_id, provider=provider)
+
+    def reserved(self, run_id: str, step_key: str) -> Reserved | None:
+        """The step's reserved row, or None. The unique index allows one."""
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, provider, cost_usd, lease_expires_at FROM spend "
+                "WHERE run_id = ? AND step_key = ? AND status = 'reserved' ORDER BY id",
+                (run_id, step_key),
+            ).fetchone()
+        if row is None:
+            return None
+        return Reserved(
+            int(row["id"]), str(row["provider"]), float(row["cost_usd"]), row["lease_expires_at"]
+        )
+
+    def step_is_held(self, run_id: str, step_key: str) -> bool:
+        """True when this step has a reserved row whose lease is not due.
+
+        A null deadline counts as held, since ``claim`` cannot take it.
+        """
+
+        with self._lock:
+            due_sql, due_params = _lease_due(self.path, self._now())
+            row = self._conn.execute(
+                "SELECT 1 AS held FROM spend WHERE run_id = ? AND step_key = ? "
+                "AND status = 'reserved' AND (lease_expires_at IS NULL OR NOT (" + due_sql + "))",
+                (run_id, step_key, *due_params),
+            ).fetchone()
+        return row is not None
+
+    def claim(
+        self,
+        row_id: int,
+        step_key: str,
+        token: str,
+        lease_seconds: float,
+        *,
+        account_cap: float | None = None,
+        spend_cap: float | None = None,
+        run_id: str | None = None,
+        tool_cost: float | None = None,
+    ) -> bool:
+        """Take a reserved row once the database clock says its lease expired.
+
+        A claim increments ``claims`` (a retry of the step) and ``fence``, and the row stays
+        reserved until settle. Claiming adds the expired estimate back to the caps, so with
+        ``run_id`` the caps are checked first and ``BudgetExceeded`` leaves the row untouched.
+        ``tool_cost`` is a priced tool's: a hold becomes a ``tool`` row at that cost in the
+        same update, and is checked at it; an existing tool row keeps its cost.
+        """
+
+        self._require_write()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if run_id is not None:
+                    self._check_reclaim(row_id, step_key, account_cap, spend_cap, run_id, tool_cost)
+                deadline_sql, deadline_params = _lease_deadline(
+                    self.path, lease_seconds, self._now()
+                )
+                due_sql, due_params = _lease_due(self.path, self._now())
+                tool_sql = ""
+                tool_params: list[object] = []
+                if tool_cost is not None:
+                    tool_sql = (
+                        ", provider = CASE WHEN provider = ? THEN 'tool' ELSE provider END, "
+                        "cost_usd = CASE WHEN provider = ? THEN ? ELSE cost_usd END"
+                    )
+                    tool_params = [HOLD_PROVIDER, HOLD_PROVIDER, float(tool_cost)]
+                cursor = self._conn.execute(
+                    "UPDATE spend SET owner_token = ?, claims = COALESCE(claims, 0) + 1, "
+                    f"fence = COALESCE(fence, 0) + 1, at = ?, lease_expires_at = {deadline_sql}"
+                    f"{tool_sql} WHERE id = ? AND step_key = ? AND status = 'reserved' AND "
+                    + due_sql,
+                    (
+                        token,
+                        _stamp(),
+                        *deadline_params,
+                        *tool_params,
+                        row_id,
+                        step_key,
+                        *due_params,
+                    ),
+                )
+                owned = cursor.rowcount == 1
+                if owned:
+                    self._remember_fence(row_id)
+                    self._note_claimed(row_id, token)
+                self._conn.execute("COMMIT")
+                return owned
+            except BaseException:
+                rollback(self._conn)
+                raise
+
+    def _check_reclaim(
+        self,
+        row_id: int,
+        step_key: str,
+        account_cap: float | None,
+        spend_cap: float | None,
+        run_id: str,
+        hold_amount: float | None,
+    ) -> None:
+        """Refuse a claim whose estimate no longer fits. Caller holds the lock."""
+
+        # Only an expired reservation is out of the sums; a live one's claim fails on the lease.
+        due_sql, due_params = _lease_due(self.path, self._now())
+        row = self._conn.execute(
+            "SELECT provider, cost_usd FROM spend WHERE id = ? AND step_key = ? "
+            "AND status = 'reserved' AND lease_expires_at IS NOT NULL AND " + due_sql,
+            (row_id, step_key, *due_params),
+        ).fetchone()
+        if row is None:
+            return
+        if str(row["provider"]) == HOLD_PROVIDER:
+            if hold_amount is None:
+                return
+            amount = hold_amount
+        else:
+            amount = float(row["cost_usd"])
+        if amount <= 0:
+            return
+        if account_cap is not None:
+            self._check_account(self._account_spent(account_cap), amount, account_cap)
+        if spend_cap is not None:
+            root = self._root_id(run_id)
+            self._check_run(root, self._sum_tree(root), amount, spend_cap)
+        # The expired row left the tenant's sum, and the tenant's other runs may have spent since.
+        self._check_tenant(amount)
+
+    def _check_account(self, spent: float, amount: float, cap: float) -> None:
+        parts = cap_parts(cap)
+        if len(parts) > 1 or window_words(cap):
+            # A cap with a window: each part counts its own window's rows.
+            for part in parts:
+                self._check_account_part(self._sum(since=window_since(part)), amount, part)
+            return
+        self._check_account_part(spent, amount, cap)
+
+    def _check_account_part(self, spent: float, amount: float, cap: float) -> None:
+        if exceeds_cap(spent, amount, cap):
+            words = window_words(cap)
+            shown = usd_over_cap(spent, amount, cap)
+            raise BudgetExceeded(
+                f"account spend{words} {shown[0]} plus {shown[1]} exceeds {cap_name(0)} {shown[2]}",
+                holder="the account",
+                cap=f"{cap_name(0)} ({usd(cap)}{words})",
+                kind="account",
+                window=cap_window(cap),
+                spent=spent,
+                amount=amount,
+                limit=float(cap),
+            )
+
+    def _check_run(self, root: str, spent: float, amount: float, cap: float) -> None:
+        if exceeds_cap(spent, amount, cap):
+            shown = usd_over_cap(spent, amount, cap)
+            raise BudgetExceeded(
+                f"run {root} spend {shown[0]} plus {shown[1]} exceeds {cap_name(1)} {shown[2]}",
+                holder=f"run {root}",
+                cap=f"{cap_name(1)} ({usd(cap)})",
+                kind="run",
+                spent=spent,
+                amount=amount,
+                limit=float(cap),
+            )
+
+    def _check_tenant(self, amount: float) -> None:
+        tenant = bound_tenant_cap()
+        if tenant is None:
+            return
+        tenant_id, held = tenant
+        for tenant_cap in cap_parts(held):
+            words = window_words(tenant_cap)
+            tenant_spent = self._sum_tenant(tenant_id, window_since(tenant_cap))
+            if exceeds_cap(tenant_spent, amount, tenant_cap):
+                shown = usd_over_cap(tenant_spent, amount, tenant_cap)
+                raise BudgetExceeded(
+                    f"tenant {tenant_id} spend{words} {shown[0]} plus {shown[1]} "
+                    f"exceeds the tenant cap {shown[2]}",
+                    holder=f"tenant {tenant_id}",
+                    cap=f"the tenant cap ({usd(tenant_cap)}{words})",
+                    kind="tenant",
+                    window=cap_window(tenant_cap),
+                    spent=tenant_spent,
+                    amount=amount,
+                    limit=float(tenant_cap),
+                )
+
+    def renew_hold(self, row_id: int, token: str, lease_seconds: float) -> bool:
+        """Extend the lease if ``token`` still owns the reserved row, even if it already expired.
+
+        A zero lease is the run reclaim seam: it clears the deadline so the owner can settle,
+        and a crashed zero lease stays claimable. One statement compares the owner and any
+        recorded fence; a takeover changes both, and this returns False.
+
+        Its wait for the store's write lock is bounded by the lease it writes, less the
+        renewal margin, as the hold beat's is, unless the caller set a bound already. A
+        renewal that does not get the lock within its own bound returns False: the lease may
+        have run out and a peer may own the row. Callers check this after a paid call, and
+        False sends them to the lost path, which bills the call whoever owns the row. An
+        error there would leave an answered call unbilled.
+        """
+
+        self._require_write()
+        bounded = lease_seconds > 0 and lock_deadline() is None
+        bound = (
+            lock_wait_until(time.monotonic() + lease_seconds * (1 - RENEW_MARGIN))
+            if bounded
+            else nullcontext()
+        )
+        try:
+            with bound:
+                return self._renew_hold(row_id, token, lease_seconds)
+        except Exception as exc:
+            if bounded and lock_busy(exc):
+                return False
+            raise
+
+    def _renew_hold(self, row_id: int, token: str, lease_seconds: float) -> bool:
+        with self._lock:
+            if lease_seconds == 0:
+                sql = (
+                    "UPDATE spend SET lease_expires_at = NULL "
+                    "WHERE id = ? AND owner_token = ? AND status = 'reserved'"
+                )
+                params: list[object] = [row_id, token]
+                sql, params = _and_fence(sql, params, self._fences.get(row_id))
+                cursor = self._conn.execute(sql, params)
+                return cursor.rowcount == 1
+            deadline_sql, deadline_params = _lease_deadline(self.path, lease_seconds, self._now())
+            sql = (
+                "UPDATE spend SET lease_expires_at = "
+                + deadline_sql
+                + " WHERE id = ? AND owner_token = ? AND status = 'reserved' "
+                + "AND lease_expires_at IS NOT NULL"
+            )
+            params = [*deadline_params, row_id, token]
+            sql, params = _and_fence(sql, params, self._fences.get(row_id))
+            cursor = self._conn.execute(sql, params)
+            return cursor.rowcount == 1
+
+    def keep_loose(self, row_id: int, owner: object = None) -> None:
+        """Mark the loose reservation ``row_id`` live while its call runs, until ``stop_loose``.
+
+        A loose reservation (a wrapped client used with no step, ``SpendGuard.authorized``)
+        has no lease. Every ``LOOSE_RENEW_SECONDS`` its reservation time moves to now, so it
+        counts in every cap window while the call runs, also across midnight, and is never
+        listed as a stuck hold.
+
+        The renewal is bounded. ``owner`` is what the call holds while it runs (any object a
+        weak reference can point to): once it is gone, because the call ended without settling
+        or releasing, the renewal stops. Nor is the row renewed past ``LOOSE_MAX_SECONDS``
+        after this call, so a hung call stops too. A row that stopped, like one a crash left
+        behind, is a stuck hold an hour after its last renewal (``UNLEASED_HOLD``), and
+        ``keel runs release-hold`` takes it.
+        """
+
+        ref = None if owner is None else weakref.ref(owner)
+        with working():
+            hold = self._loose.add(
+                row_id, "", owner=ref, until=time.monotonic() + LOOSE_MAX_SECONDS
+            )
+        self._loose_held[row_id] = hold
+
+    def stop_loose(self, row_id: int) -> None:
+        """Stop marking ``row_id`` live (``keep_loose``); a row not kept is ignored."""
+
+        hold = self._loose_held.pop(row_id, None)
+        if hold is not None:
+            self._loose.remove(hold)
+
+    def _renew_loose(self, holds: list[tuple[int, str]]) -> set[tuple[int, str]]:
+        self._require_write()
+        if not holds:
+            return set()
+        marks = ", ".join("?" for _ in holds)
+        match = (
+            "status = 'reserved' AND lease_expires_at IS NULL AND step_key IS NULL "
+            f"AND owner_token IS NULL AND id IN ({marks})"
+        )
+        ids = [row_id for row_id, _token in holds]
+
+        def renew(conn: SqliteConnection | PgConnection) -> set[tuple[int, str]]:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = conn.execute(f"SELECT id FROM spend WHERE {match}", ids).fetchall()
+                found = [int(row["id"]) for row in rows]
+                if found:
+                    conn.execute(
+                        "UPDATE spend SET at = ? WHERE id IN ("
+                        + ", ".join("?" for _ in found)
+                        + ")",
+                        [_stamp(), *found],
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                rollback(conn)
+                raise
+            return {(row_id, "") for row_id in found}
+
+        if not self._own_beat_conn:
+            with self._lock:
+                return renew(self._conn)
+        with self._beat_lock:
+            return renew(self._beat_connection())
+
+    def renew_holds(
+        self, holds: list[tuple[int, str]], lease_seconds: float
+    ) -> set[tuple[int, str]]:
+        """Extend the lease of every ``(row_id, owner_token)`` still held, in one statement.
+
+        Returns the pairs it renewed; a pair left out was taken over, settled or released. Like
+        ``renew_hold``, it renews a lease that already ran out while the owner still has the row.
+
+        The hold beat calls this. It runs on a connection and lock of its own, not the
+        ledger's: a reserve, settle or note holds the ledger's lock while it waits for the
+        store's write lock, which on Postgres is the flat ``KEEL_PG_LOCK_WAIT_SECONDS``, and a
+        beat queued behind it could not ask for the write lock until the lease had run out.
+        The statement still matches owner and fence, so a takeover still wins. A ledger on a
+        caller's own connection has no other, and renews on that one.
+        """
+
+        self._require_write()
+        if not self._own_beat_conn:
+            with self._lock:
+                return self._renew_holds_on(self._conn, holds, lease_seconds)
+        with self._beat_lock:
+            return self._renew_holds_on(self._beat_connection(), holds, lease_seconds)
+
+    def _beat_connection(self) -> SqliteConnection | PgConnection:
+        if self._beat_conn is not None and self._beat_pid == os.getpid():
+            return self._beat_conn
+        # In a child forked from this process the parent's beat connection is dropped, not
+        # closed, as the ledger's own is (``keel.store.forks``).
+        conn: SqliteConnection | PgConnection
+        if is_postgres(self.path):
+            from keel.store.pgconn import open_postgres  # imports psycopg
+
+            conn = open_postgres(self.path, migrate="off", schema=self.schema or "keel")
+        else:
+            conn = reopen_sqlite(self.path)
+        self._beat_conn, self._beat_pid = conn, os.getpid()
+        return conn
+
+    def _renew_holds_on(
+        self,
+        conn: SqliteConnection | PgConnection,
+        holds: list[tuple[int, str]],
+        lease_seconds: float,
+    ) -> set[tuple[int, str]]:
+        deadline_sql, deadline_params = _lease_deadline(self.path, lease_seconds, self._now())
+        owned: list[str] = []
+        owned_params: list[object] = []
+        for row_id, token in holds:
+            one, one_params = _and_fence(
+                "id = ? AND owner_token = ?", [row_id, token], self._fences.get(row_id)
+            )
+            owned.append(f"({one})")
+            owned_params.extend(one_params)
+        match = (
+            "status = 'reserved' AND lease_expires_at IS NOT NULL AND (" + " OR ".join(owned) + ")"
+        )
+        if is_postgres(self.path) or _SQLITE_RETURNING:
+            rows = conn.execute(
+                f"UPDATE spend SET lease_expires_at = {deadline_sql} WHERE {match} "
+                "RETURNING id, owner_token",
+                [*deadline_params, *owned_params],
+            ).fetchall()
+            return {(int(row["id"]), str(row["owner_token"])) for row in rows}
+        # SQLite before 3.35 has no RETURNING: read the held rows and renew them in one
+        # transaction, which holds the write lock throughout.
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = conn.execute(
+                f"SELECT id, owner_token FROM spend WHERE {match}", owned_params
+            ).fetchall()
+            kept = {(int(row["id"]), str(row["owner_token"])) for row in rows}
+            for row_id, _token in kept:
+                conn.execute(
+                    f"UPDATE spend SET lease_expires_at = {deadline_sql} WHERE id = ?",
+                    [*deadline_params, row_id],
+                )
+            conn.execute("COMMIT")
+        except BaseException:
+            rollback(conn)
+            raise
+        return kept
+
+    @contextmanager
+    def holding(self, row_id: int, token: str, lease_seconds: float) -> Iterator[threading.Event]:
+        """Renew a hold whose lease was written just now while the block runs.
+
+        Every hold of this ledger at the same lease is renewed in the same statement, every
+        third of the lease, on one thread (``keel.spend.hold_beat``), so no hold's renewal
+        waits behind another's. The yielded event is set once a renewal finds the row no
+        longer this owner's; a renewal that fails is tried again. A zero lease renews nothing.
+        """
+
+        if lease_seconds <= 0:
+            yield threading.Event()
+            return
+        beat = self._beats.at(lease_seconds)
+        # A child forked while the hold is held gets no store of the parent's back.
+        with working():
+            hold = beat.add(row_id, token)
+            try:
+                yield hold.lost
+            finally:
+                beat.remove(hold)
+
+    def _note_claimed(self, row_id: int, token: str) -> None:
+        row = self._conn.execute(
+            "SELECT run_id FROM spend WHERE id = ?",
+            (row_id,),
+        ).fetchone()
+        if row is None:
+            return
+        _remember_hold(self.path, str(row["run_id"]), token, self._fences.get(row_id, 0))
+
+    def _remember_fence(self, row_id: int) -> None:
+        row = self._conn.execute(
+            "SELECT fence FROM spend WHERE id = ?",
+            (row_id,),
+        ).fetchone()
+        self._fences[row_id] = 0 if row is None else int(row["fence"] or 0)
+
+    def _now(self) -> float | None:
+        if self._clock is None:
+            return epoch()
+        return float(self._clock())
+
+    def rows(self, run_id: str | None = None) -> list[SpendRow]:
+        """Read spend rows, oldest first; all of them, or the rows of ``run_id``."""
+
+        params: list[object] = [HOLD_PROVIDER]
+        where = " WHERE provider <> ?"
+        if run_id is not None:
+            where += " AND run_id = ?"
+            params.append(run_id)
+        with self._lock:
+            sql = (
+                "SELECT id, run_id, provider, model, input_tokens, output_tokens, "
+                "cost_usd, status, step_key, late_billed, claims FROM spend"
+                + where
+                + " ORDER BY id"
+            )
+            found = self._conn.execute(sql, params).fetchall()
+        return [
+            SpendRow(
+                id=int(row["id"]),
+                run_id=row["run_id"],
+                provider=row["provider"],
+                model=row["model"],
+                input_tokens=int(row["input_tokens"]),
+                output_tokens=int(row["output_tokens"]),
+                cost_usd=float(row["cost_usd"]),
+                status=row["status"],
+                step_key=row["step_key"],
+                late_billed=bool(row["late_billed"]),
+                claims=int(row["claims"] or 0),
+            )
+            for row in found
+        ]
+
+
+def _guarded_row(values: str, guard: WriteGuard | None) -> tuple[str, tuple[object, ...]]:
+    """The row source for an insert of ``values``: plain, or kept only while ``guard`` holds."""
+
+    if guard is None:
+        return f"VALUES ({values})", ()
+    return f"SELECT {values} WHERE {guard.clause}", guard.params
+
+
+def _stamp() -> str:
+    """The ``at`` a row gets each time it starts to count or settles: now, in UTC.
+
+    A cap window counts a live reservation whenever it was written, and a settled row in the
+    window it settled in (``counted_since``), so a claim of an expired row and every settle,
+    late or not, write this.
+    """
+
+    return utcnow().isoformat()
+
+
+def _new_id(cursor: Cursor) -> int:
+    row_id = cursor.lastrowid
+    # Both backends report the id of the row an INSERT wrote.
+    assert row_id is not None
+    return int(row_id)
+
+
+def _now_expr(path: str, now: float | None) -> tuple[str, list[object]]:
+    """Epoch seconds as SQL, and its parameters.
+
+    SQLite ``strftime('%s','now')`` is whole seconds, so a sub-second lease would come due before
+    a renewal could run; ``julianday`` is fractional like Postgres ``extract(epoch from now())``.
+    """
+
+    if now is not None:
+        return "?", [float(now)]
+    if is_postgres(path):
+        return "extract(epoch from now())", []
+    return "((julianday('now') - 2440587.5) * 86400.0)", []
+
+
+def _lease_deadline(
+    path: str, lease_seconds: float | None, now: float | None
+) -> tuple[str, list[object]]:
+    """SQL for the lease deadline, and its parameters.
+
+    A zero lease (the run reclaim seam) makes the row claimable at once and drops it from the
+    cap. Rounding the stored text can put ``now + 0`` microseconds in the future, so it is written
+    one second in the past, which stays due on both clocks.
+    """
+
+    if lease_seconds is None:
+        return "?", [None]
+    expr, params = _now_expr(path, now)
+    if lease_seconds == 0:
+        return f"({expr} - 1)", params
+    return f"({expr} + ?)", [*params, float(lease_seconds)]
+
+
+def _lease_due(path: str, now: float | None) -> tuple[str, list[object]]:
+    """SQL that is true when the stored deadline is at or before now.
+
+    Postgres ``REAL`` is float4, too narrow for a fractional epoch (``1700000000.8`` would look due
+    at once), so it casts to ``double precision``; SQLite ``REAL`` is already float8.
+    """
+
+    expr, params = _now_expr(path, now)
+    if is_postgres(path):
+        return f"lease_expires_at::double precision <= {expr}", params
+    return f"CAST(lease_expires_at AS REAL) <= {expr}", params
+
+
+_log = logging.getLogger(__name__)
+
+
+def _loose_ended(hold: Hold) -> None:
+    """Log a loose reservation whose renewal stopped while it was still reserved."""
+
+    why = (
+        "its call ran past LOOSE_MAX_SECONDS"
+        if hold.owner is None or hold.owner() is not None
+        else "its call ended without settling or releasing it"
+    )
+    _log.warning(
+        "spend row %s is no longer marked live: %s. It counts as a stuck hold an hour after "
+        "its last renewal, and keel runs release-hold takes it then.",
+        hold.row_id,
+        why,
+    )
