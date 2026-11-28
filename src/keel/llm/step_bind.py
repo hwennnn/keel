@@ -1,0 +1,276 @@
+"""Track the ``run()`` step a ``live_complete()`` call should charge, across threads.
+
+A model step that calls a function the caller passed as ``model=`` wraps
+``Thread.__init__``, ``Thread._bootstrap_inner`` and ``ThreadPoolExecutor.submit`` once for
+the process. A thread started inside the step is stamped with it, so a ``live_complete()``
+on that thread is charged to the step, or refused, and is never charged to another ledger.
+A step whose model is a client object makes its calls on the step's own thread and wraps
+nothing. ``KEEL_THREAD_HOOK`` set to ``0``, ``false``, ``no`` or ``off``, or
+``thread_hook=False`` on the run, stops the inheriting: the thread is still stamped, and a
+live call from it is refused. This module imports no provider client, because importing
+``keel`` must not pull one in.
+"""
+
+import contextvars
+import os
+import threading
+import types
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, TypeGuard
+
+if TYPE_CHECKING:
+    from keel.policy import Policy
+    from keel.spend.ledger import RecordLate, SpendLedger
+    from keel.store.db import Store
+
+_HOOK_MARK = "_keel_thread_hook"
+# Set on the reply function Keel builds around a ``model=`` client.
+CLIENT_REPLY = "_keel_client_reply"
+
+
+@dataclass
+class LiveStep:
+    """One ``run()`` model step, while its ``reply`` is on the stack.
+
+    ``tenant_cap`` is the run's ``(tenant id, cap)`` at creation. A thread the hook stamps gets
+    the step but none of the caller's other context variables, so the cap travels on the step.
+    ``inherit`` is False when the run passed ``thread_hook=False``. ``db`` and ``ledger`` are
+    the step's open store and spend ledger, which each model call inside the step uses rather
+    than opening its own connections; both are safe to share across threads. ``fence`` is the
+    start's ``(owner, fence)`` for the run: the table that holds it is per thread and per task,
+    so a call on a thread or event loop the step started finds it here. ``late_try`` is the
+    try the step is in, so a late bill on such a thread is written with it too.
+    """
+
+    store: str
+    run_id: str
+    step_name: str
+    spend_cap: float
+    lease_seconds: float
+    account_cap: float | None = None
+    schema: str | None = None
+    policy: "Policy | None" = None
+    tenant_cap: tuple[str, float] | None = None
+    db: "Store | None" = None
+    ledger: "SpendLedger | None" = None
+    inherit: bool = True
+    fence: tuple[str, int] | None = None
+    late_try: "LateTry | None" = None
+    used: bool = False
+    calls: int = 0
+    closed: bool = False
+    pid: int = field(default_factory=os.getpid)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+@dataclass(frozen=True)
+class LateTry:
+    """The ``run()`` step try on the stack: a late bill on ``ledger`` for ``run_id`` is written
+    by ``record``, in the transaction that records the try."""
+
+    run_id: str
+    ledger: "SpendLedger"
+    record: "RecordLate"
+
+
+_CURRENT: ContextVar[LiveStep | None] = ContextVar("keel_live_step", default=None)
+_TRY: ContextVar[LateTry | None] = ContextVar("keel_late_try", default=None)
+_HOOK = threading.Lock()
+_INHERIT = False
+
+
+def current() -> LiveStep | None:
+    return _CURRENT.get()
+
+
+def bind_late_try(late: LateTry) -> Token[LateTry | None]:
+    return _TRY.set(late)
+
+
+def reset_late_try(token: Token[LateTry | None]) -> None:
+    _TRY.reset(token)
+
+
+def current_late_try() -> LateTry | None:
+    return _TRY.get()
+
+
+def late_recorder(run_id: str, ledger: "SpendLedger") -> "RecordLate | None":
+    """Return the writer of a late bill of ``run_id`` on ``ledger`` that records it with the
+    ``run()`` step try on the stack, or None when no try of that run is on it.
+
+    A thread the step started finds the try on its ``LiveStep``. None too when ``ledger`` is
+    another database than the try's, as with ``policy.ledger``: the try's transaction cannot
+    write there.
+    """
+
+    step = current() or born_step()
+    late = _TRY.get() if step is None else step.late_try
+    if late is None or late.run_id != run_id or (step is not None and step.closed):
+        return None
+    mine = late.ledger
+    if (ledger.path, ledger.schema) != (mine.path, mine.schema):
+        return None
+    return late.record
+
+
+def thread_hook_enabled() -> bool:
+    """False when ``KEEL_THREAD_HOOK`` is ``0``, ``false``, ``no`` or ``off``."""
+
+    raw = os.environ.get("KEEL_THREAD_HOOK", "").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def bootstrap_usable(value: object) -> TypeGuard[types.FunctionType]:
+    """True when ``Thread._bootstrap_inner`` is a plain function, as CPython ships it.
+
+    Anything else (missing, a builtin, another library's wrapper) is left alone, and child
+    threads are refused instead of mis-billed.
+    """
+
+    return isinstance(value, types.FunctionType)
+
+
+def inherits() -> bool:
+    """True when new threads created inside a step are given that step."""
+
+    install_thread_hook()
+    return _INHERIT and thread_hook_enabled()
+
+
+def from_submit() -> bool:
+    """True while running a ``ThreadPoolExecutor`` work item wrapped at submit time.
+
+    The flag lives on the worker thread, not in a context variable, because
+    ``asyncio.to_thread`` runs the function in its own ``Context.run`` and would hide one.
+    """
+
+    return bool(getattr(threading.current_thread(), "_keel_from_submit", False))
+
+
+def born_step() -> LiveStep | None:
+    """The step that was current when this thread was created, if any."""
+
+    step = getattr(threading.current_thread(), "_keel_live_step", None)
+    if isinstance(step, LiveStep):
+        return step
+    return None
+
+
+def bind(step: LiveStep, *, install: bool = True) -> Token[LiveStep | None]:
+    """Make ``step`` current; ``install=False`` leaves ``threading`` as it is."""
+
+    if install:
+        install_thread_hook()
+    return _CURRENT.set(step)
+
+
+def _passes_on(step: LiveStep | None) -> bool:
+    """True when a thread started inside ``step`` should run as part of it."""
+
+    return thread_hook_enabled() and (step is None or step.inherit)
+
+
+def reset(token: Token[LiveStep | None]) -> None:
+    step = current()
+    if step is not None:
+        step.closed = True
+    _CURRENT.reset(token)
+
+
+def install_thread_hook() -> None:
+    """Wrap ``Thread`` once, so a thread created inside a step remembers that step.
+
+    ``__init__`` is always wrapped, ``_bootstrap_inner`` only when it is a plain function. Each
+    wrapper calls what was there before, and a hook that is already ours is left in place.
+    """
+
+    with _HOOK:
+        init = threading.Thread.__init__
+        if getattr(init, _HOOK_MARK, False):
+            _install_submit_hook()
+            return
+        bootstrap = getattr(threading.Thread, "_bootstrap_inner", None)
+        can_inherit = bootstrap_usable(bootstrap)
+
+        # ``Thread.__init__`` takes whatever a subclass or caller passes, so the wrapper does too.
+        # The stamps and the patched methods are not declared on ``Thread``, hence ``setattr``.
+        def init_wrapper(self: threading.Thread, *args: Any, **kwargs: Any) -> None:
+            init(self, *args, **kwargs)
+            step = current()
+            if step is not None:
+                setattr(self, "_keel_live_step", step)  # noqa: B010
+
+        setattr(init_wrapper, _HOOK_MARK, True)
+        setattr(threading.Thread, "__init__", init_wrapper)  # noqa: B010
+
+        if bootstrap_usable(bootstrap):
+
+            def bootstrap_wrapper(self: threading.Thread) -> object:
+                step = getattr(self, "_keel_live_step", None)
+                ctx = getattr(self, "_context", None)
+                if not isinstance(step, LiveStep):
+                    return bootstrap(self)
+                # 3.14 runs the target in ``self._context``, which is the
+                # context the caller passed. Set the step there for the
+                # run, then put the variable back, so the child's own
+                # context variables stay in that context and the step
+                # does not. The hook being off clears an inherited step
+                # for the run and restores it afterwards.
+                if isinstance(ctx, contextvars.Context):
+                    token = ctx.run(_CURRENT.set, step if _passes_on(step) else None)
+                    try:
+                        return bootstrap(self)
+                    finally:
+                        ctx.run(_CURRENT.reset, token)
+                if not _passes_on(step):
+                    return bootstrap(self)
+                token = _CURRENT.set(step)
+                try:
+                    return bootstrap(self)
+                finally:
+                    _CURRENT.reset(token)
+
+            setattr(bootstrap_wrapper, _HOOK_MARK, True)
+            setattr(threading.Thread, "_bootstrap_inner", bootstrap_wrapper)  # noqa: B010
+        _install_submit_hook()
+        global _INHERIT
+        _INHERIT = can_inherit
+
+
+def _install_submit_hook() -> None:
+    """Give each pool work item the context of the thread that submitted it.
+
+    A worker outlives the run that created it, so binding it at birth would keep a closed
+    step on every later job. ``map`` goes through ``submit``, and the wrapper calls the previous
+    ``submit``.
+    """
+
+    submit = ThreadPoolExecutor.submit
+    if getattr(submit, _HOOK_MARK, False) or not bootstrap_usable(ThreadPoolExecutor.submit):
+        return
+
+    # A pool job is any callable with any arguments, as ``submit`` itself takes.
+    def submit_wrapper(
+        self: ThreadPoolExecutor, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
+    ) -> Future[Any]:
+        if not _passes_on(current()):
+            return submit(self, fn, *args, **kwargs)
+        ctx = contextvars.copy_context()
+
+        def runner() -> Any:
+            thread = threading.current_thread()
+            previous = getattr(thread, "_keel_from_submit", False)
+            setattr(thread, "_keel_from_submit", True)  # noqa: B010
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                setattr(thread, "_keel_from_submit", previous)  # noqa: B010
+
+        return submit(self, lambda: ctx.run(runner))
+
+    setattr(submit_wrapper, _HOOK_MARK, True)
+    setattr(ThreadPoolExecutor, "submit", submit_wrapper)  # noqa: B010

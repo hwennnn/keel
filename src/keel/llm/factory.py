@@ -1,0 +1,213 @@
+"""The live model: ``provider_client`` and ``live_complete``.
+
+A live client needs a key, ``KEEL_ALLOW_NETWORK=1`` and the matching extra (``anthropic`` or
+``openai``). A key alone is a configuration error, not a cue to call out or to fall back to
+the fake. ``keel.llm.provider.build_provider_client`` lists the variables it reads.
+"""
+
+import math
+import os
+from collections.abc import Mapping
+
+from keel._aio import run_sync
+from keel._money import usd
+from keel.errors import BudgetExceeded
+from keel.llm.provider import NetworkDisabled, build_provider_client, network_allowed
+from keel.llm.step_bind import LiveStep, born_step, current, from_submit
+from keel.llm.types import CompletionRequest, LLMClient, Message
+from keel.policy import Policy
+from keel.runtime.status import run_status
+from keel.spend.caps import (
+    APP_CAP_NAMES,
+    ENV_CAP_NAMES,
+    bind_tenant_cap,
+    naming_caps,
+    reset_tenant_cap,
+)
+from keel.spend.guard import (
+    env_account_cap,
+    env_openai_cap,
+    env_spend_cap,
+    ledger_path,
+    max_output_tokens,
+)
+from keel.spend.ledger import SpendLedger
+from keel.wrappers.middleware import CapLayer, WrappedModel, retry, wrap_model, wrap_step
+from keel.wrappers.store_layers import checkpoint, trace
+
+
+def _step_for_this_process(step: LiveStep | None) -> LiveStep | None:
+    """Drop a ``run()`` step that ``fork`` copied into a child process.
+
+    The child's charge would land on the parent's store, unseen by the parent's cap. A step that
+    is still open is refused; a settled one is dropped and the call uses the plain ledger.
+    """
+
+    if step is None or step.pid == os.getpid():
+        return step
+    if not step.closed:
+        raise RuntimeError(
+            "live_complete() was called from a forked process inside a run() step, "
+            "but that process did not inherit the step. The call was not made."
+        )
+    return None
+
+
+def live_complete(
+    prompt: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    client: LLMClient | None = None,
+) -> str:
+    """Call the provider through the spend cap.
+
+    Inside a ``run()`` step the call is reserved on that step's store against ``Task.spend_cap``
+    and settled at the provider's usage, not the flat ``call_cost``. Outside a step it is
+    reserved on ``KEEL_LEDGER_PATH`` (default ``keel_spend.sqlite`` in the
+    working directory) under ``KEEL_RUN_ID`` or ``live``. ``keel.llm.step_bind`` says which
+    step a call on another thread charges.
+
+    Raises:
+        BudgetExceeded: Recorded usage is over ``KEEL_SPEND_CAP``.
+    """
+
+    source = os.environ if env is None else env
+    step = _step_for_this_process(current())
+    inherited = step is not None
+    # A pool job carries the submitter's context. The worker's birth step
+    # is not that call: a reused worker must not stay bound to a closed step.
+    # With the hook off, submit is not wrapped, so the birth stamp stands.
+    if step is None and not from_submit():
+        step = _step_for_this_process(born_step())
+    if step is not None and step.closed:
+        raise RuntimeError(
+            "live_complete() was called after this run() step settled. The call was not made."
+        )
+    if step is not None and not inherited:
+        raise RuntimeError(
+            "live_complete() was called from a thread started inside a run() step, "
+            "but that thread did not inherit the step. The call was not made. "
+            "Leave KEEL_THREAD_HOOK unset and thread_hook on, or start the thread with "
+            "contextvars.copy_context().run."
+        )
+    model = client if client is not None else _gated_client(source)
+    if step is None:
+        # A writer policy verifies and does not create. The first plain-script
+        # call creates a missing catalog, then the cap wrapper verifies it. An older
+        # catalog is left for keel migrate.
+        path = ledger_path(source)
+        run_id = source.get("KEEL_RUN_ID", "").strip() or "live"
+        SpendLedger(path, policy=None).close()
+        with _with_cap(model, source, run_id) as wrapped:
+            text = run_sync(_complete_text(wrapped, prompt, None))
+        _stop_if_over(path, run_id, env_spend_cap(source))
+        return text
+    with step.lock:
+        step.calls += 1
+        call_number = step.calls
+        step.used = True
+    # A run with spend_cap=None has no cap of its own, which the step holds as inf. The call
+    # uses the step's open store and ledger rather than opening connections of its own.
+    wrapped = wrap_step(
+        model,
+        spend_cap=None if math.isinf(step.spend_cap) else step.spend_cap,
+        store=step.ledger if step.ledger is not None else step.store,
+        db=step.db,
+        policy=None,
+        run_id=step.run_id,
+        lease_seconds=step.lease_seconds,
+        schema=None,
+    )
+    # The step's tenant cap, even on a thread that did not copy the
+    # caller's context variables.
+    tenant_id, tenant_cap = step.tenant_cap or ("", None)
+    tenant_token = bind_tenant_cap(tenant_id, tenant_cap)
+    try:
+        with wrapped, naming_caps(APP_CAP_NAMES):
+            text = run_sync(_complete_text(wrapped, prompt, f"{step.step_name}:live:{call_number}"))
+    finally:
+        reset_tenant_cap(tenant_token)
+    _stop_if_over(step.store, step.run_id, step.spend_cap, step.ledger)
+    return text
+
+
+def provider_client(env: Mapping[str, str] | None = None) -> LLMClient:
+    """Return the provider client the environment names, to pass as ``model=``.
+
+    It is the official ``anthropic`` or ``openai`` SDK's client, with the SDK's retries off;
+    ``keel.llm.provider.build_provider_client`` lists the variables. ``run()`` reserves each
+    of its calls against the step's ``spend_cap`` and settles at the provider's usage.
+
+    Raises:
+        NetworkDisabled: ``KEEL_ALLOW_NETWORK`` is not ``1``, so a key in the environment
+            alone never reaches a provider.
+        MissingExtra: the ``anthropic`` or ``openai`` extra is not installed.
+    """
+
+    return _gated_client(os.environ if env is None else env)
+
+
+def _gated_client(source: Mapping[str, str]) -> LLMClient:
+    if not network_allowed(source):
+        raise NetworkDisabled(
+            "A live model needs KEEL_ALLOW_NETWORK=1. Refusing to call a provider."
+        )
+    return build_provider_client(source, max_output_tokens(source))
+
+
+def _stop_if_over(store: str, run_id: str, cap: float, ledger: SpendLedger | None = None) -> None:
+    """The call already happened. Usage past the cap stops the run.
+
+    ``ledger``, the step's open one, reads the same figure ``run_status`` does without
+    opening a store.
+    """
+
+    charged = ledger.total(run_id) if ledger is not None else run_status(store, run_id).charged_usd
+    if charged > cap and not math.isclose(charged, cap):
+        raise BudgetExceeded(
+            f"run {run_id} spend {usd(charged)} exceeds the cap {usd(cap)}",
+            kind="run",
+            spent=charged,
+            limit=float(cap),
+        )
+
+
+async def _complete_text(client: LLMClient, prompt: str, step: str | None) -> str:
+    completion = await client.complete(
+        CompletionRequest(
+            messages=[Message(role="user", content=prompt)],
+            step=step,
+        )
+    )
+    return str(completion.content)
+
+
+def _provider_caps(client: LLMClient, source: Mapping[str, str]) -> dict[str, float]:
+    """Per-provider env caps: ``KEEL_OPENAI_CAP`` for an OpenAI client only."""
+
+    if getattr(client, "provider", None) == "openai":
+        return {"openai": env_openai_cap(source)}
+    return {}
+
+
+def _with_cap(client: LLMClient, source: Mapping[str, str], run_id: str) -> WrappedModel:
+    """Put the env caps on the client, which does not reserve on its own."""
+
+    policy = Policy(
+        spend_cap=env_spend_cap(source),
+        account_cap=env_account_cap(source),
+        provider_caps=_provider_caps(client, source),
+    )
+    return wrap_model(
+        client,
+        middleware=[
+            CapLayer(policy.spend_cap, cap_names=ENV_CAP_NAMES),
+            retry(),
+            checkpoint(),
+            trace(),
+        ],
+        spend_cap=policy.spend_cap,
+        store=ledger_path(source),
+        policy=policy,
+        run_id=run_id,
+    )
