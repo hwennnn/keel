@@ -1,0 +1,121 @@
+"""What the three adapters share: the tool wrapper and the SDK's call id. Imports no SDK."""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import functools
+import hashlib
+import inspect
+import re
+import threading
+from collections.abc import Callable, Coroutine, Iterator
+from contextlib import contextmanager
+from typing import Any, NoReturn, TypeVar
+
+from keel.errors import MissingExtra
+from keel.runtime.tool_step import durable_tool
+
+T = TypeVar("T")
+
+# The id the SDK gave the tool call that is running, set by the SDK's tool object around the
+# call. Only a ``guarded_tool`` reads it, so a ``durable_tool`` called inside one is not
+# keyed by it.
+_call_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "keel_sdk_call_id", default=None
+)
+_KEY_SAFE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
+
+STREAM_LIMIT = (
+    "does not stream: Keel reserves a model turn's cost before the call and stores the whole "
+    "reply after it. A streamed turn would be neither capped, billed nor replayed."
+)
+
+
+def missing(error: ModuleNotFoundError, package: str, extra: str, what: str) -> NoReturn:
+    """Raise ``MissingExtra`` when ``package`` is what the import lacked, else ``error``."""
+
+    if (error.name or "").split(".")[0] != package:
+        raise error
+    raise MissingExtra(extra, what) from None
+
+
+def key_safe(call_id: object) -> str | None:
+    """An SDK's tool-call id as ``durable_tool(call_id=)`` takes it, or None when it has none.
+
+    An id that is not 1 to 128 characters of ``A-Za-z0-9._-`` is replaced by a hash of it.
+    """
+
+    if not isinstance(call_id, str) or not call_id:
+        return None
+    if _KEY_SAFE.match(call_id):
+        return call_id
+    return "h" + hashlib.sha256(call_id.encode("utf-8")).hexdigest()[:40]
+
+
+@contextmanager
+def sdk_call(call_id: object) -> Iterator[None]:
+    """Name the SDK's tool call for the ``guarded_tool`` function that runs inside."""
+
+    token = _call_id.set(key_safe(call_id))
+    try:
+        yield
+    finally:
+        _call_id.reset(token)
+
+
+def guard(
+    fn: Callable[..., Any], approval: str | None, options: dict[str, Any]
+) -> Callable[..., Any]:
+    """``fn`` as a ``durable_tool`` keyed by the SDK's call id, behind an optional approval.
+
+    The result is a plain function with the name, docstring and signature of ``fn``, sync or
+    async as ``fn`` is, so the SDK reads its schema from it. The approval is the tool's own
+    (``durable_tool(approval=)``): one decision for each call, asked for before the step is
+    claimed, so a run that waits has not failed the tool. ``approval_when=`` in ``options``
+    limits it to the calls whose arguments need it.
+    """
+
+    if not callable(fn):
+        raise ValueError(f"guarded_tool needs a function, not {fn!r}")
+    if approval is not None and (not isinstance(approval, str) or not approval.strip()):
+        raise ValueError("approval must be the approval's name, such as 'review'")
+    step = durable_tool(fn, call_id=_call_id.get, approval=approval, **options)
+
+    if inspect.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def call_async(*args: Any, **kwargs: Any) -> Any:
+            return await step(*args, **kwargs)
+
+        return call_async
+
+    @functools.wraps(fn)
+    def call(*args: Any, **kwargs: Any) -> Any:
+        return step(*args, **kwargs)
+
+    return call
+
+
+def wait(coro: Coroutine[Any, Any, T]) -> T:
+    """Run ``coro`` to its result from sync code, on a new thread when a loop runs here."""
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    box: dict[str, Any] = {}
+    context = contextvars.copy_context()
+
+    def work() -> None:
+        try:
+            box["value"] = context.run(asyncio.run, coro)
+        except BaseException as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=work, name="keel-integration-call")
+    thread.start()
+    thread.join()
+    if "error" in box:
+        raise box["error"]
+    return box["value"]  # type: ignore[no-any-return]

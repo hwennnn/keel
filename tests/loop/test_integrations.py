@@ -1,0 +1,1102 @@
+"""``keel.integrations`` under Pydantic AI, LangGraph and the OpenAI Agents SDK.
+
+Each SDK runs the same email agent from ``examples/integrations``. A case skips when its SDK is
+not installed; the surface checks at the top need none. Nothing calls a model provider.
+"""
+
+import asyncio
+import importlib
+import inspect
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+import warnings
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import pytest
+from scripts.gen_api_mdx import API_DIR, INTEGRATIONS, INTEGRATIONS_GUIDE, INTEGRATIONS_PAGE
+from tests.support import request_of
+
+from keel import (
+    ApprovalDenied,
+    BudgetExceeded,
+    PermissionDenied,
+    RunSuspended,
+    StepMismatch,
+    approve,
+    deny,
+    durable_tool,
+    list_runs,
+    render_report,
+    run_report,
+    run_status,
+)
+from keel.ops.report import _flat, _turn_result
+
+_ROOT = Path(__file__).resolve().parents[2]
+SDKS = ["pydantic_ai", "langgraph", "openai_agents"]
+# module -> (the SDK package it imports, the extra that installs it)
+_EXTRAS = {
+    "keel.integrations.pydantic_ai": ("pydantic_ai", "pydantic-ai"),
+    "keel.integrations.langgraph": ("langchain_core", "langgraph"),
+    "keel.integrations.openai_agents": ("agents", "openai-agents"),
+}
+_SHARED = ("store", "run_id", "spend_cap", "tenant_id", "policy", "priced_as")
+RUN = "email-1"
+
+
+def _python(code: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", code], cwd=_ROOT, capture_output=True, text=True, timeout=120
+    )
+
+
+# --- the surface: no SDK needed ----------------------------------------------------------------
+
+
+def test_importing_keel_imports_no_agent_sdk() -> None:
+    code = (
+        "import sys, keel, keel.integrations, keel.integrations._guard\n"
+        "roots = {name.split('.')[0] for name in sys.modules}\n"
+        "print(sorted(roots & {'pydantic_ai', 'langchain_core', 'langgraph', 'agents', 'openai'}))"
+    )
+    done = _python(code)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "[]"
+
+
+@pytest.mark.parametrize("module", sorted(_EXTRAS))
+def test_an_adapter_without_its_sdk_raises_missing_extra_with_the_install_line(
+    module: str,
+) -> None:
+    package, extra = _EXTRAS[module]
+    # Make the SDK unimportable in the child, whether or not it is installed here.
+    code = (
+        "import sys, importlib\n"
+        "class Block:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        f"        if name.split('.')[0] == {package!r}:\n"
+        "            raise ModuleNotFoundError(f'No module named {name!r}', name=name)\n"
+        "sys.meta_path.insert(0, Block())\n"
+        "import keel\n"
+        "try:\n"
+        f"    importlib.import_module({module!r})\n"
+        "except keel.MissingExtra as error:\n"
+        "    print(error.extra)\n"
+        "    print(error)\n"
+    )
+    done = _python(code)
+    assert done.returncode == 0, done.stderr
+    said_extra, message = done.stdout.strip().split("\n", 1)
+    assert said_extra == extra
+    assert message == (
+        f"{module} needs the {extra} extra. Install it: "
+        f'pip install "keel-runtime[{extra}]", or from a checkout of the repo: '
+        f'pip install ".[{extra}]"'
+    )
+
+
+def test_each_sdk_is_an_optional_extra_and_in_no_other_install() -> None:
+    project = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    extras = project["optional-dependencies"]
+    sdk_packages = ("pydantic-ai", "langgraph", "langchain", "openai-agents")
+    for extra in ("pydantic-ai", "langgraph", "openai-agents"):
+        assert extras[extra], extra
+    for group in (project["dependencies"], extras["dev"]):
+        assert not [line for line in group if line.startswith(sdk_packages)]
+
+
+def test_the_api_page_lists_the_adapters_and_points_at_the_guide() -> None:
+    page = (API_DIR / f"{INTEGRATIONS_PAGE[0]}.mdx").read_text(encoding="utf-8")
+    guide = _ROOT / "website" / "content" / f"{INTEGRATIONS_GUIDE.strip('/')}.mdx"
+    text = guide.read_text(encoding="utf-8")
+    assert f"]({INTEGRATIONS_GUIDE})" in page
+    for module, names in INTEGRATIONS.items():
+        assert f"`keel.{module}`" in page
+        for name in names:
+            assert f"from keel.{module} import {name}\n" in page, f"{module}.{name} has no entry"
+        assert f"keel.{module}" in text
+        for name in names:
+            assert f"`{name}`" in text, f"the guide does not document {module}.{name}"
+
+
+def test_a_pydantic_ai_turn_reads_as_text_and_tool_calls_in_the_report() -> None:
+    def stored(parts: list[dict[str, Any]]) -> dict[str, Any]:
+        response = {
+            "parts": parts,
+            "usage": {"input_tokens": 400, "output_tokens": 120},
+            "model_name": "claude-haiku-4-5",
+            "kind": "response",
+        }
+        calls = [
+            {
+                "call_id": p["tool_call_id"],
+                "name": p["tool_name"],
+                "arguments": json.dumps(p["args"]),
+            }
+            for p in parts
+            if p["part_kind"] == "tool-call"
+        ]
+        content = json.dumps([response], separators=(",", ":"))
+        return {"content": content, "tool_calls": calls, "input_tokens": 400, "output_tokens": 120}
+
+    call = {"tool_name": "read_diff", "args": {"pr": 5}, "tool_call_id": "c_diff"}
+    shown = _flat(_turn_result(stored([{**call, "tool_kind": None, "part_kind": "tool-call"}])))
+    assert "parts" not in shown and "part_kind" not in shown
+    assert "name: read_diff" in shown and '{"pr": 5}' in shown
+    text = {"content": "Reviewed: one comment.", "citations": None, "part_kind": "text"}
+    result = _turn_result(stored([text]))
+    assert isinstance(result, dict) and result["content"] == "Reviewed: one comment."
+    # Other content is left as it is.
+    assert _turn_result({"content": '[{"parts": 1}]'}) == {"content": '[{"parts": 1}]'}
+    assert _turn_result({"content": "plain"}) == {"content": "plain"}
+
+
+# --- one email agent per SDK ---------------------------------------------------------------------
+
+
+def _env(crash_env: str, crash: str) -> dict[str, str]:
+    env = os.environ.copy()
+    for name in ("KEEL_POLICY", "KEEL_TOOL_ALLOW", "KEEL_ACCOUNT_CAP", crash_env):
+        env.pop(name, None)
+    if crash:
+        env[crash_env] = crash
+    return env
+
+
+class _PydanticAI:
+    module = "examples.integrations.pydantic_ai_email"
+    answer = "Email sent and CRM note logged."
+    wait = "review.send.call_send"
+    turn = (400 * 0.10 + 120 * 0.50) / 1_000_000
+    search = 0.002
+    done_usd = 4 * turn + search + 0.001
+    # More than a turn's reservation less its charge, less than a whole reservation.
+    slack = 0.0005
+    models_once = [0, 1, 2, 3]
+    tools_once = ["company_news", "past_threads", "read_contact"]
+    refused = ("tool:company_news:id-call_web", "search")
+    # A free read the model asks for beside the refused call. Pydantic AI does not wait for
+    # it: the refusal leaves the run while the read's thread still runs.
+    beside, waits_for_tools = "tool:read_contact:id-call_crm", False
+    # Whether the block stays open until the calls beside a refused one return.
+    block_waits = False
+    after_send, killed_rc = "send", -9
+    steps = """
+        turn-0 tool:read_contact:id-call_crm tool:past_threads:id-call_past
+        tool:company_news:id-call_web turn-1 review.send.call_send tool:send:id-call_send
+        turn-2 tool:log_sent:id-call_note turn-3
+    """.split()
+
+    def __init__(self, root: Path) -> None:
+        self.ex = importlib.import_module(self.module)
+        self.root, self.store = root, str(root / "keel.sqlite")
+        self.world = self.ex.World(root)
+
+    def start(self, run_id=RUN, *, spend_cap=None, tenant_cap=None, refuse=False) -> str:
+        ex = self.ex
+        grants = ex.GRANTS - {"search:read"} if refuse else ex.GRANTS
+        policy = ex.policy_for(
+            spend_cap or ex.DEFAULT_CAP, grants=grants, tenant_cap=tenant_cap or 5
+        )
+        model = ex.tenant_model(
+            ex.scripted_model(self.world),
+            store=self.store,
+            run_id=run_id,
+            policy=policy,
+            lease_seconds=0.2,
+        )
+        try:
+            with model:
+                # ``asyncio.run`` closes its loop. ``run_sync`` leaves one open for the next call.
+                return asyncio.run(ex.build_agent(model, self.world).run(ex.PROMPT)).output
+        except RunSuspended as waiting:
+            return f"waiting {waiting.name}"
+
+    def models(self) -> list:
+        return [row["turn"] for row in self.world.rows("model")]
+
+    def tools(self) -> list[str]:
+        return [row["tool"] for row in self.world.rows("calls")]
+
+    def process(self, *extra: str, crash: str = "") -> subprocess.CompletedProcess[str]:
+        env = {**_env(self.ex.CRASH_ENV, crash), "PYDANTIC_AI_NO_BANNER": "1"}
+        argv = ["-m", self.module, "--dir", str(self.root), "--run-id", RUN, "--lease-seconds", "1"]
+        return _run([*argv, *extra], env)
+
+
+class _LangGraph:
+    module = "examples.integrations.langgraph_email"
+    answer = "The email is sent and the note is logged."
+    wait = "review.send.call-1-send"
+    turn = (1200 * 0.10 + 300 * 0.50) / 1_000_000
+    search = 0.02
+    done_usd = 4 * turn + search + 0.001
+    slack = 0.0005
+    models_once = ["model:0", "model:1", "model:2", "model:3"]
+    tools_once = ["company_news", "log_sent", "past_threads", "read_contact", "send"]
+    refused = ("tool:company_news:id-call-0-company_news", "search")
+    beside, waits_for_tools = "tool:read_contact:id-call-0-read_contact", True
+    block_waits = True
+    after_send, killed_rc = "after-send", 70
+    steps = """
+        turn-0 tool:read_contact:id-call-0-read_contact
+        tool:past_threads:id-call-0-past_threads tool:company_news:id-call-0-company_news
+        turn-1 review.send.call-1-send tool:send:id-call-1-send turn-2
+        tool:log_sent:id-call-2-log_sent turn-3
+    """.split()
+
+    def __init__(self, root: Path) -> None:
+        # The example and these tests use LangGraph 1.x's current API: a deprecated call fails.
+        from langgraph.warnings import LangGraphDeprecationWarning
+
+        warnings.filterwarnings("error", category=LangGraphDeprecationWarning)
+        self.ex = importlib.import_module(self.module)
+        self.root, self.store = root, str(root / "keel.sqlite")
+        self.world = self.ex.Systems(root / "systems")
+
+    def start(self, run_id=RUN, *, spend_cap=None, tenant_cap=None, refuse=False) -> str:
+        ex = self.ex
+        return ex.start(
+            self.world,
+            store=self.store,
+            run_id=run_id,
+            spend_cap=spend_cap or ex.SPEND_CAP,
+            allow=ex.ALLOW - {"search:read"} if refuse else ex.ALLOW,
+            tenant_cap=tenant_cap or ex.TENANT_CAP,
+        )
+
+    def models(self) -> list:
+        return [call for call in self.world.calls() if call.startswith("model:")]
+
+    def tools(self) -> list[str]:
+        return [call for call in self.world.calls() if not call.startswith("model:")]
+
+    def process(self, *extra: str, crash: str = "") -> subprocess.CompletedProcess[str]:
+        argv = ["-W", "ignore", "-m", self.module, "--dir", str(self.root), "--run-id", RUN]
+        if "--approve" not in extra:
+            argv.append("--once")
+        argv += ["--lease-seconds", "0.5", *extra]
+        return _run(argv, _env(self.ex.CRASH_ENV, crash))
+
+
+class _OpenAIAgents:
+    module = "examples.integrations.openai_agents_email"
+    answer = "The email is sent and the CRM has a note."
+    wait = "review.send.call_send"
+    slack = 0.001
+    models_once = [0, 3, 4, 5]
+    tools_once = ["company_news", "log_sent", "past_threads", "read_contact", "send"]
+    refused = ("tool:export_contacts:id-call_export", "warehouse")
+    # The priced search beside the refused export.
+    beside, waits_for_tools = "tool:company_news:id-call_search", True
+    # ``asyncio.run`` waits for the tool threads, but the block ends before they do.
+    block_waits = False
+    after_send, killed_rc = "1", -9
+    steps = """
+        chat:0 tool:read_contact:id-call_crm tool:past_threads:id-call_history
+        tool:company_news:id-call_search chat:1 review.send.call_send
+        tool:send:id-call_send chat:2 tool:log_sent:id-call_note chat:3
+    """.split()
+
+    def __init__(self, root: Path) -> None:
+        from keel.spend.pricing import GPT5_MINI, cost_usd
+
+        self.ex = ex = importlib.import_module(self.module)
+        self.root, self.store = root, str(root / "email.sqlite")
+        self.world = ex.World(root / "world")
+        self.turn = cost_usd(GPT5_MINI, ex.TURN_IN, ex.TURN_OUT)
+        self.search = ex.SEARCH_COST
+        self.done_usd = 4 * self.turn + self.search
+
+    def start(self, run_id=RUN, *, spend_cap=None, tenant_cap=None, refuse=False) -> str:
+        ex = self.ex
+        inner = ex.scripted_model(self.world, overreach=refuse)
+        caps = {"spend_cap": spend_cap or ex.DEFAULT_CAP, "tenant_cap": tenant_cap or 5.0}
+        try:
+            return asyncio.run(
+                ex.run_email(inner, self.world, store=self.store, run_id=run_id, **caps)
+            )
+        except RunSuspended as waiting:
+            return f"waiting {waiting.name}"
+
+    def models(self) -> list:
+        return [row["model"] for row in self.world.rows("calls") if "model" in row]
+
+    def tools(self) -> list[str]:
+        return [row["tool"] for row in self.world.rows("calls") if "tool" in row]
+
+    def process(self, *extra: str, crash: str = "") -> subprocess.CompletedProcess[str]:
+        env = {**_env(self.ex.KILL_AFTER_SEND, crash), "KEEL_EMAIL_LEASE": "0.5"}
+        return _run(["-m", self.module, "--dir", str(self.root), "--run-id", RUN, *extra], env)
+
+
+_DRIVERS = {"pydantic_ai": _PydanticAI, "langgraph": _LangGraph, "openai_agents": _OpenAIAgents}
+_PACKAGES = {"pydantic_ai": "pydantic_ai", "langgraph": "langgraph", "openai_agents": "agents"}
+
+
+def _sdk(name: str, root: Path) -> Any:
+    """The email agent on SDK ``name``, kept in ``root``. Skips when the SDK is missing."""
+
+    pytest.importorskip(_PACKAGES[name])
+    if name == "openai_agents":
+        from agents import set_tracing_disabled
+
+        set_tracing_disabled(True)
+    return _DRIVERS[name](root)
+
+
+def _run(argv: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, *argv],
+        cwd=_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def _approve(d: Any, run_id: str = RUN, by: str = "sam") -> None:
+    approve(d.store, run_id, "review", by=by, request=request_of(d.store, run_id, "review"))
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_the_run_waits_for_approval_and_resumes_once_approved(tmp_path: Path, sdk: str) -> None:
+    d = _sdk(sdk, tmp_path)
+    # A new store under a policy needs no setup.
+    assert not Path(d.store).exists()
+    assert d.start() == f"waiting {d.wait}"
+    status = run_status(d.store, RUN)
+    assert (status.status, status.wait_name) == ("waiting", d.wait)
+    assert d.models() == d.models_once[:2]
+    assert sorted(set(d.tools())) == sorted(d.tools_once[:1] + ["past_threads", "read_contact"])
+    assert d.world.rows("outbox") == []
+    steps = run_report(d.store, RUN)["steps"]
+    tools = {step["tool"]: step["status"] for step in steps if step["kind"] == "tool"}
+    assert tools == {"read_contact": "done", "past_threads": "done", "company_news": "done"}
+
+    # Still waiting: a start with no decision calls no model and no tool.
+    calls = (d.models(), d.tools())
+    assert d.start() == f"waiting {d.wait}"
+    assert (d.models(), d.tools()) == calls
+
+    _approve(d)
+    assert d.start() == d.answer
+    assert run_status(d.store, RUN).status == "done"
+    # The finished turns and reads replayed, not called again.
+    assert d.models() == d.models_once
+    assert sorted(d.tools()) == d.tools_once
+    assert len(d.world.rows("outbox")) == 1
+    assert len(d.world.rows("notes")) == 1
+    decided = [e["value"] for e in run_report(d.store, RUN)["events"] if e["field"] == "approval"]
+    assert [(one["decision"], one["by"]) for one in decided] == [("approve", "sam")]
+
+    # A finished run started again calls nothing and charges nothing.
+    charged = run_status(d.store, RUN).charged_usd
+    assert d.start() == d.answer
+    assert d.models() == d.models_once
+    assert len(d.world.rows("outbox")) == 1
+    assert run_status(d.store, RUN).charged_usd == pytest.approx(charged)
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_a_denied_approval_stops_the_run_and_nothing_is_sent(tmp_path: Path, sdk: str) -> None:
+    d = _sdk(sdk, tmp_path)
+    d.start()
+    request = request_of(d.store, RUN, "review")
+    deny(d.store, RUN, "review", by="sam", note="wrong contact", request=request)
+    with pytest.raises(ApprovalDenied):
+        d.start()
+    assert d.world.rows("outbox") == []
+    assert "send" not in d.tools()
+    assert run_status(d.store, RUN).status == "denied"
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_the_run_cap_refuses_a_model_turn_before_it_is_sent(tmp_path: Path, sdk: str) -> None:
+    d = _sdk(sdk, tmp_path)
+    # Turn 0 and the web search fit. Turn 1's reservation does not.
+    cap = d.turn + d.search + d.slack
+    with pytest.raises(BudgetExceeded):
+        d.start(spend_cap=cap)
+    assert d.models() == d.models_once[:1]
+    status = run_status(d.store, RUN)
+    assert status.settled_usd == pytest.approx(d.turn + d.search)
+    assert status.settled_usd <= cap and not status.over_cap
+    assert status.reserved_usd == 0
+    assert d.world.rows("outbox") == []
+    # The run does not read done: the block stored what stopped it.
+    assert status.status == "failed"
+    assert run_report(d.store, RUN)["failed"]["error"] == "BudgetExceeded"
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_the_run_cap_refuses_a_priced_tool_before_it_runs(tmp_path: Path, sdk: str) -> None:
+    d = _sdk(sdk, tmp_path)
+    # Turn 0 fits. The web search's price does not.
+    with pytest.raises(BudgetExceeded):
+        d.start(spend_cap=d.turn + d.search / 2)
+    assert d.models() == d.models_once[:1]
+    assert "company_news" not in d.tools()
+    assert run_status(d.store, RUN).settled_usd == pytest.approx(d.turn)
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_the_tenant_cap_counts_every_run_of_the_tenant(tmp_path: Path, sdk: str) -> None:
+    d = _sdk(sdk, tmp_path)
+    # Each run is under its own cap. The first run's two turns and its search fit under the
+    # tenant cap; the second run's first reservation does not.
+    one_run = 2 * d.turn + d.search
+    assert d.start("email-1", tenant_cap=one_run + d.slack) == f"waiting {d.wait}"
+    assert run_status(d.store, "email-1").settled_usd == pytest.approx(one_run)
+    calls = d.models()
+    with pytest.raises(BudgetExceeded):
+        d.start("email-2", tenant_cap=one_run + d.slack)
+    # The second run's first turn was refused before the model was called.
+    assert d.models() == calls
+    assert "email-1" in {row["run_id"] for row in list_runs(d.store, tenant_id="north")}
+    assert run_status(d.store, "email-2").settled_usd == 0
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_a_tool_outside_the_allow_list_is_refused_before_it_runs(tmp_path: Path, sdk: str) -> None:
+    d = _sdk(sdk, tmp_path)
+    step, system = d.refused
+    with pytest.raises(PermissionDenied) as refused:
+        d.start(refuse=True)
+    assert refused.value.system == system and system in str(refused.value)
+    assert step.split(":")[1] not in d.tools()
+    assert d.world.rows("outbox") == []
+    assert run_status(d.store, RUN).status == "denied"
+    report = run_report(d.store, RUN)
+    assert [s["name"] for s in report["steps"] if s.get("status") == "denied"] == [step]
+    assert f"{step} refused" in render_report(report)
+    # Nothing was charged for a refused search. A refused export leaves the search beside it.
+    searched = 0 if system == "search" else d.search
+    assert report["spend"]["settled_usd"] == pytest.approx(d.turn + searched)
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_a_refused_run_reads_denied_while_a_tool_beside_the_refusal_still_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sdk: str
+) -> None:
+    d = _sdk(sdk, tmp_path)
+    tool = d.beside.split(":")[1]
+    entered, release = threading.Event(), threading.Event()
+    # The tool's function holds on its first write to its system until it is released.
+    write = "log" if hasattr(d.world, "log") else "add"
+    real = getattr(d.world, write)
+
+    def held(name: str, row: dict[str, Any]) -> None:
+        if tool in (row.get("tool"), row.get("call")):
+            entered.set()
+            release.wait(30)
+        real(name, row)
+
+    monkeypatch.setattr(d.world, write, held)
+    refused: list[BaseException] = []
+
+    def start() -> None:
+        try:
+            d.start(refuse=True)
+        except PermissionDenied as error:
+            refused.append(error)
+
+    starter = threading.Thread(target=start)
+    starter.start()
+    assert entered.wait(30)
+    if not d.waits_for_tools:
+        starter.join(30)
+        assert refused and not starter.is_alive()
+        # The refusal left the run while the tool beside it still runs.
+        assert run_status(d.store, RUN).status == "denied"
+    release.set()
+    starter.join(30)
+    assert refused and not starter.is_alive()
+    # The tool stores its result and its bill when it returns, after the run ended.
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        steps = {s["name"]: s.get("status") for s in run_report(d.store, RUN)["steps"]}
+        if steps.get(d.beside) == "done":
+            break
+        time.sleep(0.02)
+    assert steps[d.beside] == "done"
+    assert d.tools().count(tool) == 1
+    status = run_status(d.store, RUN)
+    searched = d.search if tool == "company_news" else 0
+    assert status.status == "denied" and status.reserved_usd == 0
+    assert status.settled_usd == pytest.approx(d.turn + searched)
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_a_tool_call_that_begins_after_the_refusal_ended_the_run_does_not_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sdk: str
+) -> None:
+    from keel.runtime.tool_run import tool_run
+    from keel.runtime.tool_step import _SyncTool
+
+    d = _sdk(sdk, tmp_path)
+    tool = d.beside.split(":")[1]
+    finished = threading.Event()
+    outcome: list[object] = []
+    real = _SyncTool.__call__
+
+    def until(done: Any) -> None:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not done():
+            time.sleep(0.01)
+
+    def late(self: Any, *args: Any, **kwargs: Any) -> object:
+        if self._name != tool:
+            return real(self, *args, **kwargs)
+        # The call beside the refused one begins only after the refusal.
+        if d.block_waits:
+            # LangGraph's tool node waits for it inside the block: begin once the denial
+            # is stored.
+            until(lambda: "denied" in [s.get("status") for s in run_report(d.store, RUN)["steps"]])
+        else:
+            # Begin once the refusal has ended the block this thread was started in.
+            block = tool_run.get()
+            until(lambda: block is not None and block.ended)
+        try:
+            value = real(self, *args, **kwargs)
+            outcome.append("ran")
+            return value
+        except Exception as error:
+            outcome.append(error)
+            raise
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(_SyncTool, "__call__", late)
+    with pytest.raises(PermissionDenied):
+        d.start(refuse=True)
+    assert finished.wait(30)
+    status = run_status(d.store, RUN)
+    steps = {s["name"]: s.get("status") for s in run_report(d.store, RUN)["steps"]}
+    if d.block_waits:
+        # The block is still open, as for a loop that caught the refusal: the call runs once
+        # and is billed once.
+        assert outcome == ["ran"] and d.tools().count(tool) == 1
+        assert steps[d.beside] == "done"
+    else:
+        # The call does not start: its function never runs and nothing is billed for it.
+        assert [type(error).__name__ for error in outcome] == ["BlockClosed"]
+        assert tool not in d.tools() and d.beside not in steps
+    searched = d.search if tool == "company_news" and d.block_waits else 0
+    assert status.status == "denied" and status.reserved_usd == 0
+    assert status.settled_usd == pytest.approx(d.turn + searched)
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_the_report_lists_each_turn_each_tool_the_approval_and_the_spend(
+    tmp_path: Path, sdk: str
+) -> None:
+    d = _sdk(sdk, tmp_path)
+    d.start()
+    _approve(d)
+    assert d.start() == d.answer
+
+    report = run_report(d.store, RUN)
+    assert report["status"] == "done"
+
+    def kind(name: str) -> str:
+        return "tool" if name.startswith("tool:") else "approval" if name == d.wait else "model"
+
+    # Each tool call is named by the id the model gave it.
+    found = [(step["name"], step["kind"], step.get("status")) for step in report["steps"]]
+    assert sorted(found) == sorted((name, kind(name), "done") for name in d.steps)
+    # The three reads of the first turn may run side by side; the rest come in order.
+    assert found[0][0] == d.steps[0] and [f[0] for f in found[4:]] == d.steps[4:]
+    assert report["spend"]["settled_usd"] == pytest.approx(d.done_usd)
+    assert report["spend"]["reserved_usd"] == 0
+    assert report["spend"]["spend_cap"] == 0.5
+    text = render_report(report)
+    assert f"**{d.steps[6]}** (tool send): done." in text
+    assert "approved by sam" in text and f"sam approved {d.wait}" in text
+
+    # Every turn and tool has its tries, and the tries add up to the settled spend.
+    worked = [s for s in report["steps"] if s["kind"] in ("model", "tool")]
+    assert all(len(step["attempts"]) >= 1 for step in worked)
+    turns = [s for s in worked if s["kind"] == "model"]
+    assert all(s["attempts"][0]["charge_usd"] > 0 and s.get("model") for s in turns)
+    assert [s for s in worked if s["kind"] == "tool" and s["attempts"][-1]["charge_usd"]]
+    charged = sum(t["charge_usd"] for step in worked for t in step["attempts"])
+    assert charged == pytest.approx(report["spend"]["settled_usd"])
+
+
+@pytest.mark.parametrize(
+    ("sdk", "crash"),
+    [
+        pytest.param("pydantic_ai", "", id="pydantic_ai"),
+        # Dies inside the model call that follows the stored send.
+        pytest.param("pydantic_ai", "model", id="pydantic_ai-in-the-next-turn"),
+        pytest.param("langgraph", "", id="langgraph"),
+        pytest.param("openai_agents", "", id="openai_agents"),
+    ],
+)
+def test_a_kill_after_the_send_then_a_restart_sends_one_email_and_repeats_nothing(
+    tmp_path: Path, sdk: str, crash: str
+) -> None:
+    d = _sdk(sdk, tmp_path)
+    waiting = d.process()
+    assert waiting.returncode == 0, waiting.stderr
+    assert d.wait in waiting.stdout
+    asked = request_of(d.store, RUN)
+    if sdk != "langgraph":
+        assert f"--request {asked}" in waiting.stdout
+    assert d.process("--approve", "sam").returncode == 1  # no request id: refused
+    assert d.process("--approve", "sam", "--request", asked).returncode == 0
+
+    # The email leaves, and the process dies before Keel has stored the tool's result.
+    killed = d.process(crash=crash or d.after_send)
+    assert killed.returncode == d.killed_rc, killed.stderr
+    assert len(d.world.rows("outbox")) == 1
+    assert d.models() == d.models_once[: 3 if crash else 2]
+    assert run_status(d.store, RUN).status == "running"
+
+    # The dead process's hold on its step runs out after the lease. Until then a start waits.
+    deadline = time.monotonic() + 30
+    while True:
+        again = d.process()
+        if "LeaseHeld" not in again.stdout + again.stderr or time.monotonic() > deadline:
+            break
+        time.sleep(0.2)
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert d.answer in again.stdout
+    assert len(d.world.rows("outbox")) == 1
+    assert len(d.world.rows("notes")) == 1
+    # No finished turn or tool ran twice: the restart asked the mail system (``reconcile``) and
+    # did not send. Only the turn the process died in is called again.
+    assert sorted(d.tools()) == d.tools_once
+    called = Counter(d.models())
+    assert sorted(called) == d.models_once
+    assert [turn for turn, n in called.items() if n > 1] == ([d.models_once[2]] if crash else [])
+    status = run_status(d.store, RUN)
+    assert status.status == "done"
+    assert status.settled_usd == pytest.approx(d.done_usd)
+    assert status.reserved == 0
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_a_guarded_model_takes_a_task_name_and_stores_the_input(tmp_path: Path, sdk: str) -> None:
+    from keel.runtime.control import recorded_task
+
+    pytest.importorskip(_PACKAGES[sdk])
+    guarded_model = importlib.import_module(f"keel.integrations.{sdk}").guarded_model
+    if sdk == "pydantic_ai":
+        from pydantic_ai.models.function import FunctionModel
+
+        inner, priced = FunctionModel(lambda m, i: None, model_name="claude-haiku-5-5"), {}
+    elif sdk == "langgraph":
+        from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+        inner, priced = FakeListChatModel(responses=["ok"]), {"priced_as": "claude-haiku-5-5"}
+    else:
+        inner, priced = object(), {"priced_as": "gpt-5-mini"}
+    store = str(tmp_path / "s.sqlite")
+    with guarded_model(
+        inner, store=store, run_id="g1", spend_cap=1.0, task="review", input={"pr": 7}, **priced
+    ):
+        pass
+    stored = recorded_task(store, "g1")
+    assert stored is not None and (stored["name"], stored["input"]) == ("review", {"pr": 7})
+
+
+@pytest.mark.parametrize("module", sorted(_EXTRAS))
+def test_the_adapters_share_one_shape(module: str) -> None:
+    pytest.importorskip(_EXTRAS[module][0])
+    adapter = importlib.import_module(module)
+    assert sorted(adapter.__all__) == sorted(INTEGRATIONS[module.removeprefix("keel.")])
+    model = inspect.signature(adapter.guarded_model).parameters
+    first, *rest = model.values()
+    assert first.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert [p.name for p in rest if p.name in _SHARED] == list(_SHARED)
+    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in rest)
+    for required in ("store", "run_id", "spend_cap"):
+        assert model[required].default is inspect.Parameter.empty
+    tool = inspect.signature(adapter.guarded_tool).parameters
+    assert tool["approval"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert tool["approval"].default is None
+    assert tool["options"].kind is inspect.Parameter.VAR_KEYWORD
+    # The model is a ``with`` block.
+    assert hasattr(adapter.KeelModel, "__enter__") and hasattr(adapter.KeelModel, "__exit__")
+    assert adapter.guarded_model.__annotations__["return"] == "KeelModel"
+
+
+@pytest.mark.parametrize("async_tool", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("sdk", ["pydantic_ai", "openai_agents"])
+def test_one_tool_called_twice_in_a_turn_replays_by_call_id(
+    tmp_path: Path, sdk: str, async_tool: bool
+) -> None:
+    """The SDK runs a turn's tool calls side by side, so which comes first is not fixed. Each
+    is keyed by its call id, so a second start replays both and runs neither again."""
+
+    pytest.importorskip(_PACKAGES[sdk])
+    store = str(tmp_path / "keel.sqlite")
+    ran: list[str] = []
+
+    def lookup(q: str) -> str:
+        """Look up q."""
+        ran.append(q)
+        return f"found {q}"
+
+    async def lookup_async(q: str) -> str:
+        """Look up q."""
+        return lookup(q)
+
+    tool = lookup_async if async_tool else lookup
+
+    def start() -> str:
+        if sdk == "pydantic_ai":
+            from pydantic_ai import Agent
+            from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+            from pydantic_ai.models.function import FunctionModel
+
+            from keel.integrations.pydantic_ai import guarded_model, guarded_tool
+
+            def reply(messages, info) -> ModelResponse:
+                if not any(isinstance(message, ModelResponse) for message in messages):
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart("lookup", {"q": q}, tool_call_id=f"call_{q}") for q in "ab"
+                        ]
+                    )
+                return ModelResponse(parts=[TextPart("done")])
+
+            inner = FunctionModel(reply, model_name="claude-haiku-5-5")
+            with guarded_model(inner, store=store, run_id="r", spend_cap=1.0) as model:
+                agent = Agent(model, tools=[guarded_tool(tool, name="lookup")])
+                return asyncio.run(agent.run("go")).output
+        from agents import Agent, Usage
+        from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
+
+        from keel.integrations.openai_agents import guarded_model, guarded_tool, run_agent
+
+        usage = Usage(requests=1, input_tokens=100, output_tokens=10, total_tokens=110)
+        calls = [function_call("lookup", {"q": q}, call_id=f"call_{q}") for q in "ab"]
+        inner = ScriptedModel(
+            [
+                ModelStep(output=calls, usage=usage),
+                ModelStep(output=[assistant_message("done")], usage=usage),
+            ]
+        )
+        with guarded_model(
+            inner, store=store, run_id="r", spend_cap=1.0, priced_as="gpt-5-mini"
+        ) as model:
+            agent = Agent(name="a", model=model, tools=[guarded_tool(tool, name="lookup")])
+            return str(asyncio.run(run_agent(agent, "go")).final_output)
+
+    assert start() == "done"
+    assert sorted(ran) == ["a", "b"]
+    assert start() == "done"
+    assert sorted(ran) == ["a", "b"]
+    turns = ["turn-0", "turn-1"] if sdk == "pydantic_ai" else ["chat:0", "chat:1"]
+    names = sorted(step["name"] for step in run_report(store, "r")["steps"])
+    assert names == sorted(["tool:lookup:id-call_a", "tool:lookup:id-call_b", *turns])
+
+
+@pytest.mark.parametrize("sdk", ["pydantic_ai", "openai_agents"])
+async def test_a_streamed_run_is_refused_before_the_model_is_called(
+    tmp_path: Path, sdk: str
+) -> None:
+    d = _sdk(sdk, tmp_path)
+    with pytest.raises(NotImplementedError, match="does not stream") as refused:
+        if sdk == "pydantic_ai":
+            model = d.ex.tenant_model(d.ex.scripted_model(d.world), store=d.store, run_id=RUN)
+            with model:
+                async with d.ex.build_agent(model, d.world).run_stream(d.ex.PROMPT):
+                    pass
+        else:
+            from agents import Agent, Runner
+
+            from keel.integrations.openai_agents import guarded_model
+
+            with guarded_model(
+                d.ex.scripted_model(d.world),
+                store=d.store,
+                run_id=RUN,
+                spend_cap=1.0,
+                priced_as="gpt-5-mini",
+            ) as model:
+                streamed = Runner.run_streamed(Agent(name="a", model=model), "hello")
+                async for _event in streamed.stream_events():
+                    pass
+    # The message names the limit and what to call.
+    assert "reserves a model turn's cost before the call" in str(refused.value)
+    assert ("agent.run()" if sdk == "pydantic_ai" else "Runner.run") in str(refused.value)
+    assert d.models() == []
+    status = run_status(d.store, RUN)
+    assert (status.status, status.settled_usd) == ("failed", 0)
+
+
+@pytest.mark.parametrize("sdk", ["langgraph", "openai_agents"])
+def test_a_model_with_no_name_needs_priced_as(tmp_path: Path, sdk: str) -> None:
+    d = _sdk(sdk, tmp_path)
+    guarded_model = importlib.import_module(f"keel.integrations.{sdk}").guarded_model
+    inner = (
+        d.ex.ScriptedChat(systems=d.world) if sdk == "langgraph" else d.ex.scripted_model(d.world)
+    )
+    with pytest.raises(ValueError, match="priced_as"):
+        guarded_model(inner, store=d.store, run_id="n", spend_cap=1.0)
+
+
+# --- Pydantic AI only ----------------------------------------------------------------------------
+
+
+async def test_compaction_and_batches_through_the_model_are_refused(tmp_path: Path) -> None:
+    d = _sdk("pydantic_ai", tmp_path)
+    model = d.ex.tenant_model(d.ex.scripted_model(d.world), store=d.store, run_id=RUN)
+    try:
+        with pytest.raises(NotImplementedError, match="no spend reservation"):
+            await model.compact_messages(None)
+        with pytest.raises(NotImplementedError, match="no spend reservation"):
+            await model.batch_create([])
+    finally:
+        model.close()
+    assert d.models() == []
+
+
+def test_a_tool_that_takes_a_run_context_is_refused_when_it_is_made() -> None:
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai import RunContext
+
+    from keel.integrations.pydantic_ai import guarded_tool
+
+    def read(ctx: RunContext[None], contact_id: str) -> str:
+        """Read."""
+        return contact_id
+
+    with pytest.raises(ValueError, match="plain function"):
+        guarded_tool(read, system="crm")
+
+
+def test_a_real_pydantic_ai_response_reads_as_text() -> None:
+    messages = pytest.importorskip("pydantic_ai.messages")
+    response = messages.ModelResponse(parts=[messages.TextPart("All good.")])
+    content = messages.ModelMessagesTypeAdapter.dump_json([response]).decode()
+    result = _turn_result({"content": content})
+    assert isinstance(result, dict) and result["content"] == "All good."
+
+
+# --- LangGraph only ------------------------------------------------------------------------------
+
+
+def test_a_crash_between_model_turns_replays_the_finished_ones(tmp_path: Path) -> None:
+    d = _sdk("langgraph", tmp_path)
+    crashed = d.process(crash="before-model-1")
+    assert crashed.returncode == 70, crashed.stderr
+    before = d.world.calls()
+    assert sorted(before) == ["company_news", "model:0", "past_threads", "read_contact"]
+    time.sleep(0.7)
+    assert d.process().stdout.strip() == f"waiting {d.wait}"
+    assert d.world.calls() == [*before, "model:1"]
+
+
+class _Crash(BaseException):
+    """Stands in for a dead process: nothing catches it, and Keel stores no result."""
+
+
+_THREAD = {"configurable": {"thread_id": "r"}}
+
+
+def _two_lookups(d: Any, saver: Any, *, crash: bool, by_call_id: bool, async_tool: bool = False):
+    """An agent that calls ``lookup`` in two turns, on a LangGraph checkpointer.
+
+    ``by_call_id`` makes the tool with ``guarded_tool``, which keys a call by the model's
+    tool-call id. Without it the tool is a bare ``durable_tool``, keyed by its place.
+    """
+
+    from langchain.agents import create_agent
+    from langchain_core.messages import AIMessage
+
+    from keel.integrations.langgraph import guarded_model, guarded_tool
+
+    def lookup(q: str) -> str:
+        """Look up q."""
+        d.world.called(f"lookup:{q}")
+        if crash and q == "b":
+            raise _Crash()
+        return f"found {q}"
+
+    async def lookup_async(q: str) -> str:
+        """Look up q."""
+        return lookup(q)
+
+    def turn(index: int, q: str) -> AIMessage:
+        call = {"name": "lookup", "args": {"q": q}, "id": f"call-{index}"}
+        return AIMessage(content="", tool_calls=[call])
+
+    model = guarded_model(
+        d.ex.ScriptedChat(
+            systems=d.world, turns=[turn(0, "a"), turn(1, "b"), AIMessage(content="done")]
+        ),
+        store=d.store,
+        run_id="r",
+        spend_cap=1.0,
+        priced_as="claude-haiku-5-5",
+        lease_seconds=0.2,
+    )
+    tool = (
+        guarded_tool(lookup_async if async_tool else lookup, name="lookup", lease_seconds=0.2)
+        if by_call_id
+        else durable_tool(lookup, store=d.store, run_id="r", lease_seconds=0.2)
+    )
+    return create_agent(model, [tool], checkpointer=saver), model
+
+
+@pytest.mark.parametrize("by_call_id", [False, True], ids=["positional", "guarded"])
+def test_a_langgraph_checkpoint_resume_works_with_a_guarded_tool(
+    tmp_path: Path, by_call_id: bool
+) -> None:
+    """A bare ``durable_tool`` is keyed by its place: LangGraph skips the finished first lookup,
+    so Keel would count the second as the first, and refuses it rather than hand back the first
+    lookup's result. ``guarded_tool`` keys each call by the model's tool-call id."""
+
+    d = _sdk("langgraph", tmp_path)
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    saver = InMemorySaver()
+    agent, model = _two_lookups(d, saver, crash=True, by_call_id=by_call_id)
+    with pytest.raises(_Crash), model:
+        agent.invoke({"messages": [("user", "go")]}, _THREAD)
+    time.sleep(0.4)
+    agent, model = _two_lookups(d, saver, crash=False, by_call_id=by_call_id)
+    calls = ["model:0", "lookup:a", "model:1", "lookup:b"]
+    if not by_call_id:
+        with pytest.raises(StepMismatch):
+            agent.invoke(None, _THREAD)
+        model.close()
+        assert d.world.calls() == calls
+        return
+    with model:
+        state = agent.invoke(None, _THREAD)
+    assert state["messages"][-1].content == "done"
+    # The crashed lookup ran again (it has no reconcile). Nothing finished was repeated.
+    assert d.world.calls() == [*calls, "lookup:b", "model:2"]
+    report = run_report(d.store, "r")
+    assert report["status"] == "done"
+    assert [step["name"] for step in report["steps"]] == [
+        "turn-0",
+        "tool:lookup:id-call-0",
+        "turn-1",
+        "tool:lookup:id-call-1",
+        "turn-2",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("async_graph", "async_tool"),
+    [(False, False), (True, False), (True, True)],
+    ids=["invoke", "ainvoke", "ainvoke-async-tool"],
+)
+async def test_a_finished_graph_started_again_from_its_checkpoint_calls_nothing(
+    tmp_path: Path, async_graph: bool, async_tool: bool
+) -> None:
+    d = _sdk("langgraph", tmp_path)
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    async def start() -> Any:
+        agent, model = _two_lookups(
+            d, InMemorySaver(), crash=False, by_call_id=True, async_tool=async_tool
+        )
+        with model:
+            if async_graph:
+                return await agent.ainvoke({"messages": [("user", "go")]}, _THREAD)
+            return agent.invoke({"messages": [("user", "go")]}, _THREAD)
+
+    assert (await start())["messages"][-1].content == "done"
+    calls = d.world.calls()
+    assert calls == ["model:0", "lookup:a", "model:1", "lookup:b", "model:2"]
+    # A second process, the same thread and run, the graph started from the top again.
+    assert (await start())["messages"][-1].content == "done"
+    assert d.world.calls() == calls
+
+
+def test_a_stream_makes_one_capped_call_and_a_reply_keeps_only_its_text(tmp_path: Path) -> None:
+    d = _sdk("langgraph", tmp_path)
+    from langchain_core.messages import AIMessage
+
+    from keel.integrations.langgraph import guarded_model
+
+    tokens = {"input_tokens": 1000, "output_tokens": 200, "total_tokens": 1200}
+    blocks = [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": "Hello."}]
+    turns = [AIMessage(content="Hello there.", usage_metadata=tokens), AIMessage(content=blocks)]
+    with guarded_model(
+        d.ex.ScriptedChat(systems=d.world, turns=turns),
+        store=d.store,
+        run_id="s",
+        spend_cap=1.0,
+        priced_as="claude-haiku-5-5",
+    ) as model:
+        chunks = list(model.stream("hi"))
+        assert [chunk.content for chunk in chunks if chunk.content] == ["Hello there."]
+        assert d.models() == ["model:0"]
+        assert run_status(d.store, "s").settled_usd == pytest.approx(
+            (1000 * 0.10 + 200 * 0.50) / 1_000_000
+        )
+        assert [step["name"] for step in run_report(d.store, "s")["steps"]] == ["turn-0"]
+        # A reply keeps its text and tool calls and drops other blocks.
+        assert model.invoke([("user", "hi"), ("ai", "Hello there."), ("user", "more")]).content == (
+            "Hello."
+        )
+
+
+def test_the_guide_shows_the_offline_fake_the_example_and_its_crash_tests_use(
+    tmp_path: Path,
+) -> None:
+    d = _sdk("langgraph", tmp_path)
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    guide = (_ROOT / "website/content/docs/guides/integrations.mdx").read_text()
+    source = (_ROOT / "examples/integrations/langgraph_email.py").read_text()
+    assert "../examples/integrations/langgraph_email.py#fake</include>" in guide
+    assert "create_agent(model, [...])" in guide and "create_react_agent(" not in guide
+    region = source.split("# region fake\n", 1)[1].split("# endregion", 1)[0]
+    assert region.startswith("class ScriptedChat(BaseChatModel):")
+    assert "def bind_tools" in region and "def _generate" in region
+    # LangChain's own fake cannot be bound to tools, which create_agent does.
+    with pytest.raises(NotImplementedError):
+        FakeListChatModel(responses=["hi"]).bind_tools([])
+
+    # The fake gives a new process the turn its transcript has reached.
+    first = d.ex.ScriptedChat(systems=d.world)
+    transcript: list[Any] = [("user", d.ex.GOAL)]
+    replies = []
+    for _turn in range(2):
+        replies.append(first.invoke(transcript))
+        transcript.append(replies[-1])
+    third = d.ex.ScriptedChat(systems=d.world).bind_tools([]).invoke(transcript)
+    assert [call["name"] for call in third.tool_calls] == ["log_sent"]
+    assert [call["name"] for call in replies[1].tool_calls] == ["send"]
+    assert d.world.calls() == ["model:0", "model:1", "model:2"]
+
+
+# --- OpenAI Agents SDK only ----------------------------------------------------------------------
+
+
+def test_a_reply_keeps_its_text_and_tool_calls_and_drops_a_reasoning_item(tmp_path: Path) -> None:
+    d = _sdk("openai_agents", tmp_path)
+    from agents import Agent, Usage
+    from agents.testing import ModelStep, ScriptedModel, assistant_message
+    from openai.types.responses import ResponseReasoningItem
+
+    from keel.integrations.openai_agents import guarded_model, run_agent
+
+    usage = Usage(requests=1, input_tokens=100, output_tokens=10, total_tokens=110)
+    thought = ResponseReasoningItem(id="rs_1", summary=[], type="reasoning")
+    inner = ScriptedModel([ModelStep(output=[thought, assistant_message("hello")], usage=usage)])
+    with guarded_model(
+        inner, store=d.store, run_id="run-r", spend_cap=1.0, priced_as="gpt-5-mini"
+    ) as model:
+        result = asyncio.run(run_agent(Agent(name="a", model=model), "hi"))
+    assert result.final_output == "hello"
+    assert [item.type for item in result.new_items] == ["message_output_item"]
