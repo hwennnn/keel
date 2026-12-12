@@ -1,0 +1,257 @@
+{
+  "metrics": {
+    "gen_ai.client.inference.duration": {
+      "buckets": [
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0,
+        60.0
+      ],
+      "instrument": "Histogram",
+      "unit": "s"
+    },
+    "gen_ai.client.inference.operation.input_tokens": {
+      "buckets": [
+        1.0,
+        4.0,
+        16.0,
+        64.0,
+        256.0,
+        1024.0,
+        4096.0,
+        16384.0,
+        65536.0,
+        262144.0,
+        1048576.0,
+        4194304.0,
+        16777216.0,
+        67108864.0
+      ],
+      "instrument": "Histogram",
+      "unit": "{token}"
+    },
+    "gen_ai.client.inference.operation.output_tokens": {
+      "buckets": [
+        1.0,
+        4.0,
+        16.0,
+        64.0,
+        256.0,
+        1024.0,
+        4096.0,
+        16384.0,
+        65536.0,
+        262144.0,
+        1048576.0,
+        4194304.0,
+        16777216.0,
+        67108864.0
+      ],
+      "instrument": "Histogram",
+      "unit": "{token}"
+    },
+    "gen_ai.client.inference.usage.input_tokens": {
+      "buckets": null,
+      "instrument": "Counter",
+      "unit": "{token}"
+    },
+    "gen_ai.client.inference.usage.output_tokens": {
+      "buckets": null,
+      "instrument": "Counter",
+      "unit": "{token}"
+    },
+    "gen_ai.client.operation.duration": {
+      "buckets": [
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0,
+        60.0
+      ],
+      "instrument": "Histogram",
+      "unit": "s"
+    },
+    "gen_ai.execute_tool.duration": {
+      "buckets": [
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0,
+        60.0
+      ],
+      "instrument": "Histogram",
+      "unit": "s"
+    },
+    "gen_ai.invoke_agent.duration": {
+      "buckets": [
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        600.0,
+        1800.0,
+        3600.0,
+        7200.0,
+        21600.0,
+        43200.0,
+        86400.0
+      ],
+      "instrument": "Histogram",
+      "unit": "s"
+    }
+  },
+  "removed_in_v0_1_0": [
+    "gen_ai.client.token.usage"
+  ],
+  "source": "https://github.com/open-telemetry/semantic-conventions-genai (docs/gen-ai/registry, main, read 2026-12-19; latest release v0.1.0)",
+  "spans": {
+    "gen_ai.client.inference": {
+      "attributes": {
+        "error.type": "Conditionally Required",
+        "gen_ai.conversation.compacted": "Recommended",
+        "gen_ai.conversation.id": "Conditionally Required",
+        "gen_ai.input.messages": "Opt-In",
+        "gen_ai.input.messages_ref": "Opt-In",
+        "gen_ai.operation.name": "Required",
+        "gen_ai.output.messages": "Opt-In",
+        "gen_ai.output.messages_ref": "Opt-In",
+        "gen_ai.output.type": "Conditionally Required",
+        "gen_ai.prompt.name": "Conditionally Required",
+        "gen_ai.prompt.variables": "Opt-In",
+        "gen_ai.prompt.variables_ref": "Opt-In",
+        "gen_ai.prompt.version": "Conditionally Required",
+        "gen_ai.provider.name": "Required",
+        "gen_ai.request.choice.count": "Conditionally Required",
+        "gen_ai.request.frequency_penalty": "Recommended",
+        "gen_ai.request.max_tokens": "Recommended",
+        "gen_ai.request.model": "Conditionally Required",
+        "gen_ai.request.presence_penalty": "Recommended",
+        "gen_ai.request.previous_response.id": "Recommended",
+        "gen_ai.request.reasoning.level": "Recommended",
+        "gen_ai.request.seed": "Conditionally Required",
+        "gen_ai.request.service_tier": "Conditionally Required",
+        "gen_ai.request.stop_sequences": "Recommended",
+        "gen_ai.request.stream": "Conditionally Required",
+        "gen_ai.request.temperature": "Recommended",
+        "gen_ai.request.top_k": "Conditionally Required",
+        "gen_ai.request.top_p": "Recommended",
+        "gen_ai.response.finish_reasons": "Recommended",
+        "gen_ai.response.id": "Recommended",
+        "gen_ai.response.model": "Recommended",
+        "gen_ai.response.service_tier": "Conditionally Required",
+        "gen_ai.response.time_to_first_chunk": "Recommended",
+        "gen_ai.system_instructions": "Opt-In",
+        "gen_ai.system_instructions_ref": "Opt-In",
+        "gen_ai.tool.definitions": "Opt-In",
+        "gen_ai.tool.definitions_ref": "Opt-In",
+        "gen_ai.usage.audio.cache_read.input_tokens": "Recommended",
+        "gen_ai.usage.audio.input_tokens": "Recommended",
+        "gen_ai.usage.audio.output_tokens": "Recommended",
+        "gen_ai.usage.cache_read.input_tokens": "Recommended",
+        "gen_ai.usage.cache_write.input_tokens": "Recommended",
+        "gen_ai.usage.image.cache_read.input_tokens": "Recommended",
+        "gen_ai.usage.image.input_tokens": "Recommended",
+        "gen_ai.usage.image.output_tokens": "Recommended",
+        "gen_ai.usage.input_tokens": "Recommended",
+        "gen_ai.usage.output_tokens": "Recommended",
+        "gen_ai.usage.reasoning.output_tokens": "Recommended",
+        "gen_ai.usage.text.cache_read.input_tokens": "Recommended",
+        "gen_ai.usage.text.input_tokens": "Recommended",
+        "gen_ai.usage.text.output_tokens": "Recommended",
+        "server.address": "Recommended",
+        "server.port": "Conditionally Required"
+      },
+      "kind": "CLIENT",
+      "names": [
+        "{gen_ai.operation.name} {gen_ai.request.model}",
+        "{gen_ai.operation.name}"
+      ]
+    },
+    "gen_ai.execute_tool": {
+      "attributes": {
+        "error.type": "Conditionally Required",
+        "gen_ai.agent.name": "Conditionally Required",
+        "gen_ai.conversation.id": "Conditionally Required",
+        "gen_ai.operation.name": "Required",
+        "gen_ai.tool.call.arguments": "Opt-In",
+        "gen_ai.tool.call.arguments_ref": "Opt-In",
+        "gen_ai.tool.call.id": "Conditionally Required",
+        "gen_ai.tool.call.result": "Opt-In",
+        "gen_ai.tool.call.result_ref": "Opt-In",
+        "gen_ai.tool.description": "Recommended",
+        "gen_ai.tool.name": "Required",
+        "gen_ai.tool.type": "Recommended"
+      },
+      "kind": "INTERNAL",
+      "names": [
+        "{gen_ai.operation.name} {gen_ai.tool.name}"
+      ]
+    },
+    "gen_ai.invoke_agent.internal": {
+      "attributes": {
+        "error.type": "Conditionally Required",
+        "gen_ai.agent.description": "Conditionally Required",
+        "gen_ai.agent.invocation.root": "Conditionally Required",
+        "gen_ai.agent.name": "Conditionally Required",
+        "gen_ai.conversation.id": "Conditionally Required",
+        "gen_ai.data_source.id": "Conditionally Required",
+        "gen_ai.input.messages": "Opt-In",
+        "gen_ai.input.messages_ref": "Opt-In",
+        "gen_ai.operation.name": "Required",
+        "gen_ai.output.messages": "Opt-In",
+        "gen_ai.output.messages_ref": "Opt-In",
+        "gen_ai.output.type": "Conditionally Required",
+        "gen_ai.request.choice.count": "Conditionally Required",
+        "gen_ai.request.frequency_penalty": "Recommended",
+        "gen_ai.request.max_tokens": "Recommended",
+        "gen_ai.request.model": "Recommended",
+        "gen_ai.request.presence_penalty": "Recommended",
+        "gen_ai.request.seed": "Conditionally Required",
+        "gen_ai.request.stop_sequences": "Recommended",
+        "gen_ai.request.temperature": "Recommended",
+        "gen_ai.request.top_p": "Recommended",
+        "gen_ai.response.finish_reasons": "Recommended",
+        "gen_ai.system_instructions": "Opt-In",
+        "gen_ai.system_instructions_ref": "Opt-In",
+        "gen_ai.tool.definitions": "Opt-In",
+        "gen_ai.tool.definitions_ref": "Opt-In",
+        "gen_ai.usage.input_tokens": "Recommended",
+        "gen_ai.usage.output_tokens": "Recommended"
+      },
+      "kind": "INTERNAL",
+      "names": [
+        "{gen_ai.operation.name} {gen_ai.agent.name}",
+        "{gen_ai.operation.name}"
+      ]
+    }
+  }
+}
