@@ -1,0 +1,60 @@
+{# The tree beside a waterfall: one row per node, each bar drawn on the real axis (m-real) and
+on the squeezed one (m-sq). #}
+{% import "parts.html" as p %}
+{% if not rows %}
+<p class='empty'>No step has run yet. Each model call, tool call and approval shows here as it happens.</p>
+{% else %}
+<div class='trace{% if squeeze and gaps %} sq{% endif %}' id='trace'>
+<svg class='defs' width='0' height='0' aria-hidden='true'><defs>
+<pattern id='hatch' patternUnits='userSpaceOnUse' width='6' height='6' patternTransform='rotate(45)'><rect class='hatch-a' width='6' height='6'/>
+<rect class='hatch-b' width='2.5' height='6'/></pattern></defs></svg>
+<div class='ttools'><span class='legend'><i class='lg k-model'></i>model <i class='lg k-tool'></i>tool <i class='lg wait'></i>waiting <i class='lg est'></i>estimated</span>
+{% if gaps %}<label class='squeeze'><input type='checkbox' id='squeeze'{% if squeeze %} checked{% endif %}> Squeeze waiting time <span class='small'>({{ idle|took }} idle)</span></label>{% endif %}
+<span class='small'>{{ measured }}</span></div>
+<div class='tgrid' role='tree' aria-label='Trace' tabindex='0'>
+<div class='tr thead' aria-hidden='true'><span class='tn'>Name</span><span class='ts'>Status</span><span class='tt num'>Took</span><span class='tc num'>Cost</span>
+<span class='tw'><svg class='wf axis' height='30'>
+{% for mode in modes %}
+  <g class='{{ mode.cls }}'>
+  {% for x, label in mode.labels %}
+    <line class='tick' x1='{{ x|pc }}' x2='{{ x|pc }}' y1='18' y2='26'/><text x='{{ [x + 0.4, 99.6]|min|pc }}' y='14'{% if x > 92 %} text-anchor='end'{% endif %}>{{ label }}</text>
+  {% endfor %}
+  {% for gap in mode.gapmarks %}
+    <rect class='gapmark' x='{{ gap.x|pc }}' y='18' height='8' width='{{ gap.width|pc }}'><title>{{ gap.idle|took }} squeezed: no step ran</title></rect>
+  {% endfor %}
+  {% for kind, x, title in mode.markers %}
+    <g class='marker m-{{ kind|cls }}'><line x1='{{ x|pc }}' x2='{{ x|pc }}' y1='20' y2='30'/><circle cx='{{ x|pc }}' cy='22' r='3.5'><title>{{ title }}</title></circle></g>
+  {% endfor %}
+  </g>
+{% endfor %}
+</svg></span></div>
+{% for row in rows %}
+  {% set node = row.node %}
+  <div class='tr d{{ [node.depth, 4]|min }}{% if row.hidden %} hid{% endif %}{% if row.closed %} closed{% endif %}' role='treeitem' id='r-{{ node.id[2:] }}' data-node='{{ node.id }}' data-parent='{{ node.parent or "" }}' aria-level='{{ node.depth + 1 }}'
+  {% if row.folds %} aria-expanded='{{ "false" if row.closed else "true" }}'{% endif %}>
+  <span class='tn'>
+  {% if row.folds %}<button type='button' class='fold' tabindex='-1' aria-label='Fold'>{{ "▸" if row.closed else "▾" }}</button>{% else %}<span class='fold none'></span>{% endif %}
+  <span class='ki k-{{ node.kind|cls }}' title='{{ row.kind }}'>{{ row.icon }}</span><a class='nm' title='{{ row.hint }}' href='#{{ node.id }}'>{{ node.name }}</a>
+  {% if node.what %}<span class='sub'>{{ node.what }}</span>{% endif %}
+  {% for mark in node.marks %}<span class='mk mk-{{ mark|cls }}'>{{ mark }}</span>{% endfor %}
+  </span><span class='ts'>{{ p.badge(node.tone, node.word) }}</span>
+  <span class='tt num'>{{ node.took|took(estimated=node.estimated) }}</span><span class='tc num'>{{ row.cost }}</span>
+  <span class='tw'><svg class='wf' height='22'>
+  {% for mode in modes %}
+    {% set bar = row.bars[loop.index0] %}
+    <g class='{{ mode.cls }}'>
+    {% for gap in mode.gapmarks %}<rect class='gap' x='{{ gap.x|pc }}' y='0' height='22' width='{{ gap.width|pc }}'/>{% endfor %}
+    {% for x in mode.grid %}<line class='grid' x1='{{ x|pc }}' x2='{{ x|pc }}' y1='0' y2='22'/>{% endfor %}
+    {% if bar %}
+      <rect class='{{ bar.classes }}' x='{{ bar.x|pc }}' y='5' rx='2' height='12' width='{{ bar.width|pc }}'><title>{{ row.tip }}</title></rect>
+      {% if row.label %}
+        {% if bar.place == "in" %}<text text-anchor='end' class='bl in'{% elif bar.place == "end" %}<text class='bl' text-anchor='end'{% else %}<text class='bl'{% endif %}
+        {{ " " }}x='{{ bar.text_x|pc }}' y='15'>{{ row.label }}</text>
+      {% endif %}
+    {% endif %}
+    </g>
+  {% endfor %}
+  </svg></span></div>
+{% endfor %}
+</div></div>
+{% endif %}

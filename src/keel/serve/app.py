@@ -1,0 +1,513 @@
+"""Loopback HTTP runner for registered tasks (``keel serve``).
+
+Serves the task table that ``--app MODULE:ATTR`` names (``examples/serve_tasks.py`` is an
+offline one). It binds ``127.0.0.1`` by
+default, and any other host needs a bearer token (ASCII, no whitespace or control characters)
+that every route except ``GET /healthz`` checks, and the ``Host`` names clients will send
+(``allowed_hosts``): a request under any other name is ``403``. Without ``--queue`` a
+``POST /runs`` runs on the request thread; with it the request is stored as
+``keel|serve|{run}`` (``keel.serve.queue``) and answered ``202``, and a worker on any server
+sharing the store starts it.
+
+A ``POST`` for a run already executing here is ``409`` and never starts a second execution; a
+later ``POST`` of that id replays without billing again. Cancel writes ``{run}:cancel``, the
+row ``runs cancel`` writes, and does not interrupt the in-flight model call. ``SIGINT`` or
+``SIGTERM`` drains (the current step finishes or is fenced, queued jobs stay in the store);
+a second signal exits at once. A client has ``request_seconds`` to send a whole request, at
+most ``max_requests`` connections are served at once, and a drain closes a connection that is
+still sending its request when the grace ends. The banner redacts a store password.
+
+This module holds ``Service``, which owns the server, its workers and the queue loop. The
+routes are in ``handler.py``, flag and store checks in ``options.py``, and the command in
+``cli.py``. The HTTP API page on the documentation site lists every route and status code.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from collections.abc import Iterable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from keel._checks import dollars
+from keel.errors import (
+    BudgetExceeded,
+    Fenced,
+    HoldLost,
+    InputMismatch,
+    LeaseHeld,
+    PermissionDenied,
+    PolicyError,
+    TaskChanged,
+)
+from keel.ops.pause import is_paused
+from keel.runtime.control import (
+    fence_number,
+    mark_failed,
+    record_refusal,
+    recorded_tenant,
+    run_known,
+)
+from keel.runtime.credentials import public_message
+from keel.runtime.drain import Drained, clear_drain, drain_seconds, draining, request_drain
+from keel.runtime.run import App
+from keel.runtime.tasks import Call as Call
+from keel.runtime.tasks import Task, TaskTable, call_task, check_app_stores
+from keel.runtime.tasks import TaskFn as TaskFn
+from keel.serve.handler import Handler, RequestTable, bind, status_of
+from keel.serve.options import (
+    accept_store,
+    allowed_hosts_value,
+    lease_value,
+    log_internal,
+    max_requests_value,
+    probe_postgres,
+    queue_flag,
+    queue_size_value,
+    request_seconds_value,
+    require_public,
+    workers_value,
+)
+from keel.serve.queue import Job, job_view, queued
+from keel.serve.queue import drop as drop_job
+from keel.store.dialect import is_postgres
+from keel.store.readonly import open_readonly
+
+# How often the dispatcher looks for a job while there may be one, and at most while the
+# queue is empty.
+_BUSY_POLL_SECONDS = 0.05
+_IDLE_POLL_SECONDS = 0.8
+
+
+def _claims_held() -> bool:
+    """Test seam: tests hold the queue so a 202 can be observed before a worker starts the job."""
+
+    return False
+
+
+class Service:
+    """The loopback server. ``start`` binds, ``stop`` drains and closes."""
+
+    def __init__(
+        self,
+        store: str,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        schema: str | None = None,
+        spend_cap: float = 1.0,
+        account_cap: float | None = None,
+        token: str | None = None,
+        allowed_hosts: Iterable[str] = (),
+        workers: int = 8,
+        lease_seconds: float = 30.0,
+        queue: bool = False,
+        queue_size: int = 256,
+        request_seconds: float = 10.0,
+        max_requests: int | None = None,
+        tasks: TaskTable,
+    ) -> None:
+        check_app_stores(tasks, store, schema)
+        self.store = store
+        self.host = host
+        self.port = port
+        self.schema = schema
+        self.spend_cap = spend_cap
+        if account_cap is not None:
+            dollars(account_cap, "account_cap", hint="Pass None for no account cap.")
+        self.account_cap = account_cap
+        self.token = token
+        # Host names the service answers besides the loopback ones, as a Host header has them.
+        self.allowed_hosts = frozenset(allowed_hosts_value(allowed_hosts, None))
+        self.workers = workers_value(workers)
+        self.lease_seconds = lease_value(lease_seconds)
+        self.queue = queue_flag(queue)
+        self.queue_size = queue_size_value(queue_size)
+        # How long a client has to send one whole request, and how many connections are
+        # served at once. Together they bound what slow clients can hold.
+        self.request_seconds = request_seconds_value(request_seconds)
+        self.max_requests = max_requests_value(max_requests, self.workers)
+        self._requests = RequestTable(self.max_requests)
+        self._slots = threading.Lock()
+        self._busy = 0
+        self._queue_wake = threading.Event()
+        self._queue_stop = threading.Event()
+        self._dispatcher: threading.Thread | None = None
+        self._worker_guard = threading.Lock()
+        self._workers: set[threading.Thread] = set()
+        self._worker_join_seconds = 30.0
+        self._skip_guard = threading.Lock()
+        self._skipped_tasks: set[str] = set()
+        # Runs another process held at their last start here, until when to skip them.
+        self._held_elsewhere: dict[str, float] = {}
+        self.tasks = tasks
+        self._guards = threading.Lock()
+        self._runs: dict[str, threading.Lock] = {}
+        self.httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> tuple[str, int]:
+        """Bind and serve on a background thread. Returns host and port."""
+
+        self._open_store()
+        require_public(self.host, self.token, self.allowed_hosts)
+        self.httpd = bind(self.host, self.port, self._handler(), self)
+        self._start_dispatcher()
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self._thread.start()
+        bound = self.httpd.server_address
+        return str(bound[0]), int(bound[1])
+
+    def serve_forever(self) -> None:
+        """Serve on this thread until ``stop`` or a drain signal."""
+
+        if self.httpd is None:
+            self._open_store()
+            require_public(self.host, self.token, self.allowed_hosts)
+            self.httpd = bind(self.host, self.port, self._handler(), self)
+        self._start_dispatcher()
+        watchdog = threading.Thread(target=self._stop_when_draining, daemon=True)
+        watchdog.start()
+        try:
+            self.httpd.serve_forever()
+        finally:
+            self._stop_dispatcher()
+
+    def _open_store(self) -> None:
+        """Fold ``store`` and probe Postgres, keeping the folded URL even when the probe fails.
+
+        Keeping it means a later log line cannot put the original secret back.
+        """
+
+        checked = accept_store(self.store)
+        self.store = checked
+        if is_postgres(checked):
+            probe_postgres(checked)
+
+    def stop(self) -> None:
+        """Drain, then close the listening socket.
+
+        Clears only a drain this call started, and only once every worker has exited, so a
+        prior signal or a worker that outlives the join keeps the process draining.
+        """
+
+        was_draining = draining()
+        request_drain()
+        self._stop_dispatcher()
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        with self._worker_guard:
+            alive = any(worker.is_alive() for worker in self._workers)
+        if not was_draining and not alive:
+            clear_drain()
+
+    def _stop_when_draining(self) -> None:
+        while not draining():
+            time.sleep(0.05)
+        # Reads stay up until in-flight runs finish; then the listener closes so the process exits.
+        # ``server_close`` gives a request still being read until the grace ends, then closes it.
+        deadline = time.monotonic() + drain_seconds()
+        while time.monotonic() < deadline:
+            with self._slots:
+                busy = self._busy
+            if busy == 0:
+                break
+            time.sleep(0.05)
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+
+    def _try_lock(self, run_id: str) -> bool:
+        """Take this run's lock, or return False when it is already held.
+
+        Creation and the release that drops the map entry both happen under ``_guards``, so a
+        finisher and a new caller cannot both believe they own the run.
+        """
+
+        with self._guards:
+            lock = self._runs.get(run_id)
+            if lock is not None and lock.locked():
+                return False
+            if lock is None:
+                lock = threading.Lock()
+                self._runs[run_id] = lock
+            lock.acquire()
+            return True
+
+    def _unlock(self, run_id: str) -> None:
+        with self._guards:
+            lock = self._runs.get(run_id)
+            if lock is None:
+                return
+            lock.release()
+            if not lock.locked() and self._runs.get(run_id) is lock:
+                del self._runs[run_id]
+
+    def _acquire_slot(self) -> bool:
+        """Take a worker slot, or return False; check and increment share one lock."""
+
+        with self._slots:
+            if self._busy >= self.workers:
+                return False
+            self._busy += 1
+            return True
+
+    def _release_slot(self) -> None:
+        with self._slots:
+            self._busy -= 1
+
+    def pool_view(self) -> dict[str, object]:
+        """The ``GET /pool`` body; ``queued`` counts the jobs on this store that this process
+        is not running."""
+
+        with self._slots:
+            busy = self._busy
+        view: dict[str, object] = {"workers": self.workers, "busy": busy, "draining": draining()}
+        if self.queue:
+            jobs = queued(self.store, schema=self.schema)
+            view["queued"] = sum(1 for job in jobs if not self._held(job.run_id))
+        return view
+
+    def _held(self, run_id: str) -> bool:
+        with self._guards:
+            lock = self._runs.get(run_id)
+            return lock is not None and lock.locked()
+
+    def _start_dispatcher(self) -> None:
+        if not self.queue or self._dispatcher is not None:
+            return
+        self._queue_stop.clear()
+        self._dispatcher = threading.Thread(target=self._dispatch_loop, name="serve-queue")
+        self._dispatcher.start()
+
+    def _stop_dispatcher(self) -> None:
+        self._queue_stop.set()
+        self._queue_wake.set()
+        dispatcher = self._dispatcher
+        if dispatcher is not None and dispatcher is not threading.current_thread():
+            dispatcher.join(timeout=5)
+        with self._worker_guard:
+            workers = list(self._workers)
+        for worker in workers:
+            worker.join(timeout=self._worker_join_seconds)
+
+    def _dispatch_loop(self) -> None:
+        # An empty queue is polled less often, up to _IDLE_POLL_SECONDS; an enqueue on this
+        # server wakes the loop at once.
+        wait = _BUSY_POLL_SECONDS
+        while not self._queue_stop.is_set():
+            self._queue_wake.wait(wait)
+            woken = self._queue_wake.is_set()
+            self._queue_wake.clear()
+            if self._queue_stop.is_set():
+                return
+            if self._pump() or woken:
+                wait = _BUSY_POLL_SECONDS
+            else:
+                wait = min(wait * 2, _IDLE_POLL_SECONDS)
+
+    def _claims_allowed(self) -> bool:
+        return not draining() and not _claims_held()
+
+    def _pump(self) -> bool:
+        """Start queued jobs while slots are free. False when there was nothing to start.
+
+        A job whose run this process runs is skipped, and so, for a lease, is one whose run
+        another process held (``LeaseHeld``): the run's own lease and fence decide who
+        starts it, and a peer that holds it drops the job when it is done.
+        """
+
+        if self._queue_stop.is_set() or not self._claims_allowed():
+            return True
+        try:
+            jobs = queued(self.store, schema=self.schema)
+        except Exception:
+            # A store that will not open, or is at another catalog version: look again later.
+            return False
+        started = False
+        now = time.monotonic()
+        with self._skip_guard:
+            skipped = frozenset(self._skipped_tasks)
+            self._held_elsewhere = {
+                run: until for run, until in self._held_elsewhere.items() if until > now
+            }
+            elsewhere = set(self._held_elsewhere)
+        for job in jobs:
+            if self._queue_stop.is_set() or not self._claims_allowed():
+                return True
+            if job.task in skipped or job.run_id in elsewhere or self._held(job.run_id):
+                continue
+            if not self._acquire_slot():
+                return True
+            if not self._try_lock(job.run_id):
+                self._release_slot()
+                continue
+            worker = threading.Thread(target=self._run_job, args=(job,))
+            with self._worker_guard:
+                self._workers.add(worker)
+            worker.start()
+            started = True
+        return started
+
+    def _run_job(self, job: Job) -> None:
+        """Start ``job``'s run, holding a slot and the run's lock, and drop the job once the
+        run stopped where a new start would not move it on."""
+
+        # A child os.fork made inside the task unwinds through here with the parent's job:
+        # the job and the run are the parent's, so the child writes neither and gets its error
+        # as it raised it. It leaves the slot, the run's lock and the worker set alone too: a
+        # lock another thread of the parent held at the fork is held for good in the child.
+        parent = os.getpid()
+        done = False
+        try:
+            task = self.tasks.get(job.task)
+            if task is None:
+                # A peer that has this task can still run it. This process will not.
+                with self._skip_guard:
+                    self._skipped_tasks.add(job.task)
+                return
+            if draining():
+                return
+            try:
+                # A job cancelled (``cancel_run`` drops it) or done since the list was read.
+                if job_view(self.store, job.run_id, schema=self.schema) != job:
+                    return
+            except Exception as exc:
+                log_internal(exc, self.store)
+                return
+            try:
+                fence = self._fence(job.run_id)
+                word = status_of(call_task(task, self._call(job.run_id, job.payload)))
+            except (LeaseHeld, Fenced, HoldLost, Drained) as exc:
+                if os.getpid() != parent:
+                    raise
+                # Another process holds the run, or took it over while this one was stalled:
+                # its outcome is that process's to store. ``Drained`` comes from a durable_tool
+                # the task called outside ``run()``: the drain gave the step back. The job stays.
+                if isinstance(exc, LeaseHeld):
+                    with self._skip_guard:
+                        self._held_elsewhere[job.run_id] = time.monotonic() + self.lease_seconds
+                return
+            except (
+                BudgetExceeded,
+                PolicyError,
+                PermissionDenied,
+                InputMismatch,
+                TaskChanged,
+            ) as exc:
+                if os.getpid() != parent:
+                    raise
+                # run() stored why, or refused before it changed anything.
+                done = True
+                self._store_refusal(job, task, exc, fence)
+                return
+            except Exception as exc:
+                if os.getpid() != parent:
+                    raise
+                done = True
+                log_internal(exc, self.store, self.tenant_of(task, job.run_id))
+                try:
+                    # A run whose outcome is done keeps it: the task may have raised after
+                    # its run finished, or after a later start finished it while this one
+                    # stalled, and this worker holds no fence to tell which.
+                    mark_failed(
+                        self.store,
+                        job.run_id,
+                        type(exc).__name__,
+                        schema=self.schema,
+                        keep_done=True,
+                    )
+                except Exception:
+                    pass
+                return
+            if os.getpid() != parent:
+                return
+            # A waiting, denied or failed run stored why it stopped and continues when posted
+            # again; keeping the job would start it again at once, in a loop. A paused run is
+            # dropped too: after a resume, tick or a new POST /runs continues it.
+            done = word != "interrupted" or is_paused(self.store, job.run_id, schema=self.schema)
+        finally:
+            if os.getpid() == parent:
+                if done:
+                    try:
+                        drop_job(self.store, job, schema=self.schema)
+                    except Exception as exc:
+                        # The job stays; its next start replays the run and drops it then.
+                        log_internal(exc, self.store)
+                self._unlock(job.run_id)
+                self._release_slot()
+                with self._worker_guard:
+                    self._workers.discard(threading.current_thread())
+
+    def _fence(self, run_id: str) -> int:
+        with open_readonly(self.store, schema=self.schema) as reader:
+            return fence_number(reader, run_id)
+
+    def _store_refusal(self, job: Job, task: Task, exc: BaseException, fence: int) -> None:
+        """Keep why the run refused the job, where ``GET /runs/<id>`` reads it.
+
+        ``fence`` is the run's fence before the task was called. When it moved, the run
+        admitted the start and then stopped, such as at its spend cap: ``run()`` stored that
+        as the run's failure, so nothing is added. The finished job is gone. A run that did not
+        exist yet is marked failed, or the job would read 404 with no reason. A known run keeps
+        its status, since a refusal such as ``TaskChanged`` or ``InputMismatch`` changed
+        nothing in it, and gets a ``start_refused`` event that ``last_refusal`` shows.
+        """
+
+        try:
+            with open_readonly(self.store, schema=self.schema) as reader:
+                if fence_number(reader, job.run_id) != fence:
+                    return
+                known = run_known(reader, job.run_id)
+            tenant = self.tenant_of(task, job.run_id)
+            said = public_message(str(exc), tenant, echoed=(job.run_id,))
+            if known:
+                record_refusal(
+                    self.store,
+                    job.run_id,
+                    type(exc).__name__,
+                    said,
+                    fence=fence,
+                    schema=self.schema,
+                )
+                return
+            mark_failed(
+                self.store,
+                job.run_id,
+                type(exc).__name__,
+                schema=self.schema,
+                message=said,
+            )
+        except Exception as err:
+            log_internal(err, self.store)
+
+    def tenant_of(self, task: Task, run_id: str) -> str | None:
+        """The tenant whose secrets scrub an error of ``task``'s run, or None when unknown.
+
+        An ``App`` names its tenant; a task function's is the one its run recorded. None for a
+        run that recorded none, or when the store cannot be read. ``public_message`` then uses
+        no tenant's secrets and ``log_internal`` every tenant's.
+        """
+
+        if isinstance(task, App):
+            return task.tenant_id
+        return recorded_tenant(self.store, run_id, schema=self.schema)
+
+    def _handler(self) -> type[BaseHTTPRequestHandler]:
+        return type("Handler", (Handler,), {"service": self})
+
+    def _call(self, run_id: str, given: dict[str, Any]) -> Call:
+        return Call(
+            store=self.store,
+            run_id=run_id,
+            input=given,
+            spend_cap=self.spend_cap,
+            account_cap=self.account_cap,
+            schema=self.schema,
+            lease_seconds=self.lease_seconds,
+        )

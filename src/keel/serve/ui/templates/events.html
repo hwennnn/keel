@@ -1,0 +1,16 @@
+{# The Events tab: (when, offset, kind, tone, step, text, class) per event, oldest first. A step
+is (node id, name), or (no id, name) for a step not in the trace. #}
+{% import "parts.html" as p %}
+{% if not lines %}
+<p class='empty'>Nothing has happened to this run yet.</p>
+{% else %}
+<div class='evtools'><label><input type='checkbox' id='compact'> Compact: one line per step</label><span class='small'>{{ lines|length }} events</span></div>
+<ol class='events'>
+{% for line in lines %}
+  <li class='ev{% if line.cls %} {{ line.cls }}{% endif %}'><time>{{ line.when }}</time><span class='off'>{{ line.offset }}</span>{{ p.badge(line.tone, line.kind) }}
+  <span class='what'>
+  {% if line.step and line.step[0] %}<a href='#{{ line.step[0] }}'><b>{{ line.step[1] }}</b></a>{% elif line.step %}<b>{{ line.step[1] }}</b>{% endif %}
+  {{ line.text }}</span></li>
+{% endfor %}
+</ol>
+{% endif %}

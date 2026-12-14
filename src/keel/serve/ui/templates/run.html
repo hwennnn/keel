@@ -1,0 +1,153 @@
+{# The page for one run, with the run list beside it. #}
+{% extends "page.html" %}
+{% import "parts.html" as p %}
+
+{# One action. A disabled one says why on hover, on the button and on its wrapper, since a
+browser shows no tooltip for some disabled controls. #}
+{% macro act(b) %}
+  <span class='act'{% if b.tip %} title='{{ b.tip }}'{% endif %}>
+  <button type='button' class='btn{% if b.tone %} {{ b.tone }}{% endif %}' data-verb='{{ b.verb }}'
+  {% if b.step %} data-step='{{ b.step }}'{% endif %}
+  {% if b.request %} data-request='{{ b.request }}'{% endif %}
+  {% if b.ask %} data-ask='{{ b.ask }}'{% endif %}
+  {% if b.tip %} title='{{ b.tip }}'{% endif %}
+  {% if not b.enabled %} disabled{% endif %}>{{ b.label }}</button></span>
+{% endmacro %}
+
+{# An approval request's call: ``Call: tool {arguments}`` and ``Shows: {...}`` (``run.call_line``). #}
+{% macro call(c) %}
+  {% if c.tool is not none %}Call: <code>{{ c.tool }}</code> {{ c.arguments }}{% endif %}
+  {% if c.tool is not none and c.shows is not none %} · {% endif %}
+  {% if c.shows is not none %}Shows: {{ c.shows }}{% endif %}
+{% endmacro %}
+
+{% macro spend_card() %}
+  {% set spend = graph.spend %}
+  <section class='card'><h2>Spend</h2><div class='spend'><strong>{{ charged|usd }}</strong>
+  {% if spend.spend_cap is none %}<span class='small'>no cap on this run</span>{% else %}<span class='small'>of {{ spend.spend_cap|usd }} cap</span>{% endif %}
+  {% if spend.reserved_usd %}<span class='small'>· {{ spend.reserved_usd|usd }} reserved</span>{% endif %}
+  </div>
+  {% if spend.spend_cap is not none %}{{ p.bar(charged, spend.spend_cap) }}{% endif %}
+  {% if tenant and tenant_spend is not none %}
+    {% if tenant_cap is none %}
+      <p class='small tenant'>Tenant <b>{{ tenant }}</b> · {{ tenant_spend|usd }} across its runs · {{ CODE_CAP if in_code else NO_CAP }}</p>
+    {% else %}
+      <p class='small tenant'>Tenant <b>{{ tenant }}</b> · {{ tenant_spend|usd }} of {{ tenant_cap|usd }}{{ window_note }}{% if tenant_spend >= tenant_cap - 1e-9 %} · cap reached{% endif %}</p>
+      {{ p.bar(tenant_spend, tenant_cap) }}
+    {% endif %}
+  {% endif %}
+  <p class='ledger mono'>{{ ledger }}</p></section>
+{% endmacro %}
+
+{% macro blocks_card(opened) %}
+  <section class='card'><details{% if opened %} open{% endif %}><summary>Stored blocks ({{ graph.nodes|length }}): every span, checkpoint and spend row of this run</summary>
+  {% if graph.node_total > graph.nodes|length %}<p class='notice'>showing {{ graph.nodes|length }} of {{ graph.node_total }} nodes</p>{% endif %}
+  <div class='blocks'><div>
+  {% for node, meta in blocks %}
+    <button class='node kind-{{ node.kind }} status-{{ node.status }}' data-node='{{ node.id }}' title='{{ node.name }}'><span class='kind'>{{ node.kind }}</span>
+    <span class='name'>{{ node.name|clip }}</span><span class='meta'><span class='pill'>{{ meta }}</span></span></button>
+  {% endfor %}
+  </div><div class='detail'><p id='hint'>Click a block.</p><dl id='facts'></dl></div></div></details></section>
+{% endmacro %}
+
+{% block body %}
+<div class='shell'><aside><h2>Runs</h2>
+{% if pager is not none %}
+  <p class='notice'>showing {{ runs.lines|length }} of {{ runs.total }} runs</p>
+  <p class='pager'>{% for label, href in pager %}<a href='{{ href }}'>{{ label }}</a>{% endfor %}</p>
+{% endif %}
+{% for run in runs.lines %}
+  <button class='run' data-run='{{ run.run_id }}'{% if run.run_id == run_id %} aria-current='true'{% endif %} title='{{ run.title or run.run_id }}'>
+  <strong>{{ run.run_id }}</strong><em>{{ run.status ~ " (paused)" if run.paused else run.status }} · {{ run.settled_usd|usd }}</em></button>
+{% endfor %}
+</aside><main class='wrap run-page' id='run-main'>
+{% if missing %}
+  <p class='empty'>No such run.</p>
+{% elif graph is none %}
+  <p class='empty'>No runs in this store.</p>
+{% else %}
+  <div id='run-live' hidden data-run='{{ graph.run_id }}' data-live='{{ "1" if live else "0" }}' data-cursor='{{ cursor }}'></div>
+  <div class='head' id='run-head'><div class='crumbs'><a href='{{ RUNS_PAGE }}'>Runs</a> / {{ graph.run_id }}</div><h1>{{ graph.run_id }}</h1>
+  {% if graph.title != graph.run_id %}<p class='sub'>{{ graph.title }}</p>{% endif %}
+  <div class='chips'>{{ p.badge(status) }}
+  {% if paused %}{{ p.badge("paused") }}{% endif %}
+  {% if report is not none and report.stopped_by_cap %}{{ p.badge("cap", "spend cap") }}{% endif %}
+  {% if report is not none and report.get("stopped_by_limit") %}{{ p.badge("cap", "loop limit") }}{% endif %}
+  {% if live %}<span class='live' title='This page checks for changes every 2 seconds while the run is live'>Live</span>{% endif %}
+  {% if tenant %}<span class='chip'>tenant <b>{{ tenant }}</b></span>{% endif %}
+  {% if task %}<span class='chip'>task <b>{{ task }}</b></span>{% elif report is not none and not step_list %}<span class='chip'>a wrapped loop</span>{% endif %}
+  {% if opened is not none %}<span class='chip'>started <b>{{ p.time(opened, now) }}</b></span>{% endif %}
+  {% if given %}<span class='chip'>input <b>{{ given }}</b></span>{% endif %}
+  </div></div>
+  {% if trace is none %}
+    {{ spend_card() }}{{ blocks_card(true) }}
+  {% else %}
+    {# The waiting call and the buttons that decide it, together at the top of the page. #}
+    <div id='run-banners'>
+    {% if report.paused %}<p class='banner s-paused'><b>Paused.</b> {{ paused_why }}. The run goes on after a resume.</p>{% endif %}
+    {% if waiting %}
+      <div class='banner s-waiting'><p><b>Waiting on {{ waiting.name }}.</b> {{ waiting.wait }}</p>
+      {% if waiting.call %}<p class='call'>{{ call(waiting.call) }}</p>{% endif %}
+      {% if decide %}<div class='acts'>{{ act(acts.approve) }}{{ act(acts.deny) }}</div>{% endif %}
+      </div>
+    {% endif %}
+    {% if failed %}<p class='banner s-failed'><b>{{ failed.headline }}</b> {{ failed.said }}</p>{% endif %}
+    {% if refusal %}<p class='banner s-denied'><b>Last queued start refused.</b> {{ refusal }}</p>{% endif %}
+    </div>
+    <div class='stats' id='run-stats'>
+    {% for name, value, note in stats %}<div class='stat'><span class='small'>{{ name }}</span><strong>{{ value }}</strong><span class='small'>{{ note }}</span></div>{% endfor %}
+    </div>
+    <div class='cols ops'><section class='card'><h2>Actions</h2>{{ p.who() }}<div class='acts' id='run-acts'>
+    {{ act(acts.approve) }}{{ act(acts.deny) }}<span class='gap'></span>{{ act(acts.pause) }}{{ act(acts.resume) }}{{ act(acts.cancel) }}<span class='gap'></span>
+    <span class='pair'{% if not acts.retry.enabled %} title='{{ acts.retry.why }}'{% endif %}>{{ act(acts.retry) }}
+    <select id='retry-step' aria-label='Step to retry from'{% if not acts.retry.enabled %} disabled{% endif %}>
+    {% for name, title in retry_steps %}{{ p.option(name, title, name == retry_first) }}{% else %}<option value=''>no step</option>{% endfor %}
+    </select></span></div><p id='said' role='status'></p></section>
+    {{ spend_card() }}</div>
+    <nav class='tabs' role='tablist' aria-label='Views of this run'>
+    {% for key, label in (("trace", "Trace"), ("events", "Events"), ("report", "Report"), ("json", "JSON")) %}
+      <a class='tabn{% if loop.first %} on{% endif %}' role='tab' href='#{{ key }}' data-tab='{{ key }}'>{{ label }}</a>
+    {% endfor %}
+    </nav>
+    <section class='tab on' id='tab-trace' data-tab='trace'><h2 class='tabtitle'>Trace</h2><div class='card tracecard'><div class='tlayout'>
+    {{ trace_html }}<aside class='panels' id='panels'>{{ panels }}</aside></div></div></section>
+    <section class='tab' id='tab-events' data-tab='events'><h2 class='tabtitle'>Events</h2><div class='card'>{{ events }}</div>
+    {% if approvals %}
+      <section class='card'><h2>Approvals</h2><table><thead><tr><th>Step</th><th>Decision</th></tr></thead><tbody>
+      {% for row in approvals %}
+        <tr><td><b>{{ row.name }}</b><div class='small'>reached {{ row.at }}</div></td><td>
+        {% if row.decision %}
+          {{ p.badge(row.decision.word) }} by <b>{{ row.decision.by }}</b> · {{ row.decision.at }}
+          {% if row.decision.note %}<div class='small'>Note: {{ row.decision.note }}</div>{% endif %}
+        {% elif row.status == "pending" %}
+          {{ p.badge("pending", "waiting") }} {{ row.wait }}
+        {% else %}
+          {{ p.badge(row.tone, row.word) }} {{ row.wait }}
+        {% endif %}
+        {% if row.call %}<div class='small'>{{ call(row.call) }}</div>{% endif %}
+        </td></tr>
+      {% endfor %}
+      </tbody></table></section>
+    {% endif %}
+    {% if refusals %}
+      <section class='card'><h2>Refused calls</h2><table><thead><tr><th>Step</th><th>System</th><th>Why</th></tr></thead><tbody>
+      {% for name, where, why in refusals %}<tr><td><b>{{ name }}</b></td><td>{{ where or "—" }}</td><td class='why'>{{ why }}</td></tr>{% endfor %}
+      </tbody></table><p class='small'>A refused call was not made. Grant the system in the allow list, then retry from the step.</p></section>
+    {% endif %}
+    {% if audit %}
+      <section class='card'><h2>Operator actions</h2><table><thead><tr><th>When</th><th>Who did what</th><th>Note</th></tr></thead><tbody>
+      {% for at, by, did, note in audit %}<tr><td class='small'>{{ at|stamp }}</td><td><b>{{ by }}</b> {{ did }}</td><td class='why'>{{ note }}</td></tr>{% endfor %}
+      </tbody></table></section>
+    {% endif %}
+    </section>
+    <section class='tab' id='tab-report' data-tab='report'><h2 class='tabtitle'>Report</h2><section class='card'><h2>Report</h2><div class='report'>{{ report_html }}</div></section></section>
+    <section class='tab' id='tab-json' data-tab='json'><h2 class='tabtitle'>JSON</h2>
+    <section class='card'><h2>JSON</h2><p class='small'>The run as data, from the routes this page reads. Each needs the server's token when it has one.</p><ul class='links'>
+    <li><a href='/runs/{{ graph.run_id|q }}/report'>GET /runs/{{ graph.run_id }}/report</a>: the report, with every step, try and event.</li>
+    <li><a href='/runs/{{ graph.run_id|q }}/trace'>GET /runs/{{ graph.run_id }}/trace</a>: the tree and the times the Trace tab draws.</li>
+    <li><a href='/runs/{{ graph.run_id|q }}'>GET /runs/{{ graph.run_id }}</a>: the status and the spend.</li></ul></section>
+    {{ blocks_card(false) }}</section>
+  {% endif %}
+{% endif %}
+</main></div>
+{% endblock %}

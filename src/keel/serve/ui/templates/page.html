@@ -1,0 +1,12 @@
+{#- The frame of every page: the head, the top bar, one style and one script. -#}
+<!doctype html><html lang='en'><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>{{ title }} · Keel</title><style>{{ style }}</style></head>
+<body>
+<header class='top'><a class='brand' href='{{ OVERVIEW_PAGE }}'>Keel<span>runs</span></a><nav>
+  {% for name, label, href in (("overview", "Overview", OVERVIEW_PAGE), ("runs", "Runs", RUNS_PAGE)) %}
+    <a href='{{ href }}'{% if name == active %} class='on'{% endif %}>{{ label }}</a>
+  {% endfor %}
+</nav></header>
+{% block body %}{% endblock %}
+<script>{{ script }}</script></body></html>

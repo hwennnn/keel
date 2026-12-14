@@ -1,0 +1,115 @@
+{# The panel beside the trace, one per node; the page shows the one selected. #}
+{% import "parts.html" as p %}
+
+{# A stored value, masked and clipped (``detail.Body``). #}
+{% macro pre(b) %}
+  <pre class='body'>{{ b.text }}</pre>
+  {% if b.clipped %}<p class='small note'>Clipped at {{ "{:,}".format(b.limit) }} characters. The JSON tab has all of it.</p>{% endif %}
+  {% if b.scrubbed %}<p class='small note'>Parts marked [redacted] or *** were scrubbed before they were stored or shown.</p>{% endif %}
+{% endmacro %}
+
+{# Tabs inside a panel, for each part with a body; with no script every part shows. #}
+{% macro tabs(parts) %}
+  {% set shown = parts|selectattr("2")|list %}
+  {% if shown %}
+    <nav class='ptabs' role='tablist'>
+    {% for key, title, body in shown %}<button type='button' class='ptab{% if loop.first %} on{% endif %}' data-ptab='{{ key }}'>{{ title }}</button>{% endfor %}
+    </nav>
+    {% for key, title, body in shown %}<div class='pbody{% if loop.first %} on{% endif %}' data-ptab='{{ key }}'><h4>{{ title }}</h4>{{ body }}</div>{% endfor %}
+  {% endif %}
+{% endmacro %}
+
+{# Paragraphs: (class, bold words or "", text). #}
+{% macro said(lines) %}
+  {% for cls, bold, text in lines %}<p class='{{ cls }}'>{% if bold %}<b>{{ bold }}</b> {% endif %}{{ text }}</p>{% endfor %}
+{% endmacro %}
+
+{% macro label_form(step, current) %}
+  <div class='labels'><span class='small'>Label {{ "this step" if step else "this run" }}</span>
+  {% for verdict, word in (("hit", "Hit"), ("miss", "Miss")) %}
+    <button type='button' class='btn sm lab-{{ verdict }}' data-verb='label' data-verdict='{{ verdict }}'{% if step %} data-step='{{ step }}'{% endif %}>{{ word }}</button>
+  {% endfor %}
+  </div>
+  {% if current %}<p class='small'>Labelled <b>{{ current.verdict }}</b> by {{ current.by }} · {{ current.at }}{% if current.note %} · {{ current.note }}{% endif %}</p>{% endif %}
+{% endmacro %}
+
+{% macro output(o) %}
+  {% if o is none %}
+  {% elif "decisions" in o %}
+    {% for d in o.decisions %}
+      {% if d.again %}
+        <p class='said again'><b>Asked again</b> · {{ d.at }}{{ d.why }}. The earlier request and any decision on it no longer hold.</p>
+      {% else %}
+        <p class='said'><b>{{ d.word }}</b> by <b>{{ d.by }}</b> · {{ d.at }}</p>
+        {% if d.note %}<p class='said'>Note: {{ d.note }}</p>{% endif %}
+      {% endif %}
+    {% endfor %}
+    {% if o.wait %}<p class='small'>{{ o.wait }}</p>{% endif %}
+  {% elif "calls" in o %}
+    {% if o.content %}<div class='msg'><span class='role'>assistant</span>{{ pre(o.content) }}</div>{% endif %}
+    {% for name, body in o.calls %}<div class='msg'><span class='role'>tool call</span><b class='mono'>{{ name }}</b>{{ pre(body) }}</div>{% endfor %}
+    {% if o.stop %}<p class='small'>Stop reason: {{ o.stop }}</p>{% endif %}
+    {% if not (o.content or o.calls or o.stop) %}<p class='small'>An empty reply.</p>{% endif %}
+  {% else %}
+    {{ pre(o.result) }}
+  {% endif %}
+{% endmacro %}
+
+{% macro input(i) %}
+  {% if i is none %}
+  {% elif i.type == "asked" %}
+    {% if i.tool is not none %}<p class='small'>The call this approval decides on, as stored:</p><b class='mono'>{{ i.tool }}</b>{{ pre(i.arguments) }}{% endif %}
+    {% if i.shows %}<p class='small'>What the approver is shown (<code>shows=</code>), part of the decision: if it changes, the approval is asked again.</p>{{ pre(i.shows) }}{% endif %}
+    {% if i.reads %}<div class='reads'><p class='small'>What the tool reads besides its arguments, also part of the decision: if any of it changes, the approval is asked again.</p>{{ pre(i.reads) }}</div>{% endif %}
+  {% elif i.type == "call" %}
+    <p class='small'>The arguments the model asked for, as its turn stored them:</p>{{ pre(i.arguments) }}
+  {% else %}
+    <p class='small'>{{ i.head }}</p>
+    {% if i.given %}<p class='small'>The run's input:</p>{{ pre(i.given) }}{% endif %}
+    {% if i.before %}<p class='small'>The results of the steps before it:</p>{% endif %}
+    {% if i.links %}<ul class='seen'>{% for target, title in i.links %}<li><a href='#{{ target }}'>{{ title }}</a></li>{% endfor %}</ul>{% endif %}
+  {% endif %}
+{% endmacro %}
+
+{% macro tries_table(rows) %}
+  <table class='mini'><thead><tr><th>#</th><th>Cause</th><th>Outcome</th><th class='num'>Took</th><th class='num'>Charged</th><th class='num'>Ended</th></tr></thead><tbody>
+  {% for t in rows %}
+    <tr><td>{{ loop.index }}</td><td>{{ t.cause }}</td><td>{{ p.badge(t.tone, t.outcome) }}{% if t.error %}<div class='small bad'>{{ t.error }}</div>{% endif %}</td>
+    <td class='num'>{{ t.took }}</td><td class='num'>{{ t.charged }}</td><td class='num small'>{{ t.ended|stamp }}</td></tr>
+  {% endfor %}
+  </tbody></table>
+{% endmacro %}
+
+{% macro spend_table(rows) %}
+  <table class='mini'><thead><tr><th>Status</th><th>Call</th><th class='num'>Cost</th><th class='num'>At</th></tr></thead><tbody>
+  {% for row in rows %}
+    <tr><td>{{ p.badge(row.status) }}</td><td>{{ row.call }}<div class='small'>{{ row.notes }}</div></td><td class='num'>{{ row.cost|usd }}</td><td class='num small'>{{ row.at|stamp }}</td></tr>
+  {% endfor %}
+  </tbody></table><p class='small'>Each row is charged to one try, once.</p>
+{% endmacro %}
+
+{% for panel in panels %}
+  {% set node = panel.node %}
+  <section class='panel{% if loop.first %} first{% endif %}' id='{{ node.id }}' data-node='{{ node.id }}' aria-label='Details'>
+  <header class='phead'><span class='ki k-{{ node.kind }}'>{{ panel.icon }}</span><div><h3>{{ node.name }}</h3><p class='small'>{{ panel.what }}</p></div>{{ p.badge(node.tone, node.word) }}</header>
+  <dl class='facts'>{% for name, value in panel.facts if value %}<div><dt>{{ name }}</dt><dd>{{ value }}</dd></div>{% endfor %}</dl>
+  {% if panel.type == "run" %}
+    {% set given %}{% if panel.given %}{{ pre(panel.given) }}{% endif %}{% endset %}
+    {{ tabs([("in", "Input", given)]) }}
+    {{ label_form("", panel.label) }}
+  {% elif panel.type == "try" %}
+    {{ said(panel.error) }}
+    {% if panel.provider %}{{ pre(panel.provider) }}{% endif %}
+    {{ said(panel.after) }}
+    {{ tabs([("raw", "Raw", pre(panel.raw))]) }}
+  {% else %}
+    {{ said(panel.said) }}
+    {% set out %}{{ output(panel.output) }}{% endset %}
+    {% set given %}{{ input(panel.input) }}{% endset %}
+    {% set tries %}{% if panel.tries %}{{ tries_table(panel.tries) }}{% endif %}{% endset %}
+    {% set spend %}{% if panel.spend %}{{ spend_table(panel.spend) }}{% endif %}{% endset %}
+    {{ tabs([("out", "Output", out), ("in", "Input", given), ("tries", panel.tries_title, tries), ("spend", "Spend", spend), ("raw", "Raw", pre(panel.raw))]) }}
+    {% if panel.labels %}{{ label_form(panel.key, panel.label) }}{% endif %}
+  {% endif %}
+  </section>
+{% endfor %}

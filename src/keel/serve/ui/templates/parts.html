@@ -1,0 +1,34 @@
+{# Small pieces every page uses. Each line is stripped and the lines joined with nothing. #}
+
+{% macro badge(tone, label=none) %}
+  <span class='badge s-{{ tone|cls }}'>{{ (tone if label is none else label) or "unknown" }}</span>
+{% endmacro %}
+
+{# A bar filled to ``amount`` of ``cap``, drawn without a style attribute. #}
+{% macro bar(amount, cap) %}
+  {% set share = 100.0 if cap <= 0 else [0.0, [100.0, amount / cap * 100.0]|min]|max %}
+  {% set tone = " full" if share >= 100.0 - 1e-6 else (" warn" if share >= 80.0 else "") %}
+  <svg class='bar{{ tone }}' viewBox='0 0 100 8' preserveAspectRatio='none' role='img' aria-label='{{ "%.0f"|format(share) }}% of the cap'>
+  <rect class='fill' x='0' y='0' height='8' width='{{ "%.2f"|format(share) }}'/></svg>
+{% endmacro %}
+
+{# A relative time that shows the exact one on hover. #}
+{% macro time(moment, now) %}
+  <span title='{{ moment|stamp }}'>{{ moment|relative(now) }}</span>
+{% endmacro %}
+
+{% macro option(value, label, chosen) %}
+  <option value='{{ value }}'{% if chosen %} selected{% endif %}>{{ label }}</option>
+{% endmacro %}
+
+{# The name and note an operator gives with each button. #}
+{% macro who() %}
+  <div class='acts who'>
+  <input type='text' id='by' placeholder='Your name' aria-label='Your name' autocomplete='off' maxlength='120'>
+  <input type='text' id='note' placeholder='Note (optional)' aria-label='Note' autocomplete='off' maxlength='500'>
+  </div>
+{% endmacro %}
+
+{% macro run_link(run_id) %}
+  <a href='{{ RUN_PAGE }}{{ run_id|q }}'><b>{{ run_id }}</b></a>
+{% endmacro %}
