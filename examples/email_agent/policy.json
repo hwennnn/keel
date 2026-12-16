@@ -1,0 +1,12 @@
+{
+  "spend_cap": 0.1,
+  "tools": ["crm", "inbox:read", "search:read", "mail"],
+  "tenants": {
+    "north": { "tenant_cap": 0.07 },
+    "south": { "tenant_cap": 0.6, "tenant_cap_per": "day" },
+    "trial": {
+      "tools": ["crm", "inbox:read", "search:read", "mail:read"],
+      "tenant_cap": 0.07
+    }
+  }
+}
