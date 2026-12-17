@@ -1,0 +1,1208 @@
+"""The docs say what the code does: links, snippets, generated pages and paths."""
+
+import ast
+import functools
+import importlib
+import inspect
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+import uuid
+from pathlib import Path
+
+import pytest
+from scripts import gen_api_mdx, gen_run_svg
+from scripts.gen_api_mdx import (
+    API_DIR,
+    EXTRA,
+    GROUPS,
+    INTERNAL,
+    MODULES,
+    OUTPUT,
+    TYPE_NAMES,
+    anchors,
+    import_lines,
+    import_modules,
+    integration_lines,
+    own_doc,
+    placement,
+    public_names,
+    render,
+    render_pages,
+)
+from scripts.gen_schema_docs import DOC as SCHEMA_DOC
+from scripts.gen_schema_docs import render as render_schema_docs
+from scripts.gen_snippet_outputs import (
+    SNIPPETS,
+    comparable,
+    files,
+    missing,
+    names,
+    output,
+    snippets,
+)
+from scripts.gen_spend_svg import OUTPUT as SPEND_SVG
+from scripts.gen_spend_svg import ledger
+from scripts.gen_spend_svg import render as render_spend_svg
+from tests.support import request_of
+
+import keel
+from examples import note_agent
+from keel import App, approve
+from keel.spend.ledger import SpendLedger
+from keel.store.catalog import TABLES
+
+_ROOT = Path(__file__).resolve().parents[2]
+_SITE = _ROOT / "website" / "content" / "docs"
+_REFERENCE = _SITE / "reference"
+_CI = _ROOT / ".github" / "workflows" / "ci.yml"
+_DOCS_CI = _ROOT / ".github" / "workflows" / "docs.yml"
+_RELEASE = _ROOT / ".github" / "workflows" / "release.yml"
+_SITE_URL = "https://hwennnn.github.io/keel/docs"
+_FRONT_PAGES = ("README.md", "PACKAGE.md")
+
+
+def _read(path: Path | str) -> str:
+    """A file's text; a relative path is read from the checkout root."""
+
+    return (_ROOT / path).read_text(encoding="utf-8")
+
+
+_page = functools.cache(render)
+_pages = functools.cache(render_pages)
+
+
+def test_every_public_name_has_a_docstring() -> None:
+    names = public_names()
+    assert set(keel.__all__) <= set(names)
+    modules = set(MODULES) | {name.rsplit(".", 1)[0] for name in EXTRA}
+    assert {name.rsplit(".", 1)[0] for name in names if "." in name} <= modules
+    assert sorted(name for name, obj in names.items() if len(own_doc(obj).split()) < 2) == []
+    # Every type name the page explains has a meaning, given or in its own docstring.
+    for name, meaning in TYPE_NAMES:
+        module, short = name.rsplit(".", 1)
+        obj = getattr(importlib.import_module(f"keel.{module}"), short)
+        assert meaning or len(own_doc(obj).split()) >= 2, name
+
+
+def test_every_public_name_is_on_exactly_one_page() -> None:
+    placed = placement()
+    assert set(placed) == set(public_names())
+    listed = [name for _, _, _, members, _ in GROUPS for name in members]
+    assert len(listed) == len(set(listed))
+    for name in ("approve", "deny", "pending_approvals", "PendingApproval", "StaleApproval"):
+        assert placed[name] == "approvals", name
+
+
+def test_a_public_name_on_no_page_fails_the_generator(monkeypatch, capsys) -> None:
+    def brand_new() -> None:
+        """A new export nobody has placed yet."""
+
+    monkeypatch.setattr(
+        gen_api_mdx, "public_names", lambda: {**public_names(), "brand_new": brand_new}
+    )
+    with pytest.raises(ValueError, match="public names on no page.*brand_new"):
+        render_pages()
+    assert gen_api_mdx.main() == 1
+    assert "brand_new" in capsys.readouterr().err
+
+
+def test_the_api_pages_are_the_generated_ones_short_and_in_the_nav() -> None:
+    pages = _pages()
+    assert OUTPUT in pages
+    for path, text in pages.items():
+        assert path.read_text(encoding="utf-8") == text, (
+            f"{path.name} is stale. Run: python -m scripts.gen_api_mdx"
+        )
+        if path.suffix == ".mdx":
+            body = text.split("*/}\n\n", 1)[1]
+            assert body.startswith("Use this page to look up "), path.name
+            # Each page aims for 250 lines; a page that keeps growing fails at 300.
+            assert len(text.splitlines()) <= 300, path.name
+    written = set(API_DIR.glob("*.mdx")) | {API_DIR / "meta.json"}
+    assert written == set(pages) - {OUTPUT}, "a page under reference/api is not generated"
+    meta = json.loads(_read(API_DIR / "meta.json"))
+    assert sorted(meta["pages"]) == sorted(path.stem for path in API_DIR.glob("*.mdx"))
+    parent = json.loads(_read(API_DIR.parent / "meta.json"))["pages"]
+    assert parent.index("api") == parent.index("python-api") + 1
+
+
+def test_the_index_links_every_name_to_its_heading_and_names_its_module() -> None:
+    pages = _pages()
+    for name, url in anchors().items():
+        assert f"]({url})" in pages[OUTPUT], name
+        page, anchor = url.removeprefix(gen_api_mdx.API_ROUTE + "/").split("#")
+        short = name.rsplit(".", 1)[-1]
+        assert f"### `{short}`" in pages[API_DIR / f"{page}.mdx"], name
+        assert anchor.split("-")[0] == short.lower(), name
+    index = _read(OUTPUT)
+    listed = set(re.findall(r"^\| `\w+` \(`(keel\.[\w.]+)`\)", index, re.MULTILINE))
+    used = {module for module, _ in _PAGE_IMPORT.findall(_page())} - {"keel"}
+    assert listed == used == set(import_modules()) | {m for m, _ in integration_lines()}
+    assert "Public means a name listed here" in index
+
+
+def test_every_error_is_a_keel_error() -> None:
+    errors = [obj for obj in public_names().values() if inspect.isclass(obj)]
+    errors = [obj for obj in errors if issubclass(obj, BaseException)]
+    assert errors
+    assert [obj for obj in errors if not issubclass(obj, keel.KeelError)] == []
+
+
+def test_the_page_renders_the_same_each_time_and_reads_as_the_docs_do() -> None:
+    page = render()
+    assert page == render()
+    assert " at 0x" not in page
+    assert "park" not in page.lower()  # a run waits, as the rest of the docs say
+    prose = [
+        line
+        for part in page.split("```")[::2]
+        for line in part.splitlines()
+        if not line.startswith("{/*")
+    ]
+    for line in prose:
+        outside = "".join(line.split("`")[::2])
+        assert "<" not in outside and "{" not in outside.replace("\\{", ""), line
+
+
+_PAGE_IMPORT = re.compile(r"^from (keel[\w.]*) import (\w+)$", re.MULTILINE)
+
+
+def test_the_page_documents_each_name_once() -> None:
+    names = public_names()
+    assert len({id(obj) for obj in names.values()}) == len(names)
+    page = _page()
+    lines = _PAGE_IMPORT.findall(page)
+    assert len(lines) == len(set(lines)), sorted(line for line in lines if lines.count(line) > 1)
+    assert set(lines) == import_lines() | integration_lines()
+    start = page.index("### `Store`")
+    store = page[start : page.index("\n### ", start + 1)]
+    assert "close" in store
+    for method in ("transaction", "fetchone", "fetchall"):
+        assert method not in store
+    # The two decision types have different names.
+    assert page.count("### `Decision`") == 1 and "### `DecisionRecord`" in page
+    assert ("keel.temporal", "Decision") in import_lines()
+    assert ("keel.ops.approval", "DecisionRecord") in import_lines()
+    from keel.ops.approval import Decision, DecisionRecord
+
+    assert Decision is DecisionRecord
+
+
+@pytest.mark.parametrize(
+    ("dotted", "plumbing"),
+    [
+        ("keel.ops.actions.send_back", False),
+        ("keel.api.Conn", False),
+        ("keel.api.with_retry_clock", False),
+        ("keel.wrappers.middleware.Required", False),
+        ("keel.spend.ledger.BILLED_TAIL", False),
+        ("keel.ops.prune.parse_duration", False),
+        ("keel.ops.approval.Decision", False),
+        ("keel.ops.actions.consume_retry", True),
+        ("keel.ops.actions.record_action", True),
+        ("keel.ops.approval.is_decision", True),
+        ("keel.wrappers.middleware.wrap_step", True),
+    ],
+)
+def test_unlisted_names_stay_importable_and_off_the_page(dotted: str, plumbing: bool) -> None:
+    module, name = dotted.rsplit(".", 1)
+    found = getattr(importlib.import_module(module), name)
+    assert found is not None
+    assert (module, name) not in import_lines()
+    assert dotted.removeprefix("keel.") not in public_names()
+    if plumbing:
+        assert callable(found)
+        assert f"### `{name}`" not in _page()
+
+
+def test_a_new_function_in_a_listed_module_is_not_public(monkeypatch) -> None:
+    actions = importlib.import_module("keel.ops.actions")
+
+    def brand_new() -> None:
+        """Plumbing."""
+
+    brand_new.__module__ = actions.__name__
+    monkeypatch.setattr(actions, "brand_new", brand_new, raising=False)
+    assert "ops.actions.brand_new" not in public_names()
+    assert "ops.actions" in MODULES
+    assert all(entry.rsplit(".", 1)[1] != "wrap_step" for entry in INTERNAL)
+
+
+def test_the_type_names_come_from_one_public_module() -> None:
+    import keel.api as api
+    from keel.runtime import tool_hold, tool_step
+    from keel.store import types
+
+    for name in ("Clock", "CostEstimate", "Encode", "Decode"):
+        assert ("keel.api", name) in import_lines()
+    # ``Conn`` is the raw SQL connection: importable, but no public signature takes it.
+    assert ("keel.api", "Conn") not in import_lines()
+    # The modules that use them still hold the same objects.
+    assert tool_hold.Clock is api.Clock and tool_hold.CostEstimate is api.CostEstimate
+    assert tool_step.Encode is api.Encode and tool_step.Decode is api.Decode
+    assert types.Conn is api.Conn
+
+
+def _found_in_tests(pattern: str, sources, resolve) -> set[str]:
+    found: set[str] = set()
+    for source in sources:
+        for name in re.findall(pattern, source.read_text(encoding="utf-8")):
+            found |= resolve(name)
+    return found
+
+
+def _pages_tests_read() -> set[str]:
+    def resolve(name: str) -> set[str]:
+        if name.startswith("keel/"):
+            return set()
+        if (_ROOT / name).is_file():
+            return {name}
+        return {f"docs/{name}"} if (_ROOT / "docs" / name).is_file() else set()
+
+    return _found_in_tests(r"[A-Za-z0-9_./-]+\.md\b", (_ROOT / "tests").rglob("*.py"), resolve)
+
+
+def _site_pages_tests_read() -> set[str]:
+    """Site pages a test, or a generator a test calls, names by a file name only one page has."""
+
+    def resolve(name: str) -> set[str]:
+        matches = list(_SITE.rglob(name))
+        return {str(matches[0].relative_to(_ROOT))} if len(matches) == 1 else set()
+
+    sources = [*(_ROOT / "tests").rglob("*.py"), *(_ROOT / "scripts").glob("*.py")]
+    return _found_in_tests(r"[A-Za-z0-9_-]+\.mdx\b", sources, resolve)
+
+
+def _listed(section: str) -> set[str]:
+    return set(re.findall(r'^\s+- "([^"!*]+\.mdx?)"$', section, re.MULTILINE))
+
+
+@pytest.mark.parametrize(
+    ("read", "one"),
+    [
+        pytest.param(_pages_tests_read, "README.md", id="markdown"),
+        pytest.param(_site_pages_tests_read, "website/content/docs/reference/http.mdx", id="site"),
+    ],
+)
+def test_every_page_a_test_reads_starts_a_run(read, one: str) -> None:
+    push, pull = _read(_CI).split("\n  pull_request:\n", 1)
+    assert _listed(push) == _listed(pull)
+    pages = read()
+    assert one in pages
+    assert pages <= _listed(push), sorted(pages - _listed(push))
+
+
+def _jobs(path: Path) -> dict[str, str]:
+    """Each job's name and its block of the workflow file."""
+
+    body = _read(path).split("\njobs:\n", 1)[1]
+    names = re.findall(r"^  ([a-z][\w-]*):$", body, re.MULTILINE)
+    blocks = re.split(r"^  [a-z][\w-]*:$", body, flags=re.MULTILINE)[1:]
+    return dict(zip(names, blocks, strict=True))
+
+
+def _head(path: Path) -> str:
+    return _read(path).split("\njobs:\n", 1)[0]
+
+
+def test_every_job_has_a_time_limit_and_runs_on_linux() -> None:
+    for workflow in (_CI, _DOCS_CI, _RELEASE):
+        jobs = _jobs(workflow)
+        assert jobs, workflow.name
+        for name, block in jobs.items():
+            assert re.search(r"^    timeout-minutes: \d+$", block, re.MULTILINE), name
+            runs_on = re.findall(r"^    runs-on: (.+)$", block, re.MULTILINE)
+            assert runs_on == ["ubuntu-latest"], name
+            if (workflow, name) != (_CI, "test"):
+                assert "matrix:" not in block, f"{name}: only the test job has a matrix"
+
+
+def test_the_test_job_runs_every_claimed_python_and_postgres_on_one() -> None:
+    test = _jobs(_CI)["test"]
+    project = tomllib.loads(_read("pyproject.toml"))["project"]
+    prefix = "Programming Language :: Python :: 3."
+    claimed = [
+        "3." + c.removeprefix(prefix) for c in project["classifiers"] if c.startswith(prefix)
+    ]
+    listed = re.search(r"^        python: \[(.*)\]$", test, re.MULTILINE)
+    assert listed is not None
+    assert claimed == ["3.11", "3.12", "3.13", "3.14"]
+    assert [version.strip().strip('"') for version in listed.group(1).split(",")] == claimed
+    assert "python-version: ${{ matrix.python }}" in test
+    assert "image: ${{ matrix.python == '3.12' && 'postgres:16' || '' }}" in test
+    assert (
+        "KEEL_TEST_POSTGRES: ${{ matrix.python == '3.12' && "
+        "'postgresql://postgres@localhost:5432/postgres' || '' }}"
+    ) in test
+    # The suite step has no condition: every version runs it, on SQLite at least.
+    suite = test[test.index("- name: Test") :].split("\n      - ", 1)[0]
+    assert "if:" not in suite
+    assert "pytest -n 4 --dist worksteal" in suite
+    assert 'pip install -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"' in test
+    assert "pytest -m packaging" in test
+
+
+def test_workflows_cancel_a_superseded_pull_request_run_only_and_tests_only_read() -> None:
+    for workflow in (_CI, _DOCS_CI):
+        assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in _head(workflow)
+        assert "github.event.pull_request.number || github.sha" in _head(workflow)
+    assert "\npermissions:\n  contents: read\n" in _head(_CI)
+    assert ": write" not in _read(_CI)
+
+
+def test_lint_runs_once_and_the_other_jobs_wait_for_it() -> None:
+    jobs = _jobs(_CI)
+    assert list(jobs) == ["lint", "test", "adapters"]
+    for command in ("ruff check .", "ruff format --check .", "run: mypy\n"):
+        assert command in jobs["lint"], command
+        assert command not in jobs["test"], command
+    for name in ("test", "adapters"):
+        assert "    needs: lint\n" in jobs[name], name
+    for name, block in jobs.items():
+        draft = "if: github.event_name != 'pull_request' || !github.event.pull_request.draft"
+        assert draft in block, f"{name} runs on a draft"
+
+
+def test_the_adapters_job_installs_the_sdks_and_checks_their_types() -> None:
+    adapters = _jobs(_CI)["adapters"]
+    exclude = tomllib.loads(_read("pyproject.toml"))["tool"]["mypy"]["exclude"]
+    extras = "dev,serve,temporal,postgres,pydantic-ai,langgraph,openai-agents"
+    assert f'pip install -e ".[{extras}]"' in adapters
+    for module in ("pydantic_ai", "langgraph", "openai_agents"):
+        # The plain mypy run leaves the module out; this job names it on the command line.
+        path = f"src/keel/integrations/{module}.py"
+        assert any(re.search(pattern, path) for pattern in exclude)
+        assert path in adapters
+    assert "tests/loop/test_integrations.py" in adapters
+    assert (_ROOT / "tests" / "loop" / "test_integrations.py").is_file()
+    sdks = "import pydantic_ai, langgraph, langchain, langchain_core, agents"
+    assert f'python -c "{sdks}"' in adapters
+
+
+def test_a_release_publishes_from_a_tag_through_the_pypi_environment() -> None:
+    text, head, jobs = _read(_RELEASE), _head(_RELEASE), _jobs(_RELEASE)
+    assert '\non:\n  push:\n    tags: ["v*"]\n\n' in head
+    assert "pull_request" not in head and "branches" not in head
+    assert "\npermissions:\n  contents: read\n" in head
+    assert "cancel-in-progress: false" in head
+    assert list(jobs) == ["build", "publish"]
+    build, publish = jobs["build"], jobs["publish"]
+    for step in ("python -m build", "twine check --strict dist/*", "pytest -m packaging"):
+        assert step in build, step
+    assert "KEEL_TEST_DIST: ${{ github.workspace }}/dist" in build
+    assert "id-token" not in build
+    # Trusted publishing: an OIDC token for this one job, a person's approval in the pypi
+    # environment, and no stored PyPI secret anywhere.
+    assert "    needs: build\n" in publish
+    assert "    environment:\n      name: pypi\n" in publish
+    assert "      id-token: write\n" in publish
+    assert "if: vars.PYPI_PUBLISH == 'true' && startsWith(github.ref, 'refs/tags/v')" in publish
+    assert "uses: pypa/gh-action-pypi-publish@release/v1" in publish
+    assert "secrets." not in text and "password" not in text
+
+
+def test_pages_deploys_take_turns_and_every_docs_commit_on_main_deploys() -> None:
+    deploy = _jobs(_DOCS_CI)["deploy"]
+    assert (
+        "    concurrency:\n      group: pages-deploy\n      cancel-in-progress: false\n" in deploy
+    )
+    # A head-of-main check skipped a docs commit's deploy for good when a later commit
+    # touched no docs path, since that commit starts no docs run.
+    assert "id: head" not in deploy and "steps.head.outputs" not in deploy
+    action = deploy.index("uses: actions/deploy-pages")
+    assert "if:" not in deploy[deploy.index("steps:") : action]
+    assert "github.ref == 'refs/heads/main'" in deploy
+
+
+_LINK = re.compile(r"\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
+_FENCE = re.compile(r"^(```|~~~).*?^\1", re.MULTILINE | re.DOTALL)
+_ROUTE = r"(/docs(?:/[a-z0-9/-]+)?)"
+
+
+def _markdown_pages() -> list[Path]:
+    listed = subprocess.run(
+        ["git", "ls-files", "*.md"], cwd=_ROOT, capture_output=True, text=True, check=True
+    ).stdout
+    return [_ROOT / name for name in listed.splitlines()]
+
+
+def _prose(page: Path) -> str:
+    return re.sub(r"`[^`\n]*`", "", _FENCE.sub("", page.read_text(encoding="utf-8")))
+
+
+def _site_page(route: str) -> Path | None:
+    """The content file Fumadocs builds the route ``/docs/<path>`` from, or None."""
+
+    path = route.strip("/").removeprefix("docs").strip("/")
+    candidates = (
+        [_SITE / f"{path}.mdx", _SITE / path / "index.mdx"] if path else [_SITE / "index.mdx"]
+    )
+    return next((c for c in candidates if c.is_file()), None)
+
+
+def test_every_relative_link_resolves() -> None:
+    pages = _markdown_pages()
+    assert pages
+    broken = [
+        f"{page.relative_to(_ROOT)}: {target}"
+        for page in pages
+        for target in _LINK.findall(_prose(page))
+        if not target.startswith(("http://", "https://", "mailto:", "#"))
+        and not (page.parent / target.split("#", 1)[0]).resolve().exists()
+    ]
+    assert broken == []
+
+
+def test_every_docs_site_link_in_a_markdown_page_names_a_page() -> None:
+    site_link = re.compile(re.escape(_SITE_URL) + r"(/[a-z0-9/-]*)?(?:#[\w-]*)?$")
+    checked, broken = 0, []
+    for page in _markdown_pages():
+        prose = _prose(page)
+        for url in [*_LINK.findall(prose), *re.findall(r"<(https?://[^>\s]+)>", prose)]:
+            if not url.startswith(_SITE_URL):
+                continue
+            checked += 1
+            match = site_link.match(url)
+            if match is None or _site_page("/docs" + (match.group(1) or "")) is None:
+                broken.append(f"{page.relative_to(_ROOT)}: {url}")
+    assert checked >= 10
+    assert broken == []
+    # The README and the package page link the site, not the mdx source.
+    for name in _FRONT_PAGES:
+        assert _SITE_URL in _read(name) and ".mdx" not in _read(name), name
+
+
+def test_every_link_between_site_pages_names_a_page() -> None:
+    page_link = re.compile(r"\]\(" + _ROUTE + r"(?:#[\w-]*)?\)|href=\"" + _ROUTE + r"\"")
+    pages = sorted(_SITE.rglob("*.mdx"))
+    assert pages
+    broken = [
+        f"{page.relative_to(_ROOT)}: {route}"
+        for page in pages
+        for groups in page_link.findall(_FENCE.sub("", page.read_text(encoding="utf-8")))
+        if _site_page(route := next(g for g in groups if g)) is None
+    ]
+    assert broken == []
+
+
+def test_every_test_a_site_page_cites_exists() -> None:
+    cited_test = re.compile(
+        r"\[`(test_\w+)`\]\(https://github\.com/hwennnn/keel/blob/main/tests/([\w/]+\.py)\)"
+    )
+    cited = [
+        (page, *pair)
+        for page in _SITE.rglob("*.mdx")
+        for pair in cited_test.findall(page.read_text(encoding="utf-8"))
+    ]
+    assert cited
+    missing = [
+        f"{page.relative_to(_ROOT)}: tests/{file}::{name}"
+        for page, name, file in cited
+        if not (_ROOT / "tests" / file).is_file() or f"def {name}(" not in _read(f"tests/{file}")
+    ]
+    assert missing == []
+
+
+# A block that is a region of a tested file names it in a comment just above the fence. It is
+# checked to equal that region instead of being run on its own, since an excerpt uses names
+# defined elsewhere in the file.
+_EXCERPT = r"<!-- excerpt: ([\w/.-]+\.py)#(\w+) -->\n```python\n"
+
+
+def _python_blocks() -> list[tuple[str, int, str]]:
+    found = []
+    for page in _FRONT_PAGES:
+        text, cursor = _read(page), 0
+        for index, (info, body) in enumerate(re.findall(r"```([^\n]*)\n(.*?)```", text, re.DOTALL)):
+            if info.split()[:1] != ["python"]:
+                continue
+            start = text.find(body, cursor)
+            before = text[max(0, start - 400) : start]
+            cursor = start + len(body)
+            if "This snippet is not run by the tests." in before or re.search(
+                _EXCERPT + "$", before
+            ):
+                continue
+            found.append((page, index, body))
+    return found
+
+
+def _env(home: Path) -> dict[str, str]:
+    home.mkdir()
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    env["PYTHONPATH"] = os.pathsep.join((str(_ROOT / "src"), str(_ROOT)))
+    env["KEEL_LEDGER_PATH"] = str(home / "spend.sqlite")
+    live = ("KEEL_LIVE", "KEEL_ALLOW_NETWORK", "KEEL_ACCOUNT_CAP", "KEEL_SPEND_CAP")
+    for name in (*live, "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+        env.pop(name, None)
+    return env
+
+
+def test_readme_and_package_python_blocks_run(tmp_path: Path) -> None:
+    blocks = _python_blocks()
+    assert blocks
+    for page, index, source in blocks:
+        script = tmp_path / f"{Path(page).stem}-{index}.py"
+        script.write_text(source)
+        ran = subprocess.run(
+            [sys.executable, str(script)],
+            cwd=tmp_path,
+            env=_env(tmp_path / f"home-{Path(page).stem}-{index}"),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert ran.returncode == 0, f"{page} block {index}\n{ran.stdout}\n{ran.stderr}"
+
+
+def test_an_excerpt_block_is_the_region_it_names() -> None:
+    for page in _FRONT_PAGES:
+        text = _read(page)
+        for match in re.finditer(_EXCERPT, text):
+            path, region = match.groups()
+            body = text[match.end() : text.index("```", match.end())]
+            source = _read(path)
+            start = source.index(f"# region {region}\n") + len(f"# region {region}\n")
+            # The formatter keeps two blank lines before "# endregion" in the file, and none at
+            # the end of a fenced block in Markdown.
+            shown = source[start : source.index("# endregion", start)].rstrip("\n") + "\n"
+            assert body == shown, (page, path, region)
+
+
+def test_there_are_snippets_and_every_committed_output_has_a_source() -> None:
+    assert len(snippets()) >= 10
+    # `<name>.<part>.out` is told from `<name>.out` by its dots.
+    assert [name for name in names() if "." in name] == []
+    assert {p.name.split(".")[0] for p in SNIPPETS.glob("*.out")} <= set(names())
+
+
+@pytest.mark.parametrize("name", sorted(names()))
+def test_the_snippet_exits_zero_and_prints_its_committed_output(name: str) -> None:
+    if missing(name):
+        pytest.skip(f"{name} needs {missing(name)}, which is not installed")
+    done = output(name)
+    assert done.returncode == 0, f"{name}\n{done.stdout}\n{done.stderr}"
+    printed = files(name, done.stdout)
+    for file_name, text in printed.items():
+        assert comparable(text) == comparable((SNIPPETS / file_name).read_text(encoding="utf-8")), (
+            f"docs/snippets/{file_name} is stale. Run: python -m scripts.gen_snippet_outputs"
+        )
+    # A part the snippet no longer prints leaves a committed file with no source.
+    assert {p.name for p in SNIPPETS.glob("*.out") if p.name.split(".")[0] == name} == set(printed)
+
+
+@pytest.mark.parametrize("path", snippets(), ids=lambda p: p.stem)
+def test_a_snippet_imports_only_the_public_api(path) -> None:
+    allowed = {"keel", "keel.ops.learning", "keel.telemetry", "keel.testing"}  # public modules
+    if path.name == "sdk_tour.py":  # the Lower-level API page shows these modules
+        allowed |= {"keel.llm.types", "keel.store.db", "keel.store.grants"}
+        allowed.add("keel.wrappers.middleware")
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("keel"):
+            assert node.module in allowed, f"{path.name} imports {node.module}"
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("keel."), path.name
+
+
+def test_an_example_whose_docs_rerun_it_keeps_its_store_under_examples_data(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setattr(note_agent, "DATA", tmp_path / "data")
+    (tmp_path / "cwd").mkdir()
+    monkeypatch.chdir(tmp_path / "cwd")
+    assert note_agent.main([]) == 0
+    assert note_agent.main([]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == str(tmp_path / "data" / "note.sqlite")
+    assert lines[-1] == "replayed: lookup, draft"
+    assert list((tmp_path / "cwd").iterdir()) == []
+    assert "examples/.data/" in _read(".gitignore").splitlines()
+
+
+def _top_level_imports(source: str) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            found.add(node.module.split(".")[0])
+    return found
+
+
+def test_no_module_imports_a_provider_sdk_and_the_extras_are_only_the_sdks() -> None:
+    importers = {
+        str(path.relative_to(_ROOT))
+        for path in sorted((_ROOT / "src" / "keel").rglob("*.py"))
+        if _top_level_imports(path.read_text(encoding="utf-8")) & {"anthropic", "openai"}
+    }
+    # The OpenAI Agents SDK adapter reads that SDK's reply items, which are ``openai`` types;
+    # only a caller with the ``openai-agents`` extra imports it.
+    assert importers == {"src/keel/integrations/openai_agents.py"}
+    project = tomllib.loads(_read("pyproject.toml"))["project"]
+    extras = project["optional-dependencies"]
+    assert [dep.split(">")[0] for dep in extras["anthropic"]] == ["anthropic"]
+    assert [dep.split(">")[0] for dep in extras["openai"]] == ["openai"]
+    assert any(dep.startswith("httpx") for dep in project["dependencies"])
+
+
+@pytest.mark.parametrize("page", _FRONT_PAGES)
+def test_the_front_pages_say_a_live_call_needs_the_extra(page: str) -> None:
+    text = " ".join(_read(page).split())
+    assert "needs no extra" not in text
+    assert "(`anthropic` or `openai`)" in text or "the `anthropic` or `openai` extra" in text
+
+
+_CITED = re.compile(r"`(tests/[A-Za-z0-9_/]+\.py)::([A-Za-z0-9_]+)`")
+
+
+def test_every_cited_test_exists() -> None:
+    cited = _CITED.findall(_read("docs/guarantees.md"))
+    assert cited
+
+    def defined(path: str) -> set[str]:
+        tree = ast.parse(_read(path))
+        functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+        return {n.name for n in ast.walk(tree) if isinstance(n, functions)}
+
+    missing = [
+        f"{path}::{name}"
+        for path, name in cited
+        if not (_ROOT / path).is_file() or not name.startswith("test_") or name not in defined(path)
+    ]
+    assert missing == []
+
+
+def test_each_guarantee_has_one_row_and_a_met_row_names_a_test_file() -> None:
+    row = re.compile(r"^\| (R\d+) \| .+? \| (Met|Partial|Missing) \| (.+?) \|$", re.MULTILINE)
+    rows = row.findall(_read("docs/guarantees.md"))
+    assert [name for name, _, _ in rows] == [f"R{n}" for n in range(1, 11)]
+    for name, status, proof in rows:
+        if status == "Missing":
+            assert proof == "none", name
+            continue
+        files = re.findall(r"`(tests/[A-Za-z0-9_/]+\.py)`", proof)
+        assert files, name
+        assert all((_ROOT / path).is_file() for path in files), name
+
+
+# Test harnesses, not programs to copy: they kill, stall and inspect real workers, so they read
+# the runtime's internals on purpose. ``examples/README.md`` says so.
+HARNESSES = ("tests/soak/",)
+
+# Internal names an example still imports. The scan fails on any other internal import, and on
+# an entry here that the file no longer imports, so this list can only shrink. ``crash_resume.py``
+# gives its retry a fake clock with ``with_retry_clock``, which is not a public promise yet.
+STILL_INTERNAL: dict[str, set[tuple[str, str]]] = {
+    "examples/crash_resume.py": {("keel.api", "with_retry_clock")},
+}
+
+
+def _programs() -> list[tuple[str, str]]:
+    """Each example file, each snippet the site includes, and each Python block in the docs."""
+
+    files = [*sorted((_ROOT / "examples").rglob("*.py")), *sorted(SNIPPETS.glob("*.py"))]
+    found = [(str(path.relative_to(_ROOT)), path.read_text(encoding="utf-8")) for path in files]
+    pages = [_ROOT / "README.md", _ROOT / "PACKAGE.md", _ROOT / "examples" / "README.md"]
+    for page in [*pages, *sorted(_SITE.rglob("*.mdx"))]:
+        if page == OUTPUT or page.parent == API_DIR:
+            continue  # the generated API pages: signatures, not programs
+        blocks = re.findall(
+            r"^```(?:python|py)\b[^\n]*\n(.*?)^```", _read(page), re.DOTALL | re.MULTILINE
+        )
+        found += [(f"{page.relative_to(_ROOT)} block {n}", b) for n, b in enumerate(blocks, 1)]
+    return found
+
+
+def _keel_imports(source: str) -> set[tuple[str, str]]:
+    """Each ``(module, name)`` the program imports from ``keel``; a bare module has no name."""
+
+    found: set[tuple[str, str]] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module == "keel" or node.module.startswith("keel."):
+                found.update((node.module, alias.name) for alias in node.names)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "keel" or alias.name.startswith("keel."):
+                    found.add((alias.name, ""))
+    return found
+
+
+def _private(module: str) -> bool:
+    return any(part.startswith("_") for part in module.split("."))
+
+
+def test_examples_and_docs_import_only_names_on_the_api_page() -> None:
+    # The agent SDK adapters are public and documented in their guide, not rendered on the
+    # page: the generator cannot import them without the SDKs.
+    public = import_lines() | integration_lines()
+    wrong: list[str] = []
+    internal: dict[str, set[tuple[str, str]]] = {}
+    checked = 0
+    for where, source in _programs():
+        if where.startswith(HARNESSES):
+            continue
+        checked += 1
+        for module, name in sorted(_keel_imports(source)):
+            if (module, name) == ("keel", ""):
+                continue  # ``import keel``: its attributes are the root exports
+            if _private(module) or name.startswith("_"):
+                wrong.append(f"{where}: from {module} import {name}".rstrip())
+            elif (module, name) not in public:
+                internal.setdefault(where, set()).add((module, name))
+                if (module, name) not in STILL_INTERNAL.get(where, set()):
+                    wrong.append(f"{where}: from {module} import {name}".rstrip())
+    assert checked > 40
+    assert internal == STILL_INTERNAL, "STILL_INTERNAL lists an import that is gone: remove it"
+    assert wrong == [], (
+        "these import a name that is not on the Python API page. Import a public name, or "
+        "document the name in scripts/gen_api_mdx.py:\n" + "\n".join(wrong)
+    )
+    for entry in HARNESSES:
+        assert (_ROOT / entry).exists(), f"{entry} is gone: drop it from HARNESSES"
+
+
+def test_every_snippet_the_site_includes_is_scanned() -> None:
+    scanned = {where for where, _ in _programs()}
+    include = re.compile(r"<include[^>]*>\s*([^<#\s]+\.py)(?:#[\w-]+)?\s*</include>")
+    for page in sorted(_SITE.rglob("*.mdx")):
+        for target in include.findall(page.read_text(encoding="utf-8")):
+            # An include path is relative to the website folder.
+            path = (_ROOT / "website" / target).resolve().relative_to(_ROOT)
+            assert str(path) in scanned, f"{page.name} includes {path}, which is not scanned"
+
+
+def test_the_scan_sees_a_private_import() -> None:
+    assert _keel_imports("from keel._clock import override_clock\nimport keel.store.db\n") == {
+        ("keel._clock", "override_clock"),
+        ("keel.store.db", ""),
+    }
+    assert _private("keel._clock") and not _private("keel.api")
+    assert ("keel.runtime.control", "mark_done") not in import_lines()
+
+
+_PROGRAM = _ROOT / "docs" / "snippets" / "first_agent.py"
+_SENT = "dana@oakline.example: Hi Dana, a note about the demo on Tuesday and a call on Friday.\n"
+_LEASE_SECONDS = 1.0
+# Prepended to the program, unchanged: it points the program at the test's store and run id,
+# shortens the lease, and holds ``draft`` open until the file at ``DOC_READY`` is gone, so the
+# test can kill the process mid-call. It wraps the program's own ``model``, so the draft the
+# resumed run writes is the one the page shows.
+_CRASH_PRELUDE = f"""
+import os as _os
+import time as _time
+from pathlib import Path as _Path
+
+import keel as _lh
+
+_run, _run_status = _lh.run, _lh.run_status
+
+
+def _held(model):
+    def answer(step):
+        ready = _os.environ.get("DOC_READY", "").strip()
+        if ready and step.step == "draft":
+            _Path(ready).write_text("draft")
+            while _Path(ready).exists():
+                _time.sleep(0.05)
+        return model(step)
+
+    return answer
+
+
+def _doc_run(**kwargs):
+    kwargs.update(
+        store=_os.environ["DOC_STORE"],
+        run_id=_os.environ["DOC_RUN_ID"],
+        lease_seconds={_LEASE_SECONDS},
+        model=_held(kwargs["model"]),
+    )
+    return _run(**kwargs)
+
+
+def _doc_run_status(store, run_id, **kwargs):
+    return _run_status(_os.environ["DOC_STORE"], _os.environ["DOC_RUN_ID"], **kwargs)
+
+
+_lh.run, _lh.run_status = _doc_run, _doc_run_status
+"""
+_HOME_LEDGER = Path.home() / ".keel_spend.sqlite"
+
+
+def _private_imports(source: str) -> list[str]:
+    allowed = set(keel.__all__)
+    bad: list[str] = []
+    modules: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "keel":
+                    modules.add(alias.asname or alias.name)
+                elif alias.name.startswith("keel"):
+                    bad.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if module == "keel":
+                bad += [
+                    a.name for a in node.names if a.name.startswith("_") or a.name not in allowed
+                ]
+            elif module.startswith("keel"):
+                bad.append(module)
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id in modules and (node.attr.startswith("_") or node.attr not in allowed):
+                bad.append(node.attr)
+    return bad
+
+
+def _ledger_stamp() -> tuple[int, int] | None:
+    if not _HOME_LEDGER.is_file():
+        return None
+    stat = _HOME_LEDGER.stat()
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _checkout_env(home: Path) -> dict[str, str]:
+    home.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    current = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(_ROOT / "src"), current) if p)
+    _strip_live(env)
+    return env
+
+
+def _strip_live(env: dict[str, str]) -> None:
+    for name in ("KEEL_LIVE", "KEEL_ALLOW_NETWORK", "DOC_READY"):
+        env.pop(name, None)
+
+
+def _run_python(script: Path, env: dict[str, str], python: str | None = None, *args: str) -> str:
+    """Run ``script`` (or ``-m keel`` with ``args``) in its folder and return what it printed."""
+
+    command = [python or sys.executable, *((str(script),) if not args else ("-m", "keel", *args))]
+    try:
+        return subprocess.run(
+            command,
+            cwd=script.parent,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        ).stdout
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(f"timed out after 180s: {command}") from exc
+
+
+def _quickstart(outside: Path, env: dict[str, str], python: str | None = None) -> list[str]:
+    """Run the program, approve its send from the CLI, and run it again: both outputs."""
+
+    script = outside / "agent.py"
+    script.write_text(_PROGRAM.read_text())
+    first = _run_python(script, env, python)
+    assert not (outside / "sent.txt").exists()
+    asked = request_of(outside / "my-agent.sqlite", "note-1", "send_ok")
+    approve_args = ("runs", "approve", "note-1", "send_ok", "--request", asked)
+    _run_python(script, env, python, *approve_args, "--by", "dana", "--store", "my-agent.sqlite")
+    return [first, _run_python(script, env, python)]
+
+
+def test_the_first_agent_uses_public_names() -> None:
+    assert _private_imports(_PROGRAM.read_text()) == []
+    assert _private_imports("from keel.llm.fake import FakeLLM") == ["keel.llm.fake"]
+    assert _private_imports("from keel import _secret") == ["_secret"]
+    assert _private_imports("from keel import NotExported") == ["NotExported"]
+
+
+def test_the_quickstart_agent_runs_outside_the_checkout(tmp_path: Path) -> None:
+    before = _ledger_stamp()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    ran, again = _quickstart(outside, _checkout_env(tmp_path / "home"))
+    assert ran.splitlines()[:2] == ["status: waiting", "waiting on: send_ok"]
+    assert "replayed: nothing" in ran
+    assert again.splitlines()[0] == "status: done"
+    assert "replayed: lookup, outline, draft\n" in again
+    assert (outside / "sent.txt").read_text() == _SENT
+    assert "charged=$0.02" in again and "released=0" in again
+    assert _ledger_stamp() == before
+
+
+def test_the_doc_agent_survives_sigkill(tmp_path: Path, backend: str) -> None:
+    """SIGKILL during the model step. After the lease, the side effect runs once."""
+
+    before = _ledger_stamp()
+    env = _checkout_env(tmp_path / "home")
+    if backend == "sqlite":
+        _crash_and_resume(tmp_path, str(tmp_path / "agent.sqlite"), env)
+        assert _ledger_stamp() == before
+        return
+    import psycopg
+
+    from postgres_dsn import require_postgres
+
+    dsn = require_postgres()
+    admin = psycopg.connect(dsn, autocommit=True, connect_timeout=2)
+    name = f"keel_{uuid.uuid4().hex[:12]}"
+    admin.execute(f'CREATE DATABASE "{name}"')
+    try:
+        _crash_and_resume(tmp_path, f"{dsn.rpartition('/')[0]}/{name}", env)
+    finally:
+        admin.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE datname = %s AND pid <> pg_backend_pid()",
+            (name,),
+        )
+        admin.execute(f'DROP DATABASE "{name}"')
+        admin.close()
+    assert _ledger_stamp() == before
+
+
+@pytest.mark.packaging
+@pytest.mark.skipif(
+    os.environ.get("KEEL_TEST_PACKAGING", "").strip() != "1",
+    reason=("offline wheel install (PIP_NO_INDEX=1, --no-deps); set KEEL_TEST_PACKAGING=1"),
+)
+def test_the_quickstart_agent_runs_from_the_wheel(tmp_path: Path) -> None:
+    """The program runs from the wheel, not from the checkout on PYTHONPATH."""
+
+    from tests.packaging.test_packaging import _checked, _clean_env, _pip, _python, _venv
+
+    before = _ledger_stamp()
+    dist = tmp_path / "dist"
+    _checked(
+        [sys.executable, "-m", "hatchling", "build", "-t", "wheel", "-d", str(dist)],
+        cwd=_ROOT,
+        env=_clean_env(),
+    )
+    venv = _venv(tmp_path / "venv")
+    _pip(venv, "install", "--no-deps", str(next(dist.glob("*.whl"))))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    env = _clean_env()
+    env["HOME"] = str(tmp_path / "home")
+    Path(env["HOME"]).mkdir()
+    _strip_live(env)
+    ran, again = _quickstart(outside, env, str(_python(venv)))
+    assert ran.splitlines()[0] == "status: waiting"
+    assert again.splitlines()[0] == "status: done"
+    assert (outside / "sent.txt").read_text() == _SENT
+    assert _ledger_stamp() == before
+
+
+def _crash_and_resume(tmp_path: Path, store: str, env: dict[str, str]) -> None:
+    outside = tmp_path / "crash"
+    outside.mkdir()
+    script = outside / "agent_crash.py"
+    script.write_text(_CRASH_PRELUDE + _PROGRAM.read_text())
+    ready, note = outside / "draft.ready", outside / "sent.txt"
+    run_id = f"note-{uuid.uuid4().hex[:8]}"
+    resume_env = {**env, "DOC_STORE": store, "DOC_RUN_ID": run_id}
+    proc = subprocess.Popen(
+        [env.get("PYTHON_EXE", sys.executable), str(script)],
+        cwd=outside,
+        env={**resume_env, "DOC_READY": str(ready)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.time() + 5
+        while not ready.is_file():
+            if proc.poll() is not None:
+                out, err = proc.communicate()
+                raise AssertionError(f"child exited before ready\n{out}\n{err}")
+            if time.time() > deadline:
+                raise AssertionError("the model step never published the ready file")
+            time.sleep(0.02)
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=5)
+    time.sleep(_LEASE_SECONDS + 1)
+    resumed = _run_python(script, resume_env, env.get("PYTHON_EXE"))
+    assert "status: waiting\n" in resumed
+    assert "replayed: lookup, outline\n" in resumed
+    assert "released=1" in resumed and "settled=2" in resumed and "charged=$0.02" in resumed
+    assert not note.exists()
+    approve(store, run_id, "send_ok", by="dana", request=request_of(store, run_id, "send_ok"))
+    assert "status: done\n" in _run_python(script, resume_env, env.get("PYTHON_EXE"))
+    assert note.read_text() == _SENT
+    ledger = SpendLedger(store)
+    try:
+        released = [row for row in ledger.rows(run_id) if row.status == "released"]
+        settled = [row for row in ledger.rows(run_id) if row.status == "settled"]
+    finally:
+        ledger.close()
+    assert len(released) == 1
+    assert released[0].cost_usd == pytest.approx(0.01)
+    assert len(settled) == 2
+    assert sum(row.cost_usd for row in settled) == pytest.approx(0.02)
+
+
+def _fence(text: str, lang: str, after: str) -> str:
+    opening = f"```{lang}\n"
+    start = text.index(opening, text.index(after)) + len(opening)
+    return text[start : text.index("```", start)]
+
+
+_README_PROGRAM = _ROOT / "docs" / "snippets" / "readme_loop.py"
+
+
+def test_the_readme_program_runs_as_written_and_prints_what_the_readme_shows(tmp_path) -> None:
+    program = _fence(_read("README.md"), "python", "# Keel")
+    assert "import" in program.splitlines()[0]  # complete: it starts with its imports
+    # A whole tool loop with an approval, and it still fits on one screen.
+    assert len(program.splitlines()) <= 40
+    script = tmp_path / "program.py"
+    script.write_text(program, encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(_ROOT / "src")}
+    for name in ("KEEL_POLICY", "KEEL_SPEND_CAP", "KEEL_ACCOUNT_CAP", "KEEL_STORE", "KEEL_ROLE"):
+        env.pop(name, None)
+    env["KEEL_LEDGER_PATH"] = str(tmp_path / "spend.sqlite")
+    ran = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, env=env, capture_output=True, text=True
+    )
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout == _fence(_read("README.md"), "text", "# Keel")
+    assert (tmp_path / "agent.sqlite").is_file()
+
+
+def test_the_readme_program_is_the_snippet_with_its_output_on_every_front_page() -> None:
+    readme = _read("README.md")
+    program = _fence(readme, "python", "# Keel")
+    assert program == _README_PROGRAM.read_text(encoding="utf-8")
+    assert "<!-- program: docs/snippets/readme_loop.py -->\n```python\n" in readme
+    shown = _fence(readme, "text", "# Keel")
+    assert shown == _README_PROGRAM.with_suffix(".out").read_text(encoding="utf-8")
+    # A person decides the waiting send by its request id, as every approval must.
+    assert "pending_approvals(" in program
+    assert 'request=asked["request"]' in program
+    assert "durable_tool(" in program and "wrap_messages(" in program
+    package = _read("PACKAGE.md")
+    assert _fence(package, "python", "# Keel") == program
+    assert _fence(package, "text", "## Quickstart") == shown
+    assert "docs/snippets/readme_loop.py" in _read("website/app/(home)/page.tsx")
+    quickstart = _read(_SITE / "getting-started" / "quickstart.mdx")
+    assert "../docs/snippets/readme_loop.py</include>" in quickstart
+    assert "../docs/snippets/readme_loop.out</include>" in quickstart
+
+
+def test_the_readme_quickstart_runs_the_email_loop_and_shows_its_committed_output() -> None:
+    assert "python -m examples.email_loop\n" in _fence(_read("README.md"), "bash", "## Quickstart")
+    shown = _fence(_read("README.md"), "text", "## Quickstart").splitlines()
+    rest = _read("docs/snippets/email-loop.out").splitlines()
+    assert shown
+    # Every line left out is marked with ``...``, and the lines shown keep their order.
+    for index, line in enumerate(shown):
+        if line == "...":
+            assert rest, line
+            continue
+        assert line in rest, line
+        skipped = rest.index(line)
+        assert skipped == 0 or (shown[index - 1] if index else "") == "...", line
+        rest = rest[skipped + 1 :]
+    assert not rest or shown[-1] == "..."
+
+
+def test_the_configuration_page_lists_exactly_the_env_names_the_code_reads() -> None:
+    src = "".join(p.read_text(encoding="utf-8") for p in (_ROOT / "src").rglob("*.py"))
+    read = set(re.findall(r"[\"'](KEEL_[A-Z0-9_]+)[\"']", src))
+    listed = set(re.findall(r"`(KEEL_[A-Z0-9_]+)`", _read(_REFERENCE / "configuration.mdx")))
+    assert listed == read, (sorted(listed - read), sorted(read - listed))
+
+
+def test_the_http_page_lists_exactly_the_serve_flags() -> None:
+    shown = subprocess.run(
+        [sys.executable, "-m", "keel", "serve", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    flags = set(re.findall(r"(?<![\w-])(--[a-z][a-z0-9-]+)", shown)) - {"--help"}
+    assert set(re.findall(r"`(--[a-z][a-z0-9-]+)", _read(_REFERENCE / "http.mdx"))) == flags
+
+
+def test_the_cli_page_has_a_section_for_every_keel_command() -> None:
+    from keel.cli import COMMANDS
+
+    page = _read(_REFERENCE / "cli.mdx")
+    assert set(re.findall(r"^## `keel ([a-z]+)`$", page, re.M)) == set(COMMANDS)
+    for name in COMMANDS:
+        assert f"| `keel {name}` |" in page, name
+
+
+def test_the_committed_run_svg_is_what_the_script_draws_and_the_readme_shows_it() -> None:
+    svg = gen_run_svg.render()
+    assert gen_run_svg.OUTPUT.read_text(encoding="utf-8") == svg
+    assert '<img src="docs/assets/keel-run.svg"' in _read("README.md")
+    # A reader who prefers reduced motion sees no animation.
+    assert "@media (prefers-reduced-motion: reduce) { .a { animation: none !important; } }" in svg
+    assert "@media (prefers-color-scheme: dark)" in svg
+
+
+def test_the_svg_and_the_landing_animation_tell_the_same_story_in_the_same_words() -> None:
+    component = _read("website/components/run-animation.tsx")
+    for _name, label, touches, states in gen_run_svg.ROWS:
+        assert f"label: '{label}'" in component
+        assert f"touches: '{touches}'" in component
+        for text, kind, start, end in states:
+            to = "LOOP" if end >= gen_run_svg.LOOP else f"{end:g}"
+            found = re.search(
+                rf"text: '{re.escape(text)}', kind: '{kind}', from: {start:g}(\.0)?, "
+                rf"to: {re.escape(to)}(\.0)? }}",
+                component,
+            )
+            assert found, (label, text)
+    assert f'const label =\n  "{gen_run_svg.ALT}";' in component
+    assert f'aria-label="{gen_run_svg.ALT}"' in gen_run_svg.render()
+    # The first frame, before any script runs, is the finished run.
+    assert "const [t, setT] = useState(FINAL);" in component
+
+
+def test_the_schema_page_is_generated_with_a_section_for_every_catalog_table() -> None:
+    text = SCHEMA_DOC.read_text()
+    assert render_schema_docs(text) == text, "run python -m scripts.gen_schema_docs"
+    expected = {"schema_migrations", *TABLES}
+    assert set(re.findall(r"^## `(\w+)`$", text, re.MULTILINE)) == expected
+    assert set(re.findall(r"^\[//\]: # \(columns:(\w+)\)$", text, re.MULTILINE)) == expected
+
+
+def test_the_run_parent_prose_names_the_call_that_writes_the_row() -> None:
+    prose = _read(_REFERENCE / "schema.mdx")
+    assert "parent_run_id" not in App.__init__.__code__.co_varnames
+    assert callable(SpendLedger.link_parent)
+    assert "`SpendLedger.link_parent(run_id, parent_run_id)`" in prose
+    assert "an `App` names a `parent_run_id`" not in prose
+
+
+def test_the_prune_flags_list_every_status_a_prune_takes() -> None:
+    from keel.ops.prune import PRUNABLE
+
+    (row,) = [
+        line for line in SCHEMA_DOC.read_text().splitlines() if line.startswith("| `--status ")
+    ]
+    listed = re.match(r"\| `--status ([a-z,]+)`", row)
+    assert listed is not None and tuple(listed.group(1).split(",")) == PRUNABLE
+    assert f"The default is all {('four', 'five', 'six')[len(PRUNABLE) - 4]}" in row
+
+
+def test_the_spend_svg_is_generated_and_shows_a_reservation_a_release_and_a_refusal() -> None:
+    assert SPEND_SVG.read_text(encoding="utf-8") == render_spend_svg(), (
+        "website/public/img/spend-cap.svg is stale. Run: python -m scripts.gen_spend_svg"
+    )
+    data = ledger()
+    assert [r.status for r in data.in_flight][-1] == "reserved"
+    assert "released" in {r.status for r in data.final}
+    settled = sum(r.cost for r in data.final if r.status == "settled")
+    assert settled + data.refused_cost > 0.07 >= settled
