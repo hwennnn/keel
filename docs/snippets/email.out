@@ -1,0 +1,15 @@
+ana, first contact: a person reviews the email, then the process dies after sending
+  waiting on review; sam approves
+  process exited with 1 after sending; emails sent: 1
+  restart: done, replayed contact, history, research, draft, log_draft, review
+  emails sent: 1 (reconcile found the first one)
+ben, written to before: no review needed
+  done, skipped review; emails sent: 1
+cy, first contact: the reviewer says no, and the run stops
+  denied by sam, so the run is denied; emails sent: 0
+di, tenant trial: may read and draft, not send mail
+  refused before any step: [('send', 'mail', 'write')]
+  emails sent: 0
+ed, tenant north: the tenant's $0.07 cap is spent
+  the model was not called: tenant north spend $0.06 plus $0.02 exceeds the tenant cap $0.07
+  emails sent: 0

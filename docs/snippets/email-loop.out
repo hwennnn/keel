@@ -1,0 +1,22 @@
+ana, tenant north: a first contact, so the email waits for a person
+  waiting on review.send.0; emails sent: 0
+  sam approves, and a new process starts the run again
+  it died right after the mail server took the email (exit 1)
+  started again: Sent a follow-up to Ana.
+  model calls: 1 (two turns came from the store)
+  emails sent: 1 (send asked the mail server first)
+gus, tenant north: the model keeps asking for the news, at $0.01 a search
+  search refused: run email-gus spent $0.04 of its $0.05 cap; this one is $0.01
+  searches run: 4
+di, tenant trial: may read, not send
+  send refused: mail write is not in tenant trial's tools
+  emails sent: 0
+the record of email-ana: done, $0.01
+  model    0                        done
+  tool     tool:read_contact:0      done
+  tool     tool:past_threads:0      done
+  tool     tool:company_news:0      done
+  model    1                        done
+  approval review.send.0            done
+  tool     tool:send:0              done
+  model    2                        done

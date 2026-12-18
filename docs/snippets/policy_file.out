@@ -1,0 +1,4 @@
+spend cap: 0.5 account cap: 50.0
+tools: ['crm', 'inbox', 'mail', 'search']
+trial tools: ['crm', 'inbox', 'mail:read', 'search']
+tenant caps: {'north': Cap(20.0, per='day'), 'trial': 5.0}

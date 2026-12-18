@@ -1,0 +1,5 @@
+first start
+  waiting on review.send.0: {'to': 'ana@oakline.example', 'body': 'Hi Ana'}
+after sam approves
+  mail server: sent to ana@oakline.example
+  Sent. Model calls in all: 2

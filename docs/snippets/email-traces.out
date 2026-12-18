@@ -1,0 +1,17 @@
+run email-ben [ok]
+  tool read_contact [ok]
+    try 1 (first): done
+  tool past_threads [ok]
+    try 1 (first): done
+  tool company_news [ok]
+    try 1 (first): done
+  model draft [ok]
+    try 1 (first): done $0.02
+  tool log_draft [ok]
+    try 1 (first): done
+  approval review [skipped] when
+    try 1 (first): skipped
+  tool send [ok]
+    try 1 (first): done
+  tool verify [ok]
+    try 1 (first): done

@@ -1,0 +1,4 @@
+done lookup: note-1:lookup note
+second run replayed: ('lookup', 'answer')
+settled=1 charged=$0.01
+Noted: note-1:lookup note

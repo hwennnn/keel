@@ -1,0 +1,8 @@
+run email-ana
+status denied
+spend reserved $0.00 settled $0.0000056 cap $0.10
+wait none
+steps
+  tool tool:read_contact:0 done
+  model 0 done model=claude-haiku-5-5
+  tool tool:send:0 denied

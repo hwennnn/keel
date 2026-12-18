@@ -1,0 +1,2 @@
+HTTP 200
+{"workers": 8, "busy": 0, "draining": false}

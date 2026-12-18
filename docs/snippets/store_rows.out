@@ -1,0 +1,23 @@
+== 1-2 reserve, then call: reply runs while the row is reserved
+spend       (1, 'note-1:draft', 'reserved', 0.01, 0)
+== 3-4 checkpoint, then settle
+spend       (1, 'note-1:draft', 'settled', 0.01, 0)
+idempotency ('note-1:draft', 'completed', '{"text": "Draft: Write a note"}')
+child exit code: 9
+== 5 crash: the reservation is left behind
+spend       (1, 'note-1:draft', 'settled', 0.01, 0)
+spend       (2, 'note-2:draft', 'reserved', 0.01, 0)
+idempotency ('note-1:draft', 'completed', '{"text": "Draft: Write a note"}')
+== 1-2 reserve, then call: reply runs while the row is reserved
+spend       (1, 'note-1:draft', 'settled', 0.01, 0)
+spend       (2, 'note-2:draft', 'released', 0.01, 1)
+spend       (3, 'note-2:draft', 'reserved', 0.01, 0)
+idempotency ('note-1:draft', 'completed', '{"text": "Draft: Write a note"}')
+== 6 replay: the old row is released, the step runs once more
+spend       (1, 'note-1:draft', 'settled', 0.01, 0)
+spend       (2, 'note-2:draft', 'released', 0.01, 1)
+spend       (3, 'note-2:draft', 'settled', 0.01, 0)
+idempotency ('note-1:draft', 'completed', '{"text": "Draft: Write a note"}')
+idempotency ('note-2:draft', 'completed', '{"text": "Draft: Write a note"}')
+replayed on a third start: ('draft',)
+note-2 output: Draft: Write a note

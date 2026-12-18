@@ -1,0 +1,28 @@
+HTTP 200
+{"run_id": "greet-1", "status": "done", "outputs": {"answer": {"text": "Hello: Welcome Dana"}}, "replayed": [], "skipped": [], "charged_usd": 0.01, "waiting_on": null, "reason": "", "failed_steps": []}
+HTTP 200
+{"run_id": "greet-1", "status": "done", "ready": false, "paused": "", "stopped_by_cap": false, "stopped_by_limit": false, "settled": 1, "charged_usd": 0.01, "reserved_usd": 0.0, "settled_usd": 0.01, "spend_cap": 1.0, "own": {"settled_usd": 0.01, "charged_usd": 0.01}, "with_children": {"settled_usd": 0.01, "charged_usd": 0.01}, "child_runs": 0, "input": {"goal": "Welcome Dana"}, "waiting_on": null, "wait": null, "failed": null, "last_refusal": null, "reopened": [], "steps": [{"name": "answer", "kind": "model", "at": "2026-12-20T22:32:17.040251+00:00", "status": "done", "result": {"text": "Hello: Welcome Dana"}, "attempts": [{"at": "2026-12-20T22:32:17.042501+00:00", "model": "scripted", "cause": "first", "outcome": "done", "charge_usd": 0.01, "started_at": "2026-12-20T22:32:17.040564+00:00"}], "model": "scripted"}]}
+HTTP 409
+{"error": "Refused", "detail": "run greet-1 is not waiting on approval answer"}
+HTTP 409
+{"error": "Finished"}
+HTTP 200
+{"workers": 8, "busy": 0, "draining": false}
+HTTP 200
+{"ok": true, "last_tick": null, "tick_age_minutes": null, "tick_stale": false, "stale_after_minutes": 10.0, "ready_runs": 0, "capped_runs": 0, "stuck_runs": [], "stuck_holds": []}
+HTTP 200
+{"run_id": "greet-1", "verdict": "miss", "step": "answer", "by": "dana", "at": "2026-12-20T22:32:17.050972+00:00", "note": "too short"}
+HTTP 200
+{"run_id": "greet-1", "step": "answer", "kind": "retry_from", "by": "dana", "at": "2026-12-20T22:32:17.052477+00:00", "note": "new prompt", "only": null}
+HTTP 200
+{"run_id": "greet-1", "status": "queued", "ready": true, "paused": "", "stopped_by_cap": false, "stopped_by_limit": false, "settled": 1, "charged_usd": 0.01, "reserved_usd": 0.0, "settled_usd": 0.01, "spend_cap": 1.0, "own": {"settled_usd": 0.01, "charged_usd": 0.01}, "with_children": {"settled_usd": 0.01, "charged_usd": 0.01}, "child_runs": 0, "input": {"goal": "Welcome Dana"}, "waiting_on": null, "wait": null, "failed": null, "last_refusal": null, "reopened": [], "steps": [{"name": "answer", "kind": "model", "at": "2026-12-20T22:32:17.040251+00:00", "status": "done", "attempts": [{"at": "2026-12-20T22:32:17.042501+00:00", "model": "scripted", "cause": "first", "outcome": "done", "charge_usd": 0.01, "started_at": "2026-12-20T22:32:17.040564+00:00"}], "model": "scripted"}]}
+HTTP 200
+{"run_id": "greet-1", "status": "done", "outputs": {"answer": {"text": "Hello: Welcome Dana"}}, "replayed": [], "skipped": [], "charged_usd": 0.02, "waiting_on": null, "reason": "", "failed_steps": []}
+HTTP 200
+{"run_id": "greet-1", "status": "done", "ready": false, "paused": "", "stopped_by_cap": false, "stopped_by_limit": false, "settled": 2, "charged_usd": 0.02, "reserved_usd": 0.0, "settled_usd": 0.02, "spend_cap": 1.0, "own": {"settled_usd": 0.02, "charged_usd": 0.02}, "with_children": {"settled_usd": 0.02, "charged_usd": 0.02}, "child_runs": 0, "input": {"goal": "Welcome Dana"}, "waiting_on": null, "wait": null, "failed": null, "last_refusal": null, "reopened": [], "steps": [{"name": "answer", "kind": "model", "at": "2026-12-20T22:32:17.040251+00:00", "status": "done", "result": {"text": "Hello: Welcome Dana"}, "attempts": [{"at": "2026-12-20T22:32:17.042501+00:00", "model": "scripted", "cause": "first", "outcome": "done", "charge_usd": 0.01, "started_at": "2026-12-20T22:32:17.040564+00:00"}, {"at": "2026-12-20T22:32:17.059471+00:00", "model": "scripted", "cause": "retry_from", "by": "dana", "from": "answer", "outcome": "done", "charge_usd": 0.01, "started_at": "2026-12-20T22:32:17.057867+00:00"}], "model": "scripted"}]}
+HTTP 202
+{"run_id": "review-1", "status": "waiting", "outputs": {}, "replayed": [], "skipped": [], "charged_usd": 0.0, "waiting_on": {"step": "send_ok", "kind": "approval", "deadline": null, "request": "5f0c2a9e41b7"}, "reason": "", "failed_steps": []}
+HTTP 200
+{"run_id": "review-1", "status": "waiting", "ready": false, "paused": "", "stopped_by_cap": false, "stopped_by_limit": false, "settled": 0, "charged_usd": 0.0, "reserved_usd": 0.0, "settled_usd": 0.0, "spend_cap": 1.0, "own": {"settled_usd": 0.0, "charged_usd": 0.0}, "with_children": {"settled_usd": 0.0, "charged_usd": 0.0}, "child_runs": 0, "input": {}, "waiting_on": {"step": "send_ok", "kind": "approval", "deadline": null, "request": "5f0c2a9e41b7"}, "wait": {"name": "send_ok", "kind": "approval", "occurrence": 0, "step": "review-1:wait:send_ok:0", "request": "5f0c2a9e41b7"}, "failed": null, "last_refusal": null, "reopened": [], "steps": [{"name": "send_ok", "kind": "approval", "at": "2026-12-20T22:32:17.065697+00:00", "status": "pending", "wait": "until approved or denied", "request": "5f0c2a9e41b7", "attempts": []}]}
+HTTP 200
+{"run_id": "review-1", "step": "send_ok", "decision": "approve", "by": "dana", "at": "2026-12-20T22:32:17.069620+00:00", "note": null}

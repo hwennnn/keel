@@ -1,0 +1,9 @@
+run email-ana
+status waiting
+spend reserved $0.00 settled $0.0000055 cap $0.10
+approval review.send.0 step email-ana:wait:review.send.0:0 request 5f0c2a9e41b7
+  tool send arguments {"body": "Hi Ana, following up on our call.", "to": "ana@oakline.example"}
+  decide with: keel runs approve email-ana review.send.0 --request 5f0c2a9e41b7 --by NAME --store agent.sqlite
+steps
+  model 0 done model=claude-haiku-5-5
+  approval review.send.0 pending

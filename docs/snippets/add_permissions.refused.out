@@ -1,0 +1,3 @@
+north: sent
+trial: system 'mail' is not allowed to write: tenant 'trial''s tools in the policy does not grant it. To allow it, add 'mail' (read and write) or 'mail:write' to it.
+emails sent: 1; trial's run: denied

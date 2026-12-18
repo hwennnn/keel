@@ -1,0 +1,2 @@
+fix-1 {'applied': 'restart the sync job'} ('suggest',) $0.00
+fix-2 {'applied': 'clear the cache'} () $0.01

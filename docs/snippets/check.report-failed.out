@@ -1,0 +1,22 @@
+# Run onboard-1
+
+Status: **failed**. The run stopped and is not done.
+Spend: $0.00 settled, $0.00 reserved, $1.00 cap.
+
+## Steps
+
+1. **notify** (tool notify): done.
+   - Result: value: sent
+2. **summary** (model): done.
+   - Result: text: Onboarding is complete.
+3. **verify** (tool verify): failed.
+   - Try 1: check failed: the manager was not messaged.
+
+## Why the run is not done
+
+- the manager was not messaged
+
+## Decisions and problems
+
+- 2026-12-19 20:35 UTC: check verify failed: the manager was not messaged.
+

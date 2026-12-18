@@ -1,0 +1,5 @@
+denied: $0.000006 spent of $0.10
+  tool tool:read_contact:0: done
+  model 0: done
+  tool tool:send:0: denied
+  permission_denied: system 'mail' is not allowed to write

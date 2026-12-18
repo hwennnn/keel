@@ -1,0 +1,11 @@
+ana: waiting on review.send.0; the process can exit
+asked: send ana@oakline.example
+approve by sam; next start: sent
+ben, written to before: sent, without a review
+cy: ApprovalDenied; the run reads denied
+ed: ApprovedForOtherArguments; the call was not run
+emails sent: 2
+  the function starts
+waiting on check.send.0
+  the function starts
+sent

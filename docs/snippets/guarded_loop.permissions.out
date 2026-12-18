@@ -1,0 +1,3 @@
+I could not send the email: mail is not allowed here.
+the model was told: error: system 'mail' is not allowed to write: tenant
+emails sent: 0

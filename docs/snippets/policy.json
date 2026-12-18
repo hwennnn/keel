@@ -1,0 +1,13 @@
+{
+  "spend_cap": 2,
+  "account_cap": 50,
+  "tools": ["crm", "inbox", "search", "mail"],
+  "tenants": {
+    "north": { "tenant_cap": 20, "tenant_cap_per": "day" },
+    "trial": { "tools": ["crm", "inbox", "search", "mail:read"], "tenant_cap": 5 }
+  },
+  "environment": "staging",
+  "environments": {
+    "staging": { "spend_cap": 0.5 }
+  }
+}

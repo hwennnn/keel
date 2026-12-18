@@ -1,0 +1,24 @@
+Sent a follow-up to Ana. Emails sent: 1
+Sent a follow-up to Ana.
+charged $0.000030 of a $0.10 cap
+not sent: run email-ben spend $0.00 plus $0.00052 exceeds spend_cap $0.0005
+stopped: run email-gus has made 4 model calls, and max_turns=4 allows no more. No further model call was sent. Raise max_turns= and start the run again, or have the loop stop sooner.
+the run reads failed, stopped_by_limit=True
+model calls: 0; emails sent: 2
+the process died after the mail server took the email
+started again: Sent a follow-up to Ana. Emails sent: 1
+I could not send the email: mail is not allowed here.
+the model was told: error: system 'mail' is not allowed to write: tenant
+emails sent: 0
+first start: waiting on review.send.0; emails sent: 0
+asked: send to ana@oakline.example, request 5f0c2a9e41b7
+next start: Sent a follow-up to Ana.
+emails sent: 1
+done, $0.000030 charged
+  model 0: done
+  tool tool:read_contact:0: done
+  model 1: done
+  approval review.send.0: done
+  tool tool:send:0: done
+  model 2: done
+passed

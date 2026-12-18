@@ -1,0 +1,6 @@
+status: waiting
+waiting on: send_ok
+decide with: keel runs show note-1 --store my-agent.sqlite
+draft: Hi Dana, a note about the demo on Tuesday and a call on Friday.
+replayed: nothing
+settled=2 released=0 charged=$0.02

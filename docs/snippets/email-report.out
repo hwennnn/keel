@@ -1,0 +1,26 @@
+# Run email-cy
+
+Status: **denied**. The allow list refused a call, or a person denied an approval, so the run stopped.
+Spend: $0.02 settled, $0.00 reserved, $0.10 cap.
+Input: contact: cy
+
+## Steps
+
+1. **contact** (tool read_contact): done.
+   - Result: id: cy; name: Cy; company: saltbox; tenant: north; email: cy@saltbox.example
+2. **history** (tool past_threads): done.
+   - Result: threads: 
+3. **research** (tool company_news): done.
+   - Result: news: Saltbox Bakery added weekend delivery.
+4. **draft** (model): done. Charged $0.02.
+   - Result: text: {"subject": "A quick note for Cy", "body": "Hi Cy, I saw that Saltbox Bakery added weekend delivery. Happy to help if it is useful."}
+5. **log_draft** (tool log_draft): done.
+   - Result: note: n-3; contact: cy
+6. **review** (approval): denied.
+   - Waited: denied by sam at 2026-12-20 21:31 UTC
+   - Refused: denied by sam
+   - Note: wrong tone
+
+## Decisions and problems
+
+- 2026-12-20 21:31 UTC: sam denied review. Note: wrong tone.

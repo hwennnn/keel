@@ -1,0 +1,3 @@
+$ keel runs health --store agent.sqlite
+last tick: 0 s ago
+ok

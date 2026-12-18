@@ -1,0 +1,193 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 404" width="820" height="404" role="img" aria-label="The email agent's tool loop under Keel, for ana in tenant north. Each model turn fits the $0.05 run cap, each tool call passes the allow list, and the paid search reserves $0.01. The send waits until sam approves. The process dies right after the email went out; on restart the turns come from the store, reconcile finds the email and it is sent once, where a plain retry would send it twice. The record holds 8 steps and $0.01 spent.">
+<style>
+.bg { fill: #ffffff; stroke: #e5e7eb; }
+.row { fill: #f9fafb; stroke: #e5e7eb; }
+.t { font: 500 15px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; fill: #111827; }
+.s { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; }
+.h { font: 600 13px ui-sans-serif, system-ui, sans-serif; fill: #6b7280; letter-spacing: .04em; }
+.big { font: 600 40px ui-sans-serif, system-ui, sans-serif; fill: #111827; }
+.run, .wait { fill: #0b7d73; } .done { fill: #374151; } .replay, .ok { fill: #15803d; }
+.crash { fill: #dc2626; } .muted { fill: #6b7280; } .bad { fill: #dc2626; }
+.tint-run, .tint-wait { fill: #ccfbf1; } .tint-replay { fill: #dcfce7; }
+.tint-crash { fill: #fee2e2; }
+.track { fill: #e5e7eb; } .bar { fill: #0b7d73; }
+.dim { fill: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  .bg { fill: #0d1117; stroke: #30363d; }
+  .row { fill: #161b22; stroke: #30363d; }
+  .t, .big { fill: #e6edf3; } .s, .h, .muted { fill: #8b949e; }
+  .run, .wait { fill: #2dd4bf; } .done { fill: #c9d1d9; } .replay, .ok { fill: #4ade80; }
+  .crash, .bad { fill: #f87171; }
+  .tint-run, .tint-wait { fill: #0f3b37; } .tint-replay { fill: #12351f; }
+  .tint-crash { fill: #3d1618; }
+  .track { fill: #30363d; } .bar { fill: #2dd4bf; }
+  .dim { fill: #0d1117; }
+}
+.a { animation-duration: 14s; animation-iteration-count: infinite;
+  animation-timing-function: linear; }
+.grow { transform-box: fill-box; transform-origin: left center; }
+@media (prefers-reduced-motion: reduce) { .a { animation: none !important; } }
+@keyframes turn1T0 { 0.00% { opacity: 0; } 1.79% { opacity: 0; } 2.86% { opacity: 1; } 8.57% { opacity: 1; } 9.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes turn1T2 { 0.00% { opacity: 0; } 51.79% { opacity: 0; } 52.86% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes turn1S0 { 0.00% { opacity: 0; } 1.79% { opacity: 0; } 2.86% { opacity: 1; } 8.57% { opacity: 1; } 9.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes turn1S1 { 0.00% { opacity: 0; } 7.50% { opacity: 0; } 8.57% { opacity: 1; } 52.86% { opacity: 1; } 53.93% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes turn1S2 { 0.00% { opacity: 0; } 51.79% { opacity: 0; } 52.86% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes contactT0 { 0.00% { opacity: 0; } 8.21% { opacity: 0; } 9.29% { opacity: 1; } 13.57% { opacity: 1; } 14.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes contactT2 { 0.00% { opacity: 0; } 52.50% { opacity: 0; } 53.57% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes contactS0 { 0.00% { opacity: 0; } 8.21% { opacity: 0; } 9.29% { opacity: 1; } 13.57% { opacity: 1; } 14.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes contactS1 { 0.00% { opacity: 0; } 12.50% { opacity: 0; } 13.57% { opacity: 1; } 53.57% { opacity: 1; } 54.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes contactS2 { 0.00% { opacity: 0; } 52.50% { opacity: 0; } 53.57% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes threadsT0 { 0.00% { opacity: 0; } 13.21% { opacity: 0; } 14.29% { opacity: 1; } 18.57% { opacity: 1; } 19.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes threadsT2 { 0.00% { opacity: 0; } 53.21% { opacity: 0; } 54.29% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes threadsS0 { 0.00% { opacity: 0; } 13.21% { opacity: 0; } 14.29% { opacity: 1; } 18.57% { opacity: 1; } 19.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes threadsS1 { 0.00% { opacity: 0; } 17.50% { opacity: 0; } 18.57% { opacity: 1; } 54.29% { opacity: 1; } 55.36% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes threadsS2 { 0.00% { opacity: 0; } 53.21% { opacity: 0; } 54.29% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes newsT0 { 0.00% { opacity: 0; } 18.21% { opacity: 0; } 19.29% { opacity: 1; } 23.57% { opacity: 1; } 24.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes newsT2 { 0.00% { opacity: 0; } 53.93% { opacity: 0; } 55.00% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes newsS0 { 0.00% { opacity: 0; } 18.21% { opacity: 0; } 19.29% { opacity: 1; } 23.57% { opacity: 1; } 24.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes newsS1 { 0.00% { opacity: 0; } 22.50% { opacity: 0; } 23.57% { opacity: 1; } 55.00% { opacity: 1; } 56.07% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes newsS2 { 0.00% { opacity: 0; } 53.93% { opacity: 0; } 55.00% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes turn2T0 { 0.00% { opacity: 0; } 23.21% { opacity: 0; } 24.29% { opacity: 1; } 28.57% { opacity: 1; } 29.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes turn2T2 { 0.00% { opacity: 0; } 54.64% { opacity: 0; } 55.71% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes turn2S0 { 0.00% { opacity: 0; } 23.21% { opacity: 0; } 24.29% { opacity: 1; } 28.57% { opacity: 1; } 29.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes turn2S1 { 0.00% { opacity: 0; } 27.50% { opacity: 0; } 28.57% { opacity: 1; } 55.71% { opacity: 1; } 56.79% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes turn2S2 { 0.00% { opacity: 0; } 54.64% { opacity: 0; } 55.71% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes sendT0 { 0.00% { opacity: 0; } 28.21% { opacity: 0; } 29.29% { opacity: 1; } 37.14% { opacity: 1; } 38.21% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes sendT2 { 0.00% { opacity: 0; } 38.93% { opacity: 0; } 40.00% { opacity: 1; } 43.57% { opacity: 1; } 44.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes sendT3 { 0.00% { opacity: 0; } 42.50% { opacity: 0; } 43.57% { opacity: 1; } 57.14% { opacity: 1; } 58.21% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes sendT4 { 0.00% { opacity: 0; } 56.07% { opacity: 0; } 57.14% { opacity: 1; } 61.43% { opacity: 1; } 62.50% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes sendT5 { 0.00% { opacity: 0; } 60.36% { opacity: 0; } 61.43% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes sendS0 { 0.00% { opacity: 0; } 28.21% { opacity: 0; } 29.29% { opacity: 1; } 37.14% { opacity: 1; } 38.21% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes sendS1 { 0.00% { opacity: 0; } 36.07% { opacity: 0; } 37.14% { opacity: 1; } 40.00% { opacity: 1; } 41.07% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes sendS2 { 0.00% { opacity: 0; } 38.93% { opacity: 0; } 40.00% { opacity: 1; } 43.57% { opacity: 1; } 44.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes sendS3 { 0.00% { opacity: 0; } 42.50% { opacity: 0; } 43.57% { opacity: 1; } 57.14% { opacity: 1; } 58.21% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes sendS4 { 0.00% { opacity: 0; } 56.07% { opacity: 0; } 57.14% { opacity: 1; } 61.43% { opacity: 1; } 62.50% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes sendS5 { 0.00% { opacity: 0; } 60.36% { opacity: 0; } 61.43% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes turn3T0 { 0.00% { opacity: 0; } 61.07% { opacity: 0; } 62.14% { opacity: 1; } 66.43% { opacity: 1; } 67.50% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes turn3T1 { 0.00% { opacity: 0; } 65.36% { opacity: 0; } 66.43% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes turn3S0 { 0.00% { opacity: 0; } 61.07% { opacity: 0; } 62.14% { opacity: 1; } 66.43% { opacity: 1; } 67.50% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes turn3S1 { 0.00% { opacity: 0; } 65.36% { opacity: 0; } 66.43% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes dim0 { 0.00% { opacity: 0; } 43.21% { opacity: 0; } 44.29% { opacity: 0.6; } 52.14% { opacity: 0.6; } 53.21% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes dim1 { 0.00% { opacity: 0; } 43.21% { opacity: 0; } 44.29% { opacity: 0.6; } 52.14% { opacity: 0.6; } 53.21% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes spend0 { 0.00% { opacity: 1; } 23.57% { opacity: 1; } 24.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes spend1 { 0.00% { opacity: 0; } 22.50% { opacity: 0; } 23.57% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes bar { 0.00% { transform: scaleX(0); } 19.29% { transform: scaleX(0); } 23.57% { transform: scaleX(1); } 100.00% { transform: scaleX(1); } }
+@keyframes keel0 { 0.00% { opacity: 1; } 43.57% { opacity: 1; } 44.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes keel1 { 0.00% { opacity: 0; } 42.50% { opacity: 0; } 43.57% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes plain0 { 0.00% { opacity: 1; } 43.57% { opacity: 1; } 44.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes plain1 { 0.00% { opacity: 0; } 42.50% { opacity: 0; } 43.57% { opacity: 1; } 61.43% { opacity: 1; } 62.50% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes plain2 { 0.00% { opacity: 0; } 60.36% { opacity: 0; } 61.43% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes record0 { 0.00% { opacity: 1; } 8.57% { opacity: 1; } 9.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes record1 { 0.00% { opacity: 0; } 7.50% { opacity: 0; } 8.57% { opacity: 1; } 13.57% { opacity: 1; } 14.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes record2 { 0.00% { opacity: 0; } 12.50% { opacity: 0; } 13.57% { opacity: 1; } 18.57% { opacity: 1; } 19.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes record3 { 0.00% { opacity: 0; } 17.50% { opacity: 0; } 18.57% { opacity: 1; } 23.57% { opacity: 1; } 24.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes record4 { 0.00% { opacity: 0; } 22.50% { opacity: 0; } 23.57% { opacity: 1; } 28.57% { opacity: 1; } 29.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes record5 { 0.00% { opacity: 0; } 27.50% { opacity: 0; } 28.57% { opacity: 1; } 37.14% { opacity: 1; } 38.21% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes record6 { 0.00% { opacity: 0; } 36.07% { opacity: 0; } 37.14% { opacity: 1; } 61.43% { opacity: 1; } 62.50% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes record7 { 0.00% { opacity: 0; } 60.36% { opacity: 0; } 61.43% { opacity: 1; } 66.43% { opacity: 1; } 67.50% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes record8 { 0.00% { opacity: 0; } 65.36% { opacity: 0; } 66.43% { opacity: 1; } 100.00% { opacity: 1; } }
+@keyframes banner0 { 0.00% { opacity: 1; } 29.29% { opacity: 1; } 30.36% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes banner1 { 0.00% { opacity: 0; } 28.21% { opacity: 0; } 29.29% { opacity: 1; } 37.14% { opacity: 1; } 38.21% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes banner2 { 0.00% { opacity: 0; } 36.07% { opacity: 0; } 37.14% { opacity: 1; } 43.57% { opacity: 1; } 44.64% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes banner3 { 0.00% { opacity: 0; } 42.50% { opacity: 0; } 43.57% { opacity: 1; } 52.14% { opacity: 1; } 53.21% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes banner4 { 0.00% { opacity: 0; } 51.07% { opacity: 0; } 52.14% { opacity: 1; } 66.43% { opacity: 1; } 67.50% { opacity: 0; } 100.00% { opacity: 0; } }
+@keyframes banner5 { 0.00% { opacity: 0; } 65.36% { opacity: 0; } 66.43% { opacity: 1; } 100.00% { opacity: 1; } }
+</style>
+<rect class="bg" x="0.5" y="0.5" width="819" height="403" rx="14"/>
+<text x="24" y="34" class="h" text-anchor="start" >ONE RUN OF THE EMAIL LOOP, THROUGH KEEL</text>
+<text x="560" y="34" class="s" text-anchor="end" >email-ana · tenant north</text>
+<rect class="row" x="24" y="52" width="536" height="34" rx="8"/>
+<rect class="tint-run a" x="24" y="52" width="536" height="34" rx="8" opacity="0" style="animation-name: turn1T0"/>
+<rect class="tint-replay a" x="24" y="52" width="536" height="34" rx="8" opacity="1" style="animation-name: turn1T2"/>
+<text x="40" y="74" class="t" text-anchor="start" >turn 1</text>
+<text x="166" y="74" class="s" text-anchor="start" >model call</text>
+<text x="548" y="74" class="s run a" text-anchor="end" opacity="0" style="animation-name: turn1S0">cap: fits · calling</text>
+<text x="548" y="74" class="s done a" text-anchor="end" opacity="0" style="animation-name: turn1S1">cap ok · stored</text>
+<text x="548" y="74" class="s replay a" text-anchor="end" opacity="1" style="animation-name: turn1S2">cap ok · replayed $0</text>
+<rect class="row" x="24" y="94" width="536" height="34" rx="8"/>
+<rect class="tint-run a" x="24" y="94" width="536" height="34" rx="8" opacity="0" style="animation-name: contactT0"/>
+<rect class="tint-replay a" x="24" y="94" width="536" height="34" rx="8" opacity="1" style="animation-name: contactT2"/>
+<text x="40" y="116" class="t" text-anchor="start" >read_contact</text>
+<text x="166" y="116" class="s" text-anchor="start" >crm · read</text>
+<text x="548" y="116" class="s run a" text-anchor="end" opacity="0" style="animation-name: contactS0">allow list: crm read?</text>
+<text x="548" y="116" class="s done a" text-anchor="end" opacity="0" style="animation-name: contactS1">allowed · stored</text>
+<text x="548" y="116" class="s replay a" text-anchor="end" opacity="1" style="animation-name: contactS2">allowed · replayed</text>
+<rect class="row" x="24" y="136" width="536" height="34" rx="8"/>
+<rect class="tint-run a" x="24" y="136" width="536" height="34" rx="8" opacity="0" style="animation-name: threadsT0"/>
+<rect class="tint-replay a" x="24" y="136" width="536" height="34" rx="8" opacity="1" style="animation-name: threadsT2"/>
+<text x="40" y="158" class="t" text-anchor="start" >past_threads</text>
+<text x="166" y="158" class="s" text-anchor="start" >inbox · read</text>
+<text x="548" y="158" class="s run a" text-anchor="end" opacity="0" style="animation-name: threadsS0">allow list: inbox read?</text>
+<text x="548" y="158" class="s done a" text-anchor="end" opacity="0" style="animation-name: threadsS1">allowed · stored</text>
+<text x="548" y="158" class="s replay a" text-anchor="end" opacity="1" style="animation-name: threadsS2">allowed · replayed</text>
+<rect class="row" x="24" y="178" width="536" height="34" rx="8"/>
+<rect class="tint-run a" x="24" y="178" width="536" height="34" rx="8" opacity="0" style="animation-name: newsT0"/>
+<rect class="tint-replay a" x="24" y="178" width="536" height="34" rx="8" opacity="1" style="animation-name: newsT2"/>
+<text x="40" y="200" class="t" text-anchor="start" >company_news</text>
+<text x="166" y="200" class="s" text-anchor="start" >search · read · $0.01</text>
+<text x="548" y="200" class="s run a" text-anchor="end" opacity="0" style="animation-name: newsS0">cap: $0.01 reserved</text>
+<text x="548" y="200" class="s done a" text-anchor="end" opacity="0" style="animation-name: newsS1">charged $0.01 · stored</text>
+<text x="548" y="200" class="s replay a" text-anchor="end" opacity="1" style="animation-name: newsS2">cap ok · $0.01 once</text>
+<rect class="row" x="24" y="220" width="536" height="34" rx="8"/>
+<rect class="tint-run a" x="24" y="220" width="536" height="34" rx="8" opacity="0" style="animation-name: turn2T0"/>
+<rect class="tint-replay a" x="24" y="220" width="536" height="34" rx="8" opacity="1" style="animation-name: turn2T2"/>
+<text x="40" y="242" class="t" text-anchor="start" >turn 2</text>
+<text x="166" y="242" class="s" text-anchor="start" >model call</text>
+<text x="548" y="242" class="s run a" text-anchor="end" opacity="0" style="animation-name: turn2S0">cap: fits · calling</text>
+<text x="548" y="242" class="s done a" text-anchor="end" opacity="0" style="animation-name: turn2S1">cap ok · stored</text>
+<text x="548" y="242" class="s replay a" text-anchor="end" opacity="1" style="animation-name: turn2S2">cap ok · replayed $0</text>
+<rect class="row" x="24" y="262" width="536" height="34" rx="8"/>
+<rect class="tint-wait a" x="24" y="262" width="536" height="34" rx="8" opacity="0" style="animation-name: sendT0"/>
+<rect class="tint-run a" x="24" y="262" width="536" height="34" rx="8" opacity="0" style="animation-name: sendT2"/>
+<rect class="tint-crash a" x="24" y="262" width="536" height="34" rx="8" opacity="0" style="animation-name: sendT3"/>
+<rect class="tint-run a" x="24" y="262" width="536" height="34" rx="8" opacity="0" style="animation-name: sendT4"/>
+<rect class="tint-replay a" x="24" y="262" width="536" height="34" rx="8" opacity="1" style="animation-name: sendT5"/>
+<text x="40" y="284" class="t" text-anchor="start" >send</text>
+<text x="166" y="284" class="s" text-anchor="start" >mail · write</text>
+<text x="548" y="284" class="s wait a" text-anchor="end" opacity="0" style="animation-name: sendS0">approval: waiting</text>
+<text x="548" y="284" class="s done a" text-anchor="end" opacity="0" style="animation-name: sendS1">approved by sam</text>
+<text x="548" y="284" class="s run a" text-anchor="end" opacity="0" style="animation-name: sendS2">sending</text>
+<text x="548" y="284" class="s crash a" text-anchor="end" opacity="0" style="animation-name: sendS3">crash: sent, not stored</text>
+<text x="548" y="284" class="s run a" text-anchor="end" opacity="0" style="animation-name: sendS4">reconcile: sent already?</text>
+<text x="548" y="284" class="s replay a" text-anchor="end" opacity="1" style="animation-name: sendS5">approved by sam · sent once</text>
+<rect class="row" x="24" y="304" width="536" height="34" rx="8"/>
+<rect class="tint-run a" x="24" y="304" width="536" height="34" rx="8" opacity="0" style="animation-name: turn3T0"/>
+<rect class="tint-replay a" x="24" y="304" width="536" height="34" rx="8" opacity="1" style="animation-name: turn3T1"/>
+<text x="40" y="326" class="t" text-anchor="start" >turn 3</text>
+<text x="166" y="326" class="s" text-anchor="start" >model call</text>
+<text x="548" y="326" class="s run a" text-anchor="end" opacity="0" style="animation-name: turn3S0">cap: fits · calling</text>
+<text x="548" y="326" class="s replay a" text-anchor="end" opacity="1" style="animation-name: turn3S1">cap ok · answered</text>
+<rect class="dim a" x="24" y="52" width="536" height="202" opacity="0" style="animation-name: dim0"/>
+<rect class="dim a" x="24" y="304" width="536" height="34" opacity="0" style="animation-name: dim1"/>
+<text x="592" y="66" class="h" text-anchor="start" >SPEND</text>
+<text x="592" y="106" class="big a" opacity="0" style="animation-name: spend0">$0.00</text>
+<text x="592" y="106" class="big a" opacity="1" style="animation-name: spend1">$0.01</text>
+<rect class="track" x="592" y="118" width="200" height="8" rx="4"/>
+<rect class="bar grow a" x="592" y="118" width="40.0" height="8" rx="4" style="animation-name: bar"/>
+<text x="592" y="146" class="s" text-anchor="start" >of a $0.05 run cap</text>
+<text x="592" y="182" class="h" text-anchor="start" >EMAILS SENT</text>
+<text x="592" y="204" class="s" text-anchor="start" >with Keel</text>
+<text x="702" y="204" class="s" text-anchor="start" >plain retry</text>
+<text x="592" y="248" class="big a" opacity="0" style="animation-name: keel0">0</text>
+<text x="592" y="248" class="big a" opacity="1" style="animation-name: keel1">1</text>
+<text x="702" y="248" class="big a" opacity="0" style="animation-name: plain0">0</text>
+<text x="702" y="248" class="big a" opacity="0" style="animation-name: plain1">1</text>
+<text x="702" y="248" class="big bad a" opacity="1" style="animation-name: plain2">2</text>
+<text x="592" y="290" class="h" text-anchor="start" >ON THE RECORD</text>
+<text x="592" y="334" class="big a" opacity="0" style="animation-name: record0">0</text>
+<text x="592" y="334" class="big a" opacity="0" style="animation-name: record1">1</text>
+<text x="592" y="334" class="big a" opacity="0" style="animation-name: record2">2</text>
+<text x="592" y="334" class="big a" opacity="0" style="animation-name: record3">3</text>
+<text x="592" y="334" class="big a" opacity="0" style="animation-name: record4">4</text>
+<text x="592" y="334" class="big a" opacity="0" style="animation-name: record5">5</text>
+<text x="592" y="334" class="big a" opacity="0" style="animation-name: record6">6</text>
+<text x="592" y="334" class="big a" opacity="0" style="animation-name: record7">7</text>
+<text x="592" y="334" class="big a" opacity="1" style="animation-name: record8">8</text>
+<text x="632" y="334" class="s" text-anchor="start" >steps stored</text>
+<text x="24" y="378" class="t muted a" opacity="0" style="animation-name: banner0">each turn and tool call passes Keel's checks before it runs</text>
+<text x="24" y="378" class="t muted a" opacity="0" style="animation-name: banner1">send waits: a first contact needs a person's review</text>
+<text x="24" y="378" class="t muted a" opacity="0" style="animation-name: banner2">sam approves, and the next start sends</text>
+<text x="24" y="378" class="t crash a" opacity="0" style="animation-name: banner3">crash: the process dies right after the mail server took the email</text>
+<text x="24" y="378" class="t muted a" opacity="0" style="animation-name: banner4">started again: finished turns and tools come from the store</text>
+<text x="24" y="378" class="t ok a" opacity="1" style="animation-name: banner5">done: one email, $0.01 spent, 8 steps on the record</text>
+</svg>

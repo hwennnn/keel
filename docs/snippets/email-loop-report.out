@@ -1,0 +1,28 @@
+# Run email-ana
+
+Status: **done**. Every step finished.
+Spend: $0.01 settled, $0.00 reserved, $0.05 cap.
+
+## Steps
+
+1. **0** (model claude-haiku-5-5): done. Charged $0.0000021.
+   - Result: content: ; tool_calls: call_id: t1; name: read_contact; arguments: {"contact": "ana"}, call_id: t2; name: past_threads; arguments: {"contact": "ana"}, call_id: t3; name: company_news; arguments: {"company": "oakline"}; input_tokens: 16; output_tokens: 1; priced_usd: 2.1000000000000002e-06; stop_rea…
+2. **tool:read_contact:0** (tool read_contact): done.
+   - Result: name: Ana; email: ana@oakline.example
+3. **tool:past_threads:0** (tool past_threads): done.
+   - Result: 
+4. **tool:company_news:0** (tool company_news): done. Charged $0.01.
+   - Result: Oakline Studio opened a second office this month.
+5. **1** (model claude-haiku-5-5): done. Charged $0.0000176.
+   - Result: content: ; tool_calls: call_id: t4; name: send; arguments: {"body": "Hi Ana, I saw that Oakline Studio opened a second office this month.", "subject": "A quick note for Ana", "to": "ana@oakline.example"}; input_tokens: 171; output_tokens: 1; priced_usd: 1.76e-05; stop_reason: tool_use
+6. **review.send.0** (approval): done.
+   - Waited: approved by sam at 2026-12-19 20:35 UTC
+   - Call: send with to: ana@oakline.example; subject: A quick note for Ana; body: Hi Ana, I saw that Oakline Studio opened a second office this month.
+7. **tool:send:0** (tool send): done.
+   - Result: sent
+8. **2** (model claude-haiku-5-5): done. Charged $0.0000286.
+   - Result: content: Sent a follow-up to Ana.; tool_calls: ; input_tokens: 256; output_tokens: 6; priced_usd: 2.86e-05; stop_reason: end_turn
+
+## Decisions and problems
+
+- 2026-12-19 20:35 UTC: sam approved review.send.0. Note: good to go.
