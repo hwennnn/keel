@@ -1,0 +1,136 @@
+---
+title: Run in production
+description: Share one store between workers, wake waiting runs from cron and check that it runs, operate runs from Python, the CLI or HTTP, change a task while runs are in flight, and serve tasks with keel serve.
+---
+
+Use this page when your agent leaves your laptop: more than one worker, runs that wait for days, and people who retry, pause and cancel them. After it you have one store every worker shares, a task table, and a cron that wakes runs.
+
+## One store for every worker
+
+Workers share caps and approvals because they share a store. The store also keeps two workers from running one step at the same time.
+
+A SQLite file serves one host. For more than one host use Postgres (`pip install ".[postgres]"`): it times each worker's claim on a step by the server's clock, not each host's.
+
+```bash
+keel migrate --store "postgresql://migrator@db/keel" --role migrator
+keel grants --reader dashboard --writer worker --migrator migrator --apply --store "postgresql://migrator@db/keel"
+export KEEL_STORE="postgresql://worker@db/keel"   # what every worker and command below reads
+```
+
+| Role | May | May not |
+| --- | --- | --- |
+| `migrator` | Create the tables and build a missing index again. | Reserve spend, so it cannot finish a run. |
+| `writer` | Run tasks: charge each call and store each step. | Create or change tables. |
+| `reader` | Read runs and reports. | Write anything. |
+
+Set the role with `--role`, `KEEL_ROLE` or the policy file. Run `keel grants --apply` again after a Keel release that adds a table.
+
+A pooler in front of Postgres must keep sessions (PgBouncer `pool_mode = session`). The timeouts are in [Configuration](/docs/reference/configuration).
+
+### Protect the store: it holds secrets
+
+The store keeps what each run produced as it was produced: inputs, arguments, approval arguments, results and error messages. It drops only the credentials Keel knows (each tenant's, from `current_credential()`, and the provider keys it was given). A password a caller passed as an argument, or a key a provider echoed in an error, is stored. Every way out masks them on display, but anyone who reads the database reads them. An approver sees an argument as the call will run it, with only registered secrets (`KEEL_SECRET_ENV`) and known credential formats masked; the dashboard's other panels, the CLI, HTTP, reports, logs, telemetry and Temporal payloads mask more, by name too, as a best-effort second layer.
+
+- Give only the workers and the operators who need it access to the database, its backups and its replicas. The `reader` role still reads every value.
+- Encrypt it at rest: an encrypted volume for a SQLite file, your provider's storage encryption for Postgres.
+- Prune finished runs on a schedule, so old secrets do not stay: `keel runs prune --older-than 30d` from the same cron as `tick`.
+
+What is masked, and by which rule, is in [SECURITY.md](https://github.com/hwennnn/keel/blob/main/SECURITY.md#masking-on-display).
+
+## A task table
+
+A task table maps a task name to a function that takes the request and calls `run()`. Workers, `keel runs tick` and `keel serve` all start runs through it. This one is the email agent:
+
+<include cwd lang="python" meta='title="docs/snippets/production_tasks.py"'>../docs/snippets/production_tasks.py#tasks</include>
+
+A wrapped loop joins the table the same way. Give the wrapper `task=` with the table's key, and the table's function runs your loop. `guarded_model` on an agent SDK takes `task=` too:
+
+<include cwd lang="python" meta='title="docs/snippets/wrapped_runs.py (task)"'>../docs/snippets/wrapped_runs.py#task</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/wrapped_runs.task.out</include>
+
+The function gets a `Call`: `call.run_id`, `call.store`, `call.input` and `call.tenant`, the tenant the run recorded (`""` for none). Pass `call.tenant` as `tenant_id=`, so a later start keeps the run's tenant.
+
+The first start stores the run's `input`, so `tick` passes none: the function gets it back as `call.input`. So the first start must carry the input. A first start with none that is refused when it opens (no tenant, so no grant) leaves nothing behind, and a start with the input then runs. Once a step has run, another input raises `InputMismatch`. Outside a task function, pass `input=` to the wrapper. A run with no `task` cannot be started by `tick`; Keel's messages then say "start it again from your code".
+
+With `KEEL_POLICY` set, Keel does not create a store. Run `keel migrate --store agent.sqlite` once, as the migrator, before the first worker starts. Until then `POST /runs` answers `503` `SchemaMismatch`.
+
+## Wake runs with tick
+
+Nothing wakes a waiting run by itself. `keel runs tick` starts every run that is ready, once: one whose approval or signal has arrived, whose deadline has passed, that a retry queued, whose worker died, or that a spend cap stopped and that now has room.
+
+A wrapped or SDK run takes its cap from your code on each start. `tick` skips it while it is still over that cap, and prints why. When the code's cap was raised, the run goes on, and `tick`'s line says so: "goes on under a run cap of $0.10, raised from the $0.06 it was stopped under".
+
+It skips a run another worker is running, so it is safe to call from cron every minute.
+
+<include cwd lang="text" meta='title="From a checkout, with docs/snippets on PYTHONPATH"'>../docs/snippets/production_tasks.tick.out</include>
+
+```bash
+* * * * * cd /srv/agent && keel runs tick --app production_tasks:TASKS --store agent.sqlite
+```
+
+## Know that tick runs
+
+If the cron job stops, approved runs sit still and nothing fails. Each `keel runs tick` stamps the store, and `keel runs health` reads the stamp:
+
+<include cwd lang="text" meta='title="keel runs health --store agent.sqlite"'>../docs/snippets/production_tasks.health.out</include>
+
+It exits 1 when the last tick is older than `KEEL_TICK_STALE_MINUTES` (default 10) while a run is ready, or when a run lost its worker that long ago and nothing started it again. `--stale-minutes` overrides the threshold and `--json` prints one object.
+
+It also exits 1 while a stuck hold is left: a reservation with no lease that a crash left over an hour ago. After that hour it no longer fills daily or monthly windows, but it still holds lifetime cap room. Check the provider's bill, then free it with `keel runs release-hold ID --by NAME --note WHY` or the Release button on the dashboard overview. The release is stored with who, when and why. Releasing frees the cap room the hold took. If the call answers after all, its charge is still recorded, marked late, and counts toward the caps again; nothing is lost from the bill.
+
+| Check from | Use |
+| --- | --- |
+| A script or a monitor | `keel runs health --store agent.sqlite`, exit 0 or 1 |
+| A load balancer or uptime check | `GET /health` on `keel serve`: `200` or `503`, with the same JSON. It needs the token. `GET /healthz` only says the process answers. |
+| A person | The dashboard overview: "Last tick N min ago", as a red banner past the threshold, and any stuck holds. |
+
+## Operate runs
+
+Each action is one call from Python, the CLI or HTTP. An action that takes `by=` stores who did it and when, and the run's report shows it. The [table of operator actions](/docs/reference/cli#operator-actions-in-python-the-cli-and-http) gives each one's Python, CLI and HTTP form. Every flag is in the [CLI](/docs/reference/cli) reference, and every route in the [HTTP API](/docs/reference/http).
+
+Each action is a Python function (`approve`, `deny`, `retry_from`, `pause_run`, `resume_run`, `cancel_run`, `label`), a `keel runs` command named by its verb (`approve`, `retry`, `pause` and so on), and a `POST /runs/<id>/<verb>` route. `tick` and pausing a whole tenant (`pause_run(store, tenant="north", by=...)`) have no route.
+
+What to know before you use them:
+
+- **Retry** reruns the step you name and every step after it; earlier steps replay. Later approvals, and the approval of each tool step it reruns, are asked again. `only=()` reruns that one step and the checks after it, and keeps the rest.
+- **Pause** stops a run at its next step boundary and is not final: `resume`, then `tick`, goes on from there. Approvals sent meanwhile are kept. **Cancel** is final: it stops the run and takes nothing back.
+- **Retry and resume start nothing.** They mark the run; the next `tick` or start carries it out.
+- **Label** records a person's verdict, `hit` or `miss`. `list_runs(store, label="miss")` finds the runs to look at again.
+
+## Change a task while runs are in flight
+
+A waiting or crashed run continues on the step list its next start passes. Steps are matched by name: you may add steps, reorder them, and remove a step the run never started. A step with stored work cannot disappear, or a renamed write step would write again under its new name. Such a start raises `TaskChanged` and changes nothing.
+
+<include cwd lang="python" meta='title="renamed.py"'>../docs/snippets/renamed.py</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/renamed.out</include>
+
+Finish a run on the step list it started with. Deploy a renamed or removed step under a new task name, or keep the old step list until its runs are done, and start new runs under new run ids.
+
+## Serve tasks over HTTP
+
+`keel serve` puts the same task table behind HTTP. It needs the `serve` extra (`pip install ".[serve]"`). With `--queue` a `POST /runs` is stored as a queued run and answered `202`, and a worker in the pool runs it.
+
+```bash
+keel serve --app production_tasks:TASKS --queue \
+  --host 0.0.0.0 --allowed-host agents.internal --token-file /run/secrets/serve-token
+```
+
+Any host other than loopback needs a token and `--allowed-host`.
+
+<Warning>
+The token is one shared secret: whoever holds it can read and operate every tenant's runs. Put your own service, with its own access control, in front of it.
+</Warning>
+
+`SIGTERM` drains the process: the running step finishes, queued runs stay in the store, and another worker continues them.
+
+`--app` is optional. Without it the server has the dashboard, the read routes and the decision routes, so you can approve a wrapped or SDK run from a browser; `POST /runs` then answers `404 unknown task`.
+
+The same server has pages for people: every run, what waits on a person, spend against caps, when tick last ran, and buttons for the actions above.
+
+## Next
+
+- [The dashboard](/docs/guides/dashboard): the pages `keel serve` has for people.
+- [Telemetry](/docs/guides/telemetry): every run as OpenTelemetry spans and metrics, in the tracing tool you already run.
+- [Run on Temporal](/docs/guides/temporal): replaces the cron and the pool if you already run it.

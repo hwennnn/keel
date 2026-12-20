@@ -1,0 +1,169 @@
+---
+title: Step and run()
+description: The fields of a Step, the arguments of run(), the RunResult it returns and the errors it raises.
+---
+
+Use this page to look up a field of `Step`, an argument of `run()`, or what a returned status asks you to do. [Or let Keel run the steps](/docs/add-keel/steps) builds a task from these pieces; the [Python API](/docs/reference/python-api) has every signature.
+
+## `Step`
+
+`Step(name, ...)` is one named step. Omit `tool` for a model step.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | Unique in the task. No `:` or `#`. Not one of `attempts`, `cancel`, `denied`, `done`, `drain`, `draining`, `failed`, `open`, `paused`, `retry_from`, `run`, `signal`, `spend_cap`, `task`, `tool`, `wait`, `when`, `wrap_cap`, `wrapped_cap`. |
+| `prompt` | `""` | The instruction for a model step, passed as `StepInput.prompt`. |
+| `tool` | `None` | The name of a `Tool` passed to the run. `None` makes a model step. |
+| `args` | `{}` | Keyword arguments for the tool function. Stored as given: never put a secret here. |
+| `system` | `None` | The system a tool step touches, checked against the allow list. Required on a tool step. |
+| `access` | `"write"` | `"read"` or `"write"`. A grant of `mail:read` allows read steps on `mail` and refuses write steps. |
+| `wait` | `False` | The run returns `waiting` here until `signal(store, run_id, name, payload)`. The payload is the step's output. |
+| `approval` | `False` | A wait whose signal is a decision from `approve` or `deny`. See [Approval](/docs/add-keel/approval). |
+| `timeout` | `None` | Seconds from the first time the run reaches a wait or approval. Only on those steps. |
+| `until` | `None` | A function that returns the deadline as an aware `datetime`. Not with `timeout`. |
+| `on_timeout` | `"stop"` | `"stop"` ends the run `failed`. `"continue"` moves on with `{"timed_out": True}`. An approval must stay `"stop"`. |
+| `check` | `False` | Makes a tool step a check: its function decides whether the run is done. |
+| `retry` | `None` | A `Retry`: how often a step that raises is tried again inside one `run()`. Not on a wait or an approval. |
+| `model` | `None` | The model this model step asks, in place of the run's: a function, a client, or a name from `models=`. |
+| `when` | `None` | A function that returns `True` to run the step or `False` to skip it. On every kind of step. |
+
+### `when`
+
+`Step(when=fn)` skips a step when `fn` returns `False`:
+
+<include cwd lang="python" meta='title="docs/snippets/step_when.py" {3}'>../docs/snippets/step_when.py#when</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/step_when.out</include>
+
+- The function takes `prior`, `input`, both or neither. It is asked once, and the answer is stored.
+- `True` runs the step and `False` skips it. Any other value raises `TypeError`.
+- A skipped step calls nothing and costs nothing. `RunResult.skipped` lists it.
+
+### `model`
+
+`Step(model=...)` gives one model step its own model: a function, a client, or a name from `run(models={...})`:
+
+<include cwd lang="python" meta='title="docs/snippets/step_models.py" {5,8-9}'>../docs/snippets/step_models.py#models</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/step_models.out</include>
+
+Every model step is held to the same run, tenant and account caps, whichever model it asks. The report names the model each try asked. A live model is in [Use a live model](/docs/guides/live-model).
+
+### Retries
+
+A step that raises is not called again in that `run()` unless it has `retry=Retry(max_attempts=3, backoff=2, retry_on=(TimeoutError,))`:
+
+| `Retry` field | Default | Meaning |
+| --- | --- | --- |
+| `max_attempts` | 3 | Tries per `run()` call, counting the first. |
+| `backoff` | 0 | Seconds to sleep between tries, or a function of the number of failed tries. Keep it well under `lease_seconds`. |
+| `retry_on` | any `Exception` | The exception types that are tried again. |
+
+A write step takes a `retry` only when its tool has a `reconcile`, which runs before every try and finds a write that committed before the error. Without one, building the task raises `ValueError`. `PermissionDenied`, `BudgetExceeded` and `LeaseHeld` are never tried again. Inside the tool, `current_attempt()` is the number of the try, from 1.
+
+### Check verdicts
+
+A check's function reads the real system and returns its verdict:
+
+| Return | Meaning |
+| --- | --- |
+| `None`, `True` or an empty list | Done. The step stores `{"verified": True}`. |
+| A reason, a list of reasons, or `False` | Not done. The run ends `failed`, with the reasons in `reason`. |
+| Anything else | `CheckVerdictError`, a `TypeError`. The run reads `failed`. |
+| It raises | The check failed with the reason `raised <ErrorType>: <message>`. |
+
+- A failed check is not stored as finished, so the next start reads the system again. A pass is kept only when every check that ends the task passed.
+- When a check fails and only checks follow it, they all run, and `failed_steps` lists each one that failed. A check with another kind of step after it stops the run at once.
+
+### Waits, `timeout` and `until`
+
+- Storing a signal does not start the run. It reads `waiting` and ready until something starts it again: your code, `keel runs tick` or `POST /runs`. See [Run in production](/docs/guides/production).
+- `timeout=0` times out on the first start. A wait with `on_timeout="continue"` and no signal is a durable timer.
+- `until` takes `prior` and `input` by parameter name. It is called once, when the run first reaches the step, and the deadline is stored. A moment already past takes the `on_timeout` path on that start.
+- A wait takes one signal. A different second signal, or one after the timeout, raises `SignalConflict`. `retry_from` on the step opens the wait again. A signal may arrive before the run reaches the wait.
+
+## `StepInput`
+
+A model function gets a `StepInput`: `goal`, `step` (the name), `prompt`, `input` (the run's input) and `prior`, every earlier step's output keyed by step name. `prior` is read from the store, so a run started again sees what the first attempt saw. A client passed as `model` gets the same content as `StepInput.messages()`.
+
+For tests, `FakeLLM` and `keel.testing.fake_clock()` call no provider and move no real time: see [Test your agent offline](/docs/guides/testing).
+
+## `run()`
+
+`run(...)` starts run `run_id`, or continues it, and returns when the run finishes or cannot go on. Every argument is keyword-only. `await async_run(...)` takes the same arguments and runs on a worker thread.
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `name`, `goal`, `steps` | required | The task name, the goal every model step gets, and the ordered steps. |
+| `tools` | `()` | `Tool(name, fn, reconcile=None, approval=None, approval_when=None)` for each tool a step names. See [Safe retries](/docs/add-keel/retries) and [Approval](/docs/add-keel/approval). With `approval="review"`, each step that calls the tool waits for `approve` or `deny` on `review.<tool>.<step>` first, showing the step's `args`; `approval_when` is a function of those `args` (and `prior`, `input`) that returns True for the calls that need it. The decision holds only for the arguments shown. |
+| `store` | required | A SQLite path or a `postgresql://` URL. A missing SQLite file is created, unless you pass `policy`. |
+| `run_id` | required | The run's name in the store. The same id continues the same run. 1 or more characters, no `:`. |
+| `model`, `models` | `None` | A `StepInput -> str` function, a client such as `provider_client()` or `FakeLLM`, or a name from `models`, a dict of name to model. |
+| `spend_cap` | `1.0` | Dollars this run may be charged. `None` leaves only the tenant and account caps. |
+| `call_cost` | `0.0` | Dollars each model call reserves before it is sent. A function model settles at this amount. |
+| `account_cap` | `None` | A cap across every run in the store. With a policy, the smaller of the two applies. |
+| `policy` | `None` | Caps, grants and role. A writer does not create the store: run `keel migrate` once first. See [Configuration](/docs/reference/configuration). |
+| `tool_allow` | `None` | Systems this call may use. It can only narrow the operator list and the policy. Omitted, with no policy, it refuses every system. |
+| `tenant_id`, `credentials` | `""`, `None` | The tenant the run belongs to, and `resolve(tenant_id, system) -> str`, read by `current_credential()` in a tool. |
+| `input` | `None` | This run's own data, a dict of JSON values. Stored on the first start and shown as given: no secrets. |
+| `lease_seconds` | `30.0` | How long a step's claim stays live after a crash. |
+| `schema`, `connection` | `None` | A Postgres schema (`keel` when omitted), and a DB-API connection you opened, which `run` does not close. |
+| `thread_hook` | `True` | `False` stops a thread a `model=` function starts from inheriting the step. See [Lower-level API](/docs/reference/lower-level). |
+
+### Run input
+
+A later start reads the stored `input`, so it passes only the run id. A different `input` or `tenant_id` raises `InputMismatch`. A tool, its `reconcile`, a check and a `when` receive the input through a parameter named `input`:
+
+<include cwd lang="python" meta='title="run_input.py"'>../docs/snippets/run_input.py</include>
+
+### What `run()` returns
+
+A `RunResult` with `run_id`, `status`, and:
+
+| Field | Value |
+| --- | --- |
+| `outputs` | Each finished step's output, by step name: a model step's `{"text": ...}`, a tool's dict or `{"value": ...}`, a wait's payload, an approval's decision. |
+| `replayed`, `skipped` | The steps this call restored from checkpoints, and the steps a `when` passed over. |
+| `charged_usd` | Reserved plus settled: the figure `spend_cap` checks. |
+| `waiting_on` | `Waiting(step, kind, deadline, request)` when `status` is `waiting`. `kind` is `wait` or `approval`. `request` is the id to pass to `approve` or `deny`; `None` for a wait. |
+| `reason`, `failed_steps` | Why a `denied` or `failed` run stopped, and the checks that failed or the wait that timed out. |
+
+| `status` | What to do |
+| --- | --- |
+| `done` | Nothing. Running it again replays every step, and runs any step the task has gained. |
+| `waiting` | `signal`, `approve` or `deny`, then run it again. Your process can exit meanwhile. |
+| `denied` | Nothing: every start returns `denied` again. To ask again, `retry_from` the approval step. |
+| `failed` | Fix the cause and run it again, or `retry_from` a step. |
+| `cancelled` | Nothing: it is final. |
+| `interrupted` | Run it again to continue. |
+
+### What `run()` raises
+
+| Error | Cause | What to do |
+| --- | --- | --- |
+| `PermissionDenied` | A tool step's system and access are not allowed. Every unfinished tool step is checked when the run opens, so no step ran. `err.missing` lists `(step, system, access)`. | Grant it, then `retry_from` the step. |
+| `BudgetExceeded` | The next model call does not fit a cap. It was not sent. | Raise the cap and run again; `keel runs tick` continues it once the cap has room. |
+| `LeaseHeld` | Another process holds the step, or held it until a crash less than `lease_seconds` ago. | Run again after `err.expires_at`. |
+| `InputMismatch` | `input=` or `tenant_id=` differs from the first start's. Nothing changed. | Omit `input`, or use a new run id. |
+| `TaskChanged` | The step list leaves out a step the run has stored work for. Nothing changed. `err.missing` lists the steps. | Finish the run with the step list it started with; start the new list under a new run id. |
+| A step's own exception | A tool or the model raised. The error keeps its type; the run reads `failed` with the step and a redacted message. | Run the id again to try the step again. |
+
+### Secrets
+
+`Step(args=)` and the run's `input` are stored as given: read secrets inside the tool with `current_credential()`. What Keel replaces with `[redacted]` before it stores a result or an error, and its limits, is in [SECURITY.md](https://github.com/hwennnn/keel/blob/main/SECURITY.md#credentials-inside-tools).
+
+### Changing a task while runs are in flight
+
+A start whose step list leaves out a step with stored work raises `TaskChanged` and changes nothing. Finish the run with the list it started with, and start the new list under a new run id. [Run in production](/docs/guides/production#change-a-task-while-runs-are-in-flight) shows it with output.
+
+## When you need `App`
+
+`App` takes `run()`'s arguments without `run_id`, checks them once, and runs the task by id with `app.run(run_id)` or `await app.async_run(run_id)`. Build one to start many runs of a task, to fail on a bad step list at import, or for `keel serve`, `keel runs tick` and `keel temporal worker`.
+
+<include cwd lang="python" meta='title="app.py"'>../docs/snippets/app.py#app</include>
+
+## Next
+
+- [Or let Keel run the steps](/docs/add-keel/steps): a step list built from these pieces.
+- [Step lists API](/docs/reference/api/step-lists): every signature of `Step`, `Tool` and `App`; `run` is on [run() and its result](/docs/reference/api/run).
+- [Troubleshooting](/docs/reference/troubleshooting): what an error or a status asks you to do.

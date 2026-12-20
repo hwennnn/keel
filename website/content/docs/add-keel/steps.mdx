@@ -1,0 +1,88 @@
+---
+title: Or let Keel run the steps
+description: When you'd rather Keel run the steps, write the agent as a list of steps, for approvals with rules, check steps and a retry from one step.
+---
+
+Use this when you'd rather Keel run the steps than keep your own loop. After this page you can write an agent as a list of `Step`s that `run()` runs in order and stores.
+
+A step list (a workflow) fixes the order in your code, and the model fills in the steps. Most agents keep their loop and [wrap it](/docs/add-keel). A step list adds four things a wrapped loop does not have:
+
+- **An approval with a rule.** `Step(approval=True, when=...)` asks a person only when your function says so, with a deadline.
+- **A check step.** `Step(check=True)` reads the real system at the end, and the run is `done` only if it passes.
+- **A retry from one step.** `retry_from` runs a stopped run again from the step you name.
+
+The rest of this page is `examples/email_agent/agent.py`, the email agent as a step list, in four pieces. It has the same tools, systems and tenants as the loop the [Quickstart](/docs/getting-started/quickstart) runs.
+
+## What each piece does
+
+The example uses six kinds of piece. The code for each follows.
+
+| Piece | What it does |
+| --- | --- |
+| `Step("contact", tool=, system="crm", access="read")` | A tool step. It names the system it touches, and the policy's allow list decides before any step runs. See [permissions](/docs/add-keel/permissions). |
+| `Step("draft", prompt=)` | A model step. Its `call_cost` is checked against every cap before the call. See [spend](/docs/add-keel/spend). |
+| `Step("review", approval=True, when=first_contact, timeout=)` | Waits for a person, for two days at most. A deny stops the run before the send. Skipped when `first_contact` returns `False`. It has no tool, so give it `shows=` to show the approver what is decided. See [approval steps](#approval-steps). |
+| `Tool("send", send, reconcile=find_sent)` | Before `send` runs again after a crash, `find_sent` asks the mail server whether the email went out. See [safe retries](/docs/add-keel/retries) and [crash](/docs/add-keel/crash). |
+| `Step("verify", check=True)` | Returns a list of problems. An empty list passes; anything else ends the run `failed`, and the [report](/docs/add-keel/record) says why. |
+
+## Tools
+
+A tool is a plain function. One that takes `input` gets the run's input; one that takes `prior` gets every earlier step's output, by step name. `SYSTEMS` is the example's mock CRM, inbox, search, mail and chat.
+
+<include cwd lang="python" meta='title="examples/email_agent/agent.py"'>../examples/email_agent/agent.py#tools</include>
+
+## The model
+
+`model=` takes a function from a `StepInput` to text, or a provider client. Here a function stands in for the model, so the example runs offline:
+
+<include cwd lang="python" meta='title="examples/email_agent/agent.py"'>../examples/email_agent/agent.py#model</include>
+
+## The steps
+
+The steps say what runs and in what order. The model drafts; the list decides what happens to the draft.
+
+<include cwd lang="python" meta='title="examples/email_agent/agent.py"'>../examples/email_agent/agent.py#steps</include>
+
+## Approval steps
+
+An approval step has no tool, so it has no arguments to show. `shows=` says what the approver reads: a dict of JSON values, or a function that takes `prior` or `input` and returns one.
+
+```python
+Step("review", approval=True, shows=lambda prior: {"draft": prior["draft"]["text"]})
+```
+
+It is shown wherever the request is, and it is part of the request: when it changes, the approval asks again. Only an approval step takes `shows=`.
+
+## The run
+
+The policy file holds the run's cap, the allow list, and each tenant's grants and cap:
+
+<include cwd lang="json" meta='title="examples/email_agent/policy.json"'>../examples/email_agent/policy.json</include>
+
+<include cwd lang="python" meta='title="examples/email_agent/agent.py"'>../examples/email_agent/agent.py#run</include>
+
+`run()` returns a `RunResult`. Its `status` is `done`, `waiting`, `denied`, `failed`, `cancelled` or `interrupted`.
+
+## Run the full example
+
+The example runs five contacts offline, each showing one guardrail. `--dir` keeps the store, so you can read a run afterwards:
+
+```bash
+python -m examples.email_agent --dir agent
+```
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/email.out</include>
+
+- **ana:** the first start returns `waiting` on `review`, and the example approves as sam. A new process dies right after the mail server took the email. The next start reads the finished steps from the store and `reconcile` finds the email, so it is sent once.
+- **ben:** we have written before, so the `when` rule skips the review.
+- **cy:** sam denies the email, and the run stops before the send. Every later start returns `denied` too.
+- **di:** tenant `trial` may not send mail, so the run is refused before its first step.
+- **ed:** tenant `north` has spent $0.06 of its $0.07 cap, and the next draft's $0.02 does not fit, so the model is not called.
+
+From a shell, `keel runs report email-cy --store agent/agent.sqlite` prints the denied run's record. None of these runs waits on an approval when the example ends. On a run that does, `keel runs show RUN --store agent/agent.sqlite` prints each request with its id and the `keel runs approve ... --request ID` command that decides it; see [Approval](/docs/add-keel/approval#approve-or-deny). [Run in production](/docs/guides/production) starts the later runs for you.
+
+## Next
+
+- [Step and run()](/docs/reference/step-and-run): skip a step with `when`, give a step its own model, and every other field.
+- [Use a live model](/docs/guides/live-model): swap the stand-in model for a real one.
+- [Run in production](/docs/guides/production): wake waiting runs and share one store.

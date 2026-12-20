@@ -1,0 +1,48 @@
+---
+title: Make tools safe to retry
+description: Make a tool that writes happen once, even when a run is retried or restarts after a crash.
+---
+
+Use this when a tool writes to a system: it sends, charges, creates or posts. After this page a retry asks the system before it writes again, so the write happens once (an idempotent tool call).
+
+A timeout is unknown, not failed. A process can die after the system took the write and before the result was stored. The retry cannot know, so it writes again.
+
+## Before
+
+Your loop calls a plain function. This mail server does not dedupe:
+
+<include cwd lang="python" meta='title="docs/snippets/add_retries.py (before)"'>../docs/snippets/add_retries.py#before</include>
+
+## After
+
+Wrap the tool with `durable_tool` and give it a `reconcile`: a function that reads the real system. Keel calls it with the tool's arguments before every call of `send`.
+
+- It returns `None`: the write is not there, so `send` runs.
+- It returns anything else: that becomes the result, and `send` is skipped.
+
+<include cwd lang="python" meta='title="docs/snippets/add_retries.py (after)"'>../docs/snippets/add_retries.py#after</include>
+
+The same crash, both ways:
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/add_retries.out</include>
+
+`current_step_key()` is the run's idempotency key for that call: the same string on every retry and restart. A finished call is not run again; its stored result is returned.
+
+## Which one you need
+
+| The system | What you do |
+| --- | --- |
+| Dedupes on a key you send | Send `current_step_key()` as that key. A parameter named `idempotency_key` gets it for you. No `reconcile` needed. |
+| Does not dedupe | Stamp the write with `current_step_key()` and look it up in `reconcile`, as above. |
+| Cannot be read back | Neither works. A crash in that window can write twice. |
+
+Call the tool inside `with wrap_messages(...)` or `with wrap_openai(...)`: the block gives it the store and the run id. On an agent SDK the same `reconcile=` goes on `guarded_tool`: see [Agent SDK integrations](/docs/guides/integrations). In a step list it is `Tool(reconcile=)`.
+
+<Note>
+Keel does not make a write happen once by itself. `reconcile`, or a key the system dedupes on, does.
+</Note>
+
+## Next
+
+- [Limit what your agent may touch](/docs/add-keel/permissions): an allow list per tenant, checked before a tool runs.
+- [Crash cases](/docs/reference/crash-cases): every crash case, with its test.

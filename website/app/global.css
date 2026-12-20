@@ -1,0 +1,152 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+
+/* One accent, teal, on a neutral base. The --keel-* names are also read by the SVGs in public/img. */
+:root {
+  --color-fd-primary: hsl(175, 84%, 26%);
+  --color-fd-primary-foreground: hsl(0, 0%, 100%);
+  --color-fd-ring: hsl(175, 60%, 40%);
+  --keel-accent: hsl(175, 84%, 28%);
+  --keel-accent-foreground: hsl(0, 0%, 100%);
+  --keel-warn: hsl(32, 95%, 44%);
+  --keel-warn-bg: hsl(48, 96%, 89%);
+  --keel-danger: hsl(0, 72%, 51%);
+}
+
+.dark {
+  --color-fd-primary: hsl(172, 66%, 50%);
+  --color-fd-primary-foreground: hsl(180, 30%, 8%);
+  --color-fd-ring: hsl(172, 50%, 45%);
+  --keel-accent: hsl(173, 58%, 39%);
+  --keel-accent-foreground: hsl(0, 0%, 100%);
+  --keel-warn: hsl(38, 92%, 55%);
+  --keel-warn-bg: hsl(32, 60%, 16%);
+  --keel-danger: hsl(0, 84%, 64%);
+}
+
+html {
+  scrollbar-gutter: stable;
+}
+
+html > body[data-scroll-locked] {
+  margin-right: 0px !important;
+  --removed-body-scroll-bar-size: 0px !important;
+}
+
+/* Figures: inlined SVGs and Mermaid diagrams sit on a quiet card. */
+.keel-figure,
+.keel-mermaid {
+  display: block;
+  margin: 1.5rem 0;
+  padding: 1rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.75rem;
+  background: var(--color-fd-card);
+  overflow-x: auto;
+}
+
+.keel-figure svg {
+  display: block;
+  min-width: 640px;
+  height: auto;
+}
+
+.keel-mermaid svg {
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  height: auto;
+}
+
+/* Samples are short and tested: show each one whole, not in a 600px scroll box. */
+figure .fd-scroll-container {
+  max-height: none;
+}
+
+/* Step titles inside <Steps>. */
+.keel-step-title {
+  margin-top: 0 !important;
+}
+
+/* <ResponseField>, Mintlify-shaped parameter rows. */
+.keel-field {
+  padding: 0.75rem 0;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+
+.keel-field-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+  font-size: 0.875rem;
+}
+
+.keel-field-name {
+  font-weight: 600;
+  color: var(--color-fd-primary);
+}
+
+.keel-field-type,
+.keel-field-default {
+  color: var(--color-fd-muted-foreground);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.8125rem;
+}
+
+.keel-field-required {
+  color: var(--keel-danger);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.keel-field-body {
+  margin-top: 0.25rem;
+  font-size: 0.9375rem;
+}
+
+.keel-field-body > :first-child {
+  margin-top: 0;
+}
+
+.keel-field-body > :last-child {
+  margin-bottom: 0;
+}
+
+/* Landing page. The hero sample and its output sit side by side, so their code is a step smaller. */
+.keel-hero-code .fd-scroll-container {
+  font-size: 0.75rem;
+}
+
+.keel-hero-glow {
+  background:
+    radial-gradient(60rem 30rem at 50% -10%, color-mix(in oklab, var(--color-fd-primary) 16%, transparent), transparent 70%);
+}
+
+.keel-grid-bg {
+  background-image:
+    linear-gradient(to right, color-mix(in oklab, var(--color-fd-border) 70%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in oklab, var(--color-fd-border) 70%, transparent) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse at top, black 30%, transparent 75%);
+}
+
+/* <RunAnimation>: the crash label shakes once. */
+@keyframes keel-shake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-3px); }
+  75% { transform: translateX(3px); }
+}
+
+.keel-shake {
+  animation: keel-shake 0.3s ease-in-out 2;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .keel-shake {
+    animation: none;
+  }
+}

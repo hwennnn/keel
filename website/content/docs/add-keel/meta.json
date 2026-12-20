@@ -1,0 +1,14 @@
+{
+  "title": "Add Keel to your agent",
+  "defaultOpen": true,
+  "pages": [
+    "index",
+    "spend",
+    "retries",
+    "permissions",
+    "approval",
+    "record",
+    "crash",
+    "steps"
+  ]
+}

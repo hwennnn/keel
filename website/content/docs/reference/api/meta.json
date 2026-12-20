@@ -1,0 +1,27 @@
+{
+  "title": "API by area",
+  "defaultOpen": false,
+  "pages": [
+    "wrap",
+    "tools",
+    "approvals",
+    "waits",
+    "run",
+    "status",
+    "step-lists",
+    "operator-actions",
+    "reports",
+    "learning",
+    "spend-and-policy",
+    "model-calls",
+    "middleware",
+    "stores",
+    "workers",
+    "telemetry",
+    "temporal",
+    "testing",
+    "errors",
+    "types-and-constants",
+    "integrations"
+  ]
+}

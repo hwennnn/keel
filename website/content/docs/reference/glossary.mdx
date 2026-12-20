@@ -1,0 +1,44 @@
+---
+title: Glossary
+description: One term per concept, as the docs and the code use them.
+---
+
+Use this page to look up a word the docs use. Each term names one thing.
+
+| Term | Meaning |
+| --- | --- |
+| Run | One execution of a task, named by a run id. Starting the same id again continues it. |
+| Task | A name in your task table and what it runs: a step list, or a function that runs your loop. `keel serve`, `keel runs tick` and a Temporal worker start runs from the task table. |
+| Step list | An ordered list of `Step`s that Keel runs for you with `run()` or `App` (a workflow). The other way to use Keel is to wrap the loop you already have. |
+| Step | One unit of a run: a model call, a tool call, a wait, an approval or a check. In a wrapped loop, each model turn and each `durable_tool` call. |
+| Step key | The name of a step's rows, `run_id:step_name`. It is the run's idempotency key for that call. `current_step_key()` returns it inside a tool. |
+| Store | Where runs live: a SQLite file or a Postgres database. |
+| Checkpoint | A finished step's stored output. A start that finds it returns it and does not run the step. |
+| Replay | A start replays a finished step: it returns the checkpoint and calls nothing. `replay()` is different: it runs new code against what a run recorded, in another store. |
+| Lease | A time limit on a claim. While a step's lease is live, no other process may run it: a start raises `LeaseHeld`. Set by `lease_seconds`. |
+| Reserve | Write a call's estimated cost to the store before the call. A reservation counts against the caps. |
+| Settle | Turn a reservation into a charge at the amount that counts, and store the reply with it. |
+| Release | Drop the reservation of a call that failed or was abandoned. A released row is not charged. |
+| Charged | What a run counts against its cap: reserved plus settled, in US dollars (`charged_usd`). |
+| Cap | The most a run (`spend_cap`), a tenant, the whole store (account cap) or a provider may be charged. A call that does not fit is refused and not sent. |
+| Refused, denied | Refused: the allow list, the policy or a cap said no, in code. Denied: a person said no to an approval. A run the allow list refused still reads the status `denied`. |
+| Tenant | The customer or workspace a run belongs to, set by `tenant_id`. A tenant has its own grants, cap and credentials. |
+| System | An outside thing a tool touches, named by `system=`, such as `crm` or `mail`. |
+| Grant | One entry of an allow list: `mail` (read and write), `mail:read` or `mail:write`. |
+| Credential | A tenant's secret for one system, read inside a tool with `current_credential()` and redacted from what is stored. |
+| Reconcile | A read of the real system, run before a tool is called again. Any value but `None` means the write already happened and becomes the result. |
+| Check | A tool step with `check=True` whose function reads the real system and decides whether the run is done. |
+| Wait | A step at which the run returns `waiting` until a signal is stored or a deadline passes. No process is held. |
+| Signal | The payload that ends a wait, stored by `signal()` or `keel runs signal`. |
+| Approval | A wait whose signal is a person's decision from `approve` or `deny`, stored with who, when and a note. |
+| Ready | A run that a start would move on: its signal, decision or deadline has come, a retry queued it, or it was interrupted. |
+| Tick | One pass that starts every ready run once: `keel runs tick` or `tick()`. Nothing else wakes a run by itself. |
+| Operator | The person or program that controls runs from outside: approve, deny, retry, pause, cancel, label. |
+| Label | A person's verdict, `hit` or `miss`, on a run or one step. |
+| Record | What the store keeps of a run, its audit log: steps, tries, spend per call, approvals, refusals and operator actions, as `keel runs report` prints them. |
+| Status | One word for where a run stands. See [How a run works](/docs/reference/how-a-run-works#statuses). |
+
+## Next
+
+- [How a run works](/docs/reference/how-a-run-works): the words in order, from a start to a status.
+- [Quickstart](/docs/getting-started/quickstart): the words in a run you can watch.

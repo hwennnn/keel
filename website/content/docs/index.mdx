@@ -1,0 +1,49 @@
+---
+title: Introduction
+description: Keel is a Python library that puts guardrails on an AI agent. It adds spend caps, writes that happen once, permissions, approvals and a record of every run.
+---
+
+Keel is a Python guardrail layer for AI agents. It wraps the model client and the tools of the agent you already have, and adds spend caps, writes that happen once, permissions, approvals and a record of every run.
+
+No server and no account: runs are stored in a SQLite file. Keel is alpha (0.1.0).
+
+<RunAnimation />
+
+## What goes wrong without it
+
+An agent that calls a paid model and writes to real systems fails in ways a chat bot does not. The model proposes each call; without a check in code, nothing decides.
+
+| What goes wrong | With Keel |
+| --- | --- |
+| A loop ran all night, and the bill was there in the morning. | A model call that does not fit the run's or the tenant's cap is not sent. [Spend](/docs/add-keel/spend) |
+| A retry sent the email twice. | `reconcile` asks the mail server before the tool runs again. [Safe retries](/docs/add-keel/retries) |
+| The model called a tool it should not have. | An allow list per tenant decides before the tool runs. [Permissions](/docs/add-keel/permissions) |
+| Nobody can say who approved it. | Who, when and why are stored, with a deadline. [Approval](/docs/add-keel/approval) |
+| Nobody can say what a run did or cost. | Each turn, tool call, charge, approval and refusal is on the record. [The run record](/docs/add-keel/record) |
+
+A tenant is the customer a run is for. Every word the docs use is in the [glossary](/docs/reference/glossary).
+
+## What kind of guardrails
+
+"Guardrails" often means checks on what goes into a model and what comes out. Keel is not that. It checks what the agent does: what it spends, what it writes, what it may touch and who approved it.
+
+Keel does not add input or output checks, context management, memory or evals. It stops a runaway loop with a spend cap or a [loop limit](/docs/add-keel/spend#stop-a-runaway-loop).
+
+**Tested offline, with fake models,** on the Anthropic and OpenAI Python clients, the [OpenAI Agents SDK, LangGraph and Pydantic AI](/docs/guides/integrations). **Runs on** a SQLite file, Postgres, or [inside Temporal](/docs/guides/temporal).
+
+## Where to start
+
+<Cards>
+  <Card title="Quickstart" href="/docs/getting-started/quickstart">
+    Add Keel to the email agent's loop, offline: a spend cap, an approval, a crash that does not resend, and the record.
+  </Card>
+  <Card title="From a plain loop to a guarded one" href="/docs/guides/from-a-plain-loop">
+    One tool loop, with one guardrail added at a time.
+  </Card>
+  <Card title="Add Keel to your agent" href="/docs/add-keel">
+    One page per guardrail, each with a before and an after.
+  </Card>
+  <Card title="Why Keel" href="/docs/why-keel">
+    When to use it, and when a spend limit, a tracing tool or Temporal is enough.
+  </Card>
+</Cards>

@@ -1,0 +1,14 @@
+{
+  "title": "Guides",
+  "defaultOpen": true,
+  "pages": [
+    "from-a-plain-loop",
+    "production",
+    "dashboard",
+    "integrations",
+    "live-model",
+    "telemetry",
+    "testing",
+    "temporal"
+  ]
+}

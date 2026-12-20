@@ -1,0 +1,19 @@
+{
+  "title": "Reference",
+  "defaultOpen": false,
+  "pages": [
+    "how-a-run-works",
+    "glossary",
+    "step-and-run",
+    "python-api",
+    "api",
+    "cli",
+    "http",
+    "configuration",
+    "troubleshooting",
+    "---Internals---",
+    "crash-cases",
+    "schema",
+    "lower-level"
+  ]
+}

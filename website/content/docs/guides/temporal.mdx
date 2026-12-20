@@ -1,0 +1,120 @@
+---
+title: Run on Temporal
+description: Keep Temporal for scheduling and retries, and add Keel for spend caps, approvals and the record. A step list Keel runs becomes a Temporal workflow.
+---
+
+Use this when you already run Temporal and let Keel run the steps (a [step list](/docs/add-keel/steps)). Keep Temporal: it keeps the run going, and Keel decides what the run may do and what it may spend. After this page a step-list run is a Temporal workflow.
+
+**A wrapped loop or an agent SDK run is not a `keel.temporal` workflow:** `build_worker` takes step-list `App`s only. Call your wrapped loop inside your own Temporal activity instead, with the workflow id as its `run_id`. A retried activity then starts the same Keel run again, so finished turns and tool calls replay from the store and are not billed twice.
+
+One attempt of the run is one activity, not one activity per model call. That is safe here because finished steps are read from the Keel store: a retried attempt repeats none of them and does not bill them again.
+
+```bash
+pip install ".[temporal]"
+```
+
+## The task table
+
+A worker serves a task table: a dict from task name to [`App`](/docs/reference/step-and-run). This table has one task, `follow_up`: a read, an approval and a model step.
+
+<include cwd lang="python" meta='title="examples/production_quickstart.py"'>../examples/production_quickstart.py#tasks</include>
+
+Every worker on the task queue needs the same table and the same store, because any of them may take any attempt. Use a `postgresql://` store when the workers run on more than one host ([Run in production](/docs/guides/production)).
+
+## Try it offline
+
+From a checkout. The first run downloads Temporal's time-skipping test server; nothing else touches the network, and the model is a function.
+
+It starts a worker, starts the run `email-ana`, approves it as sam, and ends with `status:   done, settled $0.01` (one model call, charged once).
+
+```bash
+python -m examples.production_quickstart
+```
+
+## Start and approve a run
+
+Start a dev server and a worker. `TEMPORAL_ADDRESS` and `TEMPORAL_NAMESPACE` pick the server; `--task-queue` defaults to `keel`.
+
+```bash
+temporal server start-dev
+keel temporal worker --app examples.production_quickstart:TASKS
+```
+
+Start a run and approve it from Python:
+
+```python title="start.py"
+import asyncio
+from pathlib import Path
+
+from temporalio.client import Client
+
+from keel import pending_approvals
+from keel.temporal import Decision, RunWorkflow, start_task
+
+STORE = "prod.sqlite"  # the workers' store
+
+
+async def main() -> None:
+    client = await Client.connect("localhost:7233")
+    handle = await start_task(client, "follow_up", "email-ana")
+    while not (Path(STORE).exists() and pending_approvals(STORE, "email-ana")):
+        await asyncio.sleep(0.2)  # until the run asks
+    (asked,) = pending_approvals(STORE, "email-ana")  # what is asked, and its request id
+    decision = Decision("review", by="sam", request=asked["request"])
+    await handle.signal(RunWorkflow.approve, decision)
+    outcome = await handle.result()
+    print(outcome.status)
+
+
+asyncio.run(main())
+```
+
+```bash
+python start.py
+```
+
+```text title="Output"
+done
+```
+
+`tests/tools/test_approvals.py` runs this file as written, against a test server.
+
+A decision names the request its person read, so it is sent once the run waits on `review` and the request exists. Building a `Decision` without `request` raises `TypeError`. A payload sent without one (an older client's) is refused, and so is a decision sent before the run reached the step: it would name no request, so nobody saw what it approves. The workflow's `refused_decisions` query lists each refused decision and why. The run waits on, and a decision with the id goes through. A decision whose id is not asked yet is kept until the run reaches its step, and refused there unless that step asks the same request.
+
+| In Keel | On Temporal |
+| --- | --- |
+| One start of the run | One activity attempt. A step that raised fails the attempt, and Temporal retries it with backoff, up to `max_attempts` (default 10). |
+| `waiting` | The workflow sleeps until a signal arrives or the wait's deadline passes. No cron and no `tick`. |
+| `approve`, `deny`, `signal` | The workflow signals of the same names, with `Decision(step, by, note=None, *, request)` or `WaitSignal(name, payload)`. After a decision stored with the CLI or HTTP, send the `resume` signal. |
+| Cancel | Cancel the workflow. The step in flight finishes; no later step starts. |
+| `denied`, `failed`, `cancelled` | The workflow fails with an `ApplicationError` of type `RunDenied`, `RunFailed` or `RunCancelled`, and is not retried. |
+
+The workflow id is the run id. Stopping a worker (`SIGTERM`) does not stop its runs: Temporal retries the attempt on another worker.
+
+## Read the outputs from the store
+
+| What | Where it is |
+| --- | --- |
+| What `handle.result()` returns | A `RunOutcome`: the `status` and the step names, not the outputs. |
+| The outputs | In the Keel store, so Temporal's 2 MB payload limit does not bind them. Read them with `TASKS["follow_up"].run("email-ana").outputs`, which bills nothing, or with `run_report(store, "email-ana")`. |
+| The run's `input` | In the workflow history. Keep it small and free of secrets, or add a payload codec. |
+
+## Upgrade with runs parked
+
+A run can wait on an approval for days, and you will deploy in the meantime.
+
+- **A step added, or one renamed or removed that the run has no stored work for:** the parked run goes on.
+- **A step renamed or removed that the run has stored work for:** the attempt raises `TaskChanged` and the workflow fails; the store is unchanged. Keep the old step list on the task queue until its parked runs finish, and deploy the new list under a new task name.
+- **A new Keel version:** a parked workflow replays its history through the new code when it wakes, so the new code must send the commands that history holds. A workflow parked by a pre-release build does not replay on this release: let it finish, or cancel it, before you move its task queue. Upgrade every worker on the task queue before you rely on something new.
+- **No rollback** past a version a parked run has already woken under. Roll forward to a fix.
+
+## Limits
+
+- One attempt is one activity. A step that fails late repeats no finished step, but Temporal's history shows attempts, not steps: read steps in the Keel record.
+- Every worker on the task queue needs the same store.
+- A wrapped loop or SDK run inside your own activity is not tested on Temporal. A retry within 30 seconds of a killed attempt raises `LeaseHeld` until the dead attempt's lease runs out, so give the activity a retry backoff longer than that.
+
+## Next
+
+- [The dashboard](/docs/guides/dashboard): shows these runs too.
+- [Crash cases](/docs/reference/crash-cases): what a crash at each point leaves, the same as without Temporal.

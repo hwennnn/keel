@@ -1,0 +1,53 @@
+---
+title: Survive a crash
+description: Start the same run id again after a crash. Finished model turns and tool calls are read from the store and are not paid for twice.
+---
+
+Use this when a run is long enough that a deploy, a timeout or a dead machine can interrupt it. After this page a restart goes on from where the run stopped.
+
+Keel stores each model turn and tool call as it finishes. A restart reads those from the store instead of paying for them again, and asks `reconcile` before it repeats a write.
+
+## Before
+
+A crash after the first turn loses it. The next start calls the model from the top and pays for that turn again:
+
+<include cwd lang="python" meta='title="docs/snippets/add_crash.py (before)"'>../docs/snippets/add_crash.py#before</include>
+
+## After
+
+Wrap the client and give the run an id. Start the same id again after a crash:
+
+<include cwd lang="python" meta='title="docs/snippets/add_crash.py (after)"'>../docs/snippets/add_crash.py#after</include>
+
+`after_turn` runs after each real model call, once its reply is stored. A test can use it to kill the process:
+
+<include cwd lang="python" meta='title="docs/snippets/add_crash.py (kill it after the first turn)"'>../docs/snippets/add_crash.py#kill</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/add_crash.out</include>
+
+The same holds with tools. In `examples/email_loop.py`, the program the [Quickstart](/docs/getting-started/quickstart) runs, the process dies right after the mail server took the email, and the next start sends nothing again:
+
+<include cwd lang="text" meta='title="python -m examples.email_loop"'>../docs/snippets/email-loop.out</include>
+
+## What a restart does
+
+"Replays" here means: returns the stored result and calls nothing.
+
+| When the process died | The next start |
+| --- | --- |
+| After a turn or tool call returned and was stored | Replays it. No call, no charge. |
+| During a model call, before its reply was stored | Calls the model again. A turn that returned is not called again and is billed once. |
+| During a tool that writes | Runs the tool again, unless [`reconcile`](/docs/add-keel/retries) finds the write. |
+
+`wrap_openai` replays the same way. On an agent SDK, start the run again with the same `store` and `run_id` in a new `guarded_model`: see [Agent SDK integrations](/docs/guides/integrations).
+
+## Limits
+
+- **Send the same request.** A turn replays only when the loop sends the same request for that run id. A timestamp or a fresh search result in the prompt makes it a new request: fetch values that change in a `durable_tool`, whose result is stored.
+- **Wait out a dead process.** A process running a call holds a lease on it, a claim that runs out 30 seconds after the process stops renewing it. A second start before then raises `LeaseHeld` and changes nothing, since Keel cannot tell yet whether the first is still running. Wait and start again.
+- **A tool without `reconcile` runs again** when the process died before its result was stored.
+
+## Next
+
+- [Or let Keel run the steps](/docs/add-keel/steps): when you'd rather Keel run a list of steps, for `when` rules and check steps.
+- [How a run works](/docs/reference/how-a-run-works): what is stored, and when.

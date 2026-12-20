@@ -1,0 +1,120 @@
+---
+title: Crash cases and guarantees
+description: What each crash, second worker and shutdown leaves in the store, what the next start does, the test that proves it, and what Keel does not guarantee.
+---
+
+Use this page to look up one exact case, or to see what Keel promises today and what it does not. [Survive a crash](/docs/add-keel/crash) is the short version. Every case runs on SQLite, and on Postgres when the suite has a server.
+
+## The rule
+
+A step is finished when its result is stored under its step key, `{run_id}:{step}`. The next start reads that row and calls neither the model nor the tool. A step that is not finished runs again, and what "again" costs depends on where the process stopped.
+
+## A model step
+
+| The process stops | The next start | Test |
+| --- | --- | --- |
+| Before the reservation | Reserves, then calls once. | [`test_a_failure_before_reserve_leaves_no_row`](https://github.com/hwennnn/keel/blob/main/tests/run/test_run_api.py) |
+| After the reservation, before the model returns | Inside the lease: `LeaseHeld`, and no new row. After it: releases the row, which is not charged, reserves a new one and calls once. | [`test_resume_within_the_lease_does_not_add_a_row`](https://github.com/hwennnn/keel/blob/main/tests/run/test_run_api.py), [`test_a_crash_before_reply_runs_again`](https://github.com/hwennnn/keel/blob/main/tests/run/test_run_api.py) |
+| After the model returned, before the checkpoint | Inside the lease: `LeaseHeld`. After it: releases the row, reserves a new one and calls once, as above. | [`test_a_crash_before_reply_runs_again`](https://github.com/hwennnn/keel/blob/main/tests/run/test_run_api.py) |
+| After the checkpoint, before settle | Does not call again. Replays the checkpoint and settles the row it left, whoever holds it. | [`test_a_resume_after_a_crash_returns_the_stored_reply_and_bills_once`](https://github.com/hwennnn/keel/blob/main/tests/run/test_run_api.py) |
+| After settle | Replays the checkpoint. | [`test_a_resume_after_a_crash_returns_the_stored_reply_and_bills_once`](https://github.com/hwennnn/keel/blob/main/tests/run/test_run_api.py) |
+| The call returns after its lease was lost | The call is billed late: on the step's row while no other worker took it, and the reply is checkpointed after the bill, so the next start replays it and calls nothing. A row another worker took stays that worker's, and the call is billed on a `{step}#late` row. | [`test_a_late_billed_reply_replays_on_the_next_start`](https://github.com/hwennnn/keel/blob/main/tests/money/test_billed_once.py) |
+
+A model that raises is not a crash: its reservation is released, and `run()` raises without calling again ([`test_a_failing_model_step_is_called_once_per_run`](https://github.com/hwennnn/keel/blob/main/tests/run/test_steps.py)).
+
+## A tool step
+
+| The process stops | The next start | Test |
+| --- | --- | --- |
+| During the function | Inside the lease: `LeaseHeld`. After it: calls the function again with the same `current_step_key()`. | [`test_a_killed_tool_waits_out_the_lease`](https://github.com/hwennnn/keel/blob/main/tests/crash/test_crash_matrix.py) |
+| After the write, before the result is stored | Asks the tool's `reconcile` first, which finds the write. Without one, the function is called again. | [`test_a_crash_after_creating_the_account_leaves_exactly_one_account`](https://github.com/hwennnn/keel/blob/main/tests/guarantees/test_r3_reconcile.py) |
+| The function runs longer than the lease | The lease is renewed, so a second start gets `LeaseHeld`. A worker whose lease was taken does not store its result and gets `Fenced`. | [`test_a_long_tool_keeps_the_lease_until_it_returns`](https://github.com/hwennnn/keel/blob/main/tests/crash/test_crash_matrix.py) |
+
+A function that raises is called once per `run()` unless the step has a `retry` ([`test_a_failing_tool_step_is_called_once_per_run`](https://github.com/hwennnn/keel/blob/main/tests/run/test_steps.py)). Its side effect is not rolled back.
+
+A write step may retry only with a `reconcile` ([`test_a_write_step_with_reconcile_retries_and_writes_once`](https://github.com/hwennnn/keel/blob/main/tests/run/test_steps.py)).
+
+## A wrapped loop
+
+A `wrap_messages` or `wrap_openai` turn is a model step. A `durable_tool` call is keyed `{run}:tool:{name}:{index}`; its arguments are not part of the key, and a stored call replayed with different arguments raises `StepMismatch`.
+
+| Case | What happens | Test |
+| --- | --- | --- |
+| A turn's reply is stored, the worker dies before settle | The next call reads the reply and settles the row, late if the lease ran out. A row a live second worker claimed is that worker's. | [`test_a_replay_settles_a_claimed_row_when_its_lease_ran_out_or_no_token_says_whose_it_is`](https://github.com/hwennnn/keel/blob/main/tests/money/test_billed_once.py), [`test_a_replay_leaves_the_row_a_live_second_worker_claimed`](https://github.com/hwennnn/keel/blob/main/tests/money/test_billed_once.py) |
+| A worker's row was taken over before it settled | It bills its call once, on its own row or a `#late` row, and raises `HoldLost` unless its reply is the stored one. | [`test_a_settle_that_lost_its_row_bills_the_call_once`](https://github.com/hwennnn/keel/blob/main/tests/money/test_billed_once.py) |
+| A priced tool (`cost=`), crash during the function | The reservation stays. After the lease, the next call claims it and runs the function once more. | [`test_an_unpriced_crash_resumes_as_priced_spend`](https://github.com/hwennnn/keel/blob/main/tests/tools/test_durable_tool.py) |
+| A priced tool, crash after the result is stored, before settle | The function is not run. The reserved row is settled at the stored cost. | [`test_a_crash_after_the_checkpoint_still_settles`](https://github.com/hwennnn/keel/blob/main/tests/crash/test_crash_matrix.py) |
+| A priced tool loses its hold after the function returned | That call raises `HoldLost` and stores nothing, so the next call runs the function again. Each call is billed once. | [`test_a_run_that_lost_its_hold_is_billed_late_and_the_rerun_is_billed_too`](https://github.com/hwennnn/keel/blob/main/tests/money/test_billed_once.py), [`test_both_calls_of_a_taken_over_tool_are_billed_once`](https://github.com/hwennnn/keel/blob/main/tests/money/test_billed_once.py) |
+| An unpriced tool | Holds a lease that is not spend. A second caller gets `LeaseHeld`. A stored result, including `None` or a failure, is replayed. | [`test_two_processes_run_an_unpriced_tool_once`](https://github.com/hwennnn/keel/blob/main/tests/tools/test_durable_tool.py) |
+| A tool's `Retry`: crash during a backoff, or retries used up | The attempt count is stored: the next start runs the next attempt. A used-up failure is stored and raised again, with the message the function raised, without calling it. | [`test_a_killed_process_finishes_without_redoing_work`](https://github.com/hwennnn/keel/blob/main/tests/crash/test_crash_matrix.py), [`test_a_replayed_failure_raises_its_message_with_or_without_retry`](https://github.com/hwennnn/keel/blob/main/tests/tools/test_durable_tool.py) |
+
+Work that is not a step, such as code between two tool calls in your loop, can run again.
+
+## Two workers, and a shutdown
+
+Every lease has an owner token and a fence counter. Taking over an expired lease writes a new token, and every write that depends on the lease checks it. A worker that wakes after a takeover gets `LeaseHeld`, `HoldLost` or `Fenced`, and changes nothing ([`test_a_whole_run_survives_a_crash_anywhere`](https://github.com/hwennnn/keel/blob/main/tests/crash/test_crash_matrix.py)).
+
+| Case | Result | Test |
+| --- | --- | --- |
+| Two workers start one run | Each step runs once. Spend equals a single run. | [`test_two_workers_do_not_double_charge`](https://github.com/hwennnn/keel/blob/main/tests/crash/test_crash_matrix.py) |
+| A second worker arrives mid-tool, lease live | It gets `LeaseHeld` and does not run the tool. | [`test_a_live_lease_keeps_the_other_worker_out`](https://github.com/hwennnn/keel/blob/main/tests/crash/test_crash_matrix.py) |
+| The first worker wakes after its lease expired | It is fenced: no second settle, no overwrite. | [`test_an_expired_lease_fences_the_worker_that_wakes_late`](https://github.com/hwennnn/keel/blob/main/tests/crash/test_crash_matrix.py) |
+| `SIGTERM` at a step boundary | The worker releases its lease, the run reads `interrupted`, and the next worker continues at once. | [`test_sigterm_hands_the_run_on_and_the_next_worker_continues`](https://github.com/hwennnn/keel/blob/main/tests/crash/test_drain.py) |
+| A call returns after the drain grace | It is billed and stored, since the provider was paid. A `durable_tool` then raises `Drained`, and starts no new call past the grace. | [`test_sigterm_past_the_grace_bills_the_call_that_returned`](https://github.com/hwennnn/keel/blob/main/tests/crash/test_drain.py), [`test_a_tool_past_the_grace_calls_nothing`](https://github.com/hwennnn/keel/blob/main/tests/money/test_billed_once.py) |
+| `SIGTERM`, then `SIGKILL` mid-call | As a crash: the next worker continues the run after the lease. | [`test_a_whole_run_survives_a_crash_anywhere`](https://github.com/hwennnn/keel/blob/main/tests/crash/test_crash_matrix.py) |
+
+`keel serve` and the Temporal worker handle `SIGTERM` for you; in your own worker, call `install_term_stop()` on the main thread. Set your platform's kill wait above `KEEL_DRAIN_SECONDS` (25 by default). A second signal exits at once.
+
+Two broader tests kill at random. [`test_a_whole_run_survives_a_crash_anywhere`](https://github.com/hwennnn/keel/blob/main/tests/crash/test_crash_matrix.py) kills one run at a seeded point and requires the same effects, spend and status as a run that was never killed.
+
+`python -m tests.soak` runs many runs on real `keel serve --queue` workers under random kills, drains, double starts and operator actions, then audits the store ([`tests/soak/test_soak.py`](https://github.com/hwennnn/keel/blob/main/tests/soak/test_soak.py)).
+
+## Run status
+
+When more than one status word could apply to a stored run, the first of these wins:
+
+1. `cancelled`: a cancel is stored.
+2. `queued`: marked by `retry_from`.
+3. `denied`, then `waiting`.
+4. `failed`: a check failed or a wait timed out.
+5. `done`: a wrapped block returned.
+6. `interrupted`: a worker drained.
+7. `running`: a live lease.
+8. `done` or `failed`: the last start finished, or raised.
+9. `interrupted`: the worker died and its lease expired.
+
+[`test_each_operator_status`](https://github.com/hwennnn/keel/blob/main/tests/ops/test_status_and_report.py) walks each word.
+
+## Guarantees
+
+Each row is proved by tests against fake systems that keep their state in files. The test file and the limits of each row are in [docs/guarantees.md](https://github.com/hwennnn/keel/blob/main/docs/guarantees.md).
+
+| | Guarantee | Limits | Read more |
+| --- | --- | --- | --- |
+| R1 | A run starts again after a crash at any point. A finished step is not run or billed again. | | [Survive a crash](/docs/add-keel/crash) |
+| R2 | Every tool names a system; an allow list decides; a run that lacks a grant is refused before its first step. | | [Permissions](/docs/add-keel/permissions) |
+| R3 | A write has a stable idempotency key and a `reconcile` hook. A deploy that renames or removes a step with stored work is refused. | | [Safe retries](/docs/add-keel/retries) |
+| R4 | A wait survives restarts, has a timeout path and holds no worker. | Nothing wakes a run by itself: call `keel runs tick`. | [Run in production](/docs/guides/production) |
+| R5 | An approval over Python, CLI or HTTP records who and when, and expires. | | [Approval](/docs/add-keel/approval) |
+| R6 | A check in code decides that a run is done, never the model's claim. | | [Step and run()](/docs/reference/step-and-run) |
+| R7 | Grants, caps and credentials are per tenant. | Step arguments are stored as given. The HTTP service has no per-tenant access control. | [Permissions](/docs/add-keel/permissions) |
+| R8 | A run report a non-engineer can read. | Step arguments are not shown. | [The run record](/docs/add-keel/record) |
+| R9 | Operator control over HTTP, all audited. | One shared token; `by` is self-reported. | [HTTP API](/docs/reference/http) |
+| R10 | Hit or miss labels, and replay of a recorded run with the model steps you name run again. | | [Learning API](/docs/reference/api/learning) |
+
+## Not guaranteed today
+
+- A cap that can never be passed. A call that does not fit is not sent, but a provider bill above the estimate can leave the total over a cap by that difference, once per call in flight.
+- Stopping a provider from billing a call already in flight when the lease was lost. The late row records the cost; it cannot cancel it.
+- A write that happens once without your help. A tool whose process dies after the write and before the result is stored writes again, unless the system dedupes on `current_step_key()` or the tool has a `reconcile`.
+- Fencing for a model call you reserve yourself on `SpendLedger`, outside `run()`, `App` and the wrap helpers.
+- Per-tenant access control on `keel serve`. Whoever holds the token drives every tenant's runs.
+- Keeping a secret Keel never saw out of the store. The store drops only values `current_credential()` returned in this process (the 256 most recent per tenant) and provider keys Keel's clients hold. Anything else, `Step(args=)`, run `input`, approval arguments and a key echoed in an error included, is stored as given and masked only where it is shown. Protect the store: see [Run in production](/docs/guides/production#protect-the-store-it-holds-secrets).
+- SQLite as a lease clock across hosts. It uses the host clock. Use Postgres.
+- A store in a child that `os.fork` made during Keel work. It raises `ForkedStore`. Use `spawn` or `forkserver`.
+- One Temporal activity per step. One attempt of the whole run is one activity; the Keel store records which steps finished.
+
+## Next
+
+- [Survive a crash](/docs/add-keel/crash): what a restart does, with output.
+- [Store schema](/docs/reference/schema): the rows these cases read and write.

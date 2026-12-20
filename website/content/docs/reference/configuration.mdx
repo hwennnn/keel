@@ -1,0 +1,116 @@
+---
+title: Configuration
+description: The policy file, the caps, every KEEL_* environment variable, the install extras and what a live model call needs.
+---
+
+Use this page to look up a policy key, a cap, an environment variable or an extra. [Cap what your agent spends](/docs/add-keel/spend) and [Permissions](/docs/add-keel/permissions) show the caps and grants in use.
+
+## The policy file
+
+`Policy.from_file(path)` reads one JSON object and refuses a key it does not know. `Policy.from_env()` reads the file `KEEL_POLICY` names and overlays the environment: a set variable wins over the file, and `KEEL_ENV` selects a block of `environments` that wins over the top level.
+
+In code, `Policy(spend_cap=, tools=, tenant_tools=, tenant_caps=, provider_caps=, ...)` takes the same values.
+
+<include cwd lang="json" meta='title="policy.json"'>../docs/snippets/policy.json</include>
+
+<include cwd lang="python" meta='title="policy_file.py"'>../docs/snippets/policy_file.py#load</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/policy_file.out</include>
+
+The `staging` block sets the spend cap to $0.50, because `"environment": "staging"` selects it.
+
+| Key | Shape | Meaning |
+| --- | --- | --- |
+| `spend_cap` | dollars, above zero | The cap for one run. A writer or migrator must set it; a reader may omit it. |
+| `account_cap` | dollars, or absent | The cap across every run in the store. |
+| `account_cap_per` | `day`, `month`, `lifetime`, or absent | The window `account_cap` counts spend over, in UTC. Absent is `lifetime`. |
+| `provider_caps` | object of provider to dollars | A cap on the calls to one provider. Names are compared in lowercase. |
+| `tools` | list, or absent | Systems a tool may touch: `mail` grants read and write, `mail:read` or `mail:write` one. Absent or empty refuses every system. `KEEL_TOOL_ALLOW`, when set, wins. A `Policy` passed to a run narrows it, and `tool_allow` narrows it further. |
+| `tenants` | object, or absent | Tenant id to `{"tools": [...], "tenant_cap": N}`. When present, a run's grants are narrowed to its tenant's list, and a tenant it does not name may use nothing. No `tools` key leaves the tenant's grants as they are; `[]` refuses every system. `tenant_cap` caps all of that tenant's runs together, and `"tenant_cap_per": "day"` (or `month`) makes it count since midnight UTC (or the first of the month). |
+| `providers`, `models` | list, or absent | Providers and models a run may use. Absent does not restrict; an empty list refuses all. |
+| `role` | `reader`, `writer`, `migrator` | Absent means `writer`. A reader cannot reserve; a writer verifies the catalog and cannot create it; a migrator creates it and cannot reserve. |
+| `migrate` | list of `create`, `verify`, `off` | What the store may do to its tables when it opens. Absent means all three. |
+| `network` | `true` or `false` | Whether a provider call may open a socket. Absent means `false`. |
+| `store`, `ledger` | string | The store path or URL, and a second database for spend. Without `ledger`, spend goes to `store`. |
+| `environment`, `environments` | string, object | The name of the block to use, and the named blocks. A block may set every other key. |
+
+## Caps
+
+Every cap is a float in US dollars. Each is checked in the same transaction as the reservation, across every worker on the store. Use Postgres when workers run on more than one host.
+
+| Cap | Set it with | Counts |
+| --- | --- | --- |
+| Run | `spend_cap=` on `run`, `App` (default $1) and the wrap helpers; `spend_cap` in the policy | One run, with its child runs. |
+| Tenant | `tenants.<id>.tenant_cap`, or `Policy(tenant_caps=)`, with `tenant_id=` | Every run of that tenant. |
+| Account | `account_cap=`, or `account_cap` in the policy | Every run in the store. |
+| Provider | `provider_caps.<provider>`, or `KEEL_OPENAI_CAP` | Every call to that provider. |
+
+A tenant or account cap can count a window instead of all spend:
+
+| Window | Resets at | Policy key |
+| --- | --- | --- |
+| All time (default) | Never | `Policy(tenant_caps={"north": 5.00})` |
+| Day | 00:00 UTC | `Policy(tenant_caps={"north": Cap(5.00, per="day")})` |
+| Month | 00:00 UTC on the 1st | `Policy(account_cap=Cap(200, per="month"))` |
+
+- A live reservation counts in every window while it is live. A charge counts in the window it settled in, a late bill and a reservation claimed back after a crash included.
+- A reservation with no lease (a loose call's, `SpendGuard.authorize`'s) counts in every window for an hour after it was made, then in the window it was made in, so one a crash left behind never fills later days. Lifetime caps count it until it is settled or released with `keel runs release-hold`. While its call is in flight, its process renews it (a wrapped call, or `SpendGuard.authorized`), so it counts in every window meanwhile; renewal stops when the call is gone and after 4 hours at most. A settle after a release still records the charge.
+- A window holds only on `account_cap` and tenant caps. A `Cap` with a window is refused as a run's or tool's `spend_cap`, a wrapper's `spend_cap` or a provider cap, since those count everything ever charged.
+- A run the cap refused goes on once the window turns; `keel runs tick` checks the current window. Caps of different windows all hold, so a daily cap under a lifetime cap stops at the lifetime cap.
+- With a `policy`, a run is held to the smaller of its own cap and the policy's. `spend_cap=None` leaves only the other caps.
+- A call that does not fit raises `BudgetExceeded` and is not sent. The run reads `failed` with `stopped_by_cap` true.
+- A cap is not stored with the run: raise it where the task sets it, and the next `keel runs tick` continues the run. The run's failed mark stores the refusal (`cap`: kind, window, spent, amount, limit), which `tick` reads. `tick` cannot check a provider cap, so start that run yourself.
+- Settling does not check the cap again. A provider bill above the estimate can pass a cap by that difference, once for each call in flight at the time; `over_cap` says so, and the next reservation is refused.
+- A call that answered after its worker lost the lease is recorded as `late_billed`, once. See [how far a cap can be passed](/docs/add-keel/spend#how-far-a-cap-can-be-passed).
+- A provider client reserves an estimate (twice a four-characters-per-token count of the prompt, plus `KEEL_MAX_OUTPUT_TOKENS` at the output price) and settles at the priced usage. A function model reserves and settles `call_cost`.
+
+## Environment variables
+
+{/* tests/docs/test_docs.py checks this table against the KEEL_* names the code reads. */}
+
+| Name | Meaning |
+| --- | --- |
+| `KEEL_STORE` | Store path or URL. Every `keel` command that takes `--store` uses it when the flag is left out. |
+| `KEEL_POLICY`, `KEEL_ENV` | The path of the policy file, and the name of its `environments` block to use. |
+| `KEEL_TOOL_ALLOW` | Comma-separated systems, each bare or with `:read` or `:write`. When set, even to an empty value, it is the operator allow list and wins over the policy's `tools`. |
+| `KEEL_ROLE`, `KEEL_MIGRATE` | `reader`, `writer` or `migrator` (unset is `writer`); comma-separated `create`, `verify` and `off`. |
+| `KEEL_ALLOW_NETWORK` | `1` allows a provider call to open a socket. Only `1` is true. |
+| `KEEL_PROVIDER` | `anthropic`, `openai`, `gemini` or `anthropic-compatible`. |
+| `KEEL_MODEL` | Model id. Unset is the Haiku id for Anthropic and `gpt-5-mini` for OpenAI. |
+| `KEEL_API_KEY`, `KEEL_BASE_URL` | The Anthropic key and base URL when `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` are unset, and those of an Anthropic-compatible provider. The OpenAI client reads neither. |
+| `KEEL_PRICE_IN_PER_MTOK`, `KEEL_PRICE_OUT_PER_MTOK` | Input and output dollars per million tokens. Set both or neither. |
+| `KEEL_MAX_OUTPUT_TOKENS` | Output tokens assumed when a live call's cost is estimated. Unset is 1024. |
+| `KEEL_SPEND_CAP`, `KEEL_ACCOUNT_CAP` | The run cap (unset is 1) and account cap (unset is 10) for a live call made outside a run. Read by `Policy.from_env()` as `spend_cap` and `account_cap`. |
+| `KEEL_TICK_STALE_MINUTES` | How old the last `keel runs tick` may be, in minutes, before `keel runs health`, `GET /health` and the dashboard call it stale. Unset is 10. |
+| `KEEL_OPENAI_CAP` | The cap on calls to `openai`, in dollars. Unset is 10. The policy's `provider_caps.openai`. |
+| `KEEL_LEDGER_PATH`, `KEEL_RUN_ID` | For a live call made outside a run: the spend database (unset is `keel_spend.sqlite` in the current directory) and the run id (unset is `live`). Give concurrent workers distinct run ids. |
+| `KEEL_SERVE_TOKEN`, `KEEL_SERVE_ALLOWED_HOSTS` | The bearer token of `keel serve`, and more `Host` names it answers, comma-separated. |
+| `KEEL_DRAIN_SECONDS` | How long a worker may finish its in-flight step after `SIGTERM` or `SIGINT`. Unset is 25. |
+| `KEEL_TELEMETRY` | Any other value reports every run through OpenTelemetry, as `keel.telemetry.instrument()` does, to the global providers your OpenTelemetry setup (or `opentelemetry-instrument`) makes. Empty, `0`, `false`, `off`, `no` or `none` leaves it off. Needs the `otel` extra. See [Telemetry](/docs/guides/telemetry). |
+| `KEEL_THREAD_HOOK` | `0`, `false`, `no` or `off` stops threads started inside a model step from inheriting the step. See [Lower-level API](/docs/reference/lower-level). |
+| `KEEL_SECRET_NAMES` | More secret words, comma-separated, read with the built-in rule (a word in any part of a name): `ssn,card_number` masks `customer_ssn` and `cardNumber` wherever a run is shown but the approval view (broad masking). See [What counts as a secret](/docs/add-keel/permissions#what-counts-as-a-secret). |
+| `KEEL_SECRET_ENV` | Env var names, comma separated, whose values are secrets: `DB_PASSWORD,STRIPE_KEY`. Each value of 8 characters or more is masked, by exact value, wherever a run is shown, the approval view included, which masks nothing by name. A shorter value is ignored, with one warning, since it would match ordinary text. The store keeps the value as the run produced it, so a later step, a model reply and a replayed error see what the live run saw, and an error a `run()` step raises to your code keeps it. Set it where the dashboard, the CLI and the workers run. See [What counts as a secret](/docs/add-keel/permissions#what-counts-as-a-secret). |
+| `KEEL_DEBUG` | `1` prints the traceback, with the store password hidden, after the one-line message for a store error. |
+| `KEEL_PG_LOCK_WAIT_SECONDS`, `KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS` | On Postgres, how long a writer waits for the store's write lock (unset is 20), and how long opening a store waits while `keel migrate` holds it (unset is 120), before `LockNotAvailable`. Zero waits without end. |
+| `KEEL_PG_IDLE_TRANSACTION_SECONDS`, `KEEL_PG_DEAD_PEER_SECONDS` | On Postgres, how long a Keel transaction may sit idle before the server ends it (unset is 10), and how long a server may answer nothing before Keel drops the connection (unset is 20). Zero turns each off. |
+
+## Extras and live models
+
+| Extra | Adds |
+| --- | --- |
+| `serve` | `jinja2`, for `keel serve`: the HTTP API and the dashboard. Without it `keel serve` exits 1 and names the extra. |
+| `postgres` | `psycopg`, for a Postgres store. |
+| `anthropic`, `openai` | The provider SDKs: to pass your own SDK client to `wrap_messages` or `wrap_openai`, and for `provider_client()`. |
+| `temporal` | `temporalio`, to run a task as a Temporal workflow. |
+| `pydantic-ai`, `langgraph`, `openai-agents` | The agent SDK, for its adapter in [`keel.integrations`](/docs/guides/integrations). |
+| `dev` | pytest, ruff and the build tools. |
+
+From a checkout: `python -m pip install ".[postgres]"`. `import keel` imports none of them, and the core install depends only on `httpx`. `provider_client()` builds the `anthropic` or `openai` SDK's client, so it needs that extra, and a missing one raises `MissingExtra` with the `pip install` line. It refuses to build one unless `KEEL_ALLOW_NETWORK=1`, so a key on its own never dials out.
+
+Set `ANTHROPIC_API_KEY`, or `KEEL_PROVIDER=openai` and `OPENAI_API_KEY`, and pass `model=provider_client()`.
+
+## Next
+
+- [Cap what your agent spends](/docs/add-keel/spend): the caps, cap windows and loop limits in use.
+- [Limit what your agent may touch](/docs/add-keel/permissions): the allow list in use.
+- [Run in production](/docs/guides/production): roles, Postgres and `keel serve`.

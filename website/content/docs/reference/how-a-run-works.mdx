@@ -1,0 +1,60 @@
+---
+title: How a run works
+description: What a run writes to the store at each point of a step, and so what a restart finds.
+---
+
+Use this page when you need to know what Keel has stored at some point in a run: to read a status, to reason about a crash, or to debug a run that stopped.
+
+## Words
+
+Run, task, step and store are defined in the [glossary](/docs/reference/glossary). One more matters here:
+
+| Word | Meaning |
+| --- | --- |
+| Step key | The name of a step's rows: `run_id:step_name`, such as `email-ana:send`. A start finds a step's work by it, which is why a run id never contains `:`. A `durable_tool` call is keyed `run_id:tool:name:index`. |
+
+A step with a stored result is finished. A later start reads the result and calls neither the model nor the tool.
+
+## A model step, in four moves
+
+1. **Reserve.** The call's estimated cost is written as a `reserved` row and checked against the run, tenant, account and provider caps. If it does not fit, `BudgetExceeded` is raised and the model is not called.
+2. **Call.** The model runs. The row carries a lease, renewed about every third of `lease_seconds`, so a second process that starts the same run gets `LeaseHeld`.
+3. **Settle.** The row becomes `settled` at the priced usage, with the reply text on it.
+4. **Checkpoint.** The step's output is stored under the step key. The step is finished.
+
+A tool step under `run()` takes a lease, calls your function and stores the result. It reserves nothing: only a `durable_tool` you give a `cost=` reserves. A dict result is stored as it is, anything else as `{"value": result}`.
+
+## What a crash leaves
+
+| The process dies | The store holds | The next start |
+| --- | --- | --- |
+| Before the reservation | Nothing for the step. | Reserves and calls once. |
+| During the model call | A `reserved` row with no reply, and a lease. | Inside the lease: `LeaseHeld`. After it: releases the row, which is not charged, and calls once. |
+| After the reply, before the checkpoint | A `reserved` row and a lease, as above. | The same as during the model call: the reply was never stored. |
+| After the checkpoint, before the settle | A checkpoint and a `reserved` row. | Does not call the model. Replays the checkpoint and settles the same row. |
+| After the checkpoint | A settled row and a checkpoint. | Replays the step. |
+| During a tool function | A lease and no result. The outside system may hold the write. | After the lease: asks the tool's `reconcile`, if it has one. When that finds nothing, calls the function again with the same `current_step_key()`. |
+
+[Survive a crash](/docs/add-keel/crash) shows this on the email agent. [Crash cases](/docs/reference/crash-cases) lists every case with the test that proves it.
+
+## Statuses
+
+`run()` returns a `RunResult` whose `status` is one of the first seven. `run_status()`, `keel runs`, `GET /runs/<id>` and the report read the same words from the store, plus two more.
+
+| `status` | Meaning |
+| --- | --- |
+| `done` | Every step finished. |
+| `waiting` | The run reached a wait or an approval. `waiting_on` names it. No process is held. |
+| `denied` | A person denied an approval. Read from the store: also a run whose tool step the allow list refused. |
+| `failed` | A check failed or a wait passed its deadline. Read from the store: also a run whose last start raised. |
+| `cancelled` | An operator cancelled the run. It does not start again. |
+| `interrupted` | The process was asked to stop between steps. Read from the store: also a run whose process died. Start it again to continue. |
+| `queued` | Store only: marked to start again and not started yet. |
+| `running` | Store only: a process holds the run now. |
+
+`PermissionDenied`, `BudgetExceeded` and `LeaseHeld` are raised instead of returned, because each needs a change before the run can go on. [Step and run()](/docs/reference/step-and-run#what-run-returns) says what to do for each status.
+
+## Next
+
+- [Step and run()](/docs/reference/step-and-run): every field and argument.
+- [Troubleshooting](/docs/reference/troubleshooting): what a status or an error asks you to do.

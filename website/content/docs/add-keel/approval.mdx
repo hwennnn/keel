@@ -1,0 +1,117 @@
+---
+title: Require a person's approval
+description: Stop a tool call before it writes until a person approves or denies it, with who, when and why stored, and the decision bound to the call's arguments.
+---
+
+Use this when a person must say yes before the agent acts: a first email to a contact, a payment, a change to an account. After this page each such call waits for that person (human-in-the-loop approval), for minutes or for days, without holding a process.
+
+## Before
+
+The loop sends what the model drafted. Nobody was asked:
+
+<include cwd lang="python" meta='title="docs/snippets/add_approval.py (before)"'>../docs/snippets/add_approval.py#before</include>
+
+## After
+
+Name an approval on the tool. `approval_when` gets the call's arguments and says which calls need one; leave it out and every call does:
+
+<include cwd lang="python" meta='title="docs/snippets/add_approval.py (after)"'>../docs/snippets/add_approval.py#after</include>
+
+The first start raises `RunSuspended` at the send, and the process can exit. After the decision, start the same run id again. The finished model turn is read from the store, not called again, and the send runs:
+
+<include cwd lang="python" meta='title="docs/snippets/add_approval.py (approve, then start again)"'>../docs/snippets/add_approval.py#decide</include>
+
+<include cwd lang="python" meta='title="docs/snippets/add_approval.py (a denial, and an approval for other arguments)"'>../docs/snippets/add_approval.py#stopped</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/add_approval.out</include>
+
+- **ana** waits on `review.send.0`: the approval, the tool, and the call. `pending_approvals` lists that request with its id and arguments, and sam approves with the id, so the decision lands on exactly the call sam read.
+- **ben** has had an email from us, so `approval_when` returns `False` and nothing waits.
+- **cy** is denied: the next start raises `ApprovalDenied`, the run reads `denied`, and nothing is sent.
+- **ed** is approved, then the address changes before the next start. The decision stands for the arguments sam saw, so the call raises `ApprovedForOtherArguments` and is not run. It is a `StepMismatch`: catch that, since the subclass is not exported from `keel`.
+
+## One decision per call
+
+| The call | Its approval |
+| --- | --- |
+| `durable_tool(send, approval="review")`, the first call | `review.send.0`, then `review.send.1` for the next |
+| A tool keyed by an id, such as an agent SDK's tool-call id | `review.send.<id>` |
+| A step-list `Tool("send", send, approval="review")` | `review.send.<step>` |
+
+Each one shows the call's arguments to the approver, in `pending_approvals`, the report, `keel runs show` and the dashboard. `approval_when` works the same on all three, and on `guarded_tool` in the [agent SDK adapters](/docs/guides/integrations).
+
+- A step-list tool that takes `prior` or `input` also shows them under `reads`, since it runs on them too.
+- Secrets read `***` or `[redacted]`: see [Permissions](/docs/add-keel/permissions#what-counts-as-a-secret).
+- A default that is not a number, a bool or empty reads `[default]`. Bytes read as their text, scrubbed, or as `[N bytes]`.
+
+## When a decision stops holding
+
+A decision holds for what its approver was shown, and nothing else:
+
+| Before the call runs | What happens |
+| --- | --- |
+| An argument the caller passed changed | `ApprovedForOtherArguments`, a `StepMismatch`. Nothing runs. |
+| A default changed, or an earlier output or the run input the tool reads | Asked again: the old decision is void, an `approval_asked_again` event is stored, and the run waits. |
+| A rerun (`retry_from`) ran a step before the approval | Asked again, even if the output came out the same. |
+| A decision names a request that was asked again since | Refused with `StaleApproval` in Python and the CLI, `409` `{"error": "StaleRequest"}` over HTTP. Nothing is stored. Read the request again. |
+
+## Approve or deny
+
+Every decision names the id of the exact request its approver read. A decision without one is refused on every surface, and the error says where to look, not what the id is. Each request gets its id when it is asked, and a request asked again gets a new one, so a decision is never applied to a call nobody saw.
+
+See what waits, with each request's id, tool and arguments as the call will run them (only registered secrets and known credential formats are masked: register yours with `KEEL_SECRET_ENV`). Pass `asked["request"]` to `approve` or `deny`, as the `decide` piece above does:
+
+<include cwd lang="python" meta='title="docs/snippets/pending.py"'>../docs/snippets/pending.py#pending</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/pending.out</include>
+
+`keel runs show` prints the same from a shell, with the command that decides it:
+
+```bash
+keel runs show email-ana --store agent.sqlite
+```
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/pending-show.out</include>
+
+The id is also `waiting_on.request` in a `RunResult` and in `GET /runs/<id>`. Each row stores the same decision. The step may be the full name, such as `review.send.0`, or the label `review`, which then means the call whose request has that id.
+
+| From | How |
+| --- | --- |
+| Python | `approve(store, "email-ana", "review", by="sam", request="5f0c2a9e41b7", note="good to go")`, or `deny(...)` |
+| The shell | `keel runs approve email-ana review --request 5f0c2a9e41b7 --by sam --note "good to go" --store agent.sqlite`, or `keel runs deny` |
+| HTTP | `POST /runs/email-ana/approve` or `/deny` on `keel serve`, with `request` in the body. See [HTTP](/docs/reference/http). |
+| A browser | The buttons on [the dashboard](/docs/guides/dashboard), which send the id of the request the page shows. |
+
+A decision without the id raises `ApprovalRefused` (`400` over HTTP). One with the id of another request, another run or another tenant, or of a request asked again since, is refused too, and nothing is stored: `StaleApproval` in Python and the CLI, `409` `{"error": "StaleRequest"}` over HTTP. A [Temporal](/docs/guides/temporal) `Decision` needs `request=` as well; one without it is dropped.
+
+## A wait inside a tool
+
+`wait_for_approval` inside a `durable_tool`'s function is one decision for that call and its arguments too. The function stops at the wait and is called again from its first line after the decision:
+
+<include cwd lang="python" meta='title="docs/snippets/add_approval.py (inside)"'>../docs/snippets/add_approval.py#inside</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/add_approval.inside.out</include>
+
+Keep the code before the wait free of side effects, or make it a `durable_tool` of its own, which replays. Called in the loop itself, outside any tool, `wait_for_approval("review")` is one decision for the run, tied to the name and not to arguments.
+
+## Show what is decided
+
+An approval with no tool has no arguments to show. Give it `shows=`, a dict of JSON values the approver should read:
+
+```python
+wait_for_approval("publish", shows={"title": draft.title, "words": len(draft.text)})
+```
+
+The dict is shown wherever the call is: `pending_approvals`, `keel runs show`, `waiting_on` in `GET /runs/<id>`, the report and the dashboard. It is part of the request, so a start that shows something else asks again, and a decision on the old request raises `StaleApproval`. Inside a `durable_tool`, `shows=` is shown beside the call's arguments. A step list's approval takes it too: see [step lists](/docs/add-keel/steps#approval-steps).
+
+## Limits
+
+- **Nothing wakes a run by itself.** Start the run id again, or run `keel runs tick` from cron: see [Run in production](/docs/guides/production).
+- **Deadline.** `wait_for_approval(name, timeout=)` (seconds) fails a run nobody answered on its next start with `WaitTimedOut`. A later decision is refused, and the refusal says how to ask again.
+- **Async.** In an async loop, `await wait_for_approval_async(...)` takes the same arguments.
+
+<Note>
+Who decided, when and the note are stored once and shown in [the run's record](/docs/add-keel/record). A second, different decision is refused.
+</Note>
+
+Next: [See what every run did](/docs/add-keel/record), for who decided and what each step did.

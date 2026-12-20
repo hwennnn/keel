@@ -1,0 +1,39 @@
+---
+title: Test your agent offline
+description: Fake Anthropic and OpenAI clients for a wrapped loop, a fake model for a step list, and a clock you move by hand, so a test runs every guardrail with no network and no cost.
+---
+
+Use this page to write tests for an agent under Keel. After it your tests run caps, approvals, waits and restarts with no key, no network and no real waiting.
+
+## A client for a wrapped loop
+
+`FakeMessages([ScriptedTurn(...)])` plays turns as an Anthropic client would, and `FakeOpenAI` as an OpenAI client would. Each answers in the shape the real client does, so your loop reads it unchanged.
+
+Each turn reports token counts of about four characters a token, priced as the model it names. Pass `rates=(0.0, 0.0)` for a script that must cost nothing:
+
+<include cwd lang="python" meta='title="docs/snippets/wrapped_runs.py (openai)"'>../docs/snippets/wrapped_runs.py#openai</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/wrapped_runs.openai.out</include>
+
+A `ScriptedTurn` with `tool_calls=(ToolCall(id, name, json_arguments),)` asks for tools. [From a plain loop to a guarded one](/docs/guides/from-a-plain-loop#test-it-with-a-stub) tests a whole loop this way.
+
+## A model for a step list
+
+A function is the simplest model: it gets the `StepInput`, so it can answer by step name. `FakeLLM({...})` does the same through the client path, priced as model `fake` at $0, or at `FakeLLM(..., call_cost=0.02)`.
+
+<include cwd lang="python" meta='title="docs/snippets/fake_models.py"'>../docs/snippets/fake_models.py</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/fake_models.out</include>
+
+## A clock you move
+
+`keel.testing.fake_clock(start=None)` yields a clock with `now()`, `advance(seconds=, minutes=, hours=, days=)` and `move_to(moment)`. Inside the block, deadlines, leases, cap windows, `tick` and report times follow it, for the whole process. Your own `datetime.now()` does not.
+
+<include cwd lang="python" meta='title="test_access.py" {11,16,19,26}'>../docs/snippets/fake_clock.py#clock</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/fake_clock.out</include>
+
+## Next
+
+- [Spend](/docs/add-keel/spend#cap-a-tenant-per-day-or-month): a daily cap tested across midnight with `fake_clock`.
+- [Testing API](/docs/reference/api/testing): every argument of `FakeLLM`, `FakeMessages` and `FakeOpenAI`.

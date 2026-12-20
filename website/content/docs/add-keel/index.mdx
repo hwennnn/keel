@@ -1,0 +1,39 @@
+---
+title: Add Keel to your agent
+description: Keep the agent and the loop you have. Wrap the model client and the tools, and pick the guardrails you need.
+---
+
+After this section the agent you already have runs under the guardrails you pick, and its loop does not change. Keel wraps the model client (`wrap_messages` for Anthropic, `wrap_openai` for OpenAI) and each tool (`durable_tool`).
+
+<include cwd lang="python" meta='title="examples/email_loop.py"'>../examples/email_loop.py#keel</include>
+
+A runaway loop stops at the spend cap, or sooner at a [loop limit](/docs/add-keel/spend#stop-a-runaway-loop) (`max_turns=`, `max_tool_calls=`, `max_repeats=`).
+
+## Pick what you need
+
+| I want to... | Page |
+| --- | --- |
+| cap what my agent spends | [Cap what your agent spends](/docs/add-keel/spend) |
+| make my tools safe to retry, so a write happens once | [Make tools safe to retry](/docs/add-keel/retries) |
+| limit which systems my agent may touch | [Limit what your agent may touch](/docs/add-keel/permissions) |
+| require a person's approval | [Require a person's approval](/docs/add-keel/approval) |
+| see what every run did | [See what every run did](/docs/add-keel/record) |
+| survive a crash | [Survive a crash](/docs/add-keel/crash) |
+
+New to all of it? [From a plain loop to a guarded one](/docs/guides/from-a-plain-loop) adds these to one loop, one at a time.
+
+## What a wrapped loop does not get
+
+| Not there | What to do |
+| --- | --- |
+| `when` rules and check steps | Write the agent as a [step list](/docs/add-keel/steps). |
+| Streaming | A streamed call is refused before anything is sent: `stream=True` and the `stream()` methods on `wrap_messages` and `wrap_openai`. |
+| A run that wakes by itself | Start the run id again from your code. Or name the function that starts it with `task=` (its name in your task table), and cron's [`keel runs tick`](/docs/guides/production#wake-runs-with-tick) starts it again once it is approved. |
+
+## With an agent SDK
+
+On the OpenAI Agents SDK, LangGraph or Pydantic AI, the SDK keeps the loop. The same arguments go on `guarded_model` and `guarded_tool` from `keel.integrations`: `guarded_tool` is the SDK form of `durable_tool`, and `durable_tool` the plain-loop form.
+
+The limits above hold there too, and a streamed run is refused. See [Agent SDK integrations](/docs/guides/integrations).
+
+Next: [Cap what your agent spends](/docs/add-keel/spend), the first guardrail most agents need.

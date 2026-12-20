@@ -1,0 +1,75 @@
+---
+title: Lower-level API
+description: wrap and wrap_model for one model client, Policy and Store with roles, the fields of run_status, and what a run does to your process.
+---
+
+Use this page when you need one piece on its own: a single model client under a cap, a store opened with a role, or the exact figures `run_status` returns. `wrap_messages`, `wrap_openai` and `run()` are built from these.
+
+The examples are regions of [docs/snippets/sdk_tour.py](https://github.com/hwennnn/keel/blob/main/docs/snippets/sdk_tour.py), which runs offline with `python docs/snippets/sdk_tour.py`.
+
+## `wrap` and `wrap_model`
+
+`wrap(model, spend_cap=..., store=..., run_id=...)` puts one model client under a cap and checkpoints each call by its `step`. A second call with the same run id and step returns the stored reply and does not call the model.
+
+<include cwd lang="python" meta='title="docs/snippets/sdk_tour.py"'>../docs/snippets/sdk_tour.py#wrap</include>
+
+- A step that was charged and has no stored reply raises `WrapError` and does not call the model again. A live reservation raises `LeaseHeld`: try again after the lease.
+- The wrapper holds a ledger connection and two store connections. Close it with `close()` or a `with` block. A `Store` or `SpendLedger` you passed in stays open.
+
+`wrap_model` takes the layers yourself, outermost first: `cap`, `retry`, `checkpoint`, `trace`, from `keel.wrappers.middleware`. `spend_cap=None` on `wrap_model` is the only way to wrap a model with no cap, and it logs that the cap is off.
+
+<include cwd lang="python" meta='title="docs/snippets/sdk_tour.py"'>../docs/snippets/sdk_tour.py#compose</include>
+
+## `Policy`, `Store` and roles
+
+`Policy.from_file` and `Policy.from_env` load caps, grants, the role and the migrate modes ([Configuration](/docs/reference/configuration)). `Store(path, ...)` opens a store; with `connection=`, `Store.close` leaves your connection open. The catalog is the store's tables, indexes and schema version, as the [store schema](/docs/reference/schema) lists them.
+
+| Role | When the store opens | May reserve spend |
+| --- | --- | --- |
+| `reader` (also `Policy.dashboard()`) | `off`: does not look at the catalog. | No |
+| `writer` | `verify`: checks the catalog and runs no DDL. It does not create a missing store. | Yes |
+| `migrator` | `create`: builds the catalog if it is missing. | No |
+
+<include cwd lang="python" meta='title="docs/snippets/sdk_tour.py"'>../docs/snippets/sdk_tour.py#policy</include>
+
+On Postgres, `keel grants` prints the `GRANT` statements for each role. See [Run in production](/docs/guides/production).
+
+## `run_status`
+
+`run_status(store, run_id, spend_cap=..., schema=...)` returns a `RunStatus`. It runs nothing and creates nothing: a missing SQLite file reads as an empty run.
+
+| Field | Meaning |
+| --- | --- |
+| `status`, `ready` | The run's [status](/docs/reference/how-a-run-works#statuses), and whether a start now would move it on. |
+| `reserved`, `reserved_usd` | Rows reserved under a live lease, and their dollars. |
+| `settled`, `settled_usd` | Settled rows, including calls that returned late. |
+| `released` | Rows released after a failed or abandoned call. Not charged. |
+| `charged_usd`, `spend_cap`, `over_cap` | Reserved plus settled; the cap you passed; whether the first is above the second. A late bill can make it true, and the next reservation still stops at the cap. |
+| `late_billed`, `late_billed_usd` | Settled rows for calls that returned after their lease was lost. |
+| `own`, `with_children`, `child_runs` | The run's own spend, the spend with every run below it, and how many those are. |
+| `waiting`, `wait_name`, `wait_deadline` | A wait is pending, its name, and when it times out (UTC) or `None`. |
+| `cancelled`, `failed`, `stopped_by_cap` | A cancel is stored; the run stopped as failed; a spend cap stopped it. |
+| `paused`, `pause_reason` | The run or its tenant is paused, and by whom. |
+| `fenced` | Spans whose status is `fenced`: a worker that lost its lease. |
+
+## What a run does to your process
+
+`import keel` starts no thread, opens no file or socket, and installs no handler. A run:
+
+- Opens the store you named, and creates it on the first run unless you pass a `policy`.
+- Renews leases from daemon threads while steps are in flight.
+- Makes no network call unless you pass a live client as `model=` and set `KEEL_ALLOW_NETWORK=1`.
+- Installs no signal handler. Only `keel serve` and `keel temporal worker` handle `SIGTERM` and `SIGINT`.
+- **Threads.** Only when a model step's `model=` is a function of yours, Keel wraps `threading.Thread.__init__`, `threading.Thread._bootstrap_inner` and `concurrent.futures.ThreadPoolExecutor.submit` for the rest of the process, so a `live_complete(prompt)` call on a thread your function starts is charged to its step.
+
+  Each wrapper calls the function it replaced. `thread_hook=False` on `run()` or `App`, or `KEEL_THREAD_HOOK=0`, turns the inheriting off; such a call then raises `RuntimeError`.
+- **Forks.** A child of `os.fork` never sends anything on a connection it copied. Forked while no Keel call is in flight, each copied store opens a new connection on first use. Forked during Keel work, such as inside a tool, every copied store raises `ForkedStore` in the child. The child's own error reaches it as it was raised, and the step, its spend row and its result stay the parent's.
+
+  On SQLite, fork only while no Keel call is in flight, or use `multiprocessing`'s `spawn` or `forkserver`.
+
+Each step writes a span, and the run writes `{run_id}:run`; a retry and a replay write `:retry` and `:replay` spans. `keel traces` prints them with one line per try.
+
+## Next
+
+- [Python API](/docs/reference/python-api): every signature.
+- [Crash cases](/docs/reference/crash-cases): what each layer was tested against.

@@ -1,0 +1,52 @@
+---
+title: Why Keel
+description: When to use Keel, when something simpler is enough, and how it compares with a provider spend limit, a tracing tool, Temporal, DBOS and LangGraph.
+---
+
+Read this page to decide whether Keel fits: when to use it, when something else is enough, and how it compares.
+
+## Use Keel when
+
+- Your agent spends real money on model calls, and a bug or one customer must not spend more than you allow.
+- Your agent writes to real systems: it sends, pays, creates or posts, and a retry must not do it twice.
+- Customers share one agent and must not get the same access.
+- A person must approve some actions, and you need to show afterwards who did.
+
+The model proposes; your code decides. Keel is that code, and the store is the proof of what happened.
+
+## When something else is enough
+
+| You need | Use | What Keel adds, if you need it |
+| --- | --- | --- |
+| One ceiling on the monthly bill | Your model provider's spend limit | Caps per run and per tenant, checked before each call. |
+| To see traces and costs afterwards | A tracing tool such as Langfuse | A tracing tool records a call. Keel can refuse one. |
+| Runs that survive a crash, in many languages, at scale | Temporal | Spend caps, an allow list and recorded approvals. [Keel runs on Temporal](/docs/guides/temporal). |
+| An agent that only reads and answers | Nothing | There is no write to repeat and little to cap. |
+
+## When not to use Keel
+
+- You need a stable API. Keel is alpha (0.1.0) and not on PyPI yet.
+- You stream model output to users. A streamed call is refused before anything is sent: `stream=True` and the `stream()` methods on `wrap_messages` and `wrap_openai`, and the SDK adapters' stream methods.
+- You need per-caller access control over HTTP. `keel serve` has one shared token.
+- You need a language other than Python.
+
+## Compared to Temporal, DBOS and LangGraph
+
+All four continue a run after a crash. The rows below are what Keel has built in. "Yours to write" means we found no built-in feature in the other projects' docs in December 2026.
+
+Check [Temporal](https://docs.temporal.io), [DBOS](https://docs.dbos.dev) and [LangGraph](https://langchain-ai.github.io/langgraph/) before you decide.
+
+| | Keel | Temporal, DBOS, LangGraph checkpointers |
+| --- | --- | --- |
+| Spend caps per run and per tenant | Built in | Yours to write |
+| A write repeated after a crash | `reconcile` asks first, when you give the tool one | Yours to make safe to repeat |
+| What the model may touch | Allow list per system and tenant | Yours to write |
+| Approvals with who, when and a deadline | Built in | Signals, messages or interrupts you build on |
+| Maturity | Alpha, Python only | In production use |
+
+**If you run Temporal, keep it.** Temporal keeps the run going; Keel decides what the run may do and what it may spend. See [Run on Temporal](/docs/guides/temporal).
+
+## Next
+
+- [Quickstart](/docs/getting-started/quickstart): add Keel to the email agent's loop and watch each guardrail work.
+- [From a plain loop to a guarded one](/docs/guides/from-a-plain-loop): one loop, with one guardrail added at a time.

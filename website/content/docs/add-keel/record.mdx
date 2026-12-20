@@ -1,0 +1,63 @@
+---
+title: See what every run did
+description: Read a run's steps, spend, approvals and refused calls afterwards, from Python, the shell or a browser.
+---
+
+Use this when someone asks what a run did, what it cost or why it stopped. After this page you can read any run's record from Python, the shell or a browser.
+
+A plain loop leaves only the logs you wrote. A wrapped loop stores each model turn, each tool call, each charge and each refusal under its run id. The record is the run's trace, plus its spend, approvals and refusals: an audit log of what the agent did.
+
+## Wrap the loop
+
+The record needs no extra code. This agent's policy does not allow `mail`, so the run is refused at `send`:
+
+<include cwd lang="python" meta='title="docs/snippets/add_record.py"'>../docs/snippets/add_record.py#after</include>
+
+## Read it
+
+`run_report(store, run_id)` returns the record as data, and reads only:
+
+<include cwd lang="python" meta='title="docs/snippets/add_record.py (read)"'>../docs/snippets/add_record.py#read</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/add_record.read.out</include>
+
+From a shell, `keel runs show` lists every stored step in order:
+
+<include cwd lang="text" meta='title="keel runs show email-ana --store agent.sqlite"'>../docs/snippets/add_record.show.out</include>
+
+## Ways to read a run
+
+| You want | Use |
+| --- | --- |
+| One run as a readable page | `keel runs report RUN --store PATH` (`--json` for data) |
+| The same as data | `run_report(store, run_id)`, or `GET /runs/<id>/report` |
+| Status, spend and the stored steps | `keel runs show RUN`, or `run_status(store, run_id)` |
+| Every run in a store | `keel runs list`, or `list_runs(store)` |
+| The run's span tree | `keel traces RUN --store PATH` |
+| A browser | `keel serve --store agent.sqlite`. See [The dashboard](/docs/guides/dashboard). |
+| Your tracing tool | `keel.telemetry.instrument()`. See [Telemetry](/docs/guides/telemetry). |
+
+`wrap_openai` and the agent SDK adapters store the same record, keyed by the `run_id` you pass: see [Agent SDK integrations](/docs/guides/integrations). `keel serve` needs no `--app` to show a wrapped run.
+
+## How a wrapped run reads
+
+| Status | When |
+| --- | --- |
+| `running` | The `with` block is open. |
+| `done` | The block returned. |
+| `waiting` | An approval stopped it with `RunSuspended`. |
+| `denied` | A person denied an approval, or the allow list refused a call the loop did not catch. |
+| `failed` | Anything else left the block: `BudgetExceeded`, `LoopLimit`, your own error. The report names it. |
+| `interrupted` | The process was killed inside the block. It reads `running` until its lease, the claim a live process keeps renewing, runs out 30 seconds later, then `interrupted`. |
+
+A wrapped run continues only when it is started again: from your code, with the same store and run id, or by `keel runs tick` when the wrapper was given `task=`. Keel's messages say "start it again from your code" for a run with no `task`. `input=` is stored with the run and shown in the report and on the dashboard.
+
+## What is stored
+
+| Stored | Not stored |
+| --- | --- |
+| Each step's result, each model call's cost, approvals with who and when, refused calls, and operator actions. | Secrets read with `current_credential()`: they are removed first. |
+
+Every command and flag: [CLI](/docs/reference/cli). Every route: [HTTP](/docs/reference/http).
+
+Next: [Survive a crash](/docs/add-keel/crash), which is what the stored steps are for.
