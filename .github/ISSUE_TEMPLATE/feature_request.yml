@@ -1,0 +1,39 @@
+name: Feature request
+description: Ask for something the runtime does not do yet.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Say the problem first. A good request names what you are trying to
+        do and where the runtime stops you.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do, and what gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: The behaviour you want. A sketch of the API helps.
+    validations:
+      required: true
+  - type: textarea
+    id: proof
+    attributes:
+      label: How a test would prove it
+      description: The scenario a test would run, and what it would check.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried instead
+      description: Workarounds, or other designs you thought about.
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contributing
+      options:
+        - label: I would like to send a pull request for this.

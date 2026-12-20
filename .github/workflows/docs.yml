@@ -1,0 +1,100 @@
+name: docs
+
+# Builds the Fumadocs site in website/ and deploys it to GitHub Pages.
+# The build reads website/, the tested samples in docs/snippets/, and the
+# example files it includes regions from, so only those start a run.
+# A pull request runs once per head and a newer head cancels the older run;
+# a draft runs nothing. Only main deploys, and only while the repo is public.
+# Deploys run one at a time, in the order their builds finish. A waiting deploy is
+# replaced by a newer one, so two quick docs pushes end with the newer site live.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - "docs/snippets/**"
+      - "examples/production_quickstart.py"
+      - "examples/email_agent/**"
+      - "examples/email_loop.py"
+      - "examples/integrations/**"
+      - "examples/telemetry_otlp.py"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "website/**"
+      - "docs/snippets/**"
+      - "examples/production_quickstart.py"
+      - "examples/email_agent/**"
+      - "examples/email_loop.py"
+      - "examples/integrations/**"
+      - "examples/telemetry_otlp.py"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Drafts get their own group: a skipped draft run must not cancel the
+# run that marking the PR ready starts in the same second.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event.pull_request.draft || false }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - name: Cache the Next.js build
+        uses: actions/cache@v4
+        with:
+          path: website/.next/cache
+          # Turbopack's cache stores absolute paths, so it is only valid for one checkout
+          # folder. The folder is named after the repository, hence its name in the key.
+          key: next-${{ runner.os }}-${{ github.event.repository.name }}-${{ hashFiles('website/package-lock.json') }}-${{ hashFiles('website/content/**', 'docs/snippets/**') }}
+          restore-keys: next-${{ runner.os }}-${{ github.event.repository.name }}-${{ hashFiles('website/package-lock.json') }}-
+      - name: Install
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Build
+        run: npm run build
+      - name: Upload the site
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: website/out
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # One deploy at a time. A deploy that has started is never cancelled: a half-written
+    # site is worse than a late one. A second waiting deploy replaces the first one waiting.
+    concurrency:
+      group: pages-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # No check that this commit is still the head of main: a later commit that touches
+      # no docs path starts no docs run, so such a check skipped the deploy for good.
+      - id: deployment
+        uses: actions/deploy-pages@v4

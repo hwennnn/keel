@@ -1,0 +1,184 @@
+name: ci
+
+# Three jobs. lint runs ruff and mypy once, in a minute or two; the other two wait for it,
+# so a lint failure costs one short job. test runs the suite on every Python version the
+# classifiers in pyproject.toml claim, on SQLite, and on 3.12 against Postgres as well.
+# adapters installs the three agent SDKs and type-checks and tests keel.integrations.
+#
+# A pull request runs once per head, not once for the push and again for
+# the PR. A newer head on the same PR cancels the older run. Every commit
+# on main keeps its own run. A draft runs nothing; marking it ready runs it.
+# A page no test reads does not start a run. tests/docs/test_docs.py fails
+# when a test names a page that these lists would skip. The docs site in
+# website/ has its own workflow; the site pages and figure a test reads,
+# and the snippets the docs tests run, still start this one. Releases are
+# built and published by release.yml, from a version tag.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!**/*.md"
+      - "!website/**"
+      - "docs/snippets/**"
+      - "website/content/docs/reference/cli.mdx"
+      - "website/content/docs/reference/configuration.mdx"
+      - "website/content/docs/reference/http.mdx"
+      - "website/content/docs/reference/python-api.mdx"
+      - "website/content/docs/reference/api/**"
+      - "website/content/docs/reference/schema.mdx"
+      - "website/content/docs/reference/troubleshooting.mdx"
+      - "website/content/docs/guides/integrations.mdx"
+      - "website/content/docs/guides/temporal.mdx"
+      - "website/content/docs/getting-started/quickstart.mdx"
+      - "website/public/img/spend-cap.svg"
+      - "README.md"
+      - "PACKAGE.md"
+      - "SECURITY.md"
+      - "docs/guarantees.md"
+      - "website/content/docs/guides/telemetry.mdx"
+      - "examples/README.md"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!**/*.md"
+      - "!website/**"
+      - "docs/snippets/**"
+      - "website/content/docs/reference/cli.mdx"
+      - "website/content/docs/reference/configuration.mdx"
+      - "website/content/docs/reference/http.mdx"
+      - "website/content/docs/reference/python-api.mdx"
+      - "website/content/docs/reference/api/**"
+      - "website/content/docs/reference/schema.mdx"
+      - "website/content/docs/reference/troubleshooting.mdx"
+      - "website/content/docs/guides/integrations.mdx"
+      - "website/content/docs/guides/temporal.mdx"
+      - "website/content/docs/getting-started/quickstart.mdx"
+      - "website/public/img/spend-cap.svg"
+      - "README.md"
+      - "PACKAGE.md"
+      - "SECURITY.md"
+      - "docs/guarantees.md"
+      - "website/content/docs/guides/telemetry.mdx"
+      - "examples/README.md"
+
+# The jobs read the repository and write nothing: no status, comment, package or release.
+permissions:
+  contents: read
+
+# Drafts get their own group: a skipped draft run must not cancel the
+# run that marking the PR ready starts in the same second.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event.pull_request.draft || false }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      # mypy reads the types of temporalio, psycopg and opentelemetry, so it needs those extras.
+      - name: Install
+        run: pip install -e ".[dev,serve,temporal,postgres,otel]"
+      - name: Lint
+        run: ruff check .
+      - name: Format
+        run: ruff format --check .
+      # A cold run takes a few seconds, less than restoring and saving a cache would.
+      - name: Types
+        run: mypy
+
+  test:
+    needs: lint
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # One job per version the classifiers claim. tests/docs/test_docs.py compares the two lists.
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    # On 3.12 the suite runs once, against SQLite and this Postgres together. On the other
+    # versions the image is blank, so no container starts and KEEL_TEST_POSTGRES is blank,
+    # which skips every Postgres test.
+    services:
+      postgres:
+        image: ${{ matrix.python == '3.12' && 'postgres:16' || '' }}
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      # The anthropic and openai extras are the provider SDKs. Nothing in the package imports
+      # them; tests/money/test_provider_calls.py reads real SDK response objects and skips without them.
+      - name: Install
+        run: pip install -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
+      # Four workers, on a runner with two cores or four: most of the suite waits on a
+      # subprocess, a lease or Postgres, not on a core. worksteal hands a worker that ran
+      # out of tests the ones queued behind another's slow test. The slowest 15 tests are
+      # printed, so a test that grows slow shows up in the log of the run that added it.
+      - name: Test
+        run: pytest -n 4 --dist worksteal --durations=15
+        env:
+          KEEL_TEST_POSTGRES: ${{ matrix.python == '3.12' && 'postgresql://postgres@localhost:5432/postgres' || '' }}
+      # 3.14 can start a thread with the context of the thread that started it. Model steps
+      # that call live_complete from their own threads must still be charged to their step.
+      - name: Threads inherit the context
+        if: matrix.python == '3.14'
+        run: python -X thread_inherit_context=1 -m pytest tests/money/test_provider_calls.py
+      - name: Packaging
+        if: matrix.python == '3.12'
+        run: pytest -m packaging
+        env:
+          KEEL_TEST_PACKAGING: "1"
+
+  adapters:
+    needs: lint
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: pip install -e ".[dev,serve,temporal,postgres,pydantic-ai,langgraph,openai-agents]"
+      # The adapter tests skip when their SDK is missing. Importing all three first turns a
+      # broken install into a failure instead of a green job that tested nothing.
+      - name: SDKs import
+        run: python -c "import pydantic_ai, langgraph, langchain, langchain_core, agents"
+      # pyproject.toml leaves these three modules out of the plain mypy run, which has no
+      # SDKs. Files named on the command line are checked whatever the exclude says.
+      - name: Types
+        run: >-
+          mypy
+          src/keel/integrations/pydantic_ai.py
+          src/keel/integrations/langgraph.py
+          src/keel/integrations/openai_agents.py
+      - name: Test
+        run: >-
+          pytest -n 4 --dist worksteal
+          tests/loop/test_integrations.py

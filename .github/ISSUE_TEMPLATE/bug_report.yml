@@ -1,0 +1,78 @@
+name: Bug report
+description: Something does not do what the code or the docs say.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. A security problem does not go here.
+        Report it privately, as SECURITY.md says.
+
+        Do not paste an API key, a token, or a store URL with a password.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw. Paste the error and the traceback.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: What should have happened. Link the doc or the docstring if one says so.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: |
+        The smallest program or command that shows it. A failing test is best.
+        Use `FakeLLM` if you can, so it runs with no key.
+      render: python
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`pip show keel-runtime`, or the commit you run from."
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python and OS
+      placeholder: Python 3.12 on Ubuntu 24.04
+    validations:
+      required: true
+  - type: dropdown
+    id: store
+    attributes:
+      label: Store
+      options:
+        - SQLite
+        - Postgres
+        - Both
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: path
+    attributes:
+      label: Where it runs
+      multiple: true
+      options:
+        - run() or App
+        - A wrapped loop (wrap_messages, wrap_openai)
+        - keel serve
+        - Temporal worker
+        - The runs CLI
+        - Other
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Logs, the run report, or what you already tried.
