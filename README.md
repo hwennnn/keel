@@ -1,0 +1,131 @@
+# Keel
+
+Keel is a Python library that puts guardrails on the AI agent you already have. It wraps the model client and the tools, and adds spend caps, writes that happen once, permissions, approvals and a record of every run. No server and no account: runs are stored in a SQLite file. Alpha (0.1.0): the API can still change.
+
+[![CI](https://github.com/hwennnn/keel/actions/workflows/ci.yml/badge.svg)](https://github.com/hwennnn/keel/actions/workflows/ci.yml)
+
+[Docs](https://hwennnn.github.io/keel/docs) · [Quickstart](https://hwennnn.github.io/keel/docs/getting-started/quickstart) · [Examples](examples/README.md) · [Why Keel](https://hwennnn.github.io/keel/docs/why-keel)
+
+<p align="center"><img src="docs/assets/keel-run.svg" width="760" alt="The email agent's tool loop under Keel, for ana in tenant north. Each model turn fits the $0.05 run cap, each tool call passes the allow list, and the paid search reserves $0.01. The send waits until sam approves. The process dies right after the email went out; on restart the turns come from the store, reconcile finds the email and it is sent once, where a plain retry would send it twice. The record holds 8 steps and $0.01 spent."></p>
+
+## Your loop under Keel
+
+The picture is the full example. This is its core: your tool loop, unchanged, with Keel around the client and the tool. The program is complete and runs offline:
+
+<!-- program: docs/snippets/readme_loop.py -->
+```python
+from keel import FakeMessages, RunSuspended, ScriptedTurn, ToolCall
+from keel import approve, durable_tool, pending_approvals, wrap_messages
+
+
+def send(to: str, body: str) -> str:  # your tool
+    print(f"  mail server: sent to {to}")
+    return "sent"
+
+
+def agent_loop(client, tools) -> str:  # your loop: call the model until it stops asking for tools
+    messages = [{"role": "user", "content": "Send Ana a follow-up."}]
+    while True:
+        reply = client.messages.create(model="claude-haiku-5-5", max_tokens=1024, messages=messages)
+        if reply.stop_reason != "tool_use":
+            return reply.content[0].text
+        calls = [b for b in reply.content if b.type == "tool_use"]
+        results = [
+            {"type": "tool_result", "tool_use_id": b.id, "content": tools[b.name](**b.input)}
+            for b in calls
+        ]
+        messages.append({"role": "assistant", "content": reply.content})
+        messages.append({"role": "user", "content": results})
+
+
+ask = ToolCall("t1", "send", '{"to": "ana@oakline.example", "body": "Hi Ana"}')
+client = FakeMessages([ScriptedTurn(tool_calls=(ask,)), ScriptedTurn(content="Sent.")])  # stand-in
+
+# Keel: each turn is capped and stored, and each send waits for a person.
+tools = {"send": durable_tool(send, system="mail", approval="review")}
+for start in ("first start", "after sam approves"):
+    print(start)
+    with wrap_messages(client, store="agent.sqlite", run_id="email-ana", spend_cap=0.05) as guarded:
+        try:
+            print(f"  {agent_loop(guarded, tools)} Model calls in all: {len(client.calls)}")
+        except RunSuspended:  # the process may exit here and wait for days
+            (asked,) = pending_approvals("agent.sqlite", "email-ana")
+            print(f"  waiting on {asked['step']}: {asked['arguments']}")
+            approve("agent.sqlite", "email-ana", asked["step"], by="sam", request=asked["request"])
+```
+
+```text
+first start
+  waiting on review.send.0: {'to': 'ana@oakline.example', 'body': 'Hi Ana'}
+after sam approves
+  mail server: sent to ana@oakline.example
+  Sent. Model calls in all: 2
+```
+
+In your code `client` is `anthropic.Anthropic()` (`wrap_openai` does the same for OpenAI). `run_id` names one piece of work: start it again with the same id and finished calls are read from the store, not paid for again. Use a new id for new work.
+
+The cap is checked before each call; [Spend](https://hwennnn.github.io/keel/docs/add-keel/spend) shows a refusal. While a run waits, `keel runs show email-ana --store agent.sqlite` prints the request and the command that approves it, so a person can decide from a shell.
+
+## What Keel adds
+
+- **Spend caps and loop limits.** A model call that does not fit the run's cap, or the tenant's cap for all time or per day, is not sent, and a loop that repeats itself stops at a limit. [Spend](https://hwennnn.github.io/keel/docs/add-keel/spend)
+- **Writes that happen once.** Before a tool that writes runs again, Keel asks your `reconcile` function whether the write is already there, so a retry does not send the email twice. [Safe retries](https://hwennnn.github.io/keel/docs/add-keel/retries)
+- **Permissions in code.** Each tool names the system it touches, and an allow list per tenant (each customer you run the agent for) decides before the tool runs. [Permissions](https://hwennnn.github.io/keel/docs/add-keel/permissions)
+- **Approvals on the record.** A tool call waits until a person approves or denies it, and the decision holds only for the arguments they saw. [Approval](https://hwennnn.github.io/keel/docs/add-keel/approval)
+- **A record of every run.** Each model call, tool call, charge, approval and refused call is in a report and a dashboard. [The run record](https://hwennnn.github.io/keel/docs/add-keel/record)
+- **Your agent SDK.** The OpenAI Agents SDK, LangGraph and Pydantic AI run under the same guardrails, one adapter each, tested offline with fake models. [Integrations](https://hwennnn.github.io/keel/docs/guides/integrations)
+- **Your tracing tool.** Every run is OpenTelemetry spans and metrics under the GenAI names, for Langfuse, Datadog or any OTLP collector. [Telemetry](https://hwennnn.github.io/keel/docs/guides/telemetry)
+
+Keel is for an agent that spends real money or writes to real systems, for more than one customer or with a person's approval on the record. [Why Keel](https://hwennnn.github.io/keel/docs/why-keel) says when a provider spend limit, a tracing tool or Temporal is enough.
+
+## Install
+
+```bash
+pip install git+https://github.com/hwennnn/keel.git
+```
+
+Python 3.11 or newer. Not on PyPI yet; it will be `pip install keel-runtime`. Wrap the `anthropic` or `openai` client you already have; the core adds only `httpx`. The HTTP API and the dashboard (`keel serve`) need the `serve` extra, which adds Jinja2. `provider_client()` builds that SDK's client from the environment and needs its extra (`anthropic` or `openai`): see [Use a live model](https://hwennnn.github.io/keel/docs/guides/live-model).
+
+## Quickstart
+
+`examples/email_loop.py` is an email agent's plain tool loop with Keel added in a few lines. It runs offline: scripted turns stand in for the model, and the CRM, inbox, news search and mail server are local. The [quickstart](https://hwennnn.github.io/keel/docs/getting-started/quickstart) walks through it line by line.
+
+```bash
+git clone https://github.com/hwennnn/keel.git && cd keel
+pip install . && python -m examples.email_loop
+```
+
+```text
+ana, tenant north: a first contact, so the email waits for a person
+...
+  it died right after the mail server took the email (exit 1)
+  started again: Sent a follow-up to Ana.
+  model calls: 1 (two turns came from the store)
+  emails sent: 1 (send asked the mail server first)
+gus, tenant north: the model keeps asking for the news, at $0.01 a search
+  search refused: run email-gus spent $0.04 of its $0.05 cap; this one is $0.01
+...
+```
+
+## Status and limits
+
+- Alpha, version 0.1.0, Python only.
+- No streaming: a streamed call is refused before anything is sent. That is `stream=True` and `messages.stream()` on `wrap_messages`, `stream=True` on `wrap_openai`, and the agent SDK adapters' stream methods.
+- `when` rules and check steps need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps). A tool whose write cannot be read back can still write twice after a crash.
+- `keel serve` has one shared token, not per-user access control.
+- Not tested against a live model provider in CI. [Crash cases](https://hwennnn.github.io/keel/docs/reference/crash-cases) lists what is tested.
+
+## Next steps
+
+- [Add Keel to your agent](https://hwennnn.github.io/keel/docs/add-keel): one page per guardrail, each with a before and an after.
+- [From a plain loop](https://hwennnn.github.io/keel/docs/guides/from-a-plain-loop): the email loop, one guardrail at a time.
+- [The step list](https://hwennnn.github.io/keel/docs/add-keel/steps), when you would rather Keel ran the steps: it adds `when` rules and check steps.
+- [Run in production](https://hwennnn.github.io/keel/docs/guides/production): Postgres, many workers, cron and the dashboard.
+
+## Help and contributing
+
+Ask a question or report a bug in [GitHub issues](https://github.com/hwennnn/keel/issues); report a vulnerability privately, as [SECURITY.md](SECURITY.md) says. [CONTRIBUTING.md](CONTRIBUTING.md) has the setup, test and lint commands. See also the [changelog](CHANGELOG.md) and the [code of conduct](CODE_OF_CONDUCT.md).
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
