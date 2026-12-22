@@ -173,15 +173,52 @@ async def test_a_failed_attempt_is_retried_and_finished_steps_are_skipped(tmp_pa
             raise ConnectionError("crm is down")
         return {"sent": True}
 
+    # ``reconcile`` is what lets Temporal try a write again: it reads the system first.
     app = make_app(
         tmp_path / "run.sqlite",
         (Step("draft"), Step("send", tool="send", system="crm")),
-        tools=(Tool("send", flaky),),
+        tools=(Tool("send", flaky, reconcile=lambda: None),),
         model=model,
     )
     assert (await _finish(app, "r-retry")).status == "done"
     assert _outputs(app, "r-retry")["send"] == {"sent": True}
     assert (len(calls), model.calls) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_raised_with_no_reconcile_is_not_called_again(tmp_path) -> None:
+    """Without Temporal one start calls the tool once and raises. An attempt retry would call
+    a write that may have landed again, so the workflow fails after one call, as a ``Retry``
+    on such a step is refused when the App is built. A read is retried."""
+
+    calls: dict[str, int] = {}
+
+    def down(name: str):
+        def call() -> dict:
+            calls[name] = calls.get(name, 0) + 1
+            raise ConnectionError("crm is down")
+
+        return call
+
+    seen: dict[str, tuple[str, int, int]] = {}
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        for name, access in (("write", "write"), ("read", "read")):
+            step = Step("send", tool="send", system="crm", access=access)
+            app = make_app(tmp_path / f"{name}.sqlite", (step,), tools=(Tool("send", down(name)),))
+            task_queue = queue()
+            async with build_worker(env.client, {"greet": app}, task_queue=task_queue):
+                handle = await start_task(
+                    env.client, "greet", f"r-{name}", task_queue=task_queue, max_attempts=3
+                )
+                with pytest.raises(WorkflowFailureError) as failed:
+                    await handle.result()
+                seen[name] = (failed.value.cause.type, await attempts_of(handle), calls[name])
+                if name == "write":
+                    assert "not retried: step send writes and its tool has no reconcile" in str(
+                        failed.value.cause
+                    )
+    assert seen == {"write": ("ConnectionError", 1, 1), "read": ("ConnectionError", 3, 3)}
+    assert run_status(str(tmp_path / "write.sqlite"), "r-write").status == "failed"
 
 
 @pytest.mark.asyncio
@@ -332,6 +369,31 @@ def test_build_worker_refuses_a_table_that_is_not_apps() -> None:
         build_worker(None, {"greet": lambda call: None})  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="at least one app"):
         build_worker(None, {})  # type: ignore[arg-type]
+
+
+def test_a_worker_with_a_postgres_store_and_no_driver_does_not_start(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """It would start, print its tasks, and fail every run with ``MissingExtra``."""
+
+    # ``import psycopg`` fails, as in an install without the postgres extra.
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    monkeypatch.delitem(sys.modules, "keel.store.pgconn", raising=False)
+    (tmp_path / "pg_apps.py").write_text(
+        "from keel import App, Step\n"
+        "TASKS = {'greet': App(name='greet', goal='g', steps=(Step('draft'),),\n"
+        "                      model=lambda step: 'hi',\n"
+        "                      store='postgresql://keel@127.0.0.1:1/app')}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    apps = load_apps("pg_apps:TASKS")
+    with pytest.raises(MissingExtra, match=r"keel-runtime\[postgres\]"):
+        build_worker(None, apps)  # type: ignore[arg-type]
+    assert main_temporal(["worker", "--app", "pg_apps:TASKS"]) == 1
+    said = capsys.readouterr()
+    assert said.out == ""
+    assert said.err.startswith("keel temporal: ") and "keel-runtime[postgres]" in said.err
 
 
 def test_load_apps_reads_a_module_attribute_and_refuses_anything_else(
@@ -1038,7 +1100,7 @@ async def test_an_error_another_attempt_would_meet_again_runs_the_step_once(tmp_
     cases = {
         "unstorable": (Step("t", tool="t", system="crm"), lambda: {1, 2}),
         "no-verdict": (Step("t", tool="t", system="crm", access="read", check=True), lambda: 42),
-        "own-error": (Step("t", tool="t", system="crm"), broken),
+        "own-error": (Step("t", tool="t", system="crm", access="read"), broken),
     }
     seen: dict[str, tuple[str, int, int]] = {}
     async with await WorkflowEnvironment.start_time_skipping() as env:

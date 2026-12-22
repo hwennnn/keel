@@ -5,6 +5,10 @@
 ``default``) pick the server. SIGTERM or SIGINT drains: a running
 attempt stops at its next step boundary and Temporal retries it on
 another worker.
+
+The command connects with the address and namespace only. For a ``TracingInterceptor``, a
+data converter or payload codec, TLS or an API key, connect the ``Client`` yourself and pass
+it to ``keel.temporal.build_worker``.
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ import signal
 import sys
 
 from keel.cli import temporal_parser
-from keel.errors import PolicyError
+from keel.errors import MissingExtra, PolicyError
 from keel.runtime.drain import request_drain
 from keel.runtime.run import App
 from keel.runtime.tasks import load_tasks
@@ -60,9 +64,13 @@ def main(argv: list[str] | None = None) -> int:
 def run_worker(args: argparse.Namespace) -> int:
     """Run the worker that ``keel temporal worker`` was asked for."""
 
+    from keel.temporal.worker import need_store_drivers
+
     try:
         apps = load_apps(args.app)
-    except (ValueError, PolicyError) as exc:
+        # Before the worker says it is up: a Postgres store with no driver fails every run.
+        need_store_drivers(apps)
+    except (ValueError, PolicyError, MissingExtra) as exc:
         print(f"keel temporal: {exc}", file=sys.stderr)
         return 1
     print(f"keel temporal: {', '.join(apps)} on {args.task_queue}", flush=True)

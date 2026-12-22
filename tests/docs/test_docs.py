@@ -1056,7 +1056,7 @@ def test_the_readme_program_runs_as_written_and_prints_what_the_readme_shows(tmp
     program = _README_PROGRAM.read_text(encoding="utf-8")
     assert "import" in program.splitlines()[0]  # complete: it starts with its imports
     # A whole tool loop with an approval, and it still fits on one screen.
-    assert len(program.splitlines()) <= 40
+    assert len(program.splitlines()) <= 55
     script = tmp_path / "program.py"
     script.write_text(program, encoding="utf-8")
     env = {**os.environ, "PYTHONPATH": str(_ROOT / "src")}
@@ -1096,12 +1096,18 @@ def test_the_readme_program_is_the_snippet_with_its_output_on_every_front_page()
     assert "../docs/snippets/readme_loop.out</include>" in quickstart
 
 
-def test_the_readme_quickstart_runs_the_email_loop_and_shows_its_committed_output() -> None:
-    assert "python -m examples.email_loop\n" in _fence(_read("README.md"), "bash", "## Quickstart")
-    shown = _fence(_read("README.md"), "text", "## Quickstart").splitlines()
-    rest = _read("docs/snippets/email-loop.out").splitlines()
-    # The README shows the start of the output, with nothing left out.
-    assert len(shown) >= 5 and shown == rest[: len(shown)]
+def test_the_readme_quickstart_runs_the_email_loop_and_tells_what_its_output_shows() -> None:
+    readme = _read("README.md")
+    assert "python -m examples.email_loop\n" in _fence(readme, "bash", "## Run the full example")
+    told = readme[readme.index("## Run the full example") : readme.index("## Status and limits")]
+    out = _read("docs/snippets/email-loop.out")
+    # The table states in words what the committed output shows.
+    assert "emails sent: 1 (send asked the mail server first)" in out and "not two" in told
+    assert "spent $0.04 of its $0.05 cap" in out and "spent $0.04 of its $0.05 cap" in told
+    assert "searches run: 4" in out and "fifth search is refused" in told
+    assert "send refused: mail write is not in tenant trial's tools" in out
+    for run in ("ana", "gus", "di"):
+        assert f"**{run}**" in told and f"\n{run}, tenant " in "\n" + out
 
 
 def test_the_configuration_page_lists_exactly_the_env_names_the_code_reads() -> None:

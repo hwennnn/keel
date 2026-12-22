@@ -31,7 +31,7 @@ from collections.abc import Callable, Mapping
 from types import TracebackType
 from typing import Any, Literal
 
-from keel.integrations._guard import guard, missing, sdk_call, wait
+from keel.integrations._guard import guard, missing, sdk_call, unnamed, wait
 
 try:
     from langchain_core.language_models.chat_models import BaseChatModel
@@ -103,9 +103,10 @@ class KeelModel(BaseChatModel):
     The step is ``turn-{n}``, where ``n`` is how many model replies the transcript already
     holds, so a restart asks for the same step whether the graph starts from the top or
     from a LangGraph checkpoint. A stored turn is replayed only for the transcript and tools
-    it was stored for. One guarded model is one conversation: two agents that share it in
-    one run would ask for the same step with different messages, which raises
-    ``StepMismatch``.
+    it was stored for. The first call a start makes at a step must be the one the run stored
+    there, or it raises ``StepMismatch``. A later call at the step with other messages (a
+    node that trims the history, a second agent that shares the model) is a turn of its
+    own, stored beside the first and replayed for the same messages.
 
     A stored turn keeps the reply's text, tool calls and token counts. Other content blocks
     are dropped. Tokens are not streamed: ``stream`` makes the one capped call and yields
@@ -246,10 +247,7 @@ def guarded_model(
 
     name = priced_as or _own(model, "model_name") or _own(model, "model")
     if not isinstance(name, str) or not name.strip():
-        raise ValueError(
-            "guarded_model cannot tell which model to price the token counts as. "
-            'Pass priced_as=, such as priced_as="claude-haiku-5-5".'
-        )
+        raise unnamed("claude-haiku-5-5")
     # A name the price table lacks is refused here, not billed at the fallback rate.
     require_price(name, PRICED_AS_HINT)
     reserve = max_output_tokens or _own(model, "max_tokens") or _DEFAULT_OUTPUT_TOKENS

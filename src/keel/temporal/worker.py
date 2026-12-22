@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import importlib
 import json
 import logging
 import os
@@ -52,7 +53,7 @@ from keel.runtime.status import run_status
 from keel.runtime.steps import abandoned_run
 from keel.runtime.waits import signal
 from keel.spend.ledger import StepHeld
-from keel.store.dialect import missing_relation
+from keel.store.dialect import is_postgres, missing_relation
 from keel.store.idempotency import LeaseHeld as KeyHeld
 from keel.store.readonly import open_readonly
 from keel.temporal.workflow import (
@@ -155,7 +156,9 @@ class Activities:
     @activity.defn(name=ATTEMPT)
     async def attempt(self, req: RunRequest) -> RunOutcome:
         """Run the task once and report its status. An interruption or a held lease is
-        retried; an error that another attempt would meet again (``KeelError.retryable``) is not.
+        retried; an error that another attempt would meet again (``KeelError.retryable``) is
+        not, nor is an error from a write step whose tool has no ``reconcile``
+        (``_write_not_to_repeat``).
 
         The steps run on a thread, and this coroutine heartbeats for them. When Temporal
         cancels the activity, the thread is told to stop too (``_cancelled``): it would
@@ -484,11 +487,18 @@ def _attempt(
     except Exception as exc:
         if os.getpid() != started:
             raise
+        said = str(exc)
+        once = _write_not_to_repeat(app, run_id, exc)
+        if once:
+            said = (
+                f"{said} (not retried: step {once} writes and its tool has no reconcile, so "
+                "another attempt could write twice)"
+            )
         raise ApplicationError(
-            public_message(str(exc), tenant),
+            public_message(said, tenant),
             # A class can be named after a secret.
             type=scrub_result(type(exc).__name__, known_secrets(tenant) if tenant else []),
-            non_retryable=isinstance(exc, KeelError) and not exc.retryable,
+            non_retryable=bool(once) or (isinstance(exc, KeelError) and not exc.retryable),
         ) from None
     _same_process(started)
     if isinstance(result, RunOutcome):
@@ -503,6 +513,34 @@ def _attempt(
         said = public_message(f"run {run_id} was interrupted", tenant)
         return RunOutcome(run_id, "interrupted", reason=said)
     return _outcome(result, tenant)
+
+
+def _write_not_to_repeat(app: App, run_id: str, exc: Exception) -> str:
+    """The step ``exc`` failed, when another attempt must not call its tool again; else ``""``.
+
+    That is a tool step that writes and whose ``Tool`` has no ``reconcile``: the rule that
+    refuses ``Step(retry=)`` on such a step when the ``App`` is built. The error may have come
+    after the system took the write, and nothing can ask the system, so a second call could
+    write twice. Without Temporal one start calls the tool once and raises; so does this.
+    A read, a check, a model step and a write with a ``reconcile`` are retried as before.
+
+    The step is read from the run's ``failed`` mark, and only when the mark names this error:
+    an error from somewhere else (the store is away) says nothing about a step.
+    """
+
+    try:
+        with open_readonly(os.fspath(app.store), schema=app.schema) as reader:
+            failed = view_run(reader, run_id).failed
+    except Exception:
+        return ""
+    if not failed or failed.get("error") != type(exc).__name__:
+        return ""
+    step = next((one for one in app.steps if one.name == failed.get("step")), None)
+    if step is None or step.tool is None or step.access != "write" or step.check:
+        return ""
+    if any(tool.name == step.tool and tool.reconcile is not None for tool in app.tools):
+        return ""
+    return str(step.name)
 
 
 def _run_when_free(
@@ -822,9 +860,17 @@ def build_worker(
     Every worker on ``task_queue`` needs the same table and the same
     stores: any of them may take any attempt. ``max_concurrent_activities`` is how many
     attempts and deliveries the worker runs at once; each running attempt holds one thread.
+
+    ``client`` is yours, so its options are too: connect it with Temporal's
+    ``TracingInterceptor``, a data converter or payload codec, TLS or an API key before you
+    pass it. ``keel temporal worker`` connects with the address and namespace only.
+
+    Raises ``MissingExtra`` when an app's store is a Postgres URL and the ``postgres`` extra
+    is not installed: the worker would start and every run would fail.
     """
 
     acts = Activities(apps, attempts=max_concurrent_activities)
+    need_store_drivers(acts.apps)
     return Worker(
         client,
         task_queue=task_queue,
@@ -837,6 +883,18 @@ def build_worker(
         # heartbeats go out as often as the attempt makes them.
         max_heartbeat_throttle_interval=timedelta(seconds=HEARTBEAT_EVERY),
     )
+
+
+def need_store_drivers(apps: Mapping[str, App]) -> None:
+    """Raise ``MissingExtra`` when an app's store is Postgres and its driver is not installed.
+
+    Nothing is connected to: a store that is away when the worker starts may be back for the
+    first run.
+    """
+
+    if any(is_postgres(os.fspath(app.store)) for app in apps.values()):
+        # The one module every Postgres store is opened through; importing it names the extra.
+        importlib.import_module("keel.store.pgconn")
 
 
 async def start_task(

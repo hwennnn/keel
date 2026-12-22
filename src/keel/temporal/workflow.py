@@ -94,10 +94,12 @@ class RunRequest:
     """Start ``task`` from the worker's table as ``run_id``.
 
     ``max_attempts`` bounds the retries of one attempt that raised; 0 is
-    unlimited. ``input`` is the run's input, a dict of JSON values that the
-    first attempt stores with the run. ``kept`` and ``refused`` are the workflow's own: the
-    early decisions it keeps, and the latest ``REFUSED_KEPT`` decisions it refused, which it
-    carries over when it continues as new. Leave them empty when you start a run.
+    unlimited. An attempt whose error another try would meet again is not retried, nor is
+    one that failed in a write step whose tool has no ``reconcile``. ``input`` is the run's
+    input, a dict of JSON values that the first attempt stores with the run. ``kept`` and
+    ``refused`` are the workflow's own: the early decisions it keeps, and the latest
+    ``REFUSED_KEPT`` decisions it refused, which it carries over when it continues as new.
+    Leave them empty when you start a run.
     """
 
     task: str
@@ -191,7 +193,9 @@ class RunWorkflow:
     Cancelling the workflow stores the runtime's cancel mark, so a running attempt stops at
     its next step boundary.
 
-    An attempt that raised is retried up to ``max_attempts`` times. An attempt that gave the
+    An attempt that raised is retried up to ``max_attempts`` times, unless its error says
+    another try would meet it again or it failed in a write step whose tool has no
+    ``reconcile``: the worker marks those non-retryable. An attempt that gave the
     run back (``HANDED_BACK``) is not a failure and does not count toward that: the workflow
     pauses and runs another one, for as long as it takes.
 

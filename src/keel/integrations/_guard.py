@@ -15,6 +15,8 @@ from typing import Any, NoReturn, TypeVar
 
 from keel.errors import MissingExtra
 from keel.runtime.tool_step import durable_tool
+from keel.spend.pricing import UnknownPrice
+from keel.wrappers.byo import StreamRefused
 
 T = TypeVar("T")
 
@@ -30,6 +32,27 @@ STREAM_LIMIT = (
     "does not stream: Keel reserves a model turn's cost before the call and stores the whole "
     "reply after it. A streamed turn would be neither capped, billed nor replayed."
 )
+
+
+class UnnamedModel(UnknownPrice, ValueError):
+    """``guarded_model`` was given a model with no name and no ``priced_as``: an
+    ``UnknownPrice``, as a name the price table lacks is, and a ``ValueError``."""
+
+
+def unnamed(example: str) -> UnnamedModel:
+    """The error for a model ``guarded_model`` cannot price; ``example`` is a model id."""
+
+    return UnnamedModel(
+        "guarded_model cannot tell which model to price the token counts as. "
+        f'Pass priced_as=, such as priced_as="{example}".'
+    )
+
+
+def refuse_stream(adapter: str, instead: str) -> StreamRefused:
+    """The error for a streamed run: ``StreamRefused``, which the wrapped clients raise too,
+    so ``except KeelError`` and ``except NotImplementedError`` both match it."""
+
+    return StreamRefused(f"keel.integrations.{adapter} {STREAM_LIMIT} {instead}")
 
 
 def missing(error: ModuleNotFoundError, package: str, extra: str, what: str) -> NoReturn:

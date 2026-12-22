@@ -28,10 +28,10 @@ from collections.abc import Callable, Mapping
 from types import SimpleNamespace, TracebackType
 from typing import Any, Literal
 
-from keel.integrations._guard import STREAM_LIMIT, guard, missing, sdk_call
+from keel.integrations._guard import guard, missing, refuse_stream, sdk_call, unnamed
 
 try:
-    from agents import Agent, Runner, RunResult, Usage, default_tool_error_function, function_tool
+    from agents import Agent, Runner, RunResult, Usage, function_tool
     from agents.exceptions import UserError
     from agents.items import ModelResponse
     from agents.models.chatcmpl_converter import Converter
@@ -71,8 +71,8 @@ class KeelModel(Model):
     model is not called. The reply Keel keeps is the text and the tool calls, so a reasoning
     item or a hosted tool call in a reply is dropped.
 
-    Streaming is refused: ``Runner.run_streamed`` raises ``NotImplementedError`` before the
-    model is called.
+    Streaming is refused: ``Runner.run_streamed`` raises ``StreamRefused`` (a ``KeelError``
+    and a ``NotImplementedError``) before the model is called.
     """
 
     def __init__(
@@ -93,10 +93,7 @@ class KeelModel(Model):
     ) -> None:
         name = priced_as or getattr(inner, "model", None)
         if not isinstance(name, str) or not name.strip():
-            raise ValueError(
-                "guarded_model cannot tell which model to price the token counts as. "
-                'Pass priced_as=, such as priced_as="gpt-5-mini".'
-            )
+            raise unnamed("gpt-5-mini")
         # A name the price table lacks is refused here, not billed at the fallback rate.
         require_price(name, PRICED_AS_HINT)
         # The SDK model's own client retries are turned off and Keel makes them, charging each
@@ -181,9 +178,8 @@ class KeelModel(Model):
         return _chat_completion(await self._call.get()(), self._name)
 
     def stream_response(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError(
-            f"keel.integrations.openai_agents {STREAM_LIMIT} "
-            "Use Runner.run or run_agent, not Runner.run_streamed."
+        raise refuse_stream(
+            "openai_agents", "Use Runner.run or run_agent, not Runner.run_streamed."
         )
 
 
@@ -317,8 +313,14 @@ def guarded_tool(
     function of the call's arguments) limits it to the calls that need it. Use the tool
     inside ``with guarded_model(...)``, or pin it with ``store=`` and ``run_id=``.
 
-    A Keel error from the tool (a refusal, a spend cap, a wait) ends the run. Any other
-    error goes to the model as the tool's output, as the SDK does by default.
+    An error from the tool ends the run, as it does under Pydantic AI and LangGraph: a Keel
+    stop (a refusal, a spend cap, a wait), a mistake such as a tool used outside the ``with``
+    block, and an error the function raises. The SDK's default, which hands the model the
+    text "An error occurred while running the tool." and carries on, is turned off
+    (``failure_error_function=None``): the run would read ``done`` with a tool that did not
+    run. ``Runner.run`` raises the error wrapped in the SDK's ``UserError``; ``run_agent``
+    raises it as itself. To let the model see a failure and try something else, catch it in
+    ``fn`` and return the text.
     """
 
     call = guard(fn, approval, options)
@@ -326,40 +328,51 @@ def guarded_tool(
     tool = function_tool(
         call,
         name_override=str(name) if name else None,
-        failure_error_function=_stop_on_keel_errors,
+        failure_error_function=None,
     )
     invoke = tool.on_invoke_tool
 
     async def on_invoke_tool(context: Any, arguments: str) -> Any:
         with sdk_call(getattr(context, "tool_call_id", None)):
-            return await invoke(context, arguments)
+            try:
+                return await invoke(context, arguments)
+            except Exception as error:
+                _from_tool(error)
+                raise
 
     tool.on_invoke_tool = on_invoke_tool
     return tool
 
 
 async def run_agent(agent: Agent[Any], input: Any, **options: Any) -> RunResult:
-    """``Runner.run``, with a Keel error from a tool raised as itself.
+    """``Runner.run``, with an error from a ``guarded_tool`` raised as itself.
 
     The SDK wraps an error a tool raises in ``UserError``. Without this, ``except
-    RunSuspended`` and ``except BudgetExceeded`` would not match a stop that came from a tool.
+    RunSuspended`` and ``except BudgetExceeded`` would not match a stop that came from a tool,
+    nor ``except ConnectionError`` an error the tool's function raised. The SDK has no other
+    way to start a run that does this: ``Runner.run_sync`` raises the ``UserError``, so from
+    sync code call ``asyncio.run(run_agent(...))``.
     """
 
     try:
         return await Runner.run(agent, input, **options)
     except UserError as wrapped:
         cause = wrapped.__cause__
-        if isinstance(cause, KeelError):
+        if isinstance(cause, KeelError) or getattr(cause, _TOOL_ERROR, False):
             raise cause from None
         raise
 
 
-def _stop_on_keel_errors(context: Any, error: Exception) -> str:
-    """A Keel refusal, a spend cap or a wait ends the run. Any other error goes to the model."""
+# Set on an error a ``guarded_tool`` call raised, so ``run_agent`` can tell it from the SDK's
+# own ``UserError`` causes.
+_TOOL_ERROR = "_keel_guarded_tool_error"
 
-    if isinstance(error, KeelError):
-        raise error
-    return default_tool_error_function(context, error)
+
+def _from_tool(error: Exception) -> None:
+    try:
+        setattr(error, _TOOL_ERROR, True)
+    except Exception:  # an error type that takes no new attribute stays wrapped
+        pass
 
 
 def _chat_completion(response: ModelResponse, model: str) -> SimpleNamespace:

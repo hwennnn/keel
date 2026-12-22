@@ -29,7 +29,7 @@ from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Any, Literal
 
-from keel.integrations._guard import STREAM_LIMIT, guard, missing, sdk_call
+from keel.integrations._guard import guard, missing, refuse_stream, sdk_call
 
 try:
     from pydantic_ai import RunContext, Tool
@@ -74,11 +74,12 @@ class KeelModel(WrapperModel):
     The step is ``turn-{n}``, where ``n`` counts the model responses already in the message
     history, so the same ``store`` and ``run_id`` replay a finished turn and do not call the
     model. The whole ``ModelResponse`` is stored and handed back on a replay. One guarded
-    model is one conversation: two agents that share it in one run would ask for the same
-    step with different messages, which raises ``StepMismatch``.
+    model is one run. The first call a start makes at a step must be the one the run stored
+    there, or it raises ``StepMismatch``; a later call at the step with other messages, such
+    as a second agent that shares the model, is a turn of its own, stored beside the first.
 
-    Streaming is refused: ``agent.run_stream`` raises ``NotImplementedError`` before the
-    model is called. So are history compaction and
+    Streaming is refused: ``agent.run_stream`` raises ``StreamRefused`` (a ``KeelError`` and
+    a ``NotImplementedError``) before the model is called. So are history compaction and
     batch requests through this model, which would call the provider with no reservation.
     """
 
@@ -177,9 +178,8 @@ class KeelModel(WrapperModel):
 
     @asynccontextmanager
     async def request_stream(self, *args: Any, **kwargs: Any) -> AsyncIterator[StreamedResponse]:
-        raise NotImplementedError(
-            f"keel.integrations.pydantic_ai {STREAM_LIMIT} "
-            "Use agent.run() or agent.run_sync(), not agent.run_stream()."
+        raise refuse_stream(
+            "pydantic_ai", "Use agent.run() or agent.run_sync(), not agent.run_stream()."
         )
         yield  # pragma: no cover
 
