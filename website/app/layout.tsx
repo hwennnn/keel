@@ -12,6 +12,16 @@ export const metadata: Metadata = {
   metadataBase: new URL(process.env.DOCS_SITE_URL ?? 'https://hwennnn.github.io/keel/'),
   title: { default: `${appName}: guardrails for AI agents`, template: `%s · ${appName}` },
   description: tagline,
+  // The home page's link preview. A docs page sets its own image.
+  openGraph: {
+    title: `${appName}: guardrails for AI agents`,
+    description: tagline,
+    url: '/',
+    siteName: appName,
+    type: 'website',
+    images: '/og/docs/image.png',
+  },
+  twitter: { card: 'summary_large_image' },
 };
 
 export default function Layout({ children }: LayoutProps<'/'>) {

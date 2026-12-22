@@ -171,7 +171,7 @@ for ver in 3.11 3.12 3.13 3.14; do
     STATUS=1
     continue
   fi
-  if ! "$venv/bin/pip" install -q -e ".[dev,temporal,postgres,anthropic,openai]"; then
+  if ! "$venv/bin/pip" install -q -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"; then
     printf '%s\t%s\t%s\t%s\t%s\n' "$shown" "0" "0" "1" "install failed" >>"$WORK/rows.tsv"
     STATUS=1
     continue

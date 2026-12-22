@@ -49,7 +49,7 @@ COMMANDS: dict[str, tuple[tuple[str, ...], ...]] = {
     ),
     "pending-show": (
         (str(SNIPPETS / "pending.py"),),
-        ("-m", "keel", "runs", "show", "email-ana", "--store", "agent.sqlite"),
+        ("-m", "keel", "runs", "show", "email-pat", "--store", "pending.sqlite"),
     ),
     "first-agent-approve": (_FIRST_AGENT, _APPROVE_NOTE),
     "first-agent-again": (_FIRST_AGENT, _APPROVE_NOTE, _FIRST_AGENT),
