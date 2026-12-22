@@ -6,7 +6,7 @@ default, and any other host needs a bearer token (ASCII, no whitespace or contro
 that every route except ``GET /healthz`` checks, and the ``Host`` names clients will send
 (``allowed_hosts``): a request under any other name is ``403``. Without ``--queue`` a
 ``POST /runs`` runs on the request thread; with it the request is stored as
-``keel|serve|{run}`` (``keel.serve.queue``) and answered ``202``, and a worker on any server
+``keel|serve|{run}`` (``keel.runtime.queue``) and answered ``202``, and a worker on any server
 sharing the store starts it.
 
 A ``POST`` for a run already executing here is ``409`` and never starts a second execution; a
@@ -32,26 +32,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from keel._checks import dollars
-from keel.errors import (
-    BudgetExceeded,
-    Fenced,
-    HoldLost,
-    InputMismatch,
-    LeaseHeld,
-    PermissionDenied,
-    PolicyError,
-    TaskChanged,
-)
+from keel.errors import Fenced, HoldLost, LeaseHeld
 from keel.ops.pause import is_paused
-from keel.runtime.control import (
-    fence_number,
-    mark_failed,
-    record_refusal,
-    recorded_tenant,
-    run_known,
-)
-from keel.runtime.credentials import public_message
+from keel.runtime.control import fence_number, mark_failed, recorded_tenant
 from keel.runtime.drain import Drained, clear_drain, drain_seconds, draining, request_drain
+from keel.runtime.queue import (
+    REFUSALS,
+    STAMP_SECONDS,
+    Job,
+    job_view,
+    queued,
+    stamp_served,
+    store_refusal,
+)
+from keel.runtime.queue import drop as drop_job
 from keel.runtime.run import App
 from keel.runtime.tasks import Call as Call
 from keel.runtime.tasks import Task, TaskTable, call_task, check_app_stores
@@ -70,8 +64,6 @@ from keel.serve.options import (
     require_public,
     workers_value,
 )
-from keel.serve.queue import Job, job_view, queued
-from keel.serve.queue import drop as drop_job
 from keel.store.dialect import is_postgres
 from keel.store.readonly import open_readonly
 
@@ -142,6 +134,8 @@ class Service:
         self._skipped_tasks: set[str] = set()
         # Runs another process held at their last start here, until when to skip them.
         self._held_elsewhere: dict[str, float] = {}
+        # When this server last stamped the store as served (``stamp_served``), monotonic.
+        self._stamped: float | None = None
         self.tasks = tasks
         self._guards = threading.Lock()
         self._runs: dict[str, threading.Lock] = {}
@@ -324,13 +318,17 @@ class Service:
 
         if self._queue_stop.is_set() or not self._claims_allowed():
             return True
+        now = time.monotonic()
         try:
+            # ``keel runs health`` and ``tick`` read the stamp: a queue server takes jobs here.
+            if self._stamped is None or now - self._stamped >= STAMP_SECONDS:
+                if stamp_served(self.store, schema=self.schema):
+                    self._stamped = now
             jobs = queued(self.store, schema=self.schema)
         except Exception:
             # A store that will not open, or is at another catalog version: look again later.
             return False
         started = False
-        now = time.monotonic()
         with self._skip_guard:
             skipped = frozenset(self._skipped_tasks)
             self._held_elsewhere = {
@@ -382,7 +380,8 @@ class Service:
                 return
             try:
                 fence = self._fence(job.run_id)
-                word = status_of(call_task(task, self._call(job.run_id, job.payload)))
+                call = self._call(job.run_id, job.payload, job.tenant)
+                word = status_of(call_task(task, call))
             except (LeaseHeld, Fenced, HoldLost, Drained) as exc:
                 if os.getpid() != parent:
                     raise
@@ -393,13 +392,7 @@ class Service:
                     with self._skip_guard:
                         self._held_elsewhere[job.run_id] = time.monotonic() + self.lease_seconds
                 return
-            except (
-                BudgetExceeded,
-                PolicyError,
-                PermissionDenied,
-                InputMismatch,
-                TaskChanged,
-            ) as exc:
+            except REFUSALS as exc:
                 if os.getpid() != parent:
                     raise
                 # run() stored why, or refused before it changed anything.
@@ -449,39 +442,16 @@ class Service:
             return fence_number(reader, run_id)
 
     def _store_refusal(self, job: Job, task: Task, exc: BaseException, fence: int) -> None:
-        """Keep why the run refused the job, where ``GET /runs/<id>`` reads it.
-
-        ``fence`` is the run's fence before the task was called. When it moved, the run
-        admitted the start and then stopped, such as at its spend cap: ``run()`` stored that
-        as the run's failure, so nothing is added. The finished job is gone. A run that did not
-        exist yet is marked failed, or the job would read 404 with no reason. A known run keeps
-        its status, since a refusal such as ``TaskChanged`` or ``InputMismatch`` changed
-        nothing in it, and gets a ``start_refused`` event that ``last_refusal`` shows.
-        """
+        """Keep why the run refused the job (``keel.runtime.queue.store_refusal``)."""
 
         try:
-            with open_readonly(self.store, schema=self.schema) as reader:
-                if fence_number(reader, job.run_id) != fence:
-                    return
-                known = run_known(reader, job.run_id)
-            tenant = self.tenant_of(task, job.run_id)
-            said = public_message(str(exc), tenant, echoed=(job.run_id,))
-            if known:
-                record_refusal(
-                    self.store,
-                    job.run_id,
-                    type(exc).__name__,
-                    said,
-                    fence=fence,
-                    schema=self.schema,
-                )
-                return
-            mark_failed(
+            store_refusal(
                 self.store,
-                job.run_id,
-                type(exc).__name__,
+                job,
+                exc,
+                fence,
+                tenant=self.tenant_of(task, job.run_id),
                 schema=self.schema,
-                message=said,
             )
         except Exception as err:
             log_internal(err, self.store)
@@ -501,7 +471,7 @@ class Service:
     def _handler(self) -> type[BaseHTTPRequestHandler]:
         return type("Handler", (Handler,), {"service": self})
 
-    def _call(self, run_id: str, given: dict[str, Any]) -> Call:
+    def _call(self, run_id: str, given: dict[str, Any], tenant: str = "") -> Call:
         return Call(
             store=self.store,
             run_id=run_id,
@@ -510,4 +480,5 @@ class Service:
             account_cap=self.account_cap,
             schema=self.schema,
             lease_seconds=self.lease_seconds,
+            tenant=tenant,
         )

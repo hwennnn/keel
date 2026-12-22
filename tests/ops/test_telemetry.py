@@ -163,6 +163,10 @@ def test_a_step_list_run_is_one_agent_span_with_a_span_per_step(tmp_path: Path, 
         (n.EVENT_RESERVED, {n.SPEND_USD: 0.02, n.SPEND_ROW: 1}),
         (n.EVENT_SETTLED, {n.SPEND_USD: 0.02, n.SPEND_ROW: 1}),
     ]
+    # A function model reports no token counts: the call is timed, and no zero is recorded.
+    assert [count for _, (count, _) in seen.points(n.METRIC_INFERENCE_DURATION)] == [1]
+    assert seen.points(n.METRIC_OPERATION_INPUT) == []
+    assert seen.points(n.METRIC_OPERATION_OUTPUT) == []
 
     tool = seen.one("execute_tool log_draft")
     assert tool.kind is SpanKind.INTERNAL

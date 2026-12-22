@@ -46,9 +46,13 @@ from tests.serve_tasks import all_tasks
 from tests.support import reserve_hold, store_case
 
 import keel.serve.app as serve
-from keel import FakeLLM, ScriptedTurn, Step, UnknownStore, run
+from keel import App, FakeLLM, ScriptedTurn, Step, UnknownStore, run
 from keel.api import RunResult
-from keel.errors import PolicyError
+from keel.errors import PolicyError, UnknownRun
+from keel.ops.cli import main as runs_main
+from keel.ops.health import check_health
+from keel.ops.report import run_view
+from keel.ops.tick import tick
 from keel.runtime.control import bind_fence, fence_for, operator_status, reset_fence
 from keel.runtime.drain import request_drain
 from keel.runtime.status import run_status
@@ -56,12 +60,23 @@ from keel.runtime.steps import _hand_off
 from keel.serve.app import Call
 from keel.serve.app import Service as PlainService
 from keel.serve.handler import bind
-from keel.serve.queue import Job, enqueue, job_key, job_view, queued
+from keel.serve.queue import Job, enqueue, job_key, job_view, queued, stamp_served
 from keel.spend.ledger import SpendLedger, held_holds
 from keel.store.db import Store
+from keel.store.readonly import open_readonly
+from keel.testing import fake_clock
 
 _PAST = "1970-01-01T00:00:00+00:00"
 _BUSY = b'{"error": "Busy"}'
+# The same refusal from a route, which says why: no free worker, or a full queue.
+_NO_WORKER = (
+    b'{"error": "Busy", "detail": "every worker is busy. Post again later, or start keel '
+    b'serve with --queue."}'
+)
+_QUEUE_FULL = (
+    b'{"error": "Busy", "detail": "the queue holds 1 runs, which is --queue-size. Post again '
+    b'later."}'
+)
 
 
 def _hold(store: str, run_id: str) -> None:
@@ -296,7 +311,7 @@ def test_a_full_pool_answers_503_and_a_duplicate_answers_409(tmp_path: Path) -> 
             before = _catalog_hash(store, skip="'held'")
             other = json.dumps({"task": "note", "run_id": "other", "input": {}}).encode()
             status, body, headers = _exchange(base + "/runs", other)
-            assert (status, body) == (503, _BUSY)
+            assert (status, body) == (503, _NO_WORKER)
             assert headers["Retry-After"] == "1" and headers["Connection"] == "close"
             assert _pool(base)[1]["busy"] == 1
             assert _catalog_hash(store, skip="'held'") == before
@@ -833,7 +848,7 @@ def test_pool_auth_does_not_reveal_fullness(tmp_path: Path) -> None:
             assert _TOKEN not in json.dumps(body)
             other = json.dumps({"task": "note", "run_id": "other", "input": {}}).encode()
             code, raw, headers = _exchange(base + "/runs", other, headers=auth)
-            assert (code, raw) == (503, _BUSY)
+            assert (code, raw) == (503, _NO_WORKER)
             assert headers["Retry-After"] == "1" and headers["Connection"] == "close"
             assert _get(base + "/healthz") == (200, {"ok": True})
             thread.join(15)
@@ -986,7 +1001,7 @@ def test_a_full_queue_answers_503_and_a_busy_worker_does_not(tmp_path: Path) -> 
         before = _catalog_hash(store)
         note = json.dumps({"task": "note", "run_id": "g2", "input": {}}).encode()
         status, raw, headers = _exchange(base + "/runs", note)
-        assert (status, raw) == (503, _BUSY)
+        assert (status, raw) == (503, _QUEUE_FULL)
         assert headers["Retry-After"] == "1" and headers["Connection"] == "close"
         assert _catalog_hash(store) == before
         gate.write_text("go", encoding="utf-8")
@@ -1006,8 +1021,11 @@ def test_a_busy_worker_holds_its_run_and_queues_the_next_and_a_failure_frees_it(
     with _queue(tmp_path) as (_service, base):
         assert _post(base, gated)[0] == 202
         assert _until(lambda: _pool(base)[1]["busy"] == 1, 8)
-        status, body = _post(base, gated)
-        assert (status, body["error"]) == (409, "LeaseHeld")
+        # The same body again while a worker runs it is accepted, as it is while it is queued;
+        # another body for the running run is not.
+        assert _post(base, gated) == (202, {"run_id": "g1", "status": "running"})
+        status, body = _post(base, {**gated, "input": {"gate": "elsewhere"}})
+        assert (status, body["error"]) == (409, "Conflict") and "g1" in body["detail"]
         assert _post(base, {"task": "slow", "run_id": "s2", "input": {"sleep": 0.5}})[0] == 202
         assert _until(lambda: _busy_queued(base) == (1, 1), 8)
         gate.write_text("go", encoding="utf-8")
@@ -1274,17 +1292,14 @@ def test_a_slow_drop_does_not_cancel_and_a_repost_waits_for_it(
             assert _post(base, note)[0] == 202
             assert entered.wait(8)
             assert _view(base, "ok1").get("status") == "done"
-            assert _cancel(base, "ok1") == (409, {"error": "Finished"})
+            status, refused = _cancel(base, "ok1")
+            assert (status, refused["error"]) == (409, "Finished") and "ok1" in refused["detail"]
             assert _view(base, "ok1")["status"] == "done"
             before = len(service.models["note"].requests)
-            # The worker still holds the run while it drops the job: post again once it is done.
-            assert _post(base, note) == (409, {"error": "LeaseHeld"})
+            # The worker still holds the run while it drops the job. The same body again is
+            # accepted, and its job outlives the drop, so the run is started once more.
+            assert _post(base, note) == (202, {"run_id": "ok1", "status": "running"})
             release.set()
-            assert _until(
-                lambda: _job_row(path, "ok1", None) is None and not service._held("ok1"), 8
-            )
-            again, replay = _post(base, note)
-            assert (again, replay["status"]) == (202, "queued")
             assert _until(
                 lambda: (
                     _job_row(path, "ok1", None) is None
@@ -1365,7 +1380,9 @@ def test_a_cancelled_repost_is_not_run(tmp_path: Path, monkeypatch) -> None:
         assert calls["n"] == 1
 
 
-def test_a_repost_while_a_worker_holds_the_run_is_lease_held(tmp_path: Path, monkeypatch) -> None:
+def test_a_repost_while_a_worker_holds_the_run_is_accepted_and_started_again(
+    tmp_path: Path, monkeypatch
+) -> None:
     with _repost_held_before_open(tmp_path, monkeypatch, workers=2) as (
         base,
         path,
@@ -1374,14 +1391,16 @@ def test_a_repost_while_a_worker_holds_the_run_is_lease_held(tmp_path: Path, mon
         go,
     ):
         assert claims["n"] == 2
+        # Accepted, as the same body is while it is queued. The worker that took the older
+        # job leaves it to the newer one, which another claim starts: the task runs once.
         assert _post(base, {"task": "boom", "run_id": "bad", "input": {}}) == (
-            409,
-            {"error": "LeaseHeld"},
+            202,
+            {"run_id": "bad", "status": "running"},
         )
         go.set()
         assert _until(lambda: calls["n"] == 2 and _job_row(path, "bad", None) is None, 8)
         assert _view(base, "bad").get("status") == "failed"
-        assert claims["n"] == 2
+        assert claims["n"] == 3
 
 
 def _refused_before_the_run(call):
@@ -1469,3 +1488,194 @@ def test_the_queue_is_empty_only_for_a_store_with_no_queue_yet(tmp_path: Path) -
     broken.write_bytes(b"not a database " * 100)
     with pytest.raises(sqlite3.DatabaseError):
         queued(str(broken))
+
+
+# --- a run the queue accepted is never out of sight ----------------------------------------
+
+
+def _tenanted(seen: list[tuple[str, dict]]):
+    """A task function that runs for the tenant its ``Call`` names, and records each call."""
+
+    def task(call: Call) -> Any:
+        seen.append((call.tenant, dict(call.input)))
+        return run(
+            name="tenanted",
+            goal="Write a note",
+            steps=(Step("answer"),),
+            store=call.store,
+            model=lambda step: "ok",
+            run_id=call.run_id,
+            input=call.input or None,
+            tenant_id=call.tenant,
+        )
+
+    return task
+
+
+@contextlib.contextmanager
+def _plain_service(store: Path, tasks: dict[str, Any]):
+    service = PlainService(str(store), tasks=tasks)
+    _host, port = service.start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        service.stop()
+
+
+def _health_of(store: str):
+    with open_readonly(store) as reader:
+        return check_health(reader)
+
+
+def test_an_accepted_run_with_no_server_is_shown_flagged_and_started_by_tick(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = str(tmp_path / "queue.sqlite")
+    seen: list[tuple[str, dict]] = []
+    tasks = {"tenanted": _tenanted(seen)}
+    with fake_clock() as clock:
+        # What a ``--queue`` server stores for a 202, and then it is killed: no server is left.
+        given = {"task": "tenanted", "run_id": "q1", "data": {"who": "Dana"}, "tenant": "acme"}
+        assert enqueue(store, limit=8, **given) == "accepted"
+        assert stamp_served(store)
+
+        view = run_view(store, "q1")
+        assert (view["status"], view["task"], view["tenant"]) == ("queued", "tenanted", "acme")
+        assert (view["input"], view["steps"], view["ready"]) == ({"who": "Dana"}, [], False)
+        assert runs_main(["show", "q1", "--store", store]) == 0
+        assert "status queued" in capsys.readouterr().out
+        assert runs_main(["list", "--status", "queued", "--json", "--store", store]) == 0
+        (listed,) = json.loads(capsys.readouterr().out)["runs"]
+        assert (listed["run_id"], listed["task"], listed["tenant"]) == ("q1", "tenanted", "acme")
+
+        # A server stamped the store a moment ago: the run is its to start, and health is ok.
+        found = _health_of(store)
+        assert (found.ok, found.queued, found.unserved) == (True, 1, ())
+        assert tick(tasks, store) == [] and seen == []
+
+        clock.advance(minutes=2)
+        found = _health_of(store)
+        assert (found.ok, found.queued, found.unserved) == (False, 1, ("q1",))
+        assert found.body()["unserved_runs"] == ["q1"]
+        assert "1 queued run(s) have no server" in found.words()
+        assert runs_main(["health", "--store", store]) == 1
+        capsys.readouterr()
+
+        (ticked,) = tick(tasks, store)
+        assert (ticked.run_id, ticked.task, ticked.outcome) == ("q1", "tenanted", "done")
+        assert seen == [("acme", {"who": "Dana"})]
+        assert job_view(store, "q1") is None
+        done = run_view(store, "q1")
+        assert (done["status"], done["tenant"]) == ("done", "acme")
+        found = _health_of(store)
+        assert (found.ok, found.queued, found.unserved) == (True, 0, ())
+        assert tick(tasks, store) == []
+
+
+def test_tick_leaves_a_queued_run_it_has_no_task_for_and_stores_why_one_was_refused(
+    tmp_path: Path,
+) -> None:
+    store = str(tmp_path / "queue.sqlite")
+
+    def refuses(call: Call) -> Any:
+        raise PolicyError("the policy rejected the run")
+
+    with fake_clock() as clock:
+        assert enqueue(store, task="gone", run_id="q1", data={}, limit=8) == "accepted"
+        assert enqueue(store, task="refuses", run_id="q2", data={}, limit=8) == "accepted"
+        clock.advance(minutes=2)
+        first, second = tick({"refuses": refuses}, store)
+    assert (first.run_id, first.outcome) == ("q1", "skipped")
+    assert "no task named 'gone'" in first.detail
+    assert job_view(store, "q1") is not None
+    assert (second.run_id, second.outcome) == ("q2", "error")
+    assert job_view(store, "q2") is None
+    view = run_view(store, "q2")
+    assert view["status"] == "failed"
+    assert view["failed"]["error"] == "PolicyError"
+
+
+def test_a_run_a_worker_starts_between_the_two_reads_of_a_view_is_still_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import keel.ops.report as report
+
+    store = str(tmp_path / "queue.sqlite")
+    assert enqueue(store, task="note", run_id="q1", data={}, limit=8) == "accepted"
+    read, reads = report.run_report, []
+
+    def worker_starts_after_the_first_read(*args: Any, **kwargs: Any) -> Any:
+        reads.append(args)
+        if len(reads) == 1:
+            # The view found no run; before it looks for the job, a worker runs it and
+            # drops the job.
+            with fake_clock() as clock:
+                clock.advance(minutes=2)
+                (ticked,) = tick(all_tasks(), store)
+            assert ticked.outcome == "done" and job_view(store, "q1") is None
+            raise UnknownRun("q1")
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(report, "run_report", worker_starts_after_the_first_read)
+    assert run_view(store, "q1")["status"] == "done"
+    # A run with no job and no record is still unknown.
+    with pytest.raises(UnknownRun):
+        run_view(store, "nobody")
+
+
+def test_a_server_without_the_queue_reads_a_queued_run_as_queued(tmp_path: Path) -> None:
+    store = tmp_path / "queue.sqlite"
+    assert enqueue(str(store), task="note", run_id="q1", data={}, limit=8) == "accepted"
+    with _served(store, tasks=all_tasks()) as (_service, base):
+        status, body = _get(base + "/runs/q1")
+        assert (status, body["status"], body["task"]) == (200, "queued", "note")
+        assert _get(base + "/health")[1]["queued_runs"] == 1
+        assert _cancel(base, "q1") == (200, {"run_id": "q1", "status": "cancelled"})
+    assert job_view(str(store), "q1") is None
+
+
+@pytest.mark.parametrize("queue", [pytest.param(False, id="sync"), pytest.param(True, id="queue")])
+def test_post_runs_names_the_tenant_and_refuses_a_field_it_does_not_know(
+    tmp_path: Path, queue: bool
+) -> None:
+    seen: list[tuple[str, dict]] = []
+    store = tmp_path / "tenant.sqlite"
+    with _served(store, queue=queue, tasks={"tenanted": _tenanted(seen)}) as (_service, base):
+        body = {"task": "tenanted", "run_id": "t1", "input": {"who": "Dana"}, "tenant": "acme"}
+        assert _post(base, body)[0] == (202 if queue else 200)
+        assert _until(lambda: _view(base, "t1").get("status") == "done", 8)
+        view = _view(base, "t1")
+        assert (view["tenant"], view["task"]) == ("acme", "tenanted")
+        assert seen[0] == ("acme", {"who": "Dana"})
+        # A later start that names none gets the run's own; another tenant's is refused.
+        assert _post(base, {"task": "tenanted", "run_id": "t1"})[0] == (202 if queue else 200)
+        assert _until(lambda: len(seen) == 2, 8) and seen[1][0] == "acme"
+        if not queue:
+            status, refused = _post(base, {**body, "input": {}, "tenant": "other"})
+            assert (status, refused["error"]) == (409, "InputMismatch")
+            assert "tenant 'acme'" in refused["detail"]
+
+        status, unknown = _post(base, {"task": "tenanted", "run_id": "t2", "tenent": "acme"})
+        assert (status, unknown["error"]) == (400, "unknown field 'tenent'")
+        assert "task, run_id, input and tenant" in unknown["detail"]
+        assert _post(base, {"task": "tenanted", "run_id": "t2", "tenant": 7})[0] == 400
+        assert _post(base, {"task": "tenanted", "run_id": "t2", "tenant": "  "})[0] == 400
+        assert _get(base + "/runs/t2")[0] == 404
+
+
+def test_an_app_task_refuses_another_tenant_in_the_body(tmp_path: Path) -> None:
+    store = tmp_path / "app.sqlite"
+    app = App(
+        name="onboard",
+        goal="Onboard a hire",
+        steps=(Step("draft"),),
+        model=lambda step: "ok",
+        store=str(store),
+        tenant_id="acme",
+    )
+    with _plain_service(store, {"onboard": app}) as base:
+        status, refused = _post(base, {"task": "onboard", "run_id": "a1", "tenant": "other"})
+        assert (status, refused["error"]) == (400, "tenant does not match the task")
+        assert "tenant 'acme'" in refused["detail"]
+        assert _get(base + "/runs/a1")[0] == 404
+        assert _post(base, {"task": "onboard", "run_id": "a1", "tenant": "acme"})[0] == 200

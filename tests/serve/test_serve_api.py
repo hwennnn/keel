@@ -44,6 +44,7 @@ from tests.serve_tasks import all_tasks
 from tests.support import store_case
 
 from keel import App, Policy, Step, Tool, render_report, run, run_report, signal
+from keel.errors import BudgetExceeded
 from keel.ops.cli import main as keel_main
 from keel.runtime.drain import request_drain
 from keel.runtime.status import run_status
@@ -140,7 +141,7 @@ def test_a_queue_refusal_shows_on_the_run_until_a_later_start_goes_on(
     assert "start refused" not in _show(store, run_id)
     report = run_report(store, run_id)
     assert report["last_refusal"] is None
-    assert "Last queued start refused" not in render_report(report)
+    assert "Last start refused" not in render_report(report)
     # The refusal stays in the run's history.
     refused = [e["value"]["error"] for e in report["events"] if e["field"] == "start_refused"]
     assert refused == ["TaskChanged"]
@@ -705,8 +706,9 @@ def test_default_mode_cancel_stops_at_the_step_boundary(tmp_path: Path) -> None:
         again, replay = _post(base, {"task": "note", "run_id": "plain", "input": {}})
         assert again == 200 and _settled(base, replay) == 1
         assert replay["status"] != "cancelled"
-        conflict = _post(base, {"task": "slow", "run_id": "two", "input": {}})
-        assert conflict == (409, {"error": "Conflict"})
+        status, conflict = _post(base, {"task": "slow", "run_id": "two", "input": {}})
+        assert (status, conflict["error"]) == (409, "Conflict")
+        assert "run two was cancelled" in conflict["detail"]
 
 
 def test_cancel_paths_missing_file_and_finished(tmp_path: Path) -> None:
@@ -782,7 +784,9 @@ def test_queue_cancel_waiting_running_and_conflict(layout, tmp_path: Path) -> No
         gate.write_text("go", encoding="utf-8")
         hold.write_text("go", encoding="utf-8")
         _stays(base, "wait", empty_queue=True, status="cancelled", settled=0)
-        assert _post(base, gated) == (409, {"error": "Conflict"})
+        status, conflict = _post(base, gated)
+        assert (status, conflict["error"]) == (409, "Conflict")
+        assert "run wait was cancelled" in conflict["detail"]
 
         _hold_claims(str(tmp_path / "closed"))
         running = _post(base, {"task": "slow", "run_id": "live", "input": {"sleep": 1.5}})
@@ -810,7 +814,8 @@ def test_queue_cancel_waiting_running_and_conflict(layout, tmp_path: Path) -> No
         assert _job_row(store, "live", schema) is None
 
         _mark(store, "done-id", "done", {"kind": "done"}, schema)
-        assert _cancel(base, "done-id") == (409, {"error": "Finished"})
+        status, finished = _cancel(base, "done-id")
+        assert (status, finished["error"]) == (409, "Finished")
         assert _cancel_note(store, "done-id", schema) is None
         _mark(store, "fail-id", "failed", {"kind": "failed"}, schema)
         assert _cancel(base, "fail-id") == (200, {"run_id": "fail-id", "status": "cancelled"})
@@ -937,7 +942,8 @@ def test_cancel_during_drain_is_not_claimed_later(
     with _child(store, workers=1, queue=True, schema=schema) as peer:
         _stays(peer.base, "later", empty_queue=True, status="cancelled", settled=0)
         refused = _post(peer.base, {"task": "note", "run_id": "later", "input": {}})
-        assert refused == (409, {"error": "Conflict"})
+        assert (refused[0], refused[1]["error"]) == (409, "Conflict")
+        assert "run later was cancelled" in refused[1]["detail"]
 
 
 @pytest.mark.parametrize("queue", [pytest.param(False, id="sync"), pytest.param(True, id="queue")])
@@ -955,7 +961,10 @@ def test_a_finished_note_is_not_cancelled(layout, queue: bool) -> None:
         else:
             assert (status, body["status"]) == (200, "done")
             assert _settled(base, body) == 1
-        assert _cancel(base, "r1") == (409, {"error": "Finished"})
+        assert _cancel(base, "r1") == (
+            409,
+            {"error": "Finished", "detail": "run r1 is finished. It was not cancelled."},
+        )
         assert _cancel_note(store, "r1", schema) is None
         assert done_once()
         again, replay = _post(base, {"task": "note", "run_id": "r1", "input": {}})
@@ -1172,3 +1181,79 @@ def test_keel_serve_without_the_extra_names_it(tmp_path: Path) -> None:
         """
     )
     assert helped.returncode == 0 and "--queue" in helped.stdout, helped.stderr
+
+
+# --- probes, refusals and headers -----------------------------------------------------------
+
+
+def _capped(store: Path, run_id: str) -> None:
+    """A run its spend cap stopped before the first call: ``tick`` retries it once there is room."""
+
+    with pytest.raises(BudgetExceeded):
+        run(
+            name="note",
+            goal="Write a note",
+            steps=(Step("answer"),),
+            model=lambda step: "ok",
+            store=str(store),
+            run_id=run_id,
+            call_cost=0.05,
+            spend_cap=0.01,
+            tenant_id="tiny",
+        )
+
+
+def test_a_capped_run_is_in_the_health_body_and_fails_no_probe(tmp_path: Path, capsys) -> None:
+    store = tmp_path / "serve.sqlite"
+    _capped(store, "c1")
+    with _served(store, tasks=all_tasks()) as (_service, base):
+        # Tick never ran and a tenant is at its cap: that is the tenant's state, not a fault.
+        status, body = _get(base + "/health")
+        assert (status, body["ok"], body["tick_stale"]) == (200, True, False)
+        assert (body["capped_runs"], body["ready_runs"], body["store"]) == (1, 0, "ok")
+        assert _get(base + "/healthz") == (200, {"ok": True})
+    assert keel_main(["health", "--store", str(store)]) == 0
+    said = capsys.readouterr().out
+    assert "1 run(s) stopped by a spend cap wait for it to have room" in said
+    assert said.splitlines()[-1] == "ok"
+
+
+def test_healthz_says_whether_the_store_answers(tmp_path: Path) -> None:
+    store = tmp_path / "serve.sqlite"
+    with _served(store, tasks=all_tasks()) as (_service, base):
+        # No file yet: nothing to read, and the detailed route says so.
+        assert _get(base + "/healthz") == (200, {"ok": True})
+        assert _get(base + "/health")[1]["store"] == "missing"
+        assert _post(base, {"task": "note", "run_id": "n1", "input": {}})[0] == 200
+        assert _get(base + "/healthz") == (200, {"ok": True})
+        assert _get(base + "/health")[1]["store"] == "ok"
+        store.write_bytes(b"not a database " * 100)
+        assert _get(base + "/healthz") == (503, {"ok": False})
+
+
+def test_every_reply_says_not_to_keep_it(tmp_path: Path) -> None:
+    with _served(tmp_path / "serve.sqlite", tasks=all_tasks()) as (_service, base):
+        assert _post(base, {"task": "note", "run_id": "n1", "input": {}})[0] == 200
+        for path in ("/runs/n1", "/runs/n1/report", "/health", "/healthz", "/", "/ui/runs/n1"):
+            _status, _raw_body, headers = _exchange(base + path)
+            assert headers["Cache-Control"] == "no-store", path
+        _status, _raw_body, headers = _exchange(base + "/runs/nope")
+        assert headers["Cache-Control"] == "no-store"
+
+
+def test_an_unknown_run_is_404_on_every_route_and_a_refusal_says_why(tmp_path: Path) -> None:
+    said = {"by": "ops", "step": "answer", "request": "abc", "verdict": "hit"}
+    by = json.dumps(said).encode()
+    with _served(tmp_path / "serve.sqlite", tasks=all_tasks()) as (_service, base):
+        assert _post(base, {"task": "note", "run_id": "n1", "input": {}})[0] == 200
+        for verb in ("approve", "deny", "retry", "pause", "resume", "cancel", "label"):
+            status, raw = _call(f"{base}/runs/nope/{verb}", by)
+            assert (status, json.loads(raw)) == (404, {"error": "not found"}), verb
+        # A refusal carries ``detail``, as every other error body does.
+        status, raw = _call(base + "/runs/n1/pause", by)
+        refused = json.loads(raw)
+        assert (status, refused["error"]) == (409, "PauseRefused")
+        assert "n1" in refused["detail"] and "message" not in refused
+        status, raw = _call(base + "/runs/n1/resume", by)
+        assert (status, json.loads(raw)["error"]) == (409, "PauseRefused")
+        assert "not paused" in json.loads(raw)["detail"]

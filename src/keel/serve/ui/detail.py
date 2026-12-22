@@ -15,13 +15,13 @@ from typing import Any, NamedTuple
 from markupsafe import Markup
 
 from keel._money import usd
-from keel.ops.approval import ASKED_AGAIN
+from keel.ops.approval import ASKED_AGAIN, cut_note
 from keel.ops.readmodel import redact_shown
 from keel.ops.report import RunReport
 from keel.runtime.secret_names import ApprovalView
 from keel.serve.ui.layout import render
 from keel.serve.ui.parts import _clip, _parse, _plural, _redact, _stamp, tokens, took
-from keel.serve.ui.trace import spend_owner, step_title
+from keel.serve.ui.trace import spend_owner, step_title, stored_decisions
 from keel.serve.ui.waterfall import _ICON
 
 # Longest body shown in a panel; the JSON tab has the rest.
@@ -35,6 +35,11 @@ _MARK_SENTENCES = {
     "late bill": "A late bill: a call returned after its worker lost the step, and was charged "
     "once, to one try.",
     "skipped": "Skipped: its rule passed it over, so nothing ran.",
+    "before a retry": "A record from before a retry. This is what had failed when the run was "
+    "set to run again; the step's own record was cleared so that it could run again. Events "
+    "says who retried it and when.",
+    "not started since": "Decided, and the run has not been started since. It reads the "
+    "decision the next time it is started.",
 }
 
 
@@ -67,8 +72,10 @@ def render_panels(
         if name in steps and steps[name].get("kind") == "approval":
             steps[name] = {**steps[name], "call": call}
     nodes = list(trace["nodes"])
-    names = [str(node["key"]) for node in nodes if node["depth"] == 1]
-    ids = {str(node["key"]): str(node["id"]) for node in nodes if node["depth"] == 1}
+    # A failure from before a retry (``earlier``) is a record, not a step a later one saw.
+    now = [node for node in nodes if node["depth"] == 1 and node["kind"] != "earlier"]
+    names = [str(node["key"]) for node in now]
+    ids = {str(node["key"]): str(node["id"]) for node in now}
     paid: dict[str, list[Mapping[str, Any]]] = {}
     for row in spend:
         owner = spend_owner(str(row.get("step_key") or ""), run, names)
@@ -159,7 +166,7 @@ def _run_panel(
     trace: Mapping[str, Any], report: RunReport, label: Mapping[str, Any] | None
 ) -> dict[str, Any]:
     root = trace["nodes"][0]
-    steps = [node for node in trace["nodes"] if node["depth"] == 1]
+    steps = [n for n in trace["nodes"] if n["depth"] == 1 and n["kind"] != "earlier"]
     replayed = sum(1 for node in steps if "replayed" in node["marks"])
     cap = report["spend"]["spend_cap"]
     facts = [
@@ -168,7 +175,7 @@ def _run_panel(
         ("Cost", usd(float(root["cost"])) + ("" if cap is None else " of " + usd(cap))),
         ("Tokens", tokens(root)),
         ("Steps", str(len(steps))),
-        ("Tries", str(root["tries"])),
+        ("Times tried", str(root["tries"])),
         ("Replayed", _plural(replayed, "step") if replayed else ""),
         ("Started", _stamp(_parse(root["start"]))),
         ("Ended", "" if root["open"] else _stamp(_parse(root["end"]))),
@@ -232,25 +239,31 @@ def _step_panel(
     kind = str(node["kind"])
     name = str(node["key"])
     tries = step.get("attempts") or []
-    what = {"model": "model call", "tool": "tool call", "approval": "approval", "wait": "wait"}
+    what = {
+        "model": "model call",
+        "tool": "tool call",
+        "approval": "approval",
+        "wait": "wait",
+        "earlier": "a failure from before a retry",
+    }
     sub = what.get(kind, kind)
     if node.get("model") and node["model"] != "scripted":
         sub += " · " + str(node["model"])
     if node.get("tool"):
         sub += " · " + str(node["tool"])
-    if name != node["name"]:
+    if name and name != node["name"]:
         sub += " · stored as " + name
     ran = ""
     if kind in ("model", "tool") and tries:
-        ran = "replayed" if "replayed" in node["marks"] else "ran"
+        ran = "read back from the record, not run again" if "replayed" in node["marks"] else ""
     denied = step.get("denied") if isinstance(step.get("denied"), dict) else None
     facts = [
         ("Took", took(node["took"], estimated=bool(node["estimated"]))),
         ("Cost", usd(float(node["cost"])) if node["cost"] else ""),
         ("Held", usd(float(node["held"])) if node.get("held") else ""),
         ("Tokens", tokens(node)),
-        ("Tries", str(len(tries)) if tries else ""),
-        ("Ran", ran),
+        ("Times tried", str(len(tries)) if tries else ""),
+        ("Replayed", ran),
         (
             "System",
             " ".join(str(denied.get(k)) for k in ("system", "access") if denied and denied.get(k)),
@@ -262,6 +275,11 @@ def _step_panel(
     if denied and kind != "approval":
         reason = _redact(str(denied.get("reason") or ""))
         said.append(("said bad", "Refused.", reason + ". The call was not made."))
+    if kind == "earlier" and (node.get("error") or node.get("message")):
+        # The failure a retry sent back, as the retry's event kept it.
+        said.append(
+            ("said bad", str(node.get("error") or ""), _redact(str(node.get("message") or "")))
+        )
     failed = [item for item in tries if item.get("error")]
     if failed and node["status"] == "error":
         last = failed[-1]
@@ -322,6 +340,19 @@ def _decision(step: Mapping[str, Any], report: RunReport) -> dict[str, Any]:
             why = f": {value['reason']}" if value.get("reason") else ""
             out.append({"again": True, "at": _stamp(_parse(event["at"])), "why": _redact(why)})
     wait = _redact(str(step["wait"])) if step.get("wait") else ""
+    taken = stored_decisions(report).get(name)
+    if taken is not None:
+        # Decided, and the run has not read it yet: its ``approval`` event comes at the start.
+        out.append(
+            {
+                "again": False,
+                "word": "Approved" if taken["decision"] == "approve" else "Denied",
+                "by": taken["by"],
+                "at": _stamp(_parse(taken["at"])),
+                "note": _redact(taken["note"]),
+            }
+        )
+        wait = "The run has not been started since. It reads this decision at its next start."
     return {"decisions": out, "wait": wait}
 
 
@@ -338,6 +369,7 @@ def _input(
         reads, shows = asked.get("reads"), asked.get("shows")
         return {
             "type": "asked",
+            "cut": cut_note(asked),
             "tool": None if asked.get("tool") is None else str(asked.get("tool")),
             "arguments": _pre(asked.get("arguments"), limit=3000),
             "shows": _pre(shows, limit=3000) if isinstance(shows, dict) else None,

@@ -34,6 +34,7 @@ _ICON = {
     "wait": "W",
     "try": "·",
     "step": "S",
+    "earlier": "!",
 }
 _KIND_WORD = {
     "run": "run",
@@ -42,6 +43,7 @@ _KIND_WORD = {
     "approval": "approval",
     "wait": "wait",
     "try": "try",
+    "earlier": "a failure from before a retry",
 }
 _TICKS = (
     0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800,

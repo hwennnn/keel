@@ -33,7 +33,7 @@ button that sends POST /holds/<id>/release with the name typed here, after the b
 {% else %}
   <div class='tiles'>
   {% for word, count, paused in tiles %}
-    <a class='tile' href='{{ list_href({"status": word}) }}'><strong>{{ count }}</strong>{{ p.badge(word) }}
+    <a class='tile' href='{{ list_href({"status": word}) }}'{% if word in STATUS_HINTS %} title='{{ STATUS_HINTS[word] }}'{% endif %}><strong>{{ count }}</strong>{{ p.badge(word) }}
     {% if paused %}<span class='small of'>{{ paused }} of them paused</span>{% endif %}</a>
   {% endfor %}
   </div>
@@ -41,10 +41,11 @@ button that sends POST /holds/<id>/release with the name typed here, after the b
   {% if not waiting %}
     <p class='empty'>No run is waiting on a person.</p>
   {% else %}
+    <p class='small'>Each of these waits for someone to approve or deny it. Open the run to decide.</p>
     <table><thead><tr><th>Run</th><th>Approval</th><th>Deadline</th></tr></thead><tbody>
-    {% for line, call in waiting %}
+    {% for line, asked, call in waiting %}
       <tr><td class='keep'>{{ p.run_link(line.run_id) }}<div class='small'>{{ line.tenant or "no tenant" }}</div></td>
-      <td>{{ line.waiting_step }}
+      <td><span title='Stored as {{ line.waiting_step }}'>{{ asked }}</span>
       {% if call %}<div class='small call'>{% for tool, text in call %}{% if not loop.first %} · {% endif %}{% if tool is not none %}<code>{{ tool }}</code>{% endif %}{{ text }}{% endfor %}</div>{% endif %}
       {% if line.paused %}<div class='small'>paused</div>{% endif %}</td>
       <td>
@@ -53,6 +54,12 @@ button that sends POST /holds/<id>/release with the name typed here, after the b
       </td></tr>
     {% endfor %}
     </tbody></table>
+  {% endif %}
+  {# Decided already: nobody is owed a decision, and the run moves on when it is next started. #}
+  {% if decided %}
+    <p class='small decided'>Already decided, waiting to be started again:
+    {% for line in decided %}{% if not loop.first %},{% endif %} {{ p.run_link(line.run_id) }}{% endfor %}.
+    {{ " " }}Nothing is needed from an approver.</p>
   {% endif %}
   </section><section class='card'><h2>Spend by tenant</h2>
   {% if not tenants %}

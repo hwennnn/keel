@@ -16,6 +16,7 @@ browser shows no tooltip for some disabled controls. #}
 
 {# An approval request's call: ``Call: tool {arguments}`` and ``Shows: {...}`` (``run.call_line``). #}
 {% macro call(c) %}
+  {% if c.cut %}<b>{{ c.cut }}</b> {% endif %}
   {% if c.tool is not none %}Call: <code>{{ c.tool }}</code> {{ c.arguments }}{% endif %}
   {% if c.tool is not none and c.shows is not none %} · {% endif %}
   {% if c.shows is not none %}Shows: {{ c.shows }}{% endif %}
@@ -75,7 +76,7 @@ browser shows no tooltip for some disabled controls. #}
   {% if report is not none and report.get("stopped_by_limit") %}{{ p.badge("cap", "loop limit") }}{% endif %}
   {% if live %}<span class='live' title='This page checks for changes every 2 seconds while the run is live'>Live</span>{% endif %}
   {% if tenant %}<span class='chip'>tenant <b>{{ tenant }}</b></span>{% endif %}
-  {% if task %}<span class='chip'>task <b>{{ task }}</b></span>{% elif report is not none and not step_list %}<span class='chip'>a wrapped loop</span>{% endif %}
+  {% if task %}<span class='chip'>task <b>{{ task }}</b></span>{% elif report is not none and not step_list %}<span class='chip' title='Its own program runs it, as a loop of model turns and tool calls. Keel records each one and holds it to its caps. It is started again only by that program: not from this page and not by keel runs tick.'>run by its own program</span>{% endif %}
   {% if opened is not none %}<span class='chip'>started <b>{{ p.time(opened, now) }}</b></span>{% endif %}
   {% if given %}<span class='chip'>input <b>{{ given }}</b></span>{% endif %}
   </div></div>
@@ -84,15 +85,39 @@ browser shows no tooltip for some disabled controls. #}
   {% else %}
     {# The waiting call and the buttons that decide it, together at the top of the page. #}
     <div id='run-banners'>
-    {% if report.paused %}<p class='banner s-paused'><b>Paused.</b> {{ paused_why }}. The run goes on after a resume.</p>{% endif %}
+    {% if report.paused %}<p class='banner s-paused'><b>{{ paused_head }}</b> {{ paused_why }}. The run goes on after a resume.</p>{% endif %}
+    {# Decided, and the run has not started since: who decided, and no button to decide again. #}
+    {% for d in decided %}
+      <div class='banner s-{{ d.tone }} decided'><p><b>{{ d.headline }}</b> {{ d.next }}</p>
+      <p class='small'>The approval: {{ d.name }}.{% if d.note %} Note: {{ d.note }}{% endif %}</p></div>
+    {% endfor %}
     {% if waiting %}
-      <div class='banner s-waiting'><p><b>Waiting on {{ waiting.name }}.</b> {{ waiting.wait }}</p>
-      {% if waiting.call %}<p class='call'>{{ call(waiting.call) }}</p>{% endif %}
+      <div class='banner s-waiting'>
+      {% if waiting.person %}
+        <p><b>Waiting for a person to approve or deny: {{ waiting.title }}.</b>
+        {% if waiting.title != waiting.name %} <span class='small'>Stored as {{ waiting.name }}.</span>{% endif %}
+        {{ " " }}It waits {{ waiting.wait }}.</p>
+      {% else %}
+        <p><b>Waiting on {{ waiting.name }}.</b> {{ waiting.wait }}</p>
+      {% endif %}
+      {% if waiting.call %}
+        <p class='call'>{{ call(waiting.call) }}</p>
+        {% if waiting.whole %}
+          <details class='whole'><summary>That is cut short. Show all of it</summary>
+          {% for title, b in waiting.whole %}<h4>{{ title }}</h4><pre class='body'>{{ b.text }}</pre>
+          {% if b.clipped %}<p class='small note'>Clipped at {{ "{:,}".format(b.limit) }} characters. The JSON tab has all of it.</p>{% endif %}
+          {% endfor %}</details>
+        {% endif %}
+        {% if waiting.person %}<p class='small'>The values are shown as the tool will get them, so that you can check them. Only what Keel knows to be a key or token is hidden.</p>{% endif %}
+      {% elif waiting.person %}
+        <p class='small'>This approval has no tool call of its own to show. Open the steps before it in the trace below to read what it approves.</p>
+      {% endif %}
       {% if decide %}<div class='acts'>{{ act(acts.approve) }}{{ act(acts.deny) }}</div>{% endif %}
       </div>
     {% endif %}
     {% if failed %}<p class='banner s-failed'><b>{{ failed.headline }}</b> {{ failed.said }}</p>{% endif %}
-    {% if refusal %}<p class='banner s-denied'><b>Last queued start refused.</b> {{ refusal }}</p>{% endif %}
+    {% if state %}<p class='banner s-{{ state.tone }} state'><b>{{ state.headline }}</b> {{ state.said }}</p>{% endif %}
+    {% if refusal %}<p class='banner s-denied'><b>The last start was refused, and it changed nothing.</b> {{ refusal }}</p>{% endif %}
     </div>
     <div class='stats' id='run-stats'>
     {% for name, value, note in stats %}<div class='stat'><span class='small'>{{ name }}</span><strong>{{ value }}</strong><span class='small'>{{ note }}</span></div>{% endfor %}
@@ -118,6 +143,7 @@ browser shows no tooltip for some disabled controls. #}
         <tr><td><b>{{ row.name }}</b><div class='small'>reached {{ row.at }}</div></td><td>
         {% if row.decision %}
           {{ p.badge(row.decision.word) }} by <b>{{ row.decision.by }}</b> · {{ row.decision.at }}
+          {% if not row.decision.taken %}<div class='small'>The run has not been started since: it takes this decision at its next start.</div>{% endif %}
           {% if row.decision.note %}<div class='small'>Note: {{ row.decision.note }}</div>{% endif %}
         {% elif row.status == "pending" %}
           {{ p.badge("pending", "waiting") }} {{ row.wait }}

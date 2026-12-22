@@ -98,6 +98,15 @@ td .small, .small { color: var(--muted); font-size: 12.5px; }
 .banner.s-waiting { border-color: var(--amber); }
 .banner p { margin: 0; }
 .banner .call { margin-top: 6px; overflow-wrap: anywhere; }
+.banner .small { margin-top: 6px; }
+.banner details { margin-top: 6px; }
+.banner details h4 { margin: 10px 0 0; font-size: 12.5px; }
+.banner.s-approved { border-color: var(--green); }
+.banner.s-queued { border-color: var(--blue); }
+.banner.s-interrupted { border-color: var(--orange); }
+.banner.s-cancelled { color: var(--gray); background: var(--gray-bg); border-color: var(--gray); }
+td .call { overflow-wrap: anywhere; }
+.decided { margin: 10px 0 0; }
 .banner .acts { margin-top: 10px; }
 .banner.s-failed { border-color: var(--red); }
 .banner.s-denied { border-color: var(--rose); }
@@ -198,6 +207,8 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
   --k-run: #7aa2f7; --k-wait: #e5b455; --k-try: #7d8691; --grid: rgba(255, 255, 255, .07);
   --sel: #1d2738; } }
 .shell:has(.run-page) { grid-template-columns: 216px minmax(0, 1fr); }
+/* A narrow window: the run list goes above the run, and a number wraps before it is cut. */
+@media (max-width: 900px) { .shell:has(.run-page) { grid-template-columns: 1fr; } }
 .shell .wrap.run-page { max-width: none; padding-top: 22px; }
 .run-page .head { margin-bottom: 14px; }
 .run-page .head h1 { font-size: 24px; }
@@ -214,6 +225,7 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
   font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; }
 .stat .small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 600px) { .stat strong, .stat .small { white-space: normal; } }
 .cols.ops { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 14px; }
 .cols.ops > .card { margin-bottom: 14px; }
 .act { display: inline-flex; }

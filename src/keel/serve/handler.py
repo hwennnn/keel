@@ -21,13 +21,13 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict
 from email.message import Message
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import parse_qs, unquote, urlparse
 
-from keel.api import RunResult, SpendTotal
+from keel.api import RunResult
 from keel.errors import (
     ApprovalRefused,
     BudgetExceeded,
@@ -48,7 +48,13 @@ from keel.errors import (
 )
 from keel.ops.actions import cancel_run, retry_from
 from keel.ops.approval import approve, deny
-from keel.ops.health import DEFAULT_STALE_MINUTES, Health, check_health, stale_minutes
+from keel.ops.health import (
+    DEFAULT_STALE_MINUTES,
+    Health,
+    check_health,
+    last_tick,
+    stale_minutes,
+)
 from keel.ops.holds import release_stuck_hold
 from keel.ops.learning import label as label_step
 from keel.ops.overview import (
@@ -76,11 +82,11 @@ from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained, drain_seconds, draining, grace_expired
 from keel.runtime.keys import check_name, check_run_id
 from keel.runtime.permissions import resolve_tenant_cap
+from keel.runtime.queue import enqueue, job_view
 from keel.runtime.run import App
 from keel.runtime.tasks import Task, call_task, result_body
 from keel.serve.options import ServeError, log_internal, log_store_error
 from keel.serve.page import LIST_LIMIT, page_headers, render_overview, render_runs, tenant_filter
-from keel.serve.queue import enqueue, job_view
 from keel.serve.ui.reads import run_cursor, spend_rows
 from keel.serve.ui.run import RunPage, render_page
 from keel.serve.ui.trace import build_trace
@@ -185,6 +191,22 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: object) -> None:
         return
 
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        """A request the base class refuses before any route sees it (a malformed request
+        line, a header block or line that is too long) is answered as every other error is:
+        JSON, with the headers every reply carries, and not the stock HTML page, which
+        quotes the request line back."""
+
+        del message, explain
+        # A request line with no version parses as HTTP/0.9, whose replies have no headers.
+        if self.request_version == "HTTP/0.9":
+            self.request_version = self.protocol_version
+        try:
+            said = HTTPStatus(code).phrase
+        except ValueError:
+            said = "error"
+        self._json(code, {"error": said})
+
     def _dispatch(self, *, write: bool, served: bool = True) -> None:
         """Check the Host, the origin and the token, then route. ``served`` is False for a
         method no route takes: it gets the same checks and then ``405`` with ``Allow``.
@@ -197,9 +219,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             raw = urlparse(self.path).path
             # A health probe needs no Host, origin or token check: a load balancer or a pod
-            # probe cannot always name the host, and the reply says nothing but ``ok``.
+            # probe cannot always name the host, and the reply says nothing but ``ok``: the
+            # server answers and its store can be read.
             if self.command in ("GET", "HEAD") and unquote(raw) == "/healthz":
-                self._json(200, {"ok": True})
+                alive = _store_answers(self.service)
+                self._json(200 if alive else 503, {"ok": alive})
                 return
             hosts = self.headers.get_all("Host") or []
             if len(hosts) > 1 or (hosts and _malformed_host(hosts[0])):
@@ -236,13 +260,16 @@ class Handler(BaseHTTPRequestHandler):
         except (UnknownStore, UnknownRun):
             self._json(404, {"error": "not found"})
         except CancelRefused as refused:
-            self._json(*((409, {"error": "Finished"}) if refused.finished else _NOT_FOUND))
+            if refused.finished:
+                self._json(409, {"error": "Finished", "detail": public_message(str(refused))})
+            else:
+                self._json(*_NOT_FOUND)
         except StaleApproval as stale:
             self._json(409, {"error": "StaleRequest", "detail": public_message(str(stale))})
         except (ApprovalRefused, RetryRefused) as refused:
             self._json(409, {"error": "Refused", "detail": public_message(str(refused))})
         except PauseRefused as refused:
-            self._json(409, {"error": "PauseRefused", "message": str(refused)})
+            self._json(409, {"error": "PauseRefused", "detail": public_message(str(refused))})
         except ValueError as bad:
             self._json(400, {"error": public_message(str(bad))})
         except Exception as exc:
@@ -264,7 +291,7 @@ class Handler(BaseHTTPRequestHandler):
     def _start_run(self) -> None:
         service = self.service
         if draining():
-            self._json(503, {"error": "Busy"}, retry_after=1)
+            self._json(503, _busy(_DRAINING), retry_after=1)
             return
         call = _parse_run(_read_body(self))
         task = service.tasks.get(call.task)
@@ -278,8 +305,18 @@ class Handler(BaseHTTPRequestHandler):
             )
         if task is None:
             raise ServeError(404, "unknown task")
+        if isinstance(task, App) and call.tenant and call.tenant != (task.tenant_id or ""):
+            # An App runs for the tenant it was built with; the body cannot name another.
+            raise ServeError(
+                400,
+                "tenant does not match the task",
+                f"task {call.task!r} is an App built for "
+                + (f"tenant {task.tenant_id!r}" if task.tenant_id else "no tenant")
+                + ". Leave tenant out, or post to a task function that passes "
+                "tenant_id=call.tenant to run().",
+            )
         if _cancelled(service, call.run_id):
-            raise ServeError(409, "Conflict")
+            raise ServeError(409, "Conflict", _CANCELLED.format(run=call.run_id))
         if service.queue:
             self._enqueue(call)
             return
@@ -290,7 +327,7 @@ class Handler(BaseHTTPRequestHandler):
     def _run_here(self, call: _Request, task: Task) -> None:
         service = self.service
         if not service._try_lock(call.run_id):
-            raise ServeError(409, "LeaseHeld")
+            raise ServeError(409, "LeaseHeld", _HELD_HERE.format(run=call.run_id))
         slot = False
         unlocked = False
         crashed = False
@@ -301,11 +338,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not service._acquire_slot():
                     service._unlock(call.run_id)
                     unlocked = True
-                    self._json(503, {"error": "Busy"}, retry_after=1)
+                    self._json(503, _busy(_NO_WORKER), retry_after=1)
                     return
                 slot = True
             try:
-                result = call_task(task, service._call(call.run_id, call.payload))
+                result = call_task(task, service._call(call.run_id, call.payload, call.tenant))
             except _RUN_ERRORS as exc:
                 raise _run_error(exc, task, service, call.run_id) from None
             except Drained:
@@ -335,10 +372,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _enqueue(self, call: _Request) -> None:
         service = self.service
-        # A worker here runs it now: post again once it is done.
-        if service._held(call.run_id):
-            self._json(409, {"error": "LeaseHeld"})
-            return
+        # A worker here may run it now. The same body again is accepted then too, so a client
+        # that posts its request once more, after a timeout, is not answered with an error:
+        # the job is kept (``again``) and the run is started once more after this start.
+        held = service._held(call.run_id)
         try:
             outcome = enqueue(
                 service.store,
@@ -347,20 +384,26 @@ class Handler(BaseHTTPRequestHandler):
                 data=call.payload,
                 schema=service.schema,
                 limit=service.queue_size,
+                tenant=call.tenant,
+                again=held,
             )
         except InputMismatch as exc:
             raise _run_error(exc, service.tasks.get(call.task), service, call.run_id) from exc
         if outcome == "accepted":
             service._queue_wake.set()
-            self._json(202, {"run_id": call.run_id, "status": "queued"})
+            status = "running" if held else "queued"
+            self._json(202, {"run_id": call.run_id, "status": status})
         elif outcome == "conflict":
-            self._json(409, {"error": "Conflict"})
+            cancelled = _cancelled(service, call.run_id)
+            said = (_CANCELLED if cancelled else _OTHER_JOB).format(run=call.run_id)
+            raise ServeError(409, "Conflict", said)
         else:
-            self._json(503, {"error": "Busy"}, retry_after=1)
+            self._json(503, _busy(_QUEUE_FULL.format(size=service.queue_size)), retry_after=1)
 
     def _pause(self, run_id: str, verb: str = "pause") -> None:
         by, note = _operator_fields(_operator_body(self))
         act = pause_run if verb == "pause" else resume_run
+        _require_run(self.service, run_id)
         stored = act(self.service.store, run_id, by=by, note=note, schema=self.service.schema)
         if verb == "pause":
             self._json(200, {"run_id": run_id, "paused": True, "pause": dict(stored)})
@@ -376,7 +419,7 @@ class Handler(BaseHTTPRequestHandler):
 
         service = self.service
         by, note = _operator_fields(_operator_body(self))
-        queued = service.queue and job_view(service.store, run_id, schema=service.schema)
+        queued = job_view(service.store, run_id, schema=service.schema)
         cancel_run(
             service.store,
             run_id,
@@ -435,8 +478,7 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 raise ServeError(400, "only must be a list of step names")
             named = {"only": only}
-        if _no_store(self.service.store):
-            raise ServeError(404, "not found")
+        _require_run(self.service, run_id)
         stored = action(
             self.service.store, run_id, step, by=by, note=note, schema=self.service.schema, **named
         )
@@ -491,28 +533,16 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"run_id": run_id, "cursor": run_cursor(reader, run_id)})
 
     def _status(self, run_id: str) -> None:
-        """``GET /runs/<id>``: ``run_view``, the body ``keel runs show --json`` prints. With
-        ``--queue``, a run the queue holds reads ``queued``, even over an older stopped start,
-        until a worker here starts it."""
+        """``GET /runs/<id>``: ``run_view``, the body ``keel runs show --json`` prints. A run
+        the queue holds reads ``queued``, even over an older stopped start, until a worker
+        here starts it."""
 
         service = self.service
-        # Read before the job: a worker drops the job before it lets the run go, so a run not
-        # held here whose job is still queued has not been started by this server since.
+        # ``held`` is read before the job: a worker drops the job before it lets the run go,
+        # so a run not held here whose job is still queued has not been started by this
+        # server since.
         held = service._held(run_id)
-        job = job_view(service.store, run_id, schema=service.schema) if service.queue else None
-        try:
-            body = dict(run_view(service.store, run_id, schema=service.schema))
-        except UnknownRun:
-            if job is None:
-                raise
-            body = {"run_id": run_id, "status": "", **_NOTHING_YET}
-        if job is not None and body["status"] not in ("running", "cancelled", "denied"):
-            if not held:
-                body["status"] = "queued"
-            elif not body["status"]:
-                # A worker here holds the run and has not opened it yet.
-                body["status"] = "running"
-        self._json(200, body)
+        self._json(200, dict(run_view(service.store, run_id, schema=service.schema, held=held)))
 
     def _page(self, run_id: str | None = None) -> None:
         """The dashboard: the run list from ``?offset=``, and the graph of one run.
@@ -565,12 +595,14 @@ class Handler(BaseHTTPRequestHandler):
         self._html(render_overview(found, rows, stale_after=_stale_after()))
 
     def _health(self) -> None:
-        """``GET /health``: when tick last read the store and which runs are stuck. ``200``
-        when healthy, ``503`` when ``keel runs health`` would exit 1."""
+        """``GET /health``: when tick last read the store, which runs are stuck and which
+        queued runs nobody serves. ``200`` when healthy, ``503`` when ``keel runs health``
+        would exit 1. It is for monitoring; ``GET /healthz`` is the probe."""
 
         service = self.service
         if _no_store(service.store):
-            self._json(200, Health(True, None, None, False, _stale_after()).body())
+            body = Health(True, None, None, False, _stale_after(), store="missing").body()
+            self._json(200, body)
             return
         with open_readonly(service.store, schema=service.schema) as reader:
             found = check_health(reader, stale_after=_stale_after())
@@ -652,6 +684,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            # A run's input, an approval's arguments: no browser or proxy keeps a copy.
+            self.send_header("Cache-Control", "no-store")
             for name, value in (headers or {}).items():
                 self.send_header(name, value)
             if challenge:
@@ -738,20 +772,23 @@ _RESULT_CODES = {
 
 _NOT_FOUND: tuple[int, dict[str, str]] = (404, {"error": "not found"})
 
-# ``GET /runs/<id>`` of a run the queue holds and nothing has opened yet.
-_NOTHING_YET: dict[str, object] = {
-    "ready": False,
-    "paused": "",
-    "settled": 0,
-    "charged_usd": 0.0,
-    "own": asdict(SpendTotal()),
-    "with_children": asdict(SpendTotal()),
-    "child_runs": 0,
-    "waiting_on": None,
-    "failed": None,
-    "last_refusal": None,
-    "steps": [],
-}
+# The ``detail`` of an error that is a bare word otherwise.
+_HELD_HERE = (
+    "run {run} is running on this server. Post it again once it has stopped: "
+    "GET /runs/{run} shows its status."
+)
+_OTHER_JOB = (
+    "run {run} is queued or running with another task, input or tenant. Post the same body "
+    "to be told it was accepted, or use a new run id."
+)
+_CANCELLED = "run {run} was cancelled. A cancelled run does not start again: use a new run id."
+_DRAINING = "the server is shutting down and starts no run. Post to another server, or again later."
+_NO_WORKER = "every worker is busy. Post again later, or start keel serve with --queue."
+_QUEUE_FULL = "the queue holds {size} runs, which is --queue-size. Post again later."
+
+
+def _busy(detail: str) -> dict[str, str]:
+    return {"error": "Busy", "detail": detail}
 
 
 # What a refusal raised by the task answers, checked in order.
@@ -884,6 +921,32 @@ def _no_store(store: str) -> bool:
     return not is_postgres(store) and not os.path.isfile(store)
 
 
+def _store_answers(service: Service) -> bool:
+    """True when the store can be read, which is what ``GET /healthz`` reports. A SQLite
+    file that does not exist yet has nothing to read and counts as answering; a store that
+    will not open, or is at another catalog version, does not."""
+
+    if _no_store(service.store):
+        return True
+    try:
+        with open_readonly(service.store, schema=service.schema) as reader:
+            last_tick(reader)
+    except Exception:
+        return False
+    return True
+
+
+def _require_run(service: Service, run_id: str) -> None:
+    """Raise ``UnknownRun``, the ``404``, for a run the store does not hold, so every
+    route answers an unknown run the same way."""
+
+    if _no_store(service.store):
+        raise ServeError(404, "not found")
+    with open_readonly(service.store, schema=service.schema) as reader:
+        if not run_known(reader, run_id):
+            raise UnknownRun(run_id)
+
+
 def _cancelled(service: Service, run_id: str) -> bool:
     """True when a cancel is stored for the run. A store with no tables yet has none."""
 
@@ -904,6 +967,7 @@ class _Request(NamedTuple):
     task: str
     run_id: str
     payload: dict[str, Any]
+    tenant: str = ""
 
 
 def _operator_fields(body: Mapping[str, Any]) -> tuple[str, str | None]:
@@ -985,6 +1049,9 @@ def _check_text(text: str) -> None:
         raise ServeError(400, "request body holds text that is not valid UTF-8") from None
 
 
+_RUN_FIELDS = frozenset({"task", "run_id", "input", "tenant"})
+
+
 def _parse_run(body: bytes) -> _Request:
     loaded = _load_json(body)
     if not isinstance(loaded, dict):
@@ -999,7 +1066,18 @@ def _parse_run(body: bytes) -> _Request:
     raw_input = loaded.get("input", {})
     if not isinstance(raw_input, dict):
         raise ServeError(400, "input must be a JSON object")
-    return _Request(task.strip(), run_id, raw_input)
+    tenant = loaded.get("tenant", "")
+    if not isinstance(tenant, str) or (tenant and not tenant.strip()):
+        raise ServeError(400, "tenant must be text: the tenant id the run is for")
+    unknown = sorted(set(loaded) - _RUN_FIELDS)
+    if unknown:
+        # A misspelt field would otherwise start the run without what it meant to say.
+        raise ServeError(
+            400,
+            f"unknown field {unknown[0]!r}",
+            "The body of POST /runs takes task, run_id, input and tenant.",
+        )
+    return _Request(task.strip(), run_id, raw_input, tenant)
 
 
 def _read_body(handler: BaseHTTPRequestHandler) -> bytes:
@@ -1355,6 +1433,7 @@ _BUSY = (
     b"Content-Type: application/json\r\n"
     b"Content-Length: 17\r\n"
     b"X-Content-Type-Options: nosniff\r\n"
+    b"Cache-Control: no-store\r\n"
     b"Retry-After: 1\r\n"
     b"Connection: close\r\n"
     b"\r\n"
@@ -1368,6 +1447,7 @@ _HEALTHY_HEAD = (
     b"Content-Type: application/json\r\n"
     b"Content-Length: 12\r\n"
     b"X-Content-Type-Options: nosniff\r\n"
+    b"Cache-Control: no-store\r\n"
     b"Connection: close\r\n"
     b"\r\n"
 )

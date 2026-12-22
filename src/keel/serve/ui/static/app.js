@@ -2,10 +2,10 @@
 // createElement; the page works without it, with every tab and panel shown in turn.
 document.documentElement.classList.add('js');
 const doneWords = {
-  approve: 'Approved. The run goes on at its next start.',
-  deny: 'Denied. The run stops at its next start.',
+  approve: 'Approved. Your decision is stored with your name.',
+  deny: 'Denied. Your decision is stored with your name.',
   cancel: 'Cancelled.',
-  retry: 'Set to run again from that step at its next start.',
+  retry: 'Set to run again from that step. What happened before is kept under Events.',
   pause: 'Paused. The run stops before its next step.',
   resume: 'Resumed.',
   label: 'Label saved.',
@@ -70,7 +70,9 @@ let selected = null;
 const folded = new Set();
 function rows() { return Array.from(document.querySelectorAll('.tgrid .tr[data-node]')); }
 function rowOf(id) { return document.getElementById('r-' + id.slice(2)); }
-function select(id, scroll) {
+// ``quiet`` leaves the address alone: the row the page opens on is not written to it, so
+// the browser does not scroll a newly opened page down to that row's panel.
+function select(id, scroll, quiet) {
   const row = rowOf(id);
   const panel = document.getElementById(id);
   if (!row || !panel) return;
@@ -87,7 +89,7 @@ function select(id, scroll) {
     const box = row.getBoundingClientRect();
     if (box.top < 60 || box.bottom > window.innerHeight) row.scrollIntoView({block: 'center'});
   }
-  if (location.hash !== '#' + id) history.replaceState(null, '', '#' + id);
+  if (!quiet && location.hash !== '#' + id) history.replaceState(null, '', '#' + id);
 }
 function descendants(id) {
   const out = [];
@@ -139,7 +141,7 @@ function fromHash() {
   showTab('trace');
   if (hash.startsWith('n-') && document.getElementById(hash)) { select(hash, true); return; }
   const first = firstNode();
-  if (first) select(first, false);
+  if (first) select(first, false, true);
 }
 readFolds();
 fromHash();
@@ -246,7 +248,19 @@ document.addEventListener('click', async (event) => {
     return;
   }
   try { localStorage.setItem('keel-by', name); } catch (err) { /* private mode */ }
-  if (button.dataset.ask && !confirm(button.dataset.ask)) return;
+  const decides = verb === 'approve' || verb === 'deny';
+  if (decides && !button.dataset.step) {
+    // The page was drawn before someone else decided: nothing is left to decide here.
+    say('This approval is not waiting for a decision any more. The page now shows who '
+      + 'decided it.', true);
+    refresh(true);
+    return;
+  }
+  // Retry names the step picked beside it, so the question says what runs again.
+  const picked = verb === 'retry' ? document.getElementById('retry-step') : null;
+  const from = picked && picked.selectedOptions[0] ? picked.selectedOptions[0].textContent : '';
+  const ask = (button.dataset.ask || '').replace('{step}', from);
+  if (ask && !confirm(ask)) return;
   const body = {by: name};
   const note = document.getElementById('note').value.trim();
   if (note) body.note = note;
@@ -254,7 +268,7 @@ document.addEventListener('click', async (event) => {
   // The request this page shows: a decision on it is refused if it was asked again since.
   if (button.dataset.request) body.request = button.dataset.request;
   if (button.dataset.verdict) body.verdict = button.dataset.verdict;
-  if (verb === 'retry') body.step = document.getElementById('retry-step').value;
+  if (picked) body.step = picked.value;
   say('Sending…');
   try {
     let reply = await send(verb, body, hold);
@@ -272,7 +286,11 @@ document.addEventListener('click', async (event) => {
       else setTimeout(() => refresh(true), 600);
     } else {
       const why = data.detail || data.message || data.error || '';
-      say('Not done (' + reply.status + '): ' + why, true);
+      // 409: the run changed since the page was drawn, most often because someone else
+      // decided or retried first. The page is read again so it shows what is true now.
+      const again = reply.status === 409 ? ' The page has been read again.' : '';
+      say('Not done: ' + (why || 'the server answered ' + reply.status) + '.' + again, true);
+      if (reply.status === 409) setTimeout(() => refresh(true), 600);
     }
   } catch (err) {
     say('The request did not reach the server.', true);
@@ -331,7 +349,7 @@ async function refresh(force) {
     }
     if (tab) showTab(tab.dataset.tab);
     if (selected && document.getElementById(selected)) select(selected, false);
-    else { const first = firstNode(); if (first) select(first, false); }
+    else { const first = firstNode(); if (first) select(first, false, true); }
     window.scrollTo(0, y);
   } catch (err) { /* the next check tries again */ }
 }

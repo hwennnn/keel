@@ -1293,7 +1293,7 @@ def test_keel_runs_list_filters_like_list_runs_and_shows_the_wait(
     assert f"waiting on payment_ok (approval request {asked})" in capsys.readouterr().out
 
 
-def test_a_step_in_flight_is_listed_without_a_status(tmp_path: Path, backend: str) -> None:
+def test_a_step_in_flight_reads_started(tmp_path: Path, backend: str) -> None:
     store, run_id = store_case(tmp_path, backend, "flight")
     called, release = threading.Event(), threading.Event()
 
@@ -1312,9 +1312,61 @@ def test_a_step_in_flight_is_listed_without_a_status(tmp_path: Path, backend: st
         release.set()
         worker.join(10)
 
-    assert [(step["name"], step.get("status"), step["attempts"]) for step in during] == [
-        ("answer", None, [])
+    # Every step has a status, so a client reading ``step["status"]`` never fails on a run
+    # that is running.
+    assert [(step["name"], step["status"], step["attempts"]) for step in during] == [
+        ("answer", "started", [])
     ]
+
+
+def test_a_pause_is_not_listed_as_a_step(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from keel.ops.pause import pause_run
+    from keel.ops.report import render_report, run_view
+
+    store = str(tmp_path / "paused.sqlite")
+    called, release = threading.Event(), threading.Event()
+
+    def model(step: object) -> str:
+        called.set()
+        release.wait(10)
+        return "ok"
+
+    steps = (Step("answer"), Step("next"))
+    worker = threading.Thread(target=lambda: _run(store, "p1", steps, model=model))
+    worker.start()
+    try:
+        assert called.wait(10)
+        # Paused while a step runs: the run stops at the step boundary, interrupted.
+        pause_run(store, "p1", by="ops")
+    finally:
+        release.set()
+        worker.join(10)
+
+    view = run_view(store, "p1")
+    assert (view["status"], view["paused"]) == ("interrupted", "paused by ops")
+    assert [(step["name"], step["status"]) for step in view["steps"]] == [("answer", "done")]
+    assert "**paused**" not in render_report(run_report(store, "p1"))
+    assert runs_main(["show", "p1", "--store", store]) == 0
+    shown = capsys.readouterr().out
+    assert "model paused" not in shown and "(paused by ops)" in shown
+    # ``list --status paused`` keeps the runs a pause holds, whatever their status.
+    _run(store, "p2", (Step("answer"),))
+    assert runs_main(["list", "--status", "paused", "--store", store]) == 0
+    listed = capsys.readouterr().out.splitlines()
+    assert len(listed) == 1 and listed[0].startswith("p1  interrupted (paused by ops)")
+
+
+def test_a_decision_on_an_unknown_run_says_no_such_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = str(tmp_path / "known.sqlite")
+    _run(store, "r1", (Step("answer"),))
+    for verb in ("approve", "deny"):
+        said = [verb, "nope", "review", "--request", "abc", "--by", "ops", "--store", store]
+        assert runs_main(said) == 1
+        assert capsys.readouterr().err.strip() == "no such run: nope"
 
 
 # --- traces -------------------------------------------------------------------------------

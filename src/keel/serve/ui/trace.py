@@ -17,7 +17,7 @@ from typing import Any
 
 from keel.ops.approval import ASKED_AGAIN
 from keel.ops.readmodel import RunGraph
-from keel.ops.report import RunReport
+from keel.ops.report import RunReport, was_words
 from keel.serve.ui.parts import _parse
 
 # Run statuses whose page keeps checking for changes.
@@ -202,6 +202,9 @@ def _kind_label(step: Mapping[str, object]) -> str:
 
 # Names a wrapped loop gives its steps.
 _TURN = re.compile(r"(?:chat:)?(\d+)\Z")
+# A second, different model call at a turn's place in the conversation, stored as a turn of
+# its own: ``2~1f0c`` under ``wrap_messages``, ``chat:2~1f0c`` under ``wrap_openai``.
+_SIDE_TURN = re.compile(r"(?:chat:)?(\d+)~[0-9a-f]+\Z")
 _TOOL_CALL = re.compile(r"tool:(.+):(\d+)\Z")
 _TOOL_APPROVAL = re.compile(r"(.+)\.(.+)\.(\d+)\Z")
 # An agent SDK names a tool call by the model's call id: ``tool:read:id-c_1``, and its
@@ -214,7 +217,9 @@ def step_title(name: str, kind: str, *, loop: bool) -> tuple[str, str]:
     """``(title, what)`` for a step: a wrapped loop's ``0`` reads ``turn 1``, its
     ``tool:send:1`` reads ``send #2`` and its ``review.send.0`` reads ``review``. An agent
     SDK's ``turn-0`` reads ``turn 1``, its ``tool:send:id-c_1`` reads ``send (call c_1)``,
-    and its ``review.send.c_1`` reads ``review``.
+    and its ``review.send.c_1`` reads ``review``. A model call that did not go on from the
+    conversation so far, ``2~1f0c`` or ``chat:2~1f0c``, reads ``model call 3 (separate
+    conversation)``.
 
     A step list's names are the author's own and stay as they are.
     """
@@ -225,6 +230,9 @@ def step_title(name: str, kind: str, *, loop: bool) -> tuple[str, str]:
         turn = _TURN.match(name)
         if turn is not None:
             return f"turn {int(turn.group(1)) + 1}", ""
+        side = _SIDE_TURN.match(name)
+        if side is not None:
+            return f"model call {int(side.group(1)) + 1} (separate conversation)", ""
         sdk_turn = _SDK_TURN.match(name)
         if sdk_turn is not None:
             return f"turn {int(sdk_turn.group(1)) + 1}", ""
@@ -306,6 +314,43 @@ def _decisions(report: RunReport) -> dict[str, datetime]:
     return found
 
 
+def stored_decisions(report: RunReport) -> dict[str, dict[str, Any]]:
+    """Each approval a person has decided that the run has not taken yet, by step name:
+    ``{decision, by, at, note}``.
+
+    A decision is stored at once and the run reads it at its next start, so until then the
+    step still reads ``pending``. The decision is the step's latest approve or deny among the
+    operator actions, unless the approval was asked again after it or the run reached the
+    approval after it (a retry asked it anew): then nobody has decided this request.
+    """
+
+    latest: dict[str, dict[str, Any]] = {}
+    for event in report["events"]:
+        value = event["value"] if isinstance(event["value"], dict) else {}
+        step = str(value.get("step") or "")
+        if event["field"] == "operator_action" and value.get("action") in ("approve", "deny"):
+            latest[step] = {
+                "decision": str(value["action"]),
+                "by": str(value.get("by")),
+                "at": value.get("at") or event["at"],
+                "note": str(value.get("note") or ""),
+            }
+        elif event["field"] == ASKED_AGAIN:
+            latest.pop(step, None)
+    found: dict[str, dict[str, Any]] = {}
+    for item in report["steps"]:
+        name = str(item["name"])
+        if item.get("kind") != "approval" or item.get("status") != "pending":
+            continue
+        decided, reached = latest.get(name), _parse(item.get("at"))
+        if decided is None:
+            continue
+        at = _parse(decided["at"])
+        if reached is None or at is None or at >= reached:
+            found[name] = decided
+    return found
+
+
 def asked_again(report: RunReport) -> dict[str, list[dict[str, Any]]]:
     """Each approval that was asked again, with when and why, oldest first.
 
@@ -366,6 +411,7 @@ def build_trace(
     live = status in LIVE
     rows = step_rows(report, graph, opened)
     decided = _decisions(report)
+    taken = stored_decisions(report)
     again_asked = asked_again(report)
     names = [row["name"] for row in rows]
     by_step: dict[str, list[Mapping[str, Any]]] = {}
@@ -392,7 +438,10 @@ def build_trace(
         if kind in ("approval", "wait"):
             start = _parse(step.get("at"))
             end = decided.get(name)
-            if row["status"] == "pending":
+            if row["status"] == "pending" and name in taken:
+                # Decided, and the run has not started since: the wait for a person is over.
+                end = _parse(taken[name]["at"])
+            elif row["status"] == "pending":
                 end, is_open = None, True
         elif tries:
             ends = [_parse(item.get("at")) for item in tries]
@@ -443,6 +492,12 @@ def build_trace(
             marks.append("late bill")
         if name in again_asked:
             marks.append("asked again")
+        word, tone = _step_word(row), _STEP_TONE.get(row["status"], row["status"])
+        if kind == "approval":
+            word, tone = _approval_word(row["status"]), _approval_tone(row["status"])
+        if name in taken:
+            word = tone = "approved" if taken[name]["decision"] == "approve" else "denied"
+            marks.append("not started since")
         if name in labels:
             marks.append(labels[name])
         held = sum(
@@ -457,10 +512,8 @@ def build_trace(
             "what": what,
             "key": name,
             "status": row["status"],
-            "word": _step_word(row) if kind != "approval" else _approval_word(row["status"]),
-            "tone": _approval_tone(row["status"])
-            if kind == "approval"
-            else _STEP_TONE.get(row["status"], row["status"]),
+            "word": word,
+            "tone": tone,
             "start": _iso(start),
             "end": _iso(end),
             "took": _seconds(start, end if end is not None else (moment if is_open else None)),
@@ -522,6 +575,7 @@ def build_trace(
                 )
                 before = ended
 
+    steps.extend(_before_retries(report, used, loop))
     again: list[datetime] = []
     if loop:
         _mark_loop_replays(report, steps, decided)
@@ -578,6 +632,59 @@ def build_trace(
             for moment in again
         ],
     }
+
+
+def _before_retries(report: RunReport, used: set[str], loop: bool) -> list[dict[str, Any]]:
+    """A row for each failure a retry sent back: the step that had failed, with its error.
+
+    ``retry_from`` drops the failed step's rows so that the step can run again, and its event
+    keeps why the run had stopped (``was``). Without this row the trace of a retried run
+    would show no sign that anything had failed. Its ``kind`` is ``earlier``: it is a record,
+    not a step of the run as it is now, so it has no tries, no cost and no label.
+    """
+
+    found: list[dict[str, Any]] = []
+    for event in report["events"]:
+        value = event["value"] if isinstance(event["value"], dict) else {}
+        was = value.get("was")
+        if event["field"] != "operator_action" or value.get("action") != "retry":
+            continue
+        if not isinstance(was, dict) or was.get("status") != "failed":
+            # A denial stays in the run's events, where the trace's approval shows it.
+            continue
+        name = str(was.get("step") or "")
+        kind = "tool" if name.startswith("tool:") else "model"
+        at = _iso(_parse(was.get("at")) or _parse(event["at"]))
+        found.append(
+            {
+                "id": _unique("n-before-retry", used),
+                "parent": "n-run",
+                "depth": 1,
+                "kind": "earlier",
+                "name": step_title(name, kind, loop=loop)[0] if name else "the run",
+                "what": f"failed before {value.get('by')} retried it",
+                "key": "",
+                "status": "error",
+                "word": "failed",
+                "tone": "error",
+                "start": at,
+                "end": at,
+                "took": None,
+                "estimated": False,
+                "open": False,
+                "cost": 0.0,
+                "held": 0.0,
+                "tokens_in": None,
+                "tokens_out": None,
+                "tries": 0,
+                "marks": ["before a retry"],
+                "error": was.get("error"),
+                "message": str(was.get("message") or ""),
+                "model": None,
+                "tool": None,
+            }
+        )
+    return found
 
 
 def _approval_word(status: str) -> str:
@@ -658,9 +765,12 @@ def _markers(report: RunReport, opened: datetime | None) -> list[dict[str, str]]
         if event["field"] == "operator_action":
             action = str(value.get("action") or "")
             step = f" {value.get('step')}" if value.get("step") else ""
-            found.append(
-                {"at": at, "kind": "action", "label": f"{value.get('by')}: {action}{step}"}
-            )
+            label = f"{value.get('by')}: {action}{step}"
+            # A retry dropped the failed step's rows: its event kept why the run had stopped.
+            before = was_words(value.get("was"))
+            if before:
+                label += f". Until then {before}"
+            found.append({"at": at, "kind": "action", "label": label})
         elif event["field"] == ASKED_AGAIN:
             found.append({"at": at, "kind": "asked", "label": f"asked again ({value.get('step')})"})
     return found

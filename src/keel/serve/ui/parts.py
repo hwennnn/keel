@@ -14,7 +14,7 @@ from keel.runtime.secret_names import mask_secrets
 
 # No cap in the policy file, on a served App or recorded by a run. A cap that only code
 # sets, and that no wrapped or SDK run has recorded yet, cannot be read here.
-_NO_CAP = "no cap on record (one set only in code is not shown)"
+_NO_CAP = "no spend cap known to this page (one set only in the program's code is not shown)"
 # A tenant cap stopped a run, and this server cannot read the cap: code set it.
 _CODE_CAP = (
     "cap set in code: start keel serve with --policy (or KEEL_POLICY) naming the same "

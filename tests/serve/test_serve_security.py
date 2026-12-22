@@ -703,3 +703,26 @@ def test_previous_never_points_past_the_last_page(offset: int, previous: int) ->
     html = render_page(RunPage(lines, total, offset), None)
 
     assert "<a href='" + _href("", previous) + "'>Previous</a>" in html, html
+
+
+@pytest.mark.parametrize(
+    ("head", "status"),
+    [
+        pytest.param(b"GARBAGE\r\n\r\n", 400, id="no-method"),
+        pytest.param(b"GET /healthz\t/x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 400, id="tab"),
+        pytest.param(b"GET /" + b"a" * 70000 + b" HTTP/1.1\r\n\r\n", 414, id="long-line"),
+    ],
+)
+def test_a_request_that_does_not_parse_is_answered_as_json_with_the_same_headers(
+    tmp_path: Path, head: bytes, status: int
+) -> None:
+    with _served(tmp_path / "serve.sqlite") as (_service, base):
+        reply = _raw(_port(base), head, 3)
+    top, _, body = reply.partition(b"\r\n\r\n")
+    assert top.startswith(b"HTTP/1.1 %d" % status), reply[:120]
+    assert b"X-Content-Type-Options: nosniff" in top
+    assert b"Content-Type: application/json" in top
+    assert b"Cache-Control: no-store" in top
+    # The stock page quoted the request line back; the JSON names the status only.
+    assert set(json.loads(body)) == {"error"}
+    assert b"GARBAGE" not in body and b"<html" not in body.lower()

@@ -19,6 +19,7 @@ from keel.ops.health import DEFAULT_STALE_MINUTES
 from keel.ops.overview import RunLine, Scan, TenantRow, filter_runs
 from keel.serve.ui.layout import OVERVIEW_PAGE, RUN_PAGE, RUNS_PAGE, document, page_headers
 from keel.serve.ui.parts import _clip, _redact, _relative
+from keel.serve.ui.trace import step_title
 from keel.spend.caps import window_words
 
 __all__ = [
@@ -50,8 +51,12 @@ def render_overview(
     it is a warning, as ``keel runs health`` would fail."""
 
     moment = now or utcnow()
-    waiting = [line for line in scan.runs if line.waiting_kind == "approval"]
-    waiting.sort(key=lambda line: (line.deadline or datetime.max.replace(tzinfo=UTC), line.run_id))
+    asked = [line for line in scan.runs if line.waiting_kind == "approval"]
+    asked.sort(key=lambda line: (line.deadline or datetime.max.replace(tzinfo=UTC), line.run_id))
+    # A run whose approval was decided, or whose deadline passed, moves at its next start
+    # (``RunLine.ready``): nobody is owed a decision on it.
+    waiting = [line for line in asked if not line.ready]
+    decided = [line for line in asked if line.ready]
     stopped = [line for line in scan.runs if line.problem_kind]
     stopped.sort(key=lambda line: line.problem_at or datetime.min.replace(tzinfo=UTC), reverse=True)
     return document(
@@ -67,7 +72,9 @@ def render_overview(
         held=sum(hold.cost_usd for hold in scan.stuck_holds),
         runs=scan.runs,
         tiles=_tiles(scan.runs),
-        waiting=[(line, _call_summary(line.waiting_call)) for line in waiting],
+        waiting=[(line, _asked(line), _call_summary(line.waiting_call)) for line in waiting],
+        STATUS_HINTS=_STATUS_HINTS,
+        decided=decided,
         tenants=tenants,
         stopped=stopped[:12],
         lines=_lines(scan.runs[:8], moment),
@@ -183,6 +190,28 @@ def _tiles(runs: Sequence[RunLine]) -> list[tuple[str, int, int]]:
     return [(word, counts.get(word, 0), paused.get(word, 0)) for word in words]
 
 
+# What each status means, shown when the pointer is on its tile.
+_STATUS_HINTS = {
+    "waiting": "Waiting for a person to approve or deny, for a signal, or for a time.",
+    "running": "A program is running it now.",
+    "queued": "Set to start again and not started yet.",
+    "interrupted": "The program running it stopped part-way. It continues from where it "
+    "stopped the next time it is started.",
+    "failed": "It stopped on an error, a spend cap or a loop limit, and is not done.",
+    "denied": "A person denied an approval, or the allow list refused a call, so it stopped.",
+    "cancelled": "Someone cancelled it. It makes no further call.",
+    "done": "Every step finished.",
+}
+
+
+def _asked(line: RunLine) -> str:
+    """The approval a run waits on as its run page names it: a wrapped loop's
+    ``review.send.0`` reads ``review of send``, and a step list's step keeps its name."""
+
+    title, what = step_title(line.waiting_step, "approval", loop=not line.task)
+    return " ".join(part for part in (title, what) if part)
+
+
 def _call_summary(call: Mapping[str, object] | None) -> list[tuple[str | None, str]]:
     """The tool and a short form of its arguments, or what ``shows=`` gave, under a request
     in the overview, as ``(tool, text)``. The call is already masked broadly
@@ -190,10 +219,13 @@ def _call_summary(call: Mapping[str, object] | None) -> list[tuple[str | None, s
 
     parts: list[tuple[str | None, str]] = []
     if call and isinstance(call.get("tool"), str):
-        arguments = json.dumps(call.get("arguments") or {}, sort_keys=True, default=str)
+        # Text as it was written: a name in another script is not shown as ``\u`` codes.
+        arguments = json.dumps(
+            call.get("arguments") or {}, sort_keys=True, default=str, ensure_ascii=False
+        )
         parts.append((str(call["tool"]), " " + _clip(arguments, 90)))
     if call and isinstance(call.get("shows"), dict):
-        shown = json.dumps(call["shows"], sort_keys=True, default=str)
+        shown = json.dumps(call["shows"], sort_keys=True, default=str, ensure_ascii=False)
         parts.append((None, "shows " + _clip(shown, 90)))
     return parts
 
@@ -202,8 +234,8 @@ _PROBLEM_WORDS = {
     "cap": "spend cap",
     "limit": "loop limit",
     "failed": "failed",
-    "refused": "refused",
-    "denied": "denied",
+    "refused": "refused by the allow list",
+    "denied": "denied by a person",
 }
 
 
@@ -214,7 +246,9 @@ def _lines(lines: Sequence[RunLine], now: datetime) -> list[tuple[RunLine, str, 
     for line in lines:
         given = ", ".join(f"{name}: {value}" for name, value in line.input.items())
         note = ""
-        if line.waiting_step:
+        if line.waiting_step and line.ready and line.waiting_kind == "approval":
+            note = "decided, goes on at its next start"
+        elif line.waiting_step:
             note = "on " + line.waiting_step
             if line.deadline is not None:
                 note += ", due " + _relative(line.deadline, now)

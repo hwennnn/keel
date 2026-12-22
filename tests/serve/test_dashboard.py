@@ -20,10 +20,22 @@ from examples.email_agent.demo import seed
 from tests.serve_support import _exchange, _post, _served
 from tests.support import asked_request, request_of
 
-from keel import approve, deny, run_report
+from keel import (
+    FakeMessages,
+    RunSuspended,
+    ToolCall,
+    approve,
+    deny,
+    durable_tool,
+    render_report,
+    run_report,
+    wrap_messages,
+)
 from keel._clock import utcnow
 from keel.api import Step, Tool
+from keel.errors import StepMismatch
 from keel.llm.fake import FakeLLM, ScriptedTurn
+from keel.ops.cli import main as runs_main
 from keel.ops.health import check_health
 from keel.ops.overview import RunLine, Scan, filter_runs, opened_at, run_lines, scan, tenant_rows
 from keel.ops.readmodel import GraphNode, RunGraph, all_run_ids, load_graph
@@ -44,7 +56,11 @@ from keel.testing import fake_clock
 RUN = "demo-dana"
 TOKEN = "s3cret-token"
 BEARER = {"Authorization": f"Bearer {TOKEN}"}
-_TILES = r"<a class='tile' href='[^']*'><strong>(\d+)</strong><span class='badge s-(\w+)'"
+# A tile says what its status means when the pointer is on it (``title``).
+_TILES = (
+    r"<a class='tile' href='[^']*'(?: title='[^']*')?><strong>(\d+)</strong>"
+    r"<span class='badge s-(\w+)'"
+)
 
 
 def _seed_run(path) -> None:
@@ -550,7 +566,7 @@ def test_the_overview_lists_a_stuck_hold_with_a_release_button(served: tuple[str
     assert "id='by'" in card and "id='note'" in card and "id='said'" in card
     # The page's one script posts it to the route below.
     assert "'/holds/' + encodeURIComponent(hold) + '/release'" in page
-    assert "confirm(button.dataset.ask)" in page
+    assert "const ask = (button.dataset.ask || '')" in page and "confirm(ask)" in page
 
 
 def test_release_from_the_dashboard_needs_the_token_and_the_same_origin(
@@ -864,6 +880,9 @@ def test_a_running_step_list_cannot_be_retried_and_says_why(tmp_path) -> None:
         ("tool:send:1", "tool", True, ("send #2", "")),
         ("review.send.0", "approval", True, ("review", "of send")),
         ("turn-0", "model", True, ("turn 1", "")),
+        # A call that did not go on from the conversation so far is a turn of its own.
+        ("2~1f0c9a", "model", True, ("model call 3 (separate conversation)", "")),
+        ("chat:2~1f0c9a", "model", True, ("model call 3 (separate conversation)", "")),
         ("tool:read_calendar:id-c_read", "tool", True, ("read_calendar (call c_read)", "")),
         ("review.send.c_1", "approval", True, ("review", "of send (call c_1)")),
         ("draft", "model", False, ("draft", "")),
@@ -981,7 +1000,7 @@ def test_the_overview_says_when_no_cap_is_known(seeded: tuple[str, str], monkeyp
     shown = _section(_fetch(seeded[0], "/ui")[1], "Spend by tenant")
     # Each tenant's latest wrapped run recorded the cap it was held to, so the caps show
     # without the policy file.
-    assert shown.count("no cap on record") == 0 and shown.count("cap set in code") == 0
+    assert shown.count("no spend cap known") == 0 and shown.count("cap set in code") == 0
     assert "$0.06 of $0.07" in _text(shown)
 
 
@@ -997,13 +1016,14 @@ def test_money_in_an_error_reads_as_dollars(seeded: tuple[str, str]) -> None:
         assert path == "/ui/runs" or said in words, path
     page = _fetch(base, "/ui/runs/email-ed")[1]
     banner = _text(page.split("<p class='banner s-failed'>", 1)[1].split("</p>", 1)[0])
-    assert said + ". Nothing more is charged while the cap is full." in banner
+    # The words first, then the error's name for whoever looks it up.
+    assert said + " (BudgetExceeded). Nothing more is charged while the cap is full." in banner
     assert said in _text(_section(page, "Report"))
     # Times read as the rest of the page writes them, and the spend line is in dollars.
     denied = _fetch(base, "/ui/runs/email-cy")[1]
     assert re.search(r"denied by sam at \d{4}-\d\d-\d\d \d\d:\d\d UTC", _text(denied))
     assert "+00:00" not in _text(_section(denied, "Report"))
-    assert "settled $0.02 · cap $0.10" in _text(denied)
+    assert "charged $0.02 · cap $0.10" in _text(denied)
     assert "late bills" not in denied and "fenced calls" not in denied
 
 
@@ -1030,6 +1050,8 @@ def test_the_run_list_filters_by_status_tenant_and_text(seeded: tuple[str, str])
 
     page = _fetch(base, "/ui/runs?status=failed&q=zzz")[1]
     assert "No run matches." in page and "value='zzz'" in page
+    # No count of nothing, and what the search does not read.
+    assert "showing 0" not in page and "It does not read what a tool was called with" in page
     assert "<option value='failed' selected>" in page
     page = _fetch(base, "/ui/runs?tenant=north")[1]
     assert "<option value='north' selected>" in page
@@ -1149,7 +1171,9 @@ def test_every_status_has_a_run_page(seeded: tuple[str, str]) -> None:
         else:  # a wrapped loop: its turns read as turns, and its tool calls by their tool
             assert names[1:3] == ["turn 1", "read_contact"]
             assert "title='model · claude-haiku-5-5 · " in page
-            assert "<span class='chip'>a wrapped loop</span>" in page
+            # In words an approver reads, with the term and what it means on hover.
+            assert ">run by its own program</span>" in page
+            assert "started again only by that program" in page
         for title in ("Actions", "Spend", "Report"):
             assert f"<h2>{title}</h2>" in page, (run_id, title)
         for tab in ("trace", "events", "report", "json"):
@@ -1201,15 +1225,15 @@ def test_a_done_run_page_shows_its_turns_tools_spend_approval_and_audit(seeded) 
     # Its input is the call the model asked for, as the turn stored it.
     assert "The arguments the model asked for" in send and "A quick note for Ana" in send
     asked = _panel(page, "n-1")
-    assert "<b class='mono'>send</b>" in asked and "<dt>Ran</dt><dd>replayed</dd>" in asked
+    assert "<b class='mono'>send</b>" in asked and "<dt>Replayed</dt><dd>read back" in asked
     review = _panel(page, "n-review-send-0")
-    assert "<dt>Ran</dt>" not in review  # an approval does not run
+    assert "<dt>Replayed</dt>" not in review  # an approval does not run
     assert "<b>Approved</b> by <b>sam</b>" in review
 
     spend = _section(page, "Spend")
     assert "<strong>$0.01</strong>" in spend and "of $0.05 cap" in spend
     assert re.search(r"width='20\.\d\d'", spend)
-    assert "reserved $0.00 · settled $0.01 · cap $0.05" in _text(spend)
+    assert "held for calls in flight $0.00 · charged $0.01 · cap $0.05" in _text(spend)
     approvals = _section(page, "Approvals")
     assert "<span class='badge s-approved'>approved</span> by <b>sam</b>" in approvals
     assert "Note: Good to go" in approvals and "A quick note for Ana" in approvals
@@ -1229,7 +1253,11 @@ def test_a_done_run_page_shows_its_turns_tools_spend_approval_and_audit(seeded) 
 def test_a_waiting_run_page_offers_the_approval(seeded: tuple[str, str]) -> None:
     base = seeded[0]
     page = _fetch(base, "/ui/runs/email-jon")[1]
-    assert "<b>Waiting on review.</b> until approved or denied or" in page
+    banner = _text(page.split("<div class='banner s-waiting'>", 1)[1].split("</div>", 1)[0])
+    assert "Waiting for a person to approve or deny: review." in banner
+    assert "It waits until approved or denied or" in banner
+    # A step list's approval has no call of its own: the banner says where to read it.
+    assert "Open the steps before it in the trace below" in banner
     assert _enabled(page) == {"approve", "deny", "pause", "cancel"}
     assert "data-verb='approve' data-step='review'" in page
     assert "<span class='badge s-pending'>waiting</span>" in _section(page, "Approvals")
@@ -1237,7 +1265,7 @@ def test_a_waiting_run_page_offers_the_approval(seeded: tuple[str, str]) -> None
     # A second start read this run from the store and waited again. It ran nothing new, so
     # "replayed" on every step would say nothing: each step ran once.
     assert [marks for _node, _name, _sub, marks, _word in _rows(page)] == [[]] * 7
-    assert page.count("<dt>Ran</dt><dd>ran</dd>") == 5
+    assert "<dt>Replayed</dt>" not in page
     assert ":replay" in page  # the stored blocks still list each replay
     # The sidebar is no taller than the window under the top bar, and has its own scrollbar,
     # drawn where a reader can see the list goes on.
@@ -1291,7 +1319,8 @@ def test_refused_failed_crashed_paused_and_cancelled_run_pages(seeded) -> None:
 
     # A wrapped run keeps its own error's text to itself; the failed try has it.
     failed = _fetch(base, "/ui/runs/email-ida")[1]
-    assert "<b>Failed.</b> MailDown</p>" in failed
+    # The banner reads it from there: the step and the words, then the error's name.
+    assert "<b>Failed.</b> send failed: the mail server answered 503 (MailDown).</p>" in failed
     assert "MailDown: the mail server answered 503" in _text(_panel(failed, "n-tool-send-0"))
     assert "<option value='tool:send:0' selected>send (tool)</option>" in failed
 
@@ -1306,10 +1335,21 @@ def test_refused_failed_crashed_paused_and_cancelled_run_pages(seeded) -> None:
     # Killed during the search, and not started again.
     crashed = _fetch(base, "/ui/runs/email-hal")[1]
     assert "<span class='badge s-interrupted'>interrupted</span>" in crashed
+    # Every run that is not moving says why above its tabs, and who starts it again.
+    assert "<b>Interrupted.</b> The program running it stopped part-way" in crashed
+    assert "Only the program that owns this run starts it" in crashed
+    assert "<b>Refused by the allow list.</b> tool:send:0: system" in refused
+    assert "No person decided this" in refused
+    by_sam = _fetch(base, "/ui/runs/email-cy")[1]
+    assert "<b>Denied by a person.</b> By sam on " in by_sam and "Note: wrong tone." in by_sam
+    # The two kinds of denied read apart in the run list too.
+    listed = _fetch(base, "/ui/runs?status=denied")[1]
+    assert "<span class='badge s-denied'>by the allow list</span>" in listed
+    assert "<span class='badge s-denied'>by a person</span>" in listed
     assert "data-node='n-tool-company_news-0'" not in crashed
 
     paused = _fetch(base, "/ui/runs/email-kit")[1]
-    assert "<b>Paused.</b> paused by ops-oncall: Hold outreach" in paused
+    assert "<b>Paused</b> by ops-oncall: Hold outreach" in paused
     assert "<span class='badge s-paused'>paused</span>" in paused
     assert _enabled(paused) == {"approve", "deny", "resume", "cancel"}
     assert _why_not(paused, "pause") == "Already paused."
@@ -1318,10 +1358,223 @@ def test_refused_failed_crashed_paused_and_cancelled_run_pages(seeded) -> None:
     assert "ops-oncall paused the run" in _text(_section(paused, "Operator actions"))
 
     cancelled = _fetch(base, "/ui/runs/email-lou")[1]
+    assert "<b>Cancelled.</b> By ops-oncall on " in cancelled
     assert "ops-oncall cancelled the run" in _text(_section(cancelled, "Operator actions"))
     assert "The contact unsubscribed" in cancelled
     assert _enabled(cancelled) == set()
     assert _why_not(cancelled, "cancel") == "The run is already cancelled."
+
+
+@pytest.fixture
+def fresh(tmp_path: Path) -> Iterator[tuple[str, str]]:
+    """A served demo store of its own, for a test that changes a run: ``(base url, store)``."""
+
+    store = str(tmp_path / "demo.sqlite")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("KEEL_TOOL_ALLOW", raising=False)
+        patch.delenv("KEEL_POLICY", raising=False)
+        # The story ends at the clock in force: ``seeded`` holds a fake one for the whole
+        # module, and a decision this test stores must not be dated before the story's end.
+        seed(store, now=utcnow())
+        with _served(store, tasks=TASKS) as (_service, base):
+            yield base, store
+
+
+def _act(base: str, run_id: str, verb: str, **body: str) -> tuple[int, dict]:
+    """Send what a button of the run page sends: ``POST /runs/<id>/<verb>``."""
+
+    status, raw = _exchange(f"{base}/runs/{run_id}/{verb}", json.dumps(body).encode())[:2]
+    return status, json.loads(raw)
+
+
+def _banners(page: str) -> str:
+    return _text(page.split("<div id='run-banners'>", 1)[1].split("<div class='stats'", 1)[0])
+
+
+def test_retry_from_asks_first_and_the_failure_stays_on_record(
+    fresh: tuple[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    base, store = fresh
+    before = _fetch(base, "/ui/runs/email-ida")[1]
+    # The button asks before it sends, naming the step picked beside it.
+    button = re.search(r"<button[^>]*data-verb='retry'[^>]*>", before)
+    assert button is not None and "disabled" not in button.group(0)
+    ask = html.unescape(button.group(0).split("data-ask='", 1)[1].split("'", 1)[0])
+    assert ask.startswith("Run this run again from {step}?") and "stays on record" in ask
+    assert ".replace('{step}', from)" in before and "if (ask && !confirm(ask)) return;" in before
+
+    assert _act(base, "email-ida", "retry", by="Dana (ops)", step="tool:send:0")[0] == 200
+
+    kept = (
+        "Until then the run had failed at tool:send:0 with MailDown: the mail server answered 503"
+    )
+    page = _fetch(base, "/ui/runs/email-ida")[1]
+    banner = _banners(page)
+    assert "Set to run again, not started yet. Dana (ops) asked on " in banner
+    assert kept in banner and "Only the program that owns this run starts it" in banner
+    # The trace keeps a row for what had failed, and its panel has the error.
+    rows = {node: (name, sub, marks, word) for node, name, sub, marks, word in _rows(page)}
+    assert rows["n-before-retry"] == (
+        "send",
+        "failed before Dana (ops) retried it",
+        ["before a retry"],
+        "failed",
+    )
+    panel = _text(_panel(page, "n-before-retry"))
+    assert "A record from before a retry." in panel
+    assert "MailDown the mail server answered 503" in panel
+    # Events, the operator actions and the report say the same, as does the command line.
+    assert kept in _text(page.split("<ol class='events'>", 1)[1].split("</ol>", 1)[0])
+    assert kept in _text(_section(page, "Operator actions"))
+    assert kept in _text(_section(page, "Report"))
+    assert runs_main(["report", "email-ida", "--store", store]) == 0
+    assert kept in capsys.readouterr().out
+    events = run_report(store, "email-ida")["events"]
+    assert events[-1]["value"]["was"]["step"] == "tool:send:0"
+
+    # A loop limit names no step: the record says what stopped the run.
+    assert _act(base, "email-quin", "retry", by="Dana (ops)", step="1")[0] == 200
+    limited = _banners(_fetch(base, "/ui/runs/email-quin")[1])
+    assert "Until then the run had failed with LoopLimit: run email-quin has called" in limited
+
+
+def test_a_decided_approval_says_who_decided_and_offers_no_decision(
+    fresh: tuple[str, str],
+) -> None:
+    base, store = fresh
+    asked = request_of(store, "email-mia", "review.send.0")
+    sent = {"by": "Dana (ops)", "note": "ok per ticket", "step": "review.send.0", "request": asked}
+    assert _act(base, "email-mia", "approve", **sent)[0] == 200
+
+    page = _fetch(base, "/ui/runs/email-mia")[1]
+    banner = _banners(page)
+    assert "Approved by Dana (ops) on " in banner and "Note: ok per ticket" in banner
+    assert "The run goes on the next time it is started." in banner
+    assert "Only the program that owns this run starts it" in banner
+    assert "Waiting for a person" not in banner
+    # Nothing is left to decide: the buttons are off, say why, and carry no request.
+    assert _enabled(page) == {"pause", "cancel"}
+    for verb in ("approve", "deny"):
+        assert _why_not(page, verb).startswith("Approved by Dana (ops) on ")
+    assert "data-request=" not in page
+    assert _by_name(page)["review"] == (["not started since"], "approved")
+    approvals = _section(page, "Approvals")
+    assert "<span class='badge s-approved'>approved</span> by <b>Dana (ops)</b>" in approvals
+    assert "it takes this decision at its next start" in approvals
+    # A second decision is refused in words, and the script says so without a status code.
+    status, body = _act(base, "email-mia", "deny", **{**sent, "by": "Eve"})
+    assert status == 409 and "was already decided: approve by Dana (ops)" in body["detail"]
+    assert "say('Not done: ' + (why ||" in page and "'Not done (' + reply.status" not in page
+    assert "This approval is not waiting for a decision any more." in page
+
+    # The overview owes it to nobody, and the run list says where it stands.
+    overview = _fetch(base, "/ui")[1]
+    waiting = _section(overview, "Needs a person")
+    table, _, decided = waiting.partition("<p class='small decided'>")
+    assert "/ui/runs/email-mia" not in table and "/ui/runs/email-kit" in table
+    assert "Already decided, waiting to be started again:" in decided
+    assert "/ui/runs/email-mia" in decided
+    listed = _text(_fetch(base, "/ui/runs?q=email-mia")[1])
+    assert "decided, goes on at its next start" in listed
+
+    # A denial of a step list's approval: a worker or tick starts it.
+    asked = request_of(store, "email-jon", "review")
+    assert _act(base, "email-jon", "deny", by="Dana (ops)", step="review", request=asked)[0] == 200
+    denied = _banners(_fetch(base, "/ui/runs/email-jon")[1])
+    assert "Denied by Dana (ops) on " in denied
+    assert "The run stops as denied the next time it is started. A worker of this server" in denied
+
+    # Once the run has taken the decision, the page shows it as before.
+    assert _act(base, "email-ida", "approve", by="x", step="review.send.0", request="0")[0] == 409
+
+
+def _mail(to: str, subject: str, body: str) -> str:
+    return "sent"
+
+
+def test_text_in_another_script_is_shown_as_written(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = str(tmp_path / "ja.sqlite")
+    sent = {"to": "tanaka@example.jp", "subject": "ご返金のお知らせ", "body": "田中様 — José <b>"}
+    turns = [ScriptedTurn(tool_calls=(ToolCall("b1", "send_email", json.dumps(sent)),))]
+    send_email = durable_tool(_mail, system="mail", approval="review")
+    with pytest.raises(RunSuspended):
+        with wrap_messages(
+            FakeMessages(turns, model="claude-haiku-5-5"), store=store, run_id="ja-1", spend_cap=1.0
+        ) as client:
+            reply = client.messages.create(
+                model="claude-haiku-5-5",
+                max_tokens=64,
+                messages=[{"role": "user", "content": "田中様に送ってください"}],
+            )
+            send_email(**reply.content[0].input)
+
+    with _served(store) as (_service, base):
+        page = _fetch(base, "/ui/runs/ja-1")[1]
+        overview = _fetch(base, "/ui")[1]
+    # As written, still escaped: next to Approve and Deny, and in the overview's summary.
+    banner = page.split("<div class='banner s-waiting'>", 1)[1].split("</div>", 1)[0]
+    assert "ご返金のお知らせ" in banner and "田中様 — José &lt;b&gt;" in banner
+    assert "田中様 — José &lt;b&gt;" in _section(overview, "Needs a person")
+    assert "\\u" not in banner and "\\u" not in _section(overview, "Needs a person")
+    # The Report tab too, where the model's turn holds the call as JSON text.
+    report_tab = _section(page, "Report")
+    assert "田中様" in report_tab and "\\u7530" not in report_tab
+    # A long unbroken summary wraps in its cell: it does not push the next column away.
+    assert "td .call { overflow-wrap: anywhere; }" in overview
+
+    # The command line and the report print it the same way.
+    assert runs_main(["show", "ja-1", "--store", store]) == 0
+    assert "田中様 — José <b>" in capsys.readouterr().out
+    said = render_report(run_report(store, "ja-1"))
+    assert "田中様" in said and "\\u7530" not in said
+    # A name in another script is found by typing it.
+    lines = (RunLine(run_id="r-1", input={"customer": "José Muñoz"}),)
+    assert [line.run_id for line in filter_runs(lines, query="josé")] == ["r-1"]
+
+
+def test_a_separate_model_call_and_a_refused_start_read_plainly(tmp_path: Path) -> None:
+    store = str(tmp_path / "side.sqlite")
+    turns = [ScriptedTurn(content="one"), ScriptedTurn(content="two")]
+
+    def start(first: str) -> None:
+        fake = FakeMessages(turns, model="claude-haiku-5-5")
+        with wrap_messages(fake, store=store, run_id="side-1", spend_cap=1.0) as client:
+            for text in (first, "a helper question"):
+                client.messages.create(
+                    model="claude-haiku-5-5",
+                    max_tokens=8,
+                    messages=[{"role": "user", "content": text}],
+                )
+
+    start("hello")
+    # A start with another first message is refused, and the done run stays done.
+    with pytest.raises(StepMismatch):
+        start("something else")
+
+    with _served(store) as (_service, base):
+        page = _fetch(base, "/ui/runs/side-1")[1]
+    # The second call did not go on from the first: it is a model call of its own.
+    assert _names(page)[1:] == ["turn 1", "model call 1 (separate conversation)"]
+    banner = _banners(page)
+    assert "The last start was refused, and it changed nothing. run side-1 step 0 was" in banner
+    assert "give new work a new run id (StepMismatch)." in banner
+    events = _text(page.split("<ol class='events'>", 1)[1].split("</ol>", 1)[0])
+    assert "start refused a start was refused and changed nothing: StepMismatch: run" in events
+    said = render_report(run_report(store, "side-1"))
+    assert "Last start refused at 20" in said and "new run id.." not in said
+
+
+def test_a_new_run_page_does_not_open_scrolled_to_a_panel(seeded: tuple[str, str]) -> None:
+    page = _fetch(seeded[0], "/ui/runs/email-ana")[1]
+    # The row a page opens on is selected without writing ``#n-...`` to the address: a
+    # browser scrolls a page to the fragment its address has when it finishes loading.
+    assert "if (first) select(first, false, true);" in page
+    assert "if (!quiet && location.hash !== '#' + id)" in page
+    # A label says what Hit and Miss mean, and that it changes nothing.
+    assert "Hit: yes" in page and "Miss: no" in page
+    assert "A label is a note for your team. It changes nothing in the run." in page
 
 
 class _Blocks(HTMLParser):
@@ -1478,7 +1731,7 @@ def test_the_pages_sit_behind_the_token_host_and_cross_site_checks(tmp_path: Pat
             url = f"{base}/runs/email-mia/{verb}"
             assert _exchange(url, sent, headers={**origin, **BEARER})[0] == 200
             page = _fetch(base, "/ui/runs/email-mia", **BEARER)[1]
-            assert ("<b>Paused.</b>" in page) is shown
+            assert ("<b>Paused</b>" in page) is shown
 
 
 def test_an_empty_store_has_pages_too(tmp_path: Path) -> None:

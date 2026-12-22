@@ -8,12 +8,16 @@
 {% for word in statuses %}{{ p.option(word, word, word == status) }}{% endfor %}
 </select><select name='tenant' aria-label='Tenant'><option value=''>Any tenant</option>
 {% for name in names %}{{ p.option(name or NO_TENANT, name or "(no tenant)", name == tenant) }}{% endfor %}
-</select><input type='search' name='q' placeholder='Search id, tenant, task or input' aria-label='Search' value='{{ query }}'>
+</select><input type='search' name='q' placeholder='Search run id, tenant, task or input' aria-label='Search' value='{{ query }}'>
 <button class='btn go' type='submit'>Filter</button>
 {% if status or tenant is not none or query %}<a href='{{ RUNS_PAGE }}'>Clear</a>{% endif %}
 </form>
-{% if lines %}{% include "run_table.html" %}{% else %}<p class='empty'>No run matches.</p>{% endif %}
-<p class='small'>showing {{ first }}–{{ last }} of {{ found }}{% if found != scan.runs|length %} matching{% endif %} runs{{ counted }}</p>
+{% if lines %}
+  {% include "run_table.html" %}
+  <p class='small'>showing {{ first }}–{{ last }} of {{ found }}{% if found != scan.runs|length %} matching{% endif %} runs{{ counted }}</p>
+{% else %}
+  <p class='empty'>No run matches.{% if query %} The search reads each run's id, tenant, task name and input. It does not read what a tool was called with, such as a customer's name in a refund.{% endif %}</p>
+{% endif %}
 {% if links %}<p class='pager'>{% for label, href in links %}<a href='{{ href }}'>{{ label }}</a>{% endfor %}</p>{% endif %}
 </section>
 </main>

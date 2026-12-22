@@ -18,12 +18,13 @@ from urllib.parse import quote
 from keel._clock import utcnow
 from keel._money import usd
 from keel.api import SpendMeasure
+from keel.ops.approval import cut_note
 from keel.ops.overview import RunLine
 from keel.ops.readmodel import RunGraph, redact_shown
-from keel.ops.report import RunReport, render_report
+from keel.ops.report import RunReport, render_report, was_words
 from keel.runtime.secret_names import ApprovalView
 from keel.runtime.status import child_runs_words
-from keel.serve.ui.detail import render_panels
+from keel.serve.ui.detail import Body, _pre, render_panels
 from keel.serve.ui.events import render_events
 from keel.serve.ui.layout import RUN_PAGE, RUNS_PAGE, document
 from keel.serve.ui.parts import _clip, _parse, _redact, _stamp, report_html, took
@@ -34,6 +35,8 @@ from keel.serve.ui.trace import (
     build_trace,
     not_a_step,
     step_rows,
+    step_title,
+    stored_decisions,
 )
 from keel.serve.ui.waterfall import render_trace
 from keel.spend.caps import cap_window
@@ -175,7 +178,7 @@ def _run_main(
         return values
     trace = build_trace(report, graph, opened=opened, now=now, spend=spend, step_list=step_list)
     values.update(_actions(report, trace, step_list, targets))
-    values.update(_banners(report, approvals))
+    values.update(_banners(report, approvals, step_list=step_list, targets=targets))
     values.update(
         trace=trace,
         stats=_stats(trace, report),
@@ -196,7 +199,8 @@ def _stats(trace: Mapping[str, Any], report: RunReport) -> list[tuple[str, str, 
     """The run at a glance: how long, what it cost of its cap, tokens, steps and tries."""
 
     root = trace["nodes"][0]
-    steps = [node for node in trace["nodes"] if node["depth"] == 1]
+    # A failure from before a retry is a record, not a step of the run as it is now.
+    steps = [n for n in trace["nodes"] if n["depth"] == 1 and n["kind"] != "earlier"]
     cap = report["spend"]["spend_cap"]
     failed = sum(1 for node in steps if node["tone"] in ("error", "denied", "timed_out"))
     replayed = sum(1 for node in steps if "replayed" in node["marks"])
@@ -204,11 +208,11 @@ def _stats(trace: Mapping[str, Any], report: RunReport) -> list[tuple[str, str, 
         float(node["took"] or 0.0) for node in steps if node["kind"] in ("approval", "wait")
     )
     tries = int(root["tries"])
-    steps_note = f"{tries} {'try' if tries == 1 else 'tries'}"
+    steps_note = f"tried {tries} {'time' if tries == 1 else 'times'} in all"
     if failed:
         steps_note += f" · {failed} failed or refused"
     if replayed:
-        steps_note += f" · {replayed} replayed"
+        steps_note += f" · {replayed} read back, not run again"
     tokens = "—"
     tokens_note = "none reported"
     if root["tokens_in"] is not None:
@@ -230,22 +234,64 @@ def _stats(trace: Mapping[str, Any], report: RunReport) -> list[tuple[str, str, 
     ]
 
 
+def open_decisions(
+    report: RunReport, targets: Sequence[tuple[str, str]] | None = None
+) -> dict[str, dict[str, Any]]:
+    """Each approval of the run that a person has decided and the run has not taken yet, by
+    step name (``stored_decisions``). ``targets`` is what the store says still waits for a
+    decision: a request it names is not decided, whatever the events say."""
+
+    asked = {request for _step, request in targets or ()}
+    requests = {str(step["name"]): str(step.get("request") or "") for step in report["steps"]}
+    return {
+        name: decided
+        for name, decided in stored_decisions(report).items()
+        if requests.get(name, "") not in asked
+    }
+
+
+def _decided_words(decided: Mapping[str, Any]) -> str:
+    """``Approved by Dana (ops) on Dec 22, 11:46 UTC``."""
+
+    word = "Approved" if decided["decision"] == "approve" else "Denied"
+    return f"{word} by {decided['by']} on {_stamp(_parse(decided['at']))}"
+
+
+def _next_start(report: RunReport, step_list: bool) -> str:
+    """Who starts the run again, for a banner: a run needs a start to move on, and a wrapped
+    loop or an agent SDK run is started only by the program that owns it."""
+
+    if report["task"] or step_list:
+        return "A worker of this server, or the scheduled job that runs keel runs tick, starts it."
+    return (
+        "Only the program that owns this run starts it: no button here does, and "
+        "keel runs tick skips it. If it does not move, tell the developer who runs it."
+    )
+
+
 def run_actions(
-    report: RunReport, trace: Mapping[str, Any], step_list: bool
+    report: RunReport,
+    trace: Mapping[str, Any],
+    step_list: bool,
+    targets: Sequence[tuple[str, str]] | None = None,
 ) -> tuple[list[tuple[str, bool, str]], list[tuple[str, str]], str]:
     """What an operator can do to the run: ``([(verb, enabled, why not)], retry steps,
     pending approval)``.
 
-    The rules are the routes' own: an approval is decided only while the run waits on it,
-    and only a failed or denied run is retried from a step.
+    The rules are the routes' own: an approval is decided only while the run waits on it
+    and nobody has decided it, and only a failed or denied run is retried from a step.
+    ``targets`` is each ``(step, request)`` the store still waits on a decision for.
     """
 
     status = str(report["status"])
     paused = bool(report["paused"])
+    decided = open_decisions(report, targets)
     pending = [
         str(step["name"])
         for step in report["steps"]
-        if step.get("kind") == "approval" and step.get("status") == "pending"
+        if step.get("kind") == "approval"
+        and step.get("status") == "pending"
+        and str(step["name"]) not in decided
     ]
     over = status in ("done", "cancelled")
     out: list[tuple[str, bool, str]] = []
@@ -255,6 +301,12 @@ def run_actions(
         if status == "waiting"
         else "Nothing is waiting on an approval."
     )
+    if status == "waiting" and decided and not pending:
+        # Decided already: the run reads the decision at its next start.
+        nothing = (
+            f"{_decided_words(next(iter(decided.values())))}. Nothing is left to decide: "
+            "the run takes the decision the next time it is started."
+        )
     out.append(("approve", decide, "" if decide else nothing))
     out.append(("deny", decide, "" if decide else nothing))
     if paused:
@@ -313,6 +365,16 @@ _ACT_ASK = {
     "deny": "Deny this approval? The run stops.",
     "cancel": "Cancel this run?",
 }
+# Retry asks too, naming the step picked in the list beside it (``{step}``, filled by the
+# page's script). What runs again differs: a step list runs every later step again.
+_RETRY_ASK = (
+    "Run this run again from {step}? That step and every step after it run again, tool "
+    "calls included. What happened so far, with the error, stays on record under Events."
+)
+_RETRY_ASK_LOOP = (
+    "Run this run again from {step}? That call is made again the next time the run's "
+    "program starts it. What happened so far, with the error, stays on record under Events."
+)
 
 
 def _actions(
@@ -325,7 +387,7 @@ def _actions(
     waits on a request a person can decide now (its Approve and Deny then show in the banner
     too)."""
 
-    rules, steps, pending = run_actions(report, trace, step_list)
+    rules, steps, pending = run_actions(report, trace, step_list, targets)
     failed = report["failed"]
     first = str(failed["step"]) if failed is not None and failed.get("step") else ""
     if not first:
@@ -344,7 +406,7 @@ def _actions(
         ),
         "",
     )
-    if targets is not None:
+    if targets is not None and pending:
         # The step and request as stored, never the step name the report shows: broad masking
         # may have changed it, and a decision on that name is refused. The page's request id
         # picks the one it shows, when the run waits on more than one.
@@ -369,6 +431,7 @@ def _actions(
             "ask": _ACT_ASK.get(verb, ""),
             "tip": "" if enabled or not why else why,
         }
+    acts["retry"]["ask"] = _RETRY_ASK if step_list else _RETRY_ASK_LOOP
     return {
         "acts": acts,
         "decide": allowed["approve"][0] and bool(asked),
@@ -387,7 +450,8 @@ def call_line(asked: Mapping[str, Any], limit: int | None = None) -> dict[str, s
     view = isinstance(asked, ApprovalView)
 
     def text(value: object) -> str:
-        said = json.dumps(value, sort_keys=True, default=str)
+        # Text as it was written: a name or a letter in another script is not a ``\u`` code.
+        said = json.dumps(value, sort_keys=True, default=str, ensure_ascii=False)
         said = said if view else _redact(said)
         return said if limit is None else _clip(said, limit)
 
@@ -395,36 +459,109 @@ def call_line(asked: Mapping[str, Any], limit: int | None = None) -> dict[str, s
     shows = text(asked["shows"]) if isinstance(asked.get("shows"), dict) else None
     if tool is None and shows is None:
         return None
-    return {"tool": tool, "arguments": text(asked.get("arguments")), "shows": shows}
+    return {
+        "tool": tool,
+        "arguments": text(asked.get("arguments")),
+        "shows": shows,
+        # A value too long to show whole is named before anything clipped (``cut_note``).
+        "cut": cut_note(asked),
+    }
 
 
-def _banners(report: RunReport, approvals: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """What the banners above the run say: why it is paused, what it waits on, why it failed
-    and why its last queued start was refused."""
+# How much of a waiting call the banner shows before it offers the whole of it.
+_CALL_LIMIT = 600
 
+
+def _banners(
+    report: RunReport,
+    approvals: Mapping[str, Any] | None = None,
+    *,
+    step_list: bool = True,
+    targets: Sequence[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """What the banners above the run say: why it is paused, what it waits on, what was
+    decided and waits for the next start, why it failed, why it is not running (interrupted,
+    queued, denied, cancelled) and why its last queued start was refused."""
+
+    paused = _redact(str(report["paused"])) if report["paused"] else ""
     out: dict[str, Any] = {
-        "paused_why": _redact(str(report["paused"])) if report["paused"] else "",
+        # ``Paused by ops-oncall: why``; a tenant's pause reads ``Paused: tenant T paused by``.
+        "paused_head": "Paused" if paused.startswith("paused by ") else "Paused:",
+        "paused_why": paused.removeprefix("paused ") if paused.startswith("paused by ") else paused,
         "waiting": None,
+        "decided": [],
         "failed": None,
+        "state": None,
         "refusal": "",
     }
     status = report["status"]
-    pending = [step for step in report["steps"] if step.get("status") == "pending"]
+    loop = not step_list
+    start = _next_start(report, step_list)
+    decided = open_decisions(report, targets) if status == "waiting" else {}
+    for name, one in decided.items():
+        title, what = step_title(name, "approval", loop=loop)
+        approved = one["decision"] == "approve"
+        out["decided"].append(
+            {
+                "tone": "approved" if approved else "denied",
+                "headline": f"{_decided_words(one)}.",
+                "name": " ".join(part for part in (title, what) if part),
+                "note": _redact(one["note"]),
+                "next": (
+                    "The run goes on the next time it is started."
+                    if approved
+                    else "The run stops as denied the next time it is started."
+                )
+                + " "
+                + start,
+            }
+        )
+    pending = [
+        step
+        for step in report["steps"]
+        if step.get("status") == "pending" and str(step["name"]) not in decided
+    ]
     if status == "waiting" and pending:
         step = pending[0]
-        asked = (approvals or {}).get(str(step["name"]), step.get("call"))
+        name = str(step["name"])
+        asked = (approvals or {}).get(name, step.get("call"))
+        person = step.get("kind") == "approval"
+        title, what = step_title(name, "approval" if person else "wait", loop=loop)
+        call = call_line(asked, limit=_CALL_LIMIT) if isinstance(asked, dict) else None
+        whole: list[tuple[str, Body]] = []
+        if call is not None and call != call_line(asked):
+            # The line above is cut: the whole call, as the Input tab of the approval has it.
+            if asked.get("tool") is not None:
+                whole.append(("Arguments", _pre(asked.get("arguments"))))
+            if isinstance(asked.get("shows"), dict):
+                whole.append(("Shows", _pre(asked.get("shows"))))
         out["waiting"] = {
-            "name": str(step["name"]),
+            "name": name,
+            "title": " ".join(part for part in (title, what) if part),
+            "person": person,
             "wait": str(step.get("wait") or ""),
-            "call": call_line(asked, limit=600) if isinstance(asked, dict) else None,
+            "call": call,
+            "whole": whole,
         }
     failed = report["failed"]
     if status == "failed" and failed is not None:
-        where = f"{failed['step']} raised " if failed.get("step") else ""
-        # A wrapped run keeps the text of an error its own code raised to itself: the
-        # failed step's try below has it. Then only the error's name is shown here.
-        words = ": ".join(part for part in (failed.get("error"), failed["message"]) if part)
-        said = _redact(f"{where}{words}")
+        error, message, where = failed.get("error"), failed["message"], failed.get("step")
+        if not message:
+            # A wrapped run keeps the text of an error its own code raised on the failed
+            # step's try, not on the run: the last failed try with that error has it.
+            for step in report["steps"]:
+                for item in step.get("attempts") or []:
+                    if item.get("outcome") == "error" and item.get("error") == error:
+                        where = where or str(step["name"])
+                        message = str(item.get("message") or "")
+        if where:
+            where = step_title(
+                str(where), "tool" if str(where).startswith("tool:") else "model", loop=loop
+            )[0]
+        # The words first, then the error's name for whoever looks it up.
+        said = ": ".join(part for part in (f"{where} failed" if where else "", message) if part)
+        said = f"{said.rstrip('.')} ({error})." if said and error else (said or str(error or ""))
+        said = _redact(said)
         headline = "Failed."
         if report["stopped_by_cap"]:
             said = said.rstrip(".") + ". Nothing more is charged while the cap is full."
@@ -432,10 +569,85 @@ def _banners(report: RunReport, approvals: Mapping[str, Any] | None = None) -> d
         elif report.get("stopped_by_limit"):
             headline = "Stopped at a loop limit."
         out["failed"] = {"headline": headline, "said": said}
+    out["state"] = _state(report, start)
     refusal = report["last_refusal"]
     if refusal is not None:
-        out["refusal"] = _redact(f"{refusal['error']}: {refusal['message']}")
+        # The words first, then the error's name, as the failed banner reads.
+        said = str(refusal["message"]).rstrip(".")
+        out["refusal"] = _redact(f"{said} ({refusal['error']}).")
     return out
+
+
+def _state(report: RunReport, start: str) -> dict[str, str] | None:
+    """Why a run that is not failed, waiting or done is not moving, for its banner:
+    ``{tone, headline, said}``. None for a status that has a banner of its own or needs none.
+    """
+
+    status = str(report["status"])
+    actions = [
+        event["value"]
+        for event in report["events"]
+        if event["field"] == "operator_action" and isinstance(event["value"], dict)
+    ]
+    if status == "interrupted":
+        return {
+            "tone": "interrupted",
+            "headline": "Interrupted.",
+            "said": "The program running it stopped part-way: a crash, a restart or a deploy. "
+            "What it finished is kept, and it continues from there the next time it is "
+            "started. " + start,
+        }
+    if status == "queued":
+        retry = next((one for one in reversed(actions) if one.get("action") == "retry"), None)
+        if retry is None:
+            return {
+                "tone": "queued",
+                "headline": "Queued.",
+                "said": "It waits for a worker to start it.",
+            }
+        before = was_words(retry.get("was"))
+        said = (
+            f"{retry.get('by')} asked on {_stamp(_parse(retry.get('at')))} to run it again "
+            f"from {retry.get('step')}."
+        )
+        if before:
+            said += f" Until then {before}."
+        return {
+            "tone": "queued",
+            "headline": "Set to run again, not started yet.",
+            "said": _redact(said) + " " + start,
+        }
+    if status == "cancelled":
+        cancel = report["cancel"] if isinstance(report["cancel"], dict) else {}
+        said = f"By {cancel.get('by')} on {_stamp(_parse(cancel.get('at')))}."
+        note = cancel.get("reason") or cancel.get("note")
+        if note:
+            said += f" Note: {note}."
+        said += " It makes no further call."
+        return {"tone": "cancelled", "headline": "Cancelled.", "said": _redact(said)}
+    if status == "denied":
+        for step in report["steps"]:
+            denied = step.get("denied")
+            if step.get("status") != "denied" or not isinstance(denied, dict):
+                continue
+            if step.get("kind") == "approval":
+                when = _stamp(_parse(denied.get("at")))
+                said = f"By {denied.get('by')} on {when}, at {step['name']}."
+                if denied.get("note"):
+                    said += f" Note: {denied['note']}."
+                said += " The call it was asked about was not made."
+                return {"tone": "denied", "headline": "Denied by a person.", "said": _redact(said)}
+            said = (
+                f"{step['name']}: {denied.get('reason')}. The call was not made. No person "
+                "decided this: the allow list does not grant it. Grant the system there, then "
+                "retry from the step."
+            )
+            return {
+                "tone": "denied",
+                "headline": "Refused by the allow list.",
+                "said": _redact(said),
+            }
+    return None
 
 
 def _tenant_stopped(report: RunReport | None, tenant: str) -> bool:
@@ -460,7 +672,12 @@ def _window_note(cap: float) -> str:
 
 def _spend_line(spend: SpendMeasure) -> str:
     cap = "no cap" if spend.spend_cap is None else f"cap {usd(spend.spend_cap)}"
-    parts = [f"reserved {usd(spend.reserved_usd)}", f"settled {usd(spend.settled_usd)}", cap]
+    # Reserved is money set aside for a call still in flight; settled is what calls cost.
+    parts = [
+        f"held for calls in flight {usd(spend.reserved_usd)}",
+        f"charged {usd(spend.settled_usd)}",
+        cap,
+    ]
     if spend.child_runs:
         words = child_runs_words(
             spend.own.charged_usd, spend.with_children.charged_usd, spend.child_runs
@@ -485,6 +702,7 @@ def _approval_rows(
     the card is masked broadly."""
 
     rows = []
+    taken = stored_decisions(report)
     for step in report["steps"]:
         if step.get("kind") != "approval":
             continue
@@ -500,6 +718,9 @@ def _approval_rows(
             ),
             None,
         )
+        if decision is None and status == "pending":
+            # Decided, and the run has not started since: its event comes at the next start.
+            decision = taken.get(name)
         decided = None
         if decision is not None:
             decided = {
@@ -507,6 +728,7 @@ def _approval_rows(
                 "by": str(decision.get("by")),
                 "at": _stamp(_parse(decision.get("at"))),
                 "note": _redact(str(decision["note"])) if decision.get("note") else "",
+                "taken": status != "pending",
             }
         # What the request asks for: the approver's view (``mask_for_approval``) when the
         # page has it, and else the report's, masked broadly.
@@ -560,6 +782,10 @@ def _audit(report: RunReport) -> list[tuple[datetime | None, str, str, str]]:
         action = str(value.get("action"))
         step = f" {value.get('step')}" if value.get("step") else ""
         did = _ACTION_WORDS.get(action, action) + step
+        before = was_words(value.get("was"))
+        if before:
+            # A retry dropped the failed step's rows: its event kept why the run had stopped.
+            did += _redact(f". Until then {before}.")
         note = _redact(str(value.get("note") or ""))
         rows.append((_parse(event["at"]), str(value.get("by")), did, note))
     return rows

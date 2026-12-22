@@ -25,11 +25,12 @@
 {% endmacro %}
 
 {% macro label_form(step, current) %}
-  <div class='labels'><span class='small'>Label {{ "this step" if step else "this run" }}</span>
-  {% for verdict, word in (("hit", "Hit"), ("miss", "Miss")) %}
+  <div class='labels'><span class='small' title='A label is a note for your team: Hit says it did the right thing, Miss that it did not. It changes nothing in the run.'>Was {{ "this step" if step else "this run" }} right?</span>
+  {% for verdict, word in (("hit", "Hit: yes"), ("miss", "Miss: no")) %}
     <button type='button' class='btn sm lab-{{ verdict }}' data-verb='label' data-verdict='{{ verdict }}'{% if step %} data-step='{{ step }}'{% endif %}>{{ word }}</button>
   {% endfor %}
   </div>
+  <p class='small'>A label is a note for your team. It changes nothing in the run.</p>
   {% if current %}<p class='small'>Labelled <b>{{ current.verdict }}</b> by {{ current.by }} · {{ current.at }}{% if current.note %} · {{ current.note }}{% endif %}</p>{% endif %}
 {% endmacro %}
 
@@ -58,6 +59,7 @@
 {% macro input(i) %}
   {% if i is none %}
   {% elif i.type == "asked" %}
+    {% if i.cut %}<p class='small note'><b>{{ i.cut }}</b></p>{% endif %}
     {% if i.tool is not none %}<p class='small'>The call this approval decides on, as stored:</p><b class='mono'>{{ i.tool }}</b>{{ pre(i.arguments) }}{% endif %}
     {% if i.shows %}<p class='small'>What the approver is shown (<code>shows=</code>), part of the decision: if it changes, the approval is asked again.</p>{{ pre(i.shows) }}{% endif %}
     {% if i.reads %}<div class='reads'><p class='small'>What the tool reads besides its arguments, also part of the decision: if any of it changes, the approval is asked again.</p>{{ pre(i.reads) }}</div>{% endif %}

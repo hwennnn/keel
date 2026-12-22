@@ -775,10 +775,9 @@ def test_reads_stay_up_during_drain_until_the_listener_closes(tmp_path: Path) ->
         assert (pool, pool_body["draining"]) == (200, True)
         status_code, status_body = _get(f"{base}/runs/fly")
         assert (status_code, status_body["run_id"]) == (200, "fly")
-        assert _post(base, {"task": "note", "run_id": "late", "input": {}}) == (
-            503,
-            {"error": "Busy"},
-        )
+        late, late_body = _post(base, {"task": "note", "run_id": "late", "input": {}})
+        assert (late, late_body["error"]) == (503, "Busy")
+        assert late_body["detail"].startswith("the server is shutting down and starts no run.")
         release.set()
 
         def closed() -> bool:
@@ -1094,9 +1093,10 @@ async def test_the_attempt_reports_which_try_it_was(tmp_path: Path) -> None:
             raise ConnectionError("crm is down")
         return {"sent": True}
 
+    # A read: Temporal does not try a write again unless its tool has a ``reconcile``.
     app = make_app(
         tmp_path / "run.sqlite",
-        (Step("send", tool="send", system="crm"),),
+        (Step("send", tool="send", system="crm", access="read"),),
         tools=(Tool("send", flaky),),
     )
     async with await WorkflowEnvironment.start_time_skipping() as env:
