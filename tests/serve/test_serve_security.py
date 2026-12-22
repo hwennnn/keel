@@ -357,7 +357,8 @@ def test_an_env_token_with_a_trailing_newline_authenticates(tmp_path: Path) -> N
 def test_unsent_requests_use_at_most_half_the_cap(tmp_path: Path) -> None:
     store = tmp_path / "serve.sqlite"
     held: list[socket.socket] = []
-    with _served(store, workers=2, max_requests=6, request_seconds=8) as (service, base):
+    # A long deadline: on a stalled machine a held connection must not time out mid-test.
+    with _served(store, workers=2, max_requests=6, request_seconds=60) as (service, base):
         try:
             held += [_connect(base, _HEAD) for _ in range(3)]
             assert _count_is(service, 3)

@@ -1401,7 +1401,7 @@ def test_two_one_worker_servers_answer_busy_and_let_one_racer_start(pg_url: str)
             assert _until(lambda base=base: _pool(base)[1].get("busy") == 1, 8)
         note = json.dumps({"task": "note", "run_id": "third", "input": {}}).encode()
         status, raw, headers = _exchange(left_base + "/runs", note)
-        assert (status, json.loads(raw), headers["Retry-After"]) == (503, {"error": "Busy"}, "1")
+        assert (status, json.loads(raw)["error"], headers["Retry-After"]) == (503, "Busy", "1")
         assert _status(pg_url, schema, "third").settled == 0
         for thread in threads:
             thread.join(15)

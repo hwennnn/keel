@@ -358,7 +358,9 @@ async def run_agent(agent: Agent[Any], input: Any, **options: Any) -> RunResult:
         return await Runner.run(agent, input, **options)
     except UserError as wrapped:
         cause = wrapped.__cause__
-        if isinstance(cause, KeelError) or getattr(cause, _TOOL_ERROR, False):
+        if isinstance(cause, KeelError) or (
+            isinstance(cause, BaseException) and getattr(cause, _TOOL_ERROR, False)
+        ):
             raise cause from None
         raise
 
