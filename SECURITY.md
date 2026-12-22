@@ -159,9 +159,12 @@ A blank or whitespace-only secret is refused with `RuntimeError`.
 
 A stored result also loses each registered provider key, by exact value
 and with no pattern: a tool step's result, a model step's reply, a
-`durable_tool` result and a wrapped turn. A `durable_tool` or a wrapped
-turn outside a `run()` tool step knows no tenant and loses provider
-keys only. Both are secrets by how Keel got them, so the value passed
+`durable_tool` result and a wrapped turn. In a run with a tenant
+(`tenant_id=` on `run()`, on the wrapper or on the tool), a
+`durable_tool` result and a wrapped turn's reply also lose each value
+`current_credential()` returned to that tenant in this process. In a
+run with no tenant they lose provider keys only. Both are secrets by
+how Keel got them, so the value passed
 on (to a later step, back from a wrapped call) loses them as the stored
 copy does, and a replay sees what the live call saw. A value
 `KEEL_SECRET_ENV` names is not removed: see "Masking on display".
@@ -218,6 +221,18 @@ The model, plainly:
   will run. Approvers are trusted operators. Register every secret you
   know with `KEEL_SECRET_ENV`, and pass your provider keys to Keel, so
   they are masked there too.
+- **A value too long to show is marked, never cut silently.** An
+  approval request keeps the first 65,536 characters of a text. A
+  longer one is shown as an object, `{"$cut": ..., "sha256": ...,
+  "text": ...}`: its first characters, its full length, and the
+  SHA-256 of the whole text. The request's `cut` list names each such
+  value (`pending_approvals`, and `waiting_on.call` in `keel runs show
+  --json` and `GET /runs/<id>`), and `keel runs show` and the run page
+  say `Not shown whole: NAME` before the call. The decision is bound
+  to the whole value, so an approved call runs with the part nobody
+  was shown. Deny such a request unless you know what the rest holds,
+  or have the tool take a reference (a file, an id) in place of the
+  text. A request 0.1.0 stored carries no mark.
 - **Everything else is masked broadly, as a best-effort second
   layer.** Logs, telemetry, the report, list pages, traces, Temporal
   payloads, other CLI and HTTP output and stored errors also mask a
@@ -276,9 +291,21 @@ treat the systems your runs touch:
 A model call reserves its estimated cost in the spend ledger before the
 HTTP call (`src/keel/spend/ledger.py`). The cap check and the
 reservation are one transaction: `BEGIN IMMEDIATE` on SQLite and an
-advisory lock on Postgres. Two callers cannot both pass the cap. A crash
-after the reservation leaves the estimate in place, so the cap is
-spent early rather than forgotten.
+advisory lock on Postgres. Two callers cannot both pass the cap.
+
+A crash after the reservation leaves the estimate counted only while
+the call's lease lasts (`lease_seconds`, 30 by default). After that the
+reservation counts toward no cap until its run is started again, which
+claims it back and checks the caps again. The provider may have billed
+the crashed call, and Keel does not see that bill. So each call that a
+crash interrupts, and whose run is never started again, can leave real
+spend of up to its estimate outside every cap; a worker that crashes
+on a new run id each time repeats that. Start crashed runs again
+(`keel runs tick`, `keel serve --queue`), and keep the provider's own
+spend limit as the hard stop. A reservation with no lease
+(`SpendGuard`'s, a wrapped model call with no step) is different: it
+stays counted in lifetime caps until it is settled or an operator
+releases it (`keel runs release-hold`).
 
 `Policy` (`src/keel/policy.py`) holds a spend cap, an account
 cap, per-provider caps, and per-tenant caps. A tenant cap covers every
@@ -289,9 +316,18 @@ reclaims an expired reservation. A child run (`parent_run_id`)
 with no `tenant_id` of its own is outside the tenant cap: it counts
 toward its parent's spend cap, not the tenant's. Pass the tenant to the
 child to cap it. A nested run for another tenant is held to that
-tenant's cap, or to none, not to the outer run's. A tenant id must not
-contain `|` or a control character. A task's `spend_cap`
+tenant's cap, or to none, not to the outer run's. A task's `spend_cap`
 defaults to $1.00.
+
+A tenant id must not contain `|` or a control character: `run()`, the
+wrappers and `durable_tool` refuse one. Whitespace around an id is
+dropped first, in `tenant_id=` and in a policy's tenant names, as
+Python's `str.strip` drops it: spaces, tabs, a trailing newline, a
+no-break space. So `"north"`, `" north"` and `"north\n"` are one
+tenant, with one set of grants, one cap and one set of credentials.
+An id is otherwise exact, and `North` is another tenant. If your ids
+come from names a customer chooses, normalize them before they reach
+Keel.
 
 How far a cap can be passed, and by what, is in
 [Spend](https://hwennnn.github.io/keel/docs/add-keel/spend#how-far-a-cap-can-be-passed).
@@ -346,3 +382,10 @@ A wrapped loop (`wrap_messages`, `wrap_openai`, `durable_tool`) is
 checked only when a `policy=` is passed, or the operator sets
 `KEEL_TOOL_ALLOW` or `KEEL_POLICY`. With none of them, every
 `durable_tool` runs. Pass a `Policy` to turn the check on.
+
+A run has one policy. A `durable_tool` built with a `policy=` of its
+own, called in a run that has a different policy, raises `PolicyError`
+and does not run, in a wrapped block and inside a `run()` tool step
+alike. A tool's policy never replaces the run's, so it cannot widen
+what the run's tenant may call or spend. On a run with no policy, a
+tool's own policy applies to that tool's calls.

@@ -25,6 +25,7 @@ from opentelemetry.metrics import Meter
 from opentelemetry.trace import Span, SpanKind, Status, StatusCode, Tracer
 
 from keel.ops.approval_view import approval_view
+from keel.runtime.secret_names import mask_secrets
 from keel.telemetry import _content
 from keel.telemetry import names as n
 from keel.telemetry.hooks import Scope
@@ -657,8 +658,10 @@ class _ModelScope(_Live):
             measured[n.ERROR_TYPE] = failed
         out.inference_duration.record(seconds, measured)
         for side, count in (("input", tokens_in), ("output", tokens_out)):
-            out.operation_tokens[side].record(count, measured)
+            # A call with no token count (a step list's function model) adds no data point:
+            # a zero would pull the histogram's average down.
             if count > 0:
+                out.operation_tokens[side].record(count, measured)
                 out.usage_tokens[side].add(count, {**measured, n.TOKEN_MODALITY: "unknown"})
 
 
@@ -749,6 +752,13 @@ def _text(value: object) -> str:
     return "" if value is None else str(value)
 
 
+def _name(value: object) -> str:
+    """An operator's name as an event carries it: masked as every way out masks a text
+    (``mask_secrets``), so a registered secret typed as a name does not leave in it."""
+
+    return str(mask_secrets(_text(value)))
+
+
 def _count(given: object, fallback: int) -> int:
     return given if isinstance(given, int) and not isinstance(given, bool) else fallback
 
@@ -816,7 +826,7 @@ def _audit_event(field: str, body: dict[str, Any]) -> tuple[str | None, dict[str
         name = _APPROVAL_EVENTS.get(_text(body.get("decision")))
         said = {n.APPROVAL_STEP: _text(body.get("step"))}
         if body.get("by"):
-            said[n.APPROVAL_BY] = _text(body["by"])
+            said[n.APPROVAL_BY] = _name(body["by"])
         return name, said
     if field == "permission_denied":
         if body.get("system"):
@@ -832,7 +842,7 @@ def _audit_event(field: str, body: dict[str, Any]) -> tuple[str | None, dict[str
             return None, {}
         said[n.OPERATOR_ACTION] = action
         if body.get("by"):
-            said[n.OPERATOR_BY] = _text(body["by"])
+            said[n.OPERATOR_BY] = _name(body["by"])
         return n.EVENT_OPERATOR + action, said
     return None, {}
 

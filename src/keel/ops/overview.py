@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -34,6 +34,7 @@ from keel.runtime.control import (
     stored_task,
     view_run,
 )
+from keel.runtime.queue import queued_in
 from keel.runtime.secret_names import mask_secrets
 from keel.runtime.status import RunTotals, run_totals
 from keel.spend.caps import Cap, window_since
@@ -180,16 +181,46 @@ def run_lines(
     """One ``RunLine`` for each run in ``ids`` (every run when None), in the order given.
 
     A run id the store holds no status for (``run_outcome`` None) reads with status ``""``.
+    A run ``keel serve --queue`` accepted reads ``queued`` while its job is in the queue, as
+    in ``run_view``. With ``ids`` None, the runs that have only their job, which nothing has
+    started yet, follow the others, oldest first.
     """
 
     chosen = all_run_ids(reader) if ids is None else ids
     bounds = _bounds(reader)
     events = _events(reader)
     today = _today(reader, _midnight(now or utcnow()))
-    return [
-        _line(reader, run_id, bounds, events.get(run_id, []), today.get(run_id, 0.0))
-        for run_id in chosen
-    ]
+    jobs = {job.run_id: job for job in queued_in(reader)}
+    lines = []
+    for run_id in chosen:
+        line = _line(reader, run_id, bounds, events.get(run_id, []), today.get(run_id, 0.0))
+        if run_id in jobs and line.status not in ("running", "cancelled", "denied"):
+            job = jobs[run_id]
+            line = replace(
+                line,
+                status="queued",
+                task=line.task or job.task,
+                tenant=line.tenant or job.tenant,
+            )
+        lines.append(line)
+    if ids is None:
+        known = set(chosen)
+        for job in jobs.values():
+            if job.run_id in known:
+                continue
+            queued_at = _when(job.enqueued_at)
+            lines.append(
+                RunLine(
+                    run_id=job.run_id,
+                    task=job.task,
+                    tenant=job.tenant,
+                    status="queued",
+                    input=redact_shown(job.payload),
+                    opened=queued_at,
+                    last=queued_at,
+                )
+            )
+    return lines
 
 
 def _midnight(moment: datetime) -> datetime:
@@ -293,7 +324,14 @@ def filter_runs(
             continue
         if needle:
             hay = " ".join(
-                (line.run_id, line.title, line.task, line.tenant, json.dumps(line.input))
+                (
+                    line.run_id,
+                    line.title,
+                    line.task,
+                    line.tenant,
+                    # As written, so a name in another script is found by typing it.
+                    json.dumps(line.input, ensure_ascii=False),
+                )
             ).casefold()
             if needle not in hay:
                 continue

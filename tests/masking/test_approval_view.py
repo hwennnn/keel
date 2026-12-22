@@ -100,6 +100,7 @@ BROAD = {
     "ops/cli.py:_start",
     "ops/cli.py:_tick",
     "ops/cli.py:_health",
+    "ops/learning.py:_shown_label",
     "ops/overview.py:_line",
     "ops/readmodel.py:waiting_on_listed",
     "ops/readmodel.py:redact_shown",
@@ -116,6 +117,7 @@ BROAD = {
     "telemetry/_content.py:_plain",
     "telemetry/_content.py:text",
     "telemetry/_content.py:value",
+    "telemetry/_otel.py:_name",
 }
 
 # Every function that reaches ``approval_view``, and the way out it serves (``APPROVAL_VIEW``),

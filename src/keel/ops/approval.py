@@ -17,6 +17,7 @@ by the same code (``record_decision``).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import uuid
@@ -45,7 +46,7 @@ from keel.runtime.arguments import (
     filled,
 )
 from keel.runtime.control import fence_done_run
-from keel.runtime.credentials import scrub_result
+from keel.runtime.credentials import exact_secrets, scope_secrets, scrub, scrub_result, store_text
 from keel.runtime.keys import (
     RESERVED_STEP_NAMES,
     approval_label,
@@ -56,7 +57,8 @@ from keel.runtime.keys import (
     signal_key,
     wait_key,
 )
-from keel.runtime.stored_errors import stored_arg
+from keel.runtime.stored_errors import ARG_DEPTH, STORED_TEXT_LIMIT, stored_text
+from keel.runtime.tool_run import stopping
 from keel.runtime.waits import (
     expired,
     load_row,
@@ -107,8 +109,102 @@ class ApprovedForOtherArguments(StepMismatch):
         )
 
 
+def shown_value(
+    value: object, secrets: list[str], where: str, cut: list[str], depth: int = 0
+) -> JSON:
+    """One value of an approval request as the store keeps it and the approver is shown it.
+
+    JSON as the run produced it, less exact known secrets, as ``stored_arg`` keeps an error's
+    argument, with one difference: nothing is cut without a mark. The store keeps the first
+    ``STORED_TEXT_LIMIT`` characters of a text. A longer one is kept as an object, never as a
+    text that reads as whole::
+
+        {"$cut": "Only the first 65,536 of 70,000 characters are shown. ...",
+         "sha256": "<of the whole text>", "text": "<the first 65,536 characters>"}
+
+    ``sha256`` is of the whole text as UTF-8, less the same secrets, so a person can compare
+    it with a copy they hold. ``where`` names the value (``statement``, ``reads.report[0]``)
+    and is added to ``cut``, which the request carries, so every view can say up front that
+    the approver cannot see all of it. The decision is bound to the whole value either way
+    (``args_hash``). A dict key longer than the limit has no such form and raises
+    ``TypeError`` before anything is asked.
+    """
+
+    if isinstance(value, str):
+        return _shown_text(value, secrets, where, cut)
+    if value is None or isinstance(value, bool | int | float):
+        return value
+    if depth < ARG_DEPTH and isinstance(value, list | tuple):
+        return [
+            shown_value(item, secrets, f"{where}[{index}]", cut, depth + 1)
+            for index, item in enumerate(value)
+        ]
+    if (
+        depth < ARG_DEPTH
+        and isinstance(value, dict)
+        and all(key is None or isinstance(key, str | bool | int | float) for key in value)
+    ):
+        shown: dict[str, JSON] = {}
+        for key, item in value.items():
+            name = key if isinstance(key, str) else json.dumps(key)
+            if len(name) > STORED_TEXT_LIMIT:
+                raise TypeError(
+                    f"{where} has a key of {len(name):,} characters, and an approval request "
+                    f"shows at most {STORED_TEXT_LIMIT:,} of a key. Nothing was asked."
+                )
+            shown[stored_text(name)] = shown_value(
+                item, secrets, f"{where}.{name[:80]}", cut, depth + 1
+            )
+        return shown
+    return _shown_text(repr(value), secrets, where, cut)
+
+
+def _shown_text(text: str, secrets: list[str], where: str, cut: list[str]) -> JSON:
+    """``text`` as stored, or the marked object ``shown_value`` describes when it is longer
+    than the store keeps."""
+
+    if len(text) <= STORED_TEXT_LIMIT:
+        return stored_text(text)
+    known = [*scope_secrets(), *(secret for secret in secrets if secret)]
+    whole = scrub(text, exact_secrets(known))
+    if len(whole) <= STORED_TEXT_LIMIT:
+        return whole
+    head = store_text(text, known, STORED_TEXT_LIMIT)
+    cut.append(where)
+    return {
+        "$cut": (
+            f"Only the first {len(head):,} of {len(whole):,} characters are shown. A decision "
+            "applies to the whole text, which sha256 covers."
+        ),
+        "sha256": hashlib.sha256(whole.encode("utf-8", "surrogatepass")).hexdigest(),
+        "text": head,
+    }
+
+
+def cut_note(call: Mapping[str, Any]) -> str | None:
+    """One sentence for a view of the approval request ``call`` (or a ``PendingApproval``) that
+    names each value the approver cannot see whole (``shown_value``), or None when the request
+    shows everything. Every view that clips what it prints says this first."""
+
+    cut = call.get("cut")
+    if not isinstance(cut, list) or not cut:
+        return None
+    names = ", ".join(str(where) for where in cut)
+    return (
+        f"Not shown whole: {names}. Keel shows the first {STORED_TEXT_LIMIT:,} characters of a "
+        "text, with its full length and the sha256 of all of it. A decision applies to the "
+        "whole value, so deny unless you know what the rest holds."
+    )
+
+
 def shown_arguments(
-    bound: Bound | None, args: ToolArgs, kwargs: Mapping[str, Any], form: Mapping[str, Any]
+    bound: Bound | None,
+    args: ToolArgs,
+    kwargs: Mapping[str, Any],
+    form: Mapping[str, Any],
+    *,
+    secrets: list[str],
+    cut: list[str],
 ) -> JSON:
     """A call's arguments as the approval request keeps them, for ``form`` (``approval_form``).
 
@@ -123,7 +219,9 @@ def shown_arguments(
       was written with, so it is kept as ``[default]``, with no digest that could confirm a
       guessed value. The approval's hash still covers it;
     - bytes are kept as their text when they are UTF-8, and as ``[N bytes]`` otherwise;
-    - every text loses exact known secrets only (``store_text``).
+    - every text loses exact known secrets only (``store_text``);
+    - a text longer than the store keeps is kept as a marked object and named in ``cut``
+      (``shown_value``), never as a cut text that reads as whole.
     """
 
     named: Mapping[str, Any]
@@ -139,7 +237,8 @@ def shown_arguments(
         if name in filled_in and not _shown_default(form[name]):
             shown[name] = "[default]"
         else:
-            shown[name] = stored_arg(canonical(_bytes_as_text(value), strict=False, where=name))
+            exact = canonical(_bytes_as_text(value), strict=False, where=name)
+            shown[name] = shown_value(exact, secrets, name, cut)
     return shown
 
 
@@ -193,7 +292,8 @@ def tool_call_asked(
     ``args_hash`` covers the values themselves and ``given_hash`` only the arguments the
     caller passed (``check_asked_arguments``). ``reads`` is what a tool step reads besides its
     arguments (``prior``, ``input``): it is part of what the tool runs with, so the hash covers
-    it and the request shows it under ``reads``.
+    it and the request shows it under ``reads``. ``cut`` names each value too long to show
+    whole (``shown_value``), and is absent when there is none.
     """
 
     bound = bound_arguments(fn, args, kwargs, injected=injected)
@@ -202,10 +302,17 @@ def tool_call_asked(
     asked: dict[str, Any] = {"tool": tool}
     if step:
         asked["step"] = step
-    asked["arguments"] = scrub_result(shown_arguments(bound, args, kwargs, form), secrets)
+    cut: list[str] = []
+    asked["arguments"] = scrub_result(
+        shown_arguments(bound, args, kwargs, form, secrets=secrets, cut=cut), secrets
+    )
     if reads:
         hashed = digest({"approval": form, "reads": canonical(reads, strict=False)})
-        asked["reads"] = scrub_result(stored_arg(canonical(reads, strict=False)), secrets)
+        asked["reads"] = scrub_result(
+            shown_value(canonical(reads, strict=False), secrets, "reads", cut), secrets
+        )
+    if cut:
+        asked["cut"] = cut
     asked["args_hash"] = hashed
     asked["given_hash"] = arguments_digest(bound, args, kwargs)
     return asked
@@ -366,8 +473,9 @@ def shows_call(shows: object, tenant: str, where: str) -> dict[str, Any]:
     ``shows`` is a dict of JSON values (``wait_for_approval(shows=)``, ``Step(shows=)``). It is
     stored as given less the tenant's exact secrets, and every way out masks it as it masks a
     tool call's arguments. ``args_hash`` covers it, so a request whose ``shows`` changed is
-    asked again (``check_asked_arguments``). Raises ``TypeError``, naming ``where``, for
-    anything else, before anything is stored.
+    asked again (``check_asked_arguments``). A text too long to show whole is marked and named
+    in ``cut`` (``shown_value``). Raises ``TypeError``, naming ``where``, for anything else,
+    before anything is stored.
     """
 
     from keel.runtime.arguments import NotCanonical
@@ -386,10 +494,14 @@ def shows_call(shows: object, tenant: str, where: str) -> dict[str, Any]:
             f"dicts): {exc}"
         ) from None
     secrets = list(known_secrets(tenant)) if tenant.strip() else []
-    return {
-        "shows": scrub_result(stored_arg(form), secrets),
+    cut: list[str] = []
+    call = {
+        "shows": scrub_result(shown_value(form, secrets, "shows", cut), secrets),
         "args_hash": digest({"shows": form}),
     }
+    if cut:
+        call["cut"] = cut
+    return call
 
 
 def wait_for_approval(
@@ -454,7 +566,8 @@ def wait_for_approval(
     if within is not None:
         label = approval_label(label, within.tool, within.index)
         asked = within.asked()
-    with resolve_run(store, run_id, "wait_for_approval").in_use() as state:
+    run = resolve_run(store, run_id, "wait_for_approval")
+    with stopping(run.store, run.run_id), run.in_use() as state:
         db = state.db()
         if shows is not None:
             shown = shows_call(shows, state.scope.tenant_id, "wait_for_approval shows")
@@ -467,6 +580,8 @@ def wait_for_approval(
                     "shows": shown["shows"],
                     "args_hash": digest([asked["args_hash"], shown["args_hash"]]),
                 }
+                if asked.get("cut") or shown.get("cut"):
+                    asked["cut"] = [*asked.get("cut", ()), *shown.get("cut", ())]
         stored = ask_approval(db, state.run_id, label, asked, timeout=timeout)
     decision = stored.get("decision")
     assert decision == "approve"
@@ -755,6 +870,11 @@ class PendingApproval(TypedDict):
     nothing by name), or None when there are none. ``shows`` is what ``shows=`` gave an
     approval (``wait_for_approval``, ``Step``), masked the same way, or None.
     ``deadline`` is an ISO time or None.
+
+    ``cut`` names each value the approver cannot see whole (``statement``, ``reads.report``):
+    a text longer than 65,536 characters, shown as ``{"$cut": ..., "sha256": ..., "text":
+    ...}`` with its first characters, its full length and the digest of all of it. Empty when
+    everything is shown whole. A decision applies to the whole value either way.
     """
 
     run_id: str
@@ -765,6 +885,7 @@ class PendingApproval(TypedDict):
     reads: dict[str, Any] | None
     shows: dict[str, Any] | None
     deadline: str | None
+    cut: list[str]
 
 
 def pending_approvals(
@@ -843,6 +964,7 @@ def _waiting_requests(
         reads = call.get("reads")
         shows = call.get("shows")
         deadline = wait.get("deadline")
+        cut = call.get("cut")
         listed.append(
             {
                 "run_id": run,
@@ -853,6 +975,7 @@ def _waiting_requests(
                 "reads": masked(reads) if isinstance(reads, dict) else None,
                 "shows": masked(shows) if isinstance(shows, dict) else None,
                 "deadline": deadline if isinstance(deadline, str) else None,
+                "cut": [str(where) for where in cut] if isinstance(cut, list) else [],
             }
         )
     return listed

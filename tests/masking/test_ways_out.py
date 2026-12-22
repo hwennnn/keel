@@ -1549,3 +1549,46 @@ def test_an_app_does_not_print_what_its_resolver_holds() -> None:
     )
 
     assert key not in repr(app)
+
+
+def test_a_registered_secret_typed_as_an_operators_name_is_masked_in_events_and_lists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from tests.telemetry_support import provide
+
+    from keel import RunSuspended, approve, durable_tool, label, list_runs
+    from keel.ops.learning import labels
+
+    secret = "Zq7-hunter-9921x"
+    monkeypatch.setenv("DB_PASSWORD", secret)
+    monkeypatch.setenv("KEEL_SECRET_ENV", "DB_PASSWORD")
+    store = str(tmp_path / "s.sqlite")
+    tool = durable_tool(lambda: "ok", name="act", system="x", approval="review")
+
+    def go() -> None:
+        with keel.wrap_messages(keel.FakeMessages([]), store=store, spend_cap=0.5, run_id="op"):
+            tool()
+
+    seen_gen = provide()
+    seen = next(seen_gen)
+    try:
+        seen.instrument()
+        with pytest.raises(RunSuspended):
+            go()
+        (asked,) = pending_approvals(store, "op")
+        approve(store, "op", asked["step"], by=f"sam {secret}", request=asked["request"])
+        go()
+        label(store, "op", "hit", by=f"sam {secret}", note=f"fine {secret}")
+        events = [
+            (event.name, dict(event.attributes or {}))
+            for span in seen.spans()
+            for event in span.events
+        ]
+    finally:
+        with contextlib.suppress(StopIteration):
+            next(seen_gen)
+    by = [said["keel.approval.by"] for name, said in events if name == "keel.approval.approved"]
+    assert by and all(secret not in name and name.startswith("sam ") for name in by)
+    assert secret not in json.dumps(list_runs(store)) + json.dumps(labels(store, "op"))
+    assert list_runs(store)[0]["labels"][0]["verdict"] == "hit"

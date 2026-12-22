@@ -1029,7 +1029,9 @@ def _capped_waiting(store: str) -> App:
 
 
 @pytest.mark.usefixtures("_clean")
-def test_a_dead_tick_with_a_capped_run_waiting_is_unhealthy(tmp_path: Path) -> None:
+def test_a_capped_run_waiting_on_a_dead_tick_is_reported_and_is_not_a_fault(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     store = empty_store(tmp_path / "keel.sqlite")
     with fake_clock(datetime.now(UTC) - timedelta(days=3)) as clock:
         app = _capped_waiting(store)
@@ -1038,11 +1040,14 @@ def test_a_dead_tick_with_a_capped_run_waiting_is_unhealthy(tmp_path: Path) -> N
         clock.advance(days=2)
         with open_readonly(store) as reader:
             found = check_health(reader)
-        assert not found.ok and found.tick_stale
+        # A tenant at its cap is that tenant's state: health counts and prints the run, and
+        # no check or probe fails for it. A stale tick fails the check once a run is ready.
+        assert found.ok and not found.tick_stale
         assert (found.ready, found.capped) == (0, 1)
         assert found.body()["capped_runs"] == 1
         assert "stopped by a spend cap" in found.words()
-        assert runs_main(["health", "--store", store]) == 1
+        assert runs_main(["health", "--store", store]) == 0
+        assert "1 run(s) stopped by a spend cap" in capsys.readouterr().out
         # tick runs again and starts it: healthy.
         assert _ticked(app) == [("b", "done")]
         with open_readonly(store) as reader:

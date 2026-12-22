@@ -78,7 +78,9 @@ Limits:
 - A tool with no `reconcile` runs again after a crash between its write and its checkpoint.
   That is R3.
 - A process killed before its call returns leaves the reservation until the lease runs out.
-  The provider may still bill that call, and Keel does not see the bill.
+  After that it counts toward no cap unless the run is started again, which claims it back.
+  The provider may still bill that call, and Keel does not see the bill: each crashed call
+  whose run is never started again can leave up to its estimate outside every cap.
 - A `when` with side effects, or one that reads anything but `prior` and `input`, is not
   covered.
 
@@ -106,6 +108,10 @@ Limits:
   (`tests/loop/test_wrapped_loop.py::test_a_refused_priced_tool_runs_nothing_and_reserves_nothing`).
   A tool that declares no `system` is refused. An `access` other than `read` or `write` is
   refused when the tool is made. The tool hands out no bare function that skips the check.
+- A run has one policy. A `durable_tool` built with a `policy=` of its own and called in a run
+  with a different policy raises `PolicyError` and does not run, in a wrapped block and nested
+  in a `run()` tool step, so a tool's policy never replaces the run's tenant grants or caps
+  (`tests/tools/test_permissions.py::test_a_tool_with_a_policy_of_its_own_cannot_replace_the_blocks`).
 - A refusal the loop catches is listed in the report as a refused call, and the run ends as the
   loop ends it, `done` or `failed`. A refusal that leaves the loop stops the run as `denied`.
 - Pydantic AI and the OpenAI Agents SDK leave the block on a refusal without waiting for the
@@ -118,6 +124,11 @@ Limits:
 
 Limits:
 
+- The wrapped loop checks nothing by default. A step list (`run()`, `App`, `keel serve`,
+  `keel.temporal`) denies every declared system when no list grants it. A wrapped loop
+  (`wrap_messages`, `wrap_openai`, `wrap`, `durable_tool`) is checked only when it is given a
+  `policy=`, or the operator set `KEEL_TOOL_ALLOW` or `KEEL_POLICY`. With none of them every
+  `durable_tool` runs.
 - LangGraph's tool node waits for its calls inside the block, so calls it started beside a
   refused one run and are billed, as in a loop that caught the refusal.
 
@@ -203,6 +214,12 @@ Limits:
   them, less exact registered secrets and whole tokens of a known credential format. It parses
   no text
   (`tests/masking/test_approval_view.py::test_the_approver_sees_what_will_run_and_every_other_way_out_masks_it`).
+- A value too long to show is marked, never cut silently. A text longer than 65,536 characters
+  is shown as `{"$cut": ..., "sha256": ..., "text": ...}`: its first 65,536 characters, its
+  full length and the SHA-256 of all of it. The request's `cut` list names it, and `keel runs
+  show` and the run page say `Not shown whole` before the call. The decision is bound to the
+  whole value, which is what runs
+  (`tests/tools/test_approvals.py::test_an_argument_too_long_to_show_is_marked_cut_on_every_surface`).
 
 Limits:
 
@@ -248,6 +265,9 @@ Limits:
   key a Keel wrapper holds or sends, as given and in base64, percent-encoded, hex and
   JSON-escaped form
   (`tests/masking/test_store_keeps_exact.py::test_a_credential_fetched_in_one_step_is_redacted_in_a_later_steps_error`).
+  A wrapped turn's reply in a run with a tenant loses them too, in the reply handed back and
+  in the stored one
+  (`tests/guarantees/test_r7_tenants.py::test_a_wrapped_reply_loses_the_credential_its_tenant_resolved`).
   No pattern runs over stored data, so a replay returns and raises what the live call did: the
   same error class when its module is loaded, else `ReplayedError`, with the same message and
   arguments.
@@ -272,6 +292,9 @@ Limits:
   shown unless a rule above matches it. `SECURITY.md` lists the known masking gaps. Restrict
   access to the store, encrypt it at rest and prune it.
 - A `durable_tool` or wrapped turn in a run with no tenant loses provider keys only.
+- Whitespace around a tenant id is dropped (`str.strip`: spaces, tabs, a newline, a no-break
+  space), so `"north"` and `"north "` are one tenant. An id is otherwise exact. Normalize ids
+  that come from customer-chosen names before they reach Keel.
 - The exception a model step raises to your code is not edited.
 - A cap can be passed by a provider's bill above its estimate, once per call in flight. See
   [how far a cap can be passed](https://hwennnn.github.io/keel/docs/add-keel/spend#how-far-a-cap-can-be-passed).

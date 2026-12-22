@@ -624,3 +624,38 @@ def test_a_passed_policy_tenant_with_no_tool_list_is_not_narrowed(tmp_path: Path
     # Naming one tenant still leaves an unnamed tenant with nothing.
     with pytest.raises(PermissionDenied):
         _hr_run(store, "tenant-c", direct)
+
+
+def test_a_wrapped_reply_loses_the_credential_its_tenant_resolved(tmp_path: Path) -> None:
+    from keel import FakeMessages, ScriptedTurn, durable_tool, run_report, wrap_messages
+
+    store, secret = str(tmp_path / "s.sqlite"), "mt-north-4f9a2c7e11"
+    login = durable_tool(
+        lambda: f"logged in with {current_credential()}", name="login", system="mail", access="read"
+    )
+    client = FakeMessages(
+        [ScriptedTurn(content="logging in"), ScriptedTurn(content=f"The token is {secret}.")]
+    )
+    said = [{"role": "user", "content": "log in"}]
+    with wrap_messages(
+        client,
+        store=store,
+        spend_cap=0.5,
+        run_id="wrapped",
+        tenant_id="north",
+        policy=Policy(spend_cap=1.0, tools=frozenset({"mail"})),
+        credentials=lambda tenant, system: secret,
+    ) as wrapped:
+        wrapped.messages.create(model="claude-haiku-5-5", max_tokens=50, messages=said)
+        assert login() == "logged in with [redacted]"
+        said += [
+            {"role": "assistant", "content": "logging in"},
+            {"role": "user", "content": "and?"},
+        ]
+        reply = wrapped.messages.create(model="claude-haiku-5-5", max_tokens=50, messages=said)
+    # The reply handed back is the one stored: neither holds the credential.
+    assert reply.content[0].text == "The token is [redacted]."
+    with Store(store, policy=None) as db:
+        rows = db.fetchall("SELECT result FROM idempotency WHERE key LIKE 'wrapped:%'", ())
+    assert rows and secret not in json.dumps([row["result"] for row in rows])
+    assert secret not in json.dumps(run_report(store, "wrapped"), default=str)

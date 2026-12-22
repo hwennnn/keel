@@ -612,7 +612,7 @@ def test_every_view_gives_a_parent_and_its_child_runs_the_same_totals(
             held_words = {
                 "runs show": f"spend reserved {usd(mine)} ",
                 "report": f"{usd(mine)} reserved",
-                "run page": f"reserved {usd(mine)}",
+                "run page": f"held for calls in flight {usd(mine)}",
             }
             for name, words in held_words.items():
                 assert words in texts[name], name

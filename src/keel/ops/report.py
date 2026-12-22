@@ -34,11 +34,13 @@ from keel.runtime.control import (
     WRAPPED_CAP,
     stopped_by_cap,
     stopped_by_limit,
+    stored_task,
     task_view,
     view_run,
 )
 from keel.runtime.keys import check_run_id, is_tool_call, wait_name
 from keel.runtime.loop_tries import loop_tries
+from keel.runtime.queue import queued_in
 from keel.runtime.secret_names import mask_secrets
 from keel.runtime.status import RunTotals, child_runs_words, read_run, run_totals
 from keel.runtime.task_steps import spend_owner
@@ -70,6 +72,8 @@ _MARKS = {
     "fence",
     "retry_from",
     "task",
+    # ``{run}:paused``, an operator's pause: it shows in ``paused`` and the timeline.
+    "paused",
     WRAPPED_CAP,
 }
 
@@ -105,9 +109,10 @@ class ReportStep(TypedDict, total=False):
     step whose ``Step(when=...)`` answered ``False``; such a step has no ``result``. Only a
     tool step has
     ``tool``, the tool's name, and only a model step has ``model``, the name of the model its
-    latest try called. ``status`` is missing for a step
-    that started and wrote no outcome. ``result`` is the stored checkpoint, ``wait`` says in
-    words what a wait or approval is waiting for or got, ``call`` is ``{tool, arguments}``
+    latest try called. ``status`` is ``started`` for a step
+    that started and wrote no outcome: it is running now, or its worker stopped inside it.
+    ``result`` is the stored checkpoint, ``wait`` says in words what a wait or approval is
+    waiting for or got, ``call`` is ``{tool, arguments}``
     for the approval of one tool call (``durable_tool(approval=)``), ``request`` is the id of
     a pending approval's request (``approve(request=...)``), and ``denied`` is
     ``{system, access, reason, by, at, note}`` for a refused step. A ``durable_tool`` call a
@@ -357,8 +362,11 @@ def run_report(
     for row in held:
         name = str(row["step_key"] or "")[len(prefix) :].partition(":")[0]
         if name in place and name not in steps:
-            # Started, no outcome yet: listed without a status.
+            # Started, no outcome yet.
             steps[name] = {"name": name, "kind": "model", "at": str(row["at"]), "attempts": []}
+    for step in steps.values():
+        # Every step has a status: one with no outcome yet has started, and no more is known.
+        step.setdefault("status", "started")
     ordered = sorted(steps.values(), key=lambda step: _place(step, place))
     listed = task_view(json_or_raw(stored["task"]["result"]) if "task" in stored else None)
     report: RunReport = {
@@ -407,10 +415,13 @@ class RunView(TypedDict):
     counts against its cap (``RunStatus``). ``waiting_on`` is what a ``waiting`` run waits on,
     as the person who decides it sees it, and ``wait`` the open wait as stored, with the row
     key ``keel runs signal --step`` takes. ``reopened`` is each start that reopened a ``done``
-    run, and the step it ran anew.
+    run, and the step it ran anew. ``task`` is the task name the run started under and
+    ``tenant`` the tenant it runs for, each ``""`` when it has none.
     """
 
     run_id: str
+    task: str
+    tenant: str
     status: str
     ready: bool
     paused: str
@@ -438,26 +449,55 @@ def run_view(
     run_id: str,
     *,
     schema: str | None = None,
+    held: bool = False,
 ) -> RunView:
     """One run's status, spend, open wait and steps: the body of ``GET /runs/<id>`` and of
     ``keel runs show --json``, so the two always agree.
+
+    A run ``keel serve --queue`` accepted reads ``queued`` while its job is in the queue
+    (``keel.runtime.queue``), from the moment it was accepted: a run nothing has started yet
+    has only its job, and an older stopped start reads ``queued`` again. A run that is
+    ``running``, ``cancelled`` or ``denied`` keeps that word. ``held`` is for the server
+    that asks: True when one of its own workers holds the run, which then reads ``running``.
 
     Masked as the report is (``mask_secrets``), but ``waiting_on.call``, the approver's view
     (``keel.ops.approval_view``). Raises ``UnknownRun`` and ``UnknownStore`` as
     ``run_report`` does.
     """
 
-    report = run_report(store, run_id, schema=schema)
+    try:
+        report = run_report(store, run_id, schema=schema)
+    except UnknownRun:
+        with open_readonly(store, schema=schema) as reader:
+            jobs = [job for job in queued_in(reader) if job.run_id == run_id.strip()]
+        if jobs:
+            job = jobs[0]
+            # Masked as every other view is: the input is the caller's, as it was posted.
+            accepted: RunView = mask_secrets(
+                _queued_view(job.run_id, job.task, job.tenant, job.payload, held)
+            )
+            return accepted
+        # No job now: a worker may have started the run between the two reads. It drops the
+        # job only once the run is on record, so a second read finds it. A run nobody holds
+        # raises ``UnknownRun`` again.
+        report = run_report(store, run_id, schema=schema)
     run = report["run_id"]
     status, _marks = read_run(store, run, schema=schema)
     waiting = report["status"] == "waiting"
     with open_readonly(store, schema=schema) as reader:
         on = waiting_on(reader, run) if waiting else None
         wait = pending_wait(reader, run) if waiting else None
+        queued = any(job.run_id == run for job in queued_in(reader))
+        tenant = stored_task(reader, run)["tenant"]
+    word: str = report["status"]
+    if queued and not held and word not in ("running", "cancelled", "denied"):
+        word = "queued"
     spend = report["spend"]
     view: RunView = {
         "run_id": run,
-        "status": report["status"],
+        "task": report["task"],
+        "tenant": tenant,
+        "status": word,
         "ready": status.ready,
         "paused": report["paused"],
         "stopped_by_cap": report["stopped_by_cap"],
@@ -486,6 +526,37 @@ def run_view(
     # ``mask_secrets`` leaves as it is; the stored wait row's name and key are masked here.
     shown: RunView = mask_secrets(view)
     return shown
+
+
+def _queued_view(run: str, task: str, tenant: str, given: Stored, held: bool) -> RunView:
+    """The view of a run that has only its queued job: nothing has started it yet. ``held``:
+    a worker of the asking server has taken the job and not opened the run yet."""
+
+    return {
+        "run_id": run,
+        "task": task,
+        "tenant": tenant,
+        "status": "running" if held else "queued",
+        "ready": False,
+        "paused": "",
+        "stopped_by_cap": False,
+        "stopped_by_limit": False,
+        "settled": 0,
+        "charged_usd": 0.0,
+        "reserved_usd": 0.0,
+        "settled_usd": 0.0,
+        "spend_cap": None,
+        "own": {"settled_usd": 0.0, "charged_usd": 0.0},
+        "with_children": {"settled_usd": 0.0, "charged_usd": 0.0},
+        "child_runs": 0,
+        "input": given,
+        "waiting_on": None,
+        "wait": None,
+        "failed": None,
+        "last_refusal": None,
+        "reopened": [],
+        "steps": [],
+    }
 
 
 def _total_lines(spend: ReportSpend) -> list[str]:
@@ -532,7 +603,7 @@ def _add_unlisted(
         key = str(row["step_key"] or "")
         name = spend_owner(key[len(prefix) :], {*steps, *place}) if key.startswith(prefix) else ""
         if name in place and name not in steps:
-            # Settled before the step stored anything else: listed without a status.
+            # Settled before the step stored anything else: it reads ``started``.
             steps[name] = {"name": name, "kind": "model", "at": str(row["at"]), "attempts": []}
         if name not in steps:
             if not steps:
@@ -814,7 +885,10 @@ def _event_line(event: ReportEvent) -> str:
         verb = _ACTION_WORDS.get(str(value.get("action")), str(value.get("action")))
         step = f" {value.get('step')}" if value.get("step") else ""
         note = f" Note: {_short(value['note'])}." if value.get("note") else ""
-        return f"- {at}: {value.get('by')} {verb}{step}.{note}"
+        # A retry dropped the rows that said why the run had stopped: its event kept it.
+        before = was_words(value.get("was"))
+        before = f" Until then {before}." if before else ""
+        return f"- {at}: {value.get('by')} {verb}{step}.{before}{note}"
     if field == "permission_denied":
         return f"- {at}: {value.get('step')} refused: {_short(value.get('reason'))}."
     if field == RUN_REOPENED:
@@ -824,18 +898,46 @@ def _event_line(event: ReportEvent) -> str:
         )
     if field == START_REFUSED:
         return (
-            f"- {at}: a queued start was refused and changed nothing: "
-            f"{value.get('error')}: {_short(value.get('message'))}."
+            f"- {at}: a start was refused and changed nothing: "
+            f"{value.get('error')}: {_short(value.get('message')).rstrip('.')}."
         )
     return f"- {at}: {field}: {_flat(event['value'])}"
+
+
+_WAS_WORDS = {
+    "failed": "had failed",
+    "denied": "had been denied",
+    "cancelled": "had been cancelled",
+    "done": "was done",
+}
+
+
+def was_words(was: object) -> str:
+    """What a run was before a retry, from the ``was`` its event kept (``retry_from``):
+    ``the run had failed at send with MailDown: the mail server answered 503``. ``""`` for an
+    event that kept none, as every retry stored before Keel 0.1.1."""
+
+    if not isinstance(was, dict) or not was.get("status"):
+        return ""
+    status = str(was["status"])
+    said = "the run " + _WAS_WORDS.get(status, f"was {status}")
+    if was.get("step"):
+        said += f" at {was['step']}"
+    error = str(was.get("error") or "")
+    message = _short(was.get("message") or "").rstrip(".")
+    if error:
+        said += f" with {error}" + (f": {message}" if message else "")
+    elif message:
+        said += f": {message}"
+    return said
 
 
 def _refusal_lines(refusal: dict[str, str] | None) -> list[str]:
     if refusal is None:
         return []
     return [
-        f"Last queued start refused at {refusal['at']}, and nothing changed: "
-        f"{refusal['error']}: {_short(refusal['message'])}."
+        f"Last start refused at {_when(refusal['at'])}, and nothing changed: "
+        f"{refusal['error']}: {_short(refusal['message']).rstrip('.')}."
     ]
 
 
@@ -851,8 +953,9 @@ _ACTION_WORDS = {
 }
 
 
-# A turn ``wrap_openai`` stored: ``chat:{n}``, or ``responses:{the reply it continues}``.
-_OPENAI_TURN = re.compile(r"(?:chat:\d+|responses:[^:]+)\Z")
+# A turn ``wrap_openai`` stored: ``chat:{n}``, or ``responses:{the reply it continues}``. A
+# turn stored beside the first at its position ends ``~{start of its request hash}``.
+_OPENAI_TURN = re.compile(r"(?:chat:\d+(?:~[0-9a-f]+)?|responses:[^:]+)\Z")
 
 
 # What a wrapped turn's checkpoint holds for Keel's own use: the hash a replay is matched by,
@@ -986,6 +1089,13 @@ def _flat_item(key: object, item: object) -> str:
         and not isinstance(item, bool)
     ):
         return usd(float(item))
+    if key == "arguments" and isinstance(item, str) and "\\u" in item:
+        # A model's tool call keeps its arguments as JSON text, where a letter of another
+        # script may be a ``\\u`` code: print the text as it was written.
+        try:
+            return _short(json.dumps(json.loads(item), ensure_ascii=False))
+        except ValueError:
+            return _flat(item)
     return _flat(item)
 
 

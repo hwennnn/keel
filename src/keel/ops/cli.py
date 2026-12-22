@@ -21,6 +21,7 @@ import shlex
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from keel._cli import STORE_ENV, add_store, need_store
@@ -30,6 +31,7 @@ from keel.ops.actions import cancel_run, retry_from
 from keel.ops.approval import (
     PendingApproval,
     approve,
+    cut_note,
     deny,
     pending_approvals,
     waiting_requests_masked,
@@ -42,15 +44,16 @@ from keel.ops.pause import pause_run, resume_run
 from keel.ops.prune import PRUNABLE, parse_duration, prune_runs
 from keel.ops.report import RunView, render_report, run_report, run_view
 from keel.ops.tick import start_run, tick
-from keel.runtime.control import OPERATOR_STATUSES, recorded_tenant, stored_task
+from keel.runtime.control import OPERATOR_STATUSES, recorded_tenant, run_known, stored_task
 from keel.runtime.credentials import public_message
+from keel.runtime.held import moment
 from keel.runtime.keys import check_run_id
 from keel.runtime.pause_marks import pause_words
 from keel.runtime.secret_names import mask_secrets
 from keel.runtime.status import child_runs_words, run_status
 from keel.runtime.tasks import load_tasks, result_body
 from keel.runtime.waits import due_waits, signal
-from keel.store.dialect import redact_dsn, store_failure
+from keel.store.dialect import KEY_STARTS, prefix_range, redact_dsn, store_failure
 from keel.store.readonly import open_readonly
 
 
@@ -141,7 +144,11 @@ def _parser() -> argparse.ArgumentParser:
         return one
 
     listing = command("list", _list, "List runs. Read only.")
-    listing.add_argument("--status", choices=OPERATOR_STATUSES, help="Only runs with this status.")
+    listing.add_argument(
+        "--status",
+        choices=(*OPERATOR_STATUSES, "paused"),
+        help="Only runs with this status. paused: the runs a pause holds, whatever their status.",
+    )
     listing.add_argument("--tenant", metavar="TENANT", help="Only runs for this tenant id.")
     listing.add_argument("--task", metavar="NAME", help="Only runs of this task name.")
     listing.add_argument(
@@ -425,7 +432,12 @@ def _list(args: argparse.Namespace) -> Reply:
         lines = run_lines(reader)
     matched = []
     for line in lines:
-        if not line.status or (args.status and line.status != args.status):
+        if not line.status:
+            continue
+        if args.status == "paused":
+            if not line.paused:
+                continue
+        elif args.status and line.status != args.status:
             continue
         if args.tenant is not None and line.tenant != args.tenant:
             continue
@@ -468,6 +480,8 @@ def _listed(line: RunLine) -> dict[str, Any]:
     totals = line.totals
     return {
         "run_id": line.run_id,
+        "task": line.task,
+        "tenant": line.tenant,
         "status": line.status,
         "ready": line.ready,
         "stopped_by_cap": line.stopped_by_cap,
@@ -497,6 +511,8 @@ def _show(args: argparse.Namespace) -> Reply:
         + (" (stopped at a loop limit)" if body["stopped_by_limit"] else "")
         + (f" ({body['paused']})" if body["paused"] else ""),
     ]
+    if body["status"] == "running":
+        out += _held_lines(args, body["run_id"])
     out += [f"reopened by {one['step']} at {one['at']}" for one in body["reopened"]]
     refusal = body["last_refusal"]
     if refusal is not None:
@@ -509,11 +525,13 @@ def _show(args: argparse.Namespace) -> Reply:
     if body["child_runs"]:
         out.append(_total_text(body, ""))
     if body["input"]:
-        out.append(f"input {json.dumps(body['input'])}")
+        out.append(f"input {json.dumps(body['input'], ensure_ascii=False)}")
     failed = body["failed"]
     if failed is not None:
         said = f": {failed['message']}" if failed["message"] else ""
         out.append(f"failed {failed['step'] or 'run'}: {failed['error']}{said}")
+    if body["stopped_by_cap"]:
+        out.append(_CAP_HINT)
     wait = body["wait"]
     if wait is None:
         out.append("wait none")
@@ -531,6 +549,61 @@ def _show(args: argparse.Namespace) -> Reply:
         extra += f" model={step['model']}" if step.get("model", "scripted") != "scripted" else ""
         out.append(f"  {step['kind']} {step['name']}{extra}")
     return Reply(out, body)
+
+
+# A spend cap's refusal is not the end of the run: what it finished is stored.
+_CAP_HINT = (
+    "to go on: start the run again with a higher spend cap, or once the cap has room. It "
+    "continues from what is stored, and nothing finished is run or charged again."
+)
+
+
+def _held_lines(args: argparse.Namespace, run_id: str) -> list[str]:
+    """Who holds a run that reads ``running``, and until when: one line, or none.
+
+    The store keeps no name for a process, so the holder is the step whose lease is live, or
+    the open ``with`` block of a wrapped loop. A holder that still works renews its lease;
+    one that died holds the run until the time shown, and a start before then raises
+    ``LeaseHeld``. A store that cannot be read gives no line.
+    """
+
+    head = f"{run_id}:"
+    now = datetime.now(UTC)
+    held: dict[str, datetime] = {}
+    try:
+        with open_readonly(args.store, schema=args.schema) as reader:
+            rows = [
+                (row["key"], row["lease_expires_at"])
+                for row in reader.fetchall(
+                    "SELECT key, lease_expires_at FROM idempotency "
+                    "WHERE key = ? OR (status = 'in_progress' AND "
+                    f"{KEY_STARTS})",
+                    (f"{head}open", *prefix_range(head)),
+                )
+            ]
+            rows += [
+                (row["step_key"], row["lease_expires_at"])
+                for row in reader.fetchall(
+                    "SELECT step_key, lease_expires_at FROM spend WHERE run_id = ? "
+                    "AND status = 'reserved' AND step_key IS NOT NULL",
+                    (run_id,),
+                )
+            ]
+    except Exception:
+        return []
+    for key, raw in rows:
+        expires = moment(raw)
+        name = str(key)[len(head) :] if str(key).startswith(head) else str(key)
+        if expires is not None and expires > now and name:
+            name = "the open block" if name == "open" else name
+            held[name] = max(expires, held.get(name, expires))
+    if not held:
+        return []
+    until = max(held.values()).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return [
+        f"held by {', '.join(sorted(held))} until {until}, unless the holder is still "
+        "working and renews it. If its process died, start the run again after that."
+    ]
 
 
 def _signal(args: argparse.Namespace) -> Reply:
@@ -567,6 +640,9 @@ def _report(args: argparse.Namespace) -> Reply:
 
 def _decide(args: argparse.Namespace) -> Reply:
     fn = approve if args.cmd == "approve" else deny
+    with open_readonly(args.store, schema=args.schema) as reader:
+        if not run_known(reader, args.run_id.strip()):
+            raise _Fail(f"no such run: {args.run_id}")
     stored = fn(
         args.store,
         args.run_id,
@@ -585,9 +661,12 @@ def _decide(args: argparse.Namespace) -> Reply:
 
 
 # Storing a decision or a signal starts nothing, which a first-time operator cannot guess.
+# The store does not say which host runs a run, so the hint names both: a tick of a run a
+# Temporal workflow is parked on finishes it outside the workflow, which then never closes.
 _READY_HINT = (
     "The run is ready and continues the next time it is started: "
-    "run `keel runs tick --app MODULE:ATTR`, or start it again from your code."
+    "run `keel runs tick --app MODULE:ATTR`, or start it again from your code. "
+    "If a Temporal workflow runs it, send the workflow its `resume` signal instead."
 )
 # A run with no task name: a wrapped loop or an agent SDK drives it, and tick cannot start it.
 _READY_HINT_OWN_CODE = (
@@ -598,12 +677,13 @@ _READY_HINT_OWN_CODE = (
 # After a deny the run does not go on: its next start records the denial and stops.
 _DENIED_HINT = (
     "The run stops as denied the next time it is started: run "
-    "`keel runs tick --app MODULE:ATTR`, or start it again from your code."
+    "`keel runs tick --app MODULE:ATTR`, or start it again from your code. "
+    "If a Temporal workflow runs it, send the workflow its `resume` signal instead."
 )
 _DENIED_HINT_OWN_CODE = (
     "The run stops as denied the next time it is started: start it again from your code, "
-    "with the same store and run_id, and wait_for_approval raises ApprovalDenied there. It "
-    "has no task name, so `keel runs tick` cannot start it."
+    "with the same store and run_id, and the call that asked for this approval raises "
+    "ApprovalDenied there. It has no task name, so `keel runs tick` cannot start it."
 )
 
 
@@ -909,6 +989,13 @@ def _show_command(args: argparse.Namespace, run_id: str) -> str:
     return " ".join([*(shlex.quote(word) for word in words), "--store", args.given])
 
 
+def _as_written(value: object, *, sort_keys: bool = False) -> str:
+    """``value`` as JSON with its text as written: a name or a sentence in another script is
+    printed in that script, not as ``\\u`` codes."""
+
+    return json.dumps(value, default=str, sort_keys=sort_keys, ensure_ascii=False)
+
+
 def _approval_lines(
     args: argparse.Namespace, run_id: str, asked: list[PendingApproval]
 ) -> list[str]:
@@ -919,13 +1006,16 @@ def _approval_lines(
     for one in asked:
         if len(asked) > 1:
             lines.append(f"approval {one['step']} request {one['request']}")
+        note = cut_note(one)
+        if note is not None:
+            lines.append(f"  {note}")
         if one["tool"] is not None:
-            shown = json.dumps(one["arguments"] or {}, default=str, sort_keys=True)
+            shown = _as_written(one["arguments"] or {}, sort_keys=True)
             lines.append(f"  tool {one['tool']} arguments {_clipped(shown)}")
         if one["reads"]:
-            lines.append(f"  reads {_clipped(json.dumps(one['reads'], default=str))}")
+            lines.append(f"  reads {_clipped(_as_written(one['reads']))}")
         if one.get("shows"):
-            shown = json.dumps(one.get("shows"), default=str, sort_keys=True)
+            shown = _as_written(one.get("shows"), sort_keys=True)
             lines.append(f"  shows {_clipped(shown)}")
         lines.append(f"  decide with: {_decide_command(args, run_id, one['step'], one['request'])}")
     return lines

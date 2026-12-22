@@ -46,6 +46,7 @@ from keel.runtime.credentials import CredentialResolver
 from keel.runtime.keys import CONTROL_SUFFIXES, check_run_id, wait_name
 from keel.runtime.run import AnyModel, Playback, ToolAllow
 from keel.runtime.run import run as run_task
+from keel.runtime.secret_names import mask_secrets
 from keel.runtime.tool_step import current_step_key
 from keel.runtime.waits import store_signal
 from keel.store.dialect import KEY_STARTS, missing_relation, prefix_range, store_path
@@ -156,7 +157,18 @@ def labels(
         if _is_label(body):
             latest.pop(body.get("step"), None)
             latest[body.get("step")] = body
-    return list(latest.values())
+    return [_shown_label(item) for item in latest.values()]
+
+
+def _shown_label(item: Label) -> Label:
+    """A label as a read returns it: who gave it and the note are text a person typed, masked
+    as every way out masks a text (``mask_secrets``). The store keeps them as given."""
+
+    shown = dict(item)
+    for part in ("by", "note"):
+        if isinstance(shown.get(part), str):
+            shown[part] = mask_secrets(shown[part])
+    return cast(Label, shown)
 
 
 def list_runs(
@@ -188,7 +200,7 @@ def list_runs(
         lines = run_lines(reader)
     rows: list[RunRow] = []
     for line in lines:
-        given = list(marked.get(line.run_id, {}).values())
+        given = [_shown_label(item) for item in marked.get(line.run_id, {}).values()]
         if not line.status:
             continue
         if tenant_id is not None and line.tenant != tenant_id:

@@ -3,13 +3,16 @@
 ``tick`` stamps the store each time it reads it (``record_tick``). ``check_health`` reads
 that stamp and the runs. The store is unhealthy when either holds:
 
-- the stamp is older than ``stale_after`` minutes (or ``tick`` never ran) while there is
-  work only ``tick`` moves on: a run that is ready (``run_status(...).ready``), or a run a
-  spend cap stopped that ``tick`` starts again once the cap has room. A paused run and a run
-  a provider cap stopped are not such work, since ``tick`` starts neither.
+- the stamp is older than ``stale_after`` minutes (or ``tick`` never ran) while a run is
+  ready (``run_status(...).ready``): work only a start moves on. A paused run is not ready.
 - a run's lease ran out more than ``stale_after`` minutes ago and nothing started it again.
 - a reservation with no lease is stuck (``keel.ops.holds``): a crash left it reserved over an
   hour ago, and it holds lifetime cap room until ``keel runs release-hold`` releases it.
+- a run ``keel serve --queue`` accepted is still queued and no queue server has served the
+  store for a minute (``keel.runtime.queue.unserved``).
+
+A run a spend cap stopped is counted (``capped``) and does not make the store unhealthy: a
+tenant at its cap is that tenant's state, not a fault of the service.
 
 Otherwise it is healthy. ``keel runs health``, ``GET /health`` on ``keel serve`` and the
 dashboard's overview all read it.
@@ -31,6 +34,7 @@ from keel.ops.holds import StuckHold, stuck_holds
 from keel.ops.readmodel import all_run_ids
 from keel.runtime.cap_gate import stopped_by_provider_cap
 from keel.runtime.control import RunView, stopped_by_cap, view_run
+from keel.runtime.queue import UNSERVED_SECONDS, queued_in, unserved
 from keel.store.db import Store
 from keel.store.dialect import missing_relation
 from keel.store.readonly import ReadStore
@@ -50,12 +54,15 @@ class Health:
     the runs that are ready to continue, and ``capped`` the runs a spend cap stopped that
     ``tick`` starts again once the cap has room (not paused, not stopped by a provider cap).
     ``tick_stale`` is True when the last tick is longer ago than ``stale_after`` minutes, or
-    ``tick`` never ran, while ``ready`` or ``capped`` is above 0: whether a capped run's cap
-    has room yet is not read, since only ``tick`` checks it against the task's caps. ``stuck``
+    ``tick`` never ran, while ``ready`` is above 0. ``capped`` never makes it stale: a tenant
+    at its cap is not a fault, and whether the cap has room yet is not read here. ``stuck``
     lists runs whose lease ran out more than ``stale_after`` minutes ago and that nothing
     started again. ``stuck_holds`` lists the reservations with no lease made over an hour ago
-    (``keel.ops.holds``). ``ok`` is True when ``tick_stale`` is False and ``stuck`` and
-    ``stuck_holds`` are empty.
+    (``keel.ops.holds``). ``queued`` counts the runs ``keel serve --queue`` accepted that no
+    worker has finished with, and ``unserved`` names those that no queue server is serving
+    (``keel.runtime.queue.unserved``). ``store`` is ``ok``, or ``missing`` from a server whose
+    SQLite file does not exist yet. ``ok`` is True when ``tick_stale`` is False and ``stuck``,
+    ``stuck_holds`` and ``unserved`` are empty.
     """
 
     ok: bool
@@ -67,12 +74,16 @@ class Health:
     stuck: tuple[str, ...] = field(default_factory=tuple)
     capped: int = 0
     stuck_holds: tuple[StuckHold, ...] = field(default_factory=tuple)
+    queued: int = 0
+    unserved: tuple[str, ...] = field(default_factory=tuple)
+    store: str = "ok"
 
     def body(self) -> dict[str, object]:
         """The JSON object ``GET /health`` and ``keel runs health --json`` print."""
 
         return {
             "ok": self.ok,
+            "store": self.store,
             "last_tick": None if self.last_tick is None else self.last_tick.isoformat(),
             "tick_age_minutes": None
             if self.tick_age_minutes is None
@@ -83,6 +94,8 @@ class Health:
             "capped_runs": self.capped,
             "stuck_runs": list(self.stuck),
             "stuck_holds": [hold.body() for hold in self.stuck_holds],
+            "queued_runs": self.queued,
+            "unserved_runs": list(self.unserved),
         }
 
     def words(self) -> str:
@@ -94,14 +107,23 @@ class Health:
         else:
             lines.append(f"last tick: {_age(self.tick_age_minutes or 0.0)} ago")
         if self.tick_stale:
-            waiting = f"{self.ready} run(s) are ready"
-            if self.capped:
-                waiting += (
-                    f" and {self.capped} run(s) stopped by a spend cap wait for it to have room"
-                )
             lines.append(
                 f"tick is stale: nothing ran it for over {_age(self.stale_after)}, and "
-                f"{waiting}. Check the cron job or worker that runs keel runs tick."
+                f"{self.ready} run(s) are ready. Check the cron job or worker that runs "
+                "keel runs tick."
+            )
+        if self.capped:
+            lines.append(
+                f"{self.capped} run(s) stopped by a spend cap wait for it to have room; "
+                "keel runs tick starts each again once it has."
+            )
+        if self.unserved:
+            lines.append(
+                f"{len(self.unserved)} queued run(s) have no server (no keel serve --queue "
+                f"has served this store for over {_age(UNSERVED_SECONDS / 60)}): "
+                + ", ".join(self.unserved[:10])
+                + ". Start keel serve --queue on this store, or run keel runs tick, which "
+                "starts them."
             )
         if self.stuck:
             lines.append(
@@ -180,9 +202,9 @@ def check_health(
     """Read the tick stamp and every run, and say whether background work is moving.
 
     ``stale_after`` is in minutes, ``KEEL_TICK_STALE_MINUTES`` or 10 when None. The rules are
-    the module's: unhealthy when the tick is stale while a run is ready or stopped by a cap
-    ``tick`` would retry, when a run lost its worker longer ago than ``stale_after``, or when
-    a reservation with no lease is stuck.
+    the module's: unhealthy when the tick is stale while a run is ready, when a run lost its
+    worker longer ago than ``stale_after``, when a reservation with no lease is stuck, or when
+    a queued run has no server.
     """
 
     minutes = stale_minutes() if stale_after is None else check_minutes(stale_after, "stale_after")
@@ -204,10 +226,11 @@ def check_health(
             if moment - lost > limit:
                 stuck.append(run_id)
     late = ticked is None or moment - ticked > limit
-    stale = late and (ready > 0 or capped > 0)
+    stale = late and ready > 0
     holds = tuple(stuck_holds(reader, now=moment))
+    nobody = tuple(job.run_id for job in unserved(reader, now=moment))
     return Health(
-        not stale and not stuck and not holds,
+        not stale and not stuck and not holds and not nobody,
         ticked,
         age,
         stale,
@@ -216,6 +239,8 @@ def check_health(
         tuple(stuck),
         capped,
         holds,
+        len(queued_in(reader)),
+        nobody,
     )
 
 

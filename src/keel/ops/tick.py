@@ -13,13 +13,24 @@ from dataclasses import dataclass
 from typing import Any
 
 from keel.api import RunResult
-from keel.errors import BudgetExceeded, Fenced, LeaseHeld
+from keel.errors import BudgetExceeded, Fenced, HoldLost, LeaseHeld
 from keel.ops.health import record_tick
+from keel.ops.pause import is_paused
 from keel.ops.readmodel import all_run_ids
 from keel.runtime.cap_gate import probing
-from keel.runtime.control import recorded_tenant, stopped_by_cap, stored_task, view_run
+from keel.runtime.control import (
+    fence_number,
+    mark_failed,
+    recorded_tenant,
+    stopped_by_cap,
+    stored_task,
+    view_run,
+)
 from keel.runtime.credentials import public_message
+from keel.runtime.drain import Drained
 from keel.runtime.keys import check_run_id
+from keel.runtime.queue import REFUSALS, Job, store_refusal, unserved
+from keel.runtime.queue import drop as drop_job
 from keel.runtime.run import App
 from keel.runtime.tasks import (
     Call,
@@ -44,7 +55,8 @@ class Ticked:
     cap still has no room for its next call, and ``detail`` names the cap. A wrapped or SDK
     run's cap is the one its code passes on this start: when that cap was raised, the run
     goes on and ``detail`` says from which cap; when the start passes the cap again, it is
-    ``failed`` and ``detail`` says it was stopped again.
+    ``failed`` and ``detail`` says it was stopped again. A run ``keel serve --queue`` accepted
+    that no queue server is serving is started too, with the input it was queued with.
     """
 
     run_id: str
@@ -161,6 +173,12 @@ def tick(
     (``spend_cap``, the policy, or the tenant's cap in the policy file) and the next ``tick``
     continues the run from its checkpoints. A run a provider cap stopped is not started.
 
+    A run that ``keel serve --queue`` accepted and no queue server is serving is started as
+    well, with the task, input and tenant it was queued with: every queue server on the store
+    stopped, or was killed, over a minute ago (``keel.runtime.queue.unserved``). While a queue
+    server is alive its queue is left to its workers. A queued run whose task the table does
+    not hold is ``skipped`` and stays queued.
+
     ``tasks`` maps task name to an ``App`` or a task function. Leave ``store`` out when every
     task is an ``App``: each App's own store is read. A function task needs ``store``, and
     gets ``spend_cap`` and ``lease_seconds`` in its ``Call``.
@@ -180,7 +198,15 @@ def tick(
         except FileNotFoundError:
             continue
         before = len(done)
+        # First the runs a queue server accepted and no server is left to start.
+        with open_readonly(where, schema=where_schema) as reader:
+            orphans = unserved(reader)
+        for job in orphans:
+            done.append(_start_queued(tasks, job, where, where_schema, spend_cap, lease_seconds))
+        taken = {job.run_id for job in orphans}
         for run_id, name, capped, paused in _startable(where, where_schema):
+            if run_id in taken:
+                continue
             if paused:
                 done.append(Ticked(run_id, name, "skipped", paused))
                 continue
@@ -272,6 +298,63 @@ def _start_ready(
         return Ticked(run_id, name, "error", said.splitlines()[0])
     said = " ".join(part for part in (note, result.reason) if part)
     return Ticked(run_id, name, result.status, said)
+
+
+def _start_queued(
+    tasks: TaskTable,
+    job: Job,
+    store: str,
+    schema: str | None,
+    spend_cap: float,
+    lease_seconds: float,
+) -> Ticked:
+    """Start a run a queue server accepted, as one of its workers would, and take the job
+    off the queue once the run stopped where a new start would not move it on."""
+
+    run_id, name = job.run_id, job.task
+    entry = tasks.get(name)
+    if entry is None:
+        return Ticked(run_id, name, "skipped", f"the task table has no task named {name!r}")
+    if isinstance(entry, App) and not same_store(entry, store, schema):
+        return Ticked(run_id, name, "skipped", f"task {name!r} stores its runs elsewhere")
+    call = Call(
+        store=store,
+        run_id=run_id,
+        input=dict(job.payload),
+        spend_cap=spend_cap,
+        account_cap=None,
+        schema=schema,
+        lease_seconds=lease_seconds,
+        tenant=job.tenant,
+    )
+
+    def tenant() -> str | None:
+        if isinstance(entry, App):
+            return entry.tenant_id
+        return recorded_tenant(store, run_id, schema=schema)
+
+    with open_readonly(store, schema=schema) as reader:
+        fence = fence_number(reader, run_id)
+    try:
+        result = call_task(entry, call)
+    except LeaseHeld:
+        return Ticked(run_id, name, "skipped", "another process holds this run")
+    except (Fenced, HoldLost, Drained):
+        return Ticked(run_id, name, "skipped", "another process owns or has finished this run")
+    except REFUSALS as exc:
+        # run() stored why, or refused before it changed anything: kept where show reads it.
+        store_refusal(store, job, exc, fence, tenant=tenant(), schema=schema)
+        drop_job(store, job, schema=schema)
+        said = public_message(f"{type(exc).__name__}: {exc}", tenant(), echoed=(run_id,))
+        return Ticked(run_id, name, "error", said.splitlines()[0])
+    except Exception as exc:
+        said = public_message(f"{type(exc).__name__}: {exc}", tenant(), echoed=(run_id,))
+        mark_failed(store, run_id, type(exc).__name__, schema=schema, keep_done=True)
+        drop_job(store, job, schema=schema)
+        return Ticked(run_id, name, "error", said.splitlines()[0])
+    if result.status != "interrupted" or is_paused(store, run_id, schema=schema):
+        drop_job(store, job, schema=schema)
+    return Ticked(run_id, name, result.status, result.reason)
 
 
 def _over_again(over: BudgetExceeded) -> str:

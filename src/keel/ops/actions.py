@@ -9,6 +9,10 @@ approval it runs past: each step it runs again loses the approval of its own too
 (``Tool(approval=)``) with that approval's decision, and every approval step
 (``Step(approval=True)``) after the earliest step it runs again is run again too.
 
+The rows a retry drops are the only record of a wrapped loop's failed call, so the retry's
+``operator_action`` event keeps what the run was: ``was`` is ``{status, step, error,
+message, at}``, the step that stopped the run, the error it gave and when.
+
 ``cancel_run`` stores ``{run}:cancel``. Every action here, ``approve`` and ``deny`` appends one
 ``operator_action`` event in the transaction that makes the change. ``by`` is the name the
 operator gave; the HTTP token says the caller may act, not who they are.
@@ -26,6 +30,7 @@ from keel._checks import require_text
 from keel.errors import CancelRefused, RetryRefused
 from keel.runtime.control import (
     ConnReader,
+    failed_view,
     operator_status,
     reopen_run,
     run_finished,
@@ -35,6 +40,7 @@ from keel.runtime.control import (
     write_cancel,
 )
 from keel.runtime.keys import QUEUED_HEAD, body, check_run_id, wait_name
+from keel.runtime.loop_tries import loop_tries
 from keel.runtime.task_steps import step_rows
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, existing_store, prefix_range
@@ -146,6 +152,10 @@ def retry_from(
     stored decision (a denied approval, a refused tool step, a wait that timed out) keeps that
     decision unless it is rerun, so ``only`` must name it.
 
+    The ``operator_action`` event this appends keeps why the run had stopped, as ``was``:
+    ``{status, step, error, message, at}``. The rows that said so are dropped here, so the event
+    is where the report, the dashboard and ``keel runs report`` read the earlier failure.
+
     Raises ``RetryRefused`` when the run is not stopped, has no such step, or ``only`` leaves
     out the step whose denial or timeout stopped it.
     """
@@ -174,6 +184,8 @@ def retry_from(
                         f"that outcome and the run would stop there again. Name {stopped} in "
                         "the retry, or omit only= to run every later step again."
                     )
+        # Read before anything is dropped: these rows are what said why the run stopped.
+        was = _stopped_as(conn, run, name, word or "")
         for key in (f"{run}:failed", f"{run}:done", f"{run}:{name}"):
             conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
         _drop_step_rows(conn, run, name)
@@ -196,7 +208,7 @@ def retry_from(
             "VALUES (?, '', 'completed', ?, ?)",
             (key, json.dumps(mark), mark["at"]),
         )
-        append_action(db, run, "retry", who, note, name, conn=conn)
+        append_action(db, run, "retry", who, note, name, conn=conn, was=was)
     return mark
 
 
@@ -379,6 +391,62 @@ def _drop_call_approvals(conn: Conn, run: str, steps: set[str]) -> None:
             conn.execute("DELETE FROM idempotency WHERE key = ?", (gone,))
 
 
+# The longest error text a retry's event keeps.
+_WAS_LIMIT = 500
+
+
+def _stopped_as(conn: Conn, run: str, name: str, word: str) -> dict[str, Any]:
+    """What the run was when a retry from ``name`` was asked for: ``{status, step, error,
+    message, at}``, for the retry's event.
+
+    ``step`` is the step that stopped the run, ``error`` its error's type name and ``at``
+    when it stopped (ISO 8601), each None when the store does not say. A step list's failure
+    is read from the run's failed mark. A wrapped loop's mark keeps only the error's name,
+    and the text is on the failed call's own row, which this retry drops when it starts from
+    that call. A denied run names the step whose denial or timeout stopped it, with the
+    reason.
+    """
+
+    rows = conn.execute(
+        "SELECT key, status, result, lease_expires_at FROM idempotency "
+        f"WHERE {KEY_STARTS} ORDER BY key",
+        prefix_range(f"{run}:"),
+    ).fetchall()
+    stored = {str(row["key"]): body(row["result"]) for row in rows}
+    stamped = {str(row["key"]): str(row["lease_expires_at"] or "") or None for row in rows}
+    was: dict[str, Any] = {
+        "status": word,
+        "step": None,
+        "error": None,
+        "message": "",
+        "at": None,
+    }
+    failed = failed_view(stored.get(f"{run}:failed"))
+    if failed is not None:
+        was.update(step=failed["step"], error=failed["error"], message=failed["message"])
+        was["at"] = stamped.get(f"{run}:failed")
+    lost = [one for one in loop_tries(run, rows, ()).get(name, []) if one["outcome"] == "error"]
+    if lost and not was["message"] and was["step"] in (None, name):
+        last = lost[-1]
+        if was["error"] in (None, last.get("error")):
+            was.update(step=name, error=last.get("error"), message=str(last.get("message") or ""))
+            was["at"] = last.get("at") or was["at"]
+    if failed is None:
+        # A refused ``durable_tool`` call keeps its denial under ``tool:{name}:{n}:denied``,
+        # which ``_stored_stops`` reads as no step: the denial rows are read here by their tail.
+        denials = [
+            (key[len(run) + 1 : -len(":denied")], str(held.get("reason") or "was denied"), key)
+            for key, held in stored.items()
+            if key.endswith(":denied") and held is not None and held.get("kind") == "denied"
+        ]
+        stops = denials or [(step, why, "") for step, why in _stored_stops(conn, run)]
+        for stopped, why, key in stops:
+            was.update(step=stopped, message=why, at=stamped.get(key))
+            break
+    was["message"] = str(was["message"])[:_WAS_LIMIT]
+    return was
+
+
 def _stored_stops(conn: Conn, run: str) -> list[tuple[str, str]]:
     """Each step whose stored decision stops the run again on replay, with what it was."""
 
@@ -448,9 +516,19 @@ def append_action(
     step: str | None,
     *,
     conn: Conn | None = None,
+    was: dict[str, Any] | None = None,
 ) -> None:
     now = db.clock()
-    body = {"action": action, "by": by, "at": now.isoformat(), "step": step, "note": note}
+    body: dict[str, Any] = {
+        "action": action,
+        "by": by,
+        "at": now.isoformat(),
+        "step": step,
+        "note": note,
+    }
+    if was is not None:
+        # A retry keeps why the run had stopped: the rows that said so are dropped with it.
+        body["was"] = was
     EventLog(db).append(
         Event(
             event_id=f"{run}:operator:{action}:{now.isoformat()}:{uuid.uuid4().hex[:8]}",
