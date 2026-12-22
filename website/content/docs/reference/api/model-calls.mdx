@@ -80,7 +80,7 @@ class CompletionRequest(
 Everything the model needs for one turn.
 
 The message list is the whole transcript so far, including earlier
-tool calls and their results. Tools are the registry's specs.
+tool calls and their results. `tools` are the tools passed to the call.
 
 ### `live_complete`
 
@@ -198,7 +198,7 @@ class ToolSpec(name: str, description: str, parameters: dict[str, Any])
 
 One tool as the model sees it: a name, a description, a JSON schema.
 
-The schema tells the model which arguments exist. The harness still
+The schema tells the model which arguments exist. Keel still
 checks them. A description is a hint, not a permission.
 
 ### `Usage`

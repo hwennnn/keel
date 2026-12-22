@@ -124,7 +124,7 @@ class ToolCall(call_id: str, name: str, arguments: str)
 One request from the model.
 
 `arguments` is the raw JSON string the model produced. It may be
-malformed. The harness parses it later; we keep the original so a
+malformed. Keel parses it later; we keep the original so a
 retry of the same turn sees the same bytes, and so a bad payload
 can be reported instead of crashing the run.
 

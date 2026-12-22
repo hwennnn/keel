@@ -36,7 +36,7 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the community leaders responsible for enforcement. Open a private report through GitHub's [security advisory form for this repository](https://github.com/hwennnn/keel/security/advisories/new), or contact a maintainer through GitHub. All complaints will be reviewed and investigated promptly and fairly.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the community leaders responsible for enforcement. Report it privately through the repository's ["Report a vulnerability" form](https://github.com/hwennnn/keel/security/advisories/new), and say at the top that it is a conduct report. Only the maintainers can read it. All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the reporter of any incident.
 

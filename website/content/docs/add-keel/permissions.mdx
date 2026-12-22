@@ -35,6 +35,8 @@ A refusal raises `PermissionDenied` and spends nothing. If it leaves the wrapped
 
 `Policy(tools=)` is the most any run may touch. `tenant_tools` narrows it per tenant: `None` keeps the whole list, and a tenant it does not name may touch nothing. Once a policy is set, a `durable_tool` with no `system` is refused.
 
+A `Policy` always needs its own `spend_cap=`: the most any run under it may spend. A run is held to the smaller of that and the wrapper's `spend_cap=`.
+
 `wrap_openai` takes the same `tenant_id=` and `policy=`. On an agent SDK, they go on `guarded_model`, and `system=` and `access=` on `guarded_tool`: see [Agent SDK integrations](/docs/guides/integrations).
 
 ## Secrets per tenant
@@ -51,37 +53,57 @@ Pass `credentials=` (a function of tenant and system) and read the secret inside
 
 ## What counts as a secret
 
-The store keeps what each run produced, as it was produced: outputs, error messages and approval arguments lose only the credentials Keel knows (the table above). That keeps a replay identical to the live call. A replayed tool error has the live error's `str()` and `repr()`, always, so a loop that hands it to the model sends the same request again. When the live class's module is loaded, it is an instance of that class, so `except` matches it: the class itself, or a subclass made at replay with the same name and module, and an `ExceptionGroup` with its members. Otherwise, or for a class that cannot be subclassed (a pydantic `ValidationError`), it is a `keel.ReplayedError` that also subclasses the nearest loaded base (`ValueError` for a `ValidationError`). Its `args` and its attributes that JSON holds come back, and one level of `__cause__`. Bytes, `.response`, `.request` and other live objects are absent on replay. A replay never imports a module: a class whose module is not loaded falls back as above. It also means the store holds secrets, so protect it: see [Run in production](/docs/guides/production#protect-the-store-it-holds-secrets).
+Keel shows a run in three places, and each one treats secrets differently.
 
-Masking is split by purpose. The model, plainly:
+- **The store keeps exact values.** Outputs, errors and approval arguments are stored as the run produced them, so a replay is the same as the live call. Only a tenant's credentials (the table above) and the provider keys Keel holds are removed first. So the store holds secrets: [protect it](/docs/guides/production#protect-the-store-it-holds-secrets).
+- **An approver sees what will run.** A request that waits for a decision shows every argument in `pending_approvals`, `keel runs show`, `GET /runs/<id>` and the dashboard's approval panel. Only two things are masked there: a secret you registered, and a whole token of a known key format, such as a Stripe or GitHub key, a JWT or a PEM private key. Nothing is hidden by its name. `{"password": "Welcome1"}` and `postgres://app:Welcome1@db` are both shown, because the approver decides on what will run.
+- **Everything else is masked more widely, as a second layer.** Logs, telemetry, the report, traces, Temporal payloads, and other CLI and HTTP output go through `mask_secrets`. It masks what the approval view masks, plus the values under a few secret names and three shapes in text: see the table below. It is best effort. It is there so a screen or a log does not show a credential by accident, and it is not what keeps a secret safe.
 
-- **The store keeps exact values, less the secrets Keel knows, so protect it.** A tenant's credentials and the provider keys Keel holds are removed before anything is stored, and from the value a step passes on, so a replay sees what the live call saw. The values of the env vars `KEEL_SECRET_ENV` names are stored as produced, so a later step, a model reply and a replayed error are what the live run saw, and every way out masks them. A `run()` step's error reaches your code as the tool raised it, less the tenant's credentials: a `KEEL_SECRET_ENV` value stays in it, so mask what you log of it.
-- **Approvers see what will run, except exact registered secrets and known tokens, so register your secrets.** The approval view uses `mask_for_approval`, through one function (`keel.ops.approval_view`), on these ways out only and only for a request that waits for a decision now: `pending_approvals`, `keel runs show` (text and `--json`), `GET /runs/<id>`'s `waiting_on`, the run page's approval panel and that request's Input tab, and the approval-request telemetry event. `keel runs start`, `keel runs tick` and every other command mask a waiting request broadly, since a scheduler's or CI log keeps their output; `keel runs start` prints the `keel runs show` command that shows the approver's view. A decided request is masked broadly everywhere. It masks the provider keys Keel holds, the values of the env vars `KEEL_SECRET_ENV` names (each 8 characters or more: a shorter one is ignored, with a warning), a tenant's credentials (in values and dict keys), and whole tokens of a known format (`known_tokens`): the formats in the table in [`SECURITY.md`](https://github.com/hwennnn/keel/blob/main/SECURITY.md#masking-on-display), including a JWT and a PEM private key. A token counts only with the start or end of the text, whitespace, a quote, a bracket, `,`, `;`, `=`, `&`, `:` or a JSON escape on each side, and only its span is replaced. A format not in that table is outside the guarantee. It parses no text and never hides a value by its name: `{"password": "Welcome1"}` and `postgres://app:Welcome1@db` are shown to the approver, a trusted operator, so `KEEL_SECRET_ENV=DB_PASSWORD,STRIPE_KEY` is how you keep a secret you know out of it.
-- **Everything else is masked broadly, as a best-effort second layer.** Logs, telemetry, the report, list pages, traces, Temporal payloads, other CLI and HTTP output and stored errors use `mask_secrets`: the approval view's masking plus a short list of secret names and three text shapes, below. Nothing else is read: a credential under any other name (`db_pass`, `session`), in a command line (`mysql -p`, `curl -u`), in a format Keel does not know, or in prose ("the password is hunter2") is shown. Register it (`current_credential`, `remember_key`, `KEEL_SECRET_ENV`) and it is masked everywhere, in every encoding. The known gaps of both views, and what to do instead (register exact secrets, keep content capture off, protect the store), are listed in [`SECURITY.md`](https://github.com/hwennnn/keel/blob/main/SECURITY.md#known-masking-gaps). `tests/data/masking_corpus.json` lists what each masker hides and shows.
-- Keep telemetry content capture off unless you need it.
+Keep telemetry content capture off unless you need it.
 
-**Masking hides the credential and nothing else.** In text, a mask replaces the credential token itself: the value up to whitespace, a quote, `&`, or a `,` or `;` that starts the next field. A header keeps its scheme word: `Authorization: Bearer ...` shows `Authorization: Bearer ***`. What follows it, such as a curl command's `-d` body or the next field of a JSON body, is never removed. In a structure, only the value at a secret key is replaced, never a field beside it. Property tests (`tests/masking/test_approval_view.py`) generate JSON bodies, curl commands, header blocks, log lines, Python calls and git URLs that mix ordinary fields with credentials, and check that every ordinary value survives, verbatim, through `mask_secrets`. The same shapes, holding only credentials of no known format, come back from `mask_for_approval` unchanged, and ordinary text with whole known tokens in it comes back equal but for each token's span: an approver sees every argument that is not a registered secret or a known token.
+### Register a secret
 
-Everywhere else a run is shown (the dashboard's other panels, the run report in Python, text and JSON, every other `keel runs` command, `keel traces`, every other HTTP route, logs, telemetry with content capture on and every Temporal payload Keel writes), secrets are masked broadly by `keel.runtime.secret_names.mask_secrets`. A name is split into parts at any character that is not a letter or a digit and at case changes, in any case.
+A registered secret is masked in all three places, also in hex, base64 and percent-encoding. This is the way to hide a secret you know.
+
+| The secret | How to register it |
+| --- | --- |
+| A tenant's credential | Return it from `credentials=` and read it with `current_credential()`. |
+| A provider key | Wrap the client that holds it. |
+| Anything else | Name its environment variable in `KEEL_SECRET_ENV`, comma separated: `KEEL_SECRET_ENV=DB_PASSWORD,STRIPE_KEY`. The value must be 8 characters or more. A shorter one is ignored, with a warning. |
+
+A `KEEL_SECRET_ENV` value is not removed from the store, and it stays in an error raised to your code. Keel masks it wherever Keel shows it. Mask it yourself in what you log.
+
+### What `mask_secrets` masks
+
+`mask_secrets` reads names, three text shapes and known key formats. A name is split into parts at any character that is not a letter or a digit and at case changes, in any case.
 
 | Rule | Masked | Shown |
 |---|---|---|
 | A strong word in any part of a name masks any value under it: `password`, `passwd`, `passphrase`, `secret`, `api_key`, `private_key`, `access_key`, `signing_key`, `encryption_key`, `credential`, `cookie`, `authorization`, and `token` at the end of the last part | `SECRET_KEY_BASE`, `db_password_prod`, `X-API-Key`, `Set-Cookie`, `access_token`, `x-auth-token`, `token="USDC"` | `token_count=12`, `max_tokens`, `author`, `db_pass`, `pin`, `session`, `signature`, `key`, a `None`, bool or empty value |
 | A text that is one JSON document is read as the data it holds | `{"auth": {"token": ["..."]}}` shows `{"auth": {"token": "***"}}` | |
 | In text: the token after `Bearer`, a URL's password, and the value after a secret name written `name=value`, `name: value` or `"name": "value"` | `Bearer eyJ…`, `postgres://app:***@db/prod`, `password=***, user=sam` | `Bearer authentication failed`, `token: ["..."]` (a list after a name in text) |
-| A known key format masks under any name: in the approval view as a whole token, and broadly after any non-word character, a JSON or Python escape (`\n`), a percent-escape (`%0A`, `%3D`) or a terminal colour code, as the whole word it starts. Each needs its vendor's length and character mix: the full list is the table in `SECURITY.md` | `note="sk_live_51Hx…"`, `"msg": "line\nghp_…"` | `sk-learn-pipeline-utils`, `sk_test_coverage_report`, `ASIA2024PACIFIC00012345`, `pk-lf-…` (a public key), an md5 after `key-` or `fc-` |
+| A known key format masks under any name: in the approval view as a whole token, and broadly after any non-word character, a JSON or Python escape (`\n`), a percent-escape (`%0A`, `%3D`) or a terminal colour code, as the whole word it starts. Each needs its vendor's length and character mix: the full list is the table in [Masking](/docs/reference/masking#known-credential-formats) | `note="sk_live_51Hx…"`, `"msg": "line\nghp_…"` | `sk-learn-pipeline-utils`, `sk_test_coverage_report`, `ASIA2024PACIFIC00012345`, `pk-lf-…` (a public key), an md5 after `key-` or `fc-` |
+
+It also masks a JWT, a PEM private key block, and anything nested more than 64 levels deep. A value under a secret name is masked whatever it holds: text, a number, a list or an object.
+
+A mask replaces the credential and nothing beside it. `Authorization: Bearer ...` shows `Authorization: Bearer ***`, and in a structure only the value under the secret name is replaced.
 
 **Add your own words** with `KEEL_SECRET_NAMES`, comma separated. They are read like the built-in ones, in any part of a name: `KEEL_SECRET_NAMES=ssn,db_pass` masks `customer_ssn`, `ssn_count` and `DB_PASS`. Set it where the dashboard, the CLI and the workers run.
 
-**What broad masking masks:**
+### What it does not mask
 
-- **A value the rule calls a secret's, in any shape.** It is shown as `***`: text, a number, a list or an object, also inside text that holds JSON or a Python repr.
-- **A name/value pair whose name is a secret's.** `[{"name": "DB_PASSWORD", "value": ...}]` (Kubernetes and ECS env lists), `{"Name": "/prod/db/password", "Value": ...}` (AWS SSM), `{"Key": ..., "Value": ...}` and header pairs `[["Authorization", ...]]`.
-- **Secrets known by their shape, in any text.** A PEM private key block, a JWT, every cookie in a `Cookie:` or `Set-Cookie:` line, a URL's password (the user, host and path stay), the password of `curl -u user:password`, a command line's secret flags, for every program in it, behind `docker exec`, `kubectl exec`, `ssh` and `sudo` too (`--password=VALUE`, `--password VALUE`, `--client-secret`, `mysql -pVALUE`, `docker login -p`, `redis-cli -a`, `sshpass -p`, `openssl -passin pass:`; a flag's value by its name only when the name is a strong secret word and the value is not a path, a secret's name or reference, or a port, and never the next flag) and the item after a secret flag in an argv list, Kubernetes `name:`/`value:` env lists, SQL `IDENTIFIED BY` and `PASSWORD '...'`, XML and SOAP password elements, multipart form fields, Terraform variable defaults, SMTP `AUTH PLAIN` and Redis `AUTH`, a `?code=` on an OAuth callback or an Azure Functions URL, provider keys, AWS access key ids, GitHub, GitLab, Slack, Google and npm tokens, and bearer credentials.
-- **The value after a secret's name in text**, by the same rule: `db_password=...`, `x-auth-token: ...`, `"token": "<credential>"` inside other text. A list or a tuple written after the name is read as one: `auth=('svc', 'Welcome1')` shows `auth=('svc', '***')`. A quoted value keeps its quotes.
-- Anything nested more than 64 levels deep is shown as `***`.
+`mask_secrets` reads nothing else. All of these are shown:
 
-An approval request keeps every argument as the call will run it, so an approver sees the amount, the asset, the ids and any password typed into an argument; only registered secrets and known tokens are masked. The request id and the step name the dashboard's buttons send are the stored ones: masking never changes what is decided.
+- A credential under a name with no secret word: `db_pass`, `session`, `pin`.
+- A credential in a command line: `mysql -pVALUE`, `curl -u user:password`, `--password VALUE` with a space.
+- A credential in a name and value pair, such as `{"name": "DB_PASSWORD", "value": ...}`, or in a tuple, such as `auth=('svc', 'Welcome1')`.
+- A credential in SQL, XML or a form body.
+- A key in a format Keel does not know.
+- A credential in prose: "the password is hunter2".
+
+Masking is frozen: Keel adds no rules for these. Register the secret instead. [Masking](/docs/reference/masking) lists what each view masks and shows, and its [known gaps](/docs/reference/masking#known-gaps).
+
+Masking never changes what is decided: the request id and the step name that the dashboard's buttons send are the stored ones.
 
 ## Limits
 

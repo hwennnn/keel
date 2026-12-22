@@ -11,6 +11,7 @@
     "http",
     "configuration",
     "troubleshooting",
+    "masking",
     "---Internals---",
     "crash-cases",
     "schema",

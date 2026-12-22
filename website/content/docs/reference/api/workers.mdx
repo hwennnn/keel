@@ -51,6 +51,8 @@ start ran all its steps, but the newest start's step list has a step that has no
 new deploy added it, or a retry sent it back. That start owns the outcome, so this one
 stores no done outcome. `keel serve --queue` keeps the job in every case.
 
+The one argument is the key that was lost: `<run id>:run` for a run, or a step's key.
+
 ### `HoldLost`
 
 ```python
@@ -58,7 +60,15 @@ from keel import HoldLost
 class HoldLost(KeelError, RuntimeError)
 ```
 
-Settle or release did not match the owner token.
+This worker no longer owns the spend row it tried to renew, settle, release or replace.
+
+A spend row is one reservation in the ledger, held under a lease by the worker that made
+it. The lease ran out and another worker took the step over, or the row was released, so
+the write matched no row and changed nothing. Start the run again with the same run id: it
+continues from what is stored.
+
+The one argument is the row's id, or a full message where the raise knows more, such as
+whether the model call was made.
 
 ### `install_term_stop`
 

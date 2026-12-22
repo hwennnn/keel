@@ -5,18 +5,20 @@ description: Run an email agent's plain tool loop with Keel added in a few lines
 
 After this page you have run a tool loop under Keel, approved a send by its request id, and read one run's record. The loop is an email agent: first the short program from the README, then the full example, which also reads a contact, reads past threads and searches the company's news.
 
-Everything is offline: scripted turns stand in for the model, and the CRM, inbox, news search and mail server are local. You need Python 3.11 or newer. From a copy of the repository, making the venv, installing with no pip cache and running took 7 seconds, measured on a laptop with Python 3.13; the run alone took 0.3 seconds.
+Everything is offline: scripted turns stand in for the model, and the CRM, inbox, news search and mail server are local. You need Python 3.11 or newer. The full example runs in under a second.
 
 <Steps>
 <Step title="Install">
 
-Keel is alpha (0.1.0) and not on PyPI yet; it will be published as `keel-runtime`. The example lives in the repository, so install from a checkout:
+Keel is alpha (0.1.0). The package on PyPI is `keel-runtime`; the import name and the command are `keel`. The examples on this page live in the repository, so clone it first:
 
 ```bash
 git clone https://github.com/hwennnn/keel.git && cd keel
 python3 -m venv .venv && source .venv/bin/activate
-python -m pip install .
+python -m pip install keel-runtime
 ```
+
+In your own project you need only the last line. Keel does not install `anthropic` or `openai`: keep the one you use.
 
 The core install needs no server: runs are stored in a SQLite file. The dashboard needs the `serve` extra. The extras are in [Configuration](/docs/reference/configuration).
 
@@ -34,6 +36,8 @@ python docs/snippets/readme_loop.py
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/readme_loop.out</include>
 
 The first start stops at the send, which waits for a person; a real process could exit here and wait for days. `pending_approvals` lists the request with its id and arguments, and `approve` decides that request. The second start reads the first turn from the store, so the model is called twice in all, not three times.
+
+The program writes `agent.sqlite` in the current folder. Run it again and both starts print `Sent. Model calls in all: 0`: the run is finished, so every call is read from the store. Delete `agent.sqlite` to start over.
 
 </Step>
 <Step title="Read the full loop">
@@ -75,13 +79,17 @@ A tenant is the customer a run is for: here `north` and `trial`.
 Keep the store with `--dir`, then ask for ana's report:
 
 ```bash
-python -m examples.email_loop --dir agent
-keel runs report email-ana --store agent/agent.sqlite
+python -m examples.email_loop --dir examples/.data/loop
+keel runs report email-ana --store examples/.data/loop/agent.sqlite
 ```
+
+`examples/.data/` is ignored by git. The runs in a kept store are finished, so a second run with the same `--dir` stops with one line that says so: delete the folder or pass another.
 
 <include cwd lang="markdown" meta='title="Output"'>../docs/snippets/email-loop-report.out</include>
 
-With the `serve` extra installed (`pip install ".[serve]"`), `keel serve --store agent/agent.sqlite` shows the same runs in [the dashboard](/docs/guides/dashboard).
+Step 7 is the send after the crash: Keel asked the mail server first, found the email, and did not send it again.
+
+With the `serve` extra installed (`pip install "keel-runtime[serve]"`), `keel serve --store examples/.data/loop/agent.sqlite` shows the same runs in [the dashboard](/docs/guides/dashboard).
 
 </Step>
 </Steps>

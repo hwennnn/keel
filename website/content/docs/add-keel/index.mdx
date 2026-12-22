@@ -5,6 +5,8 @@ description: Keep the agent and the loop you have. Wrap the model client and the
 
 After this section the agent you already have runs under the guardrails you pick, and its loop does not change. Keel wraps the model client (`wrap_messages` for Anthropic, `wrap_openai` for OpenAI) and each tool (`durable_tool`).
 
+Install it in your project with `pip install keel-runtime` (Python 3.11 or newer). Keel does not install `anthropic` or `openai`: keep the one you use.
+
 <include cwd lang="python" meta='title="examples/email_loop.py"'>../examples/email_loop.py#keel</include>
 
 A runaway loop stops at the spend cap, or sooner at a [loop limit](/docs/add-keel/spend#stop-a-runaway-loop) (`max_turns=`, `max_tool_calls=`, `max_repeats=`).
@@ -32,7 +34,7 @@ New to all of it? [From a plain loop to a guarded one](/docs/guides/from-a-plain
 
 ## With an agent SDK
 
-On the OpenAI Agents SDK, LangGraph or Pydantic AI, the SDK keeps the loop. The same arguments go on `guarded_model` and `guarded_tool` from `keel.integrations`: `guarded_tool` is the SDK form of `durable_tool`, and `durable_tool` the plain-loop form.
+On the OpenAI Agents SDK, LangGraph or Pydantic AI, the SDK keeps the loop. The same arguments go on `guarded_model` and `guarded_tool` from your SDK's module in `keel.integrations` (for example `keel.integrations.pydantic_ai`): `guarded_tool` is the SDK form of `durable_tool`, and `durable_tool` the plain-loop form.
 
 The limits above hold there too, and a streamed run is refused. See [Agent SDK integrations](/docs/guides/integrations).
 

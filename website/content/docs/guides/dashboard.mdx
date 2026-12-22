@@ -5,11 +5,11 @@ description: keel serve serves pages that show every run in a store, what needs 
 
 After this page you can open the dashboard on a store, read each page, and act on a run from it.
 
-The dashboard is part of `keel serve`, which needs the `serve` extra (`pip install ".[serve]"`). It is plain HTML that the server renders from the store: no build step, and nothing loaded from another host. It follows your system's light or dark setting.
+The dashboard is part of `keel serve`, which needs the `serve` extra (`pip install "keel-runtime[serve]"`). It is plain HTML that the server renders from the store: no build step, and nothing loaded from another host. It follows your system's light or dark setting.
 
 ## Open it on a demo store
 
-The repository has an offline email agent with a seeder that fills a store with runs in every state. From a checkout with the package and its `serve` extra installed (`pip install ".[serve]"`):
+The repository has an offline email agent with a seeder that fills a store with runs in every state. From a checkout, with Keel and its `serve` extra installed (`pip install "keel-runtime[serve]"`):
 
 ```bash
 python -m examples.email_agent.demo --store demo.sqlite

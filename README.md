@@ -2,7 +2,7 @@
 
 Keel is a Python library that puts guardrails on the AI agent you already have. It wraps the model client and the tools, and adds spend caps, writes that happen once, permissions, approvals and a record of every run. No server and no account: runs are stored in a SQLite file. Alpha (0.1.0): the API can still change.
 
-[![CI](https://github.com/hwennnn/keel/actions/workflows/ci.yml/badge.svg)](https://github.com/hwennnn/keel/actions/workflows/ci.yml)
+[![CI](https://github.com/hwennnn/keel/actions/workflows/ci.yml/badge.svg)](https://github.com/hwennnn/keel/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/keel-runtime)](https://pypi.org/project/keel-runtime/) [![Python versions](https://img.shields.io/pypi/pyversions/keel-runtime)](https://pypi.org/project/keel-runtime/) [![License](https://img.shields.io/github/license/hwennnn/keel)](LICENSE)
 
 [Docs](https://hwennnn.github.io/keel/docs) · [Quickstart](https://hwennnn.github.io/keel/docs/getting-started/quickstart) · [Examples](examples/README.md) · [Why Keel](https://hwennnn.github.io/keel/docs/why-keel)
 
@@ -10,49 +10,22 @@ Keel is a Python library that puts guardrails on the AI agent you already have. 
 
 ## Your loop under Keel
 
-The picture is the full example. This is its core: your tool loop, unchanged, with Keel around the client and the tool. The program is complete and runs offline:
+Keep your agent loop. Wrap the client and the tools, and pass them to the loop you already have:
 
-<!-- program: docs/snippets/readme_loop.py -->
+<!-- This snippet is not run by the tests. A test checks each line is a line of docs/snippets/readme_loop.py. -->
 ```python
-from keel import FakeMessages, RunSuspended, ScriptedTurn, ToolCall
-from keel import approve, durable_tool, pending_approvals, wrap_messages
+from keel import durable_tool, wrap_messages
 
-
-def send(to: str, body: str) -> str:  # your tool
-    print(f"  mail server: sent to {to}")
-    return "sent"
-
-
-def agent_loop(client, tools) -> str:  # your loop: call the model until it stops asking for tools
-    messages = [{"role": "user", "content": "Send Ana a follow-up."}]
-    while True:
-        reply = client.messages.create(model="claude-haiku-5-5", max_tokens=1024, messages=messages)
-        if reply.stop_reason != "tool_use":
-            return reply.content[0].text
-        calls = [b for b in reply.content if b.type == "tool_use"]
-        results = [
-            {"type": "tool_result", "tool_use_id": b.id, "content": tools[b.name](**b.input)}
-            for b in calls
-        ]
-        messages.append({"role": "assistant", "content": reply.content})
-        messages.append({"role": "user", "content": results})
-
-
-ask = ToolCall("t1", "send", '{"to": "ana@oakline.example", "body": "Hi Ana"}')
-client = FakeMessages([ScriptedTurn(tool_calls=(ask,)), ScriptedTurn(content="Sent.")])  # stand-in
-
-# Keel: each turn is capped and stored, and each send waits for a person.
 tools = {"send": durable_tool(send, system="mail", approval="review")}
-for start in ("first start", "after sam approves"):
-    print(start)
-    with wrap_messages(client, store="agent.sqlite", run_id="email-ana", spend_cap=0.05) as guarded:
-        try:
-            print(f"  {agent_loop(guarded, tools)} Model calls in all: {len(client.calls)}")
-        except RunSuspended:  # the process may exit here and wait for days
-            (asked,) = pending_approvals("agent.sqlite", "email-ana")
-            print(f"  waiting on {asked['step']}: {asked['arguments']}")
-            approve("agent.sqlite", "email-ana", asked["step"], by="sam", request=asked["request"])
+
+with wrap_messages(client, store="agent.sqlite", run_id="email-ana", spend_cap=0.05) as guarded:
+    answer = agent_loop(guarded, tools)  # your loop, unchanged
 ```
+
+- `wrap_messages` checks the spend cap before each model call and stores each turn.
+- `durable_tool` runs `send` once, and makes it wait for a person's approval first.
+
+[`docs/snippets/readme_loop.py`](docs/snippets/readme_loop.py) is this as a complete program of about 40 lines. It uses a fake model, so it runs offline, and it prints:
 
 ```text
 first start
@@ -62,6 +35,8 @@ after sam approves
   Sent. Model calls in all: 2
 ```
 
+Run it again and both starts print `Sent. Model calls in all: 0`: the run is finished, so every call is read from `agent.sqlite`. Delete the file to start over.
+
 In your code `client` is `anthropic.Anthropic()` (`wrap_openai` does the same for OpenAI). `run_id` names one piece of work: start it again with the same id and finished calls are read from the store, not paid for again. Use a new id for new work.
 
 The cap is checked before each call; [Spend](https://hwennnn.github.io/keel/docs/add-keel/spend) shows a refusal. While a run waits, `keel runs show email-ana --store agent.sqlite` prints the request and the command that approves it, so a person can decide from a shell.
@@ -70,21 +45,21 @@ The cap is checked before each call; [Spend](https://hwennnn.github.io/keel/docs
 
 - **Spend caps and loop limits.** A model call that does not fit the run's cap, or the tenant's cap for all time or per day, is not sent, and a loop that repeats itself stops at a limit. [Spend](https://hwennnn.github.io/keel/docs/add-keel/spend)
 - **Writes that happen once.** Before a tool that writes runs again, Keel asks your `reconcile` function whether the write is already there, so a retry does not send the email twice. [Safe retries](https://hwennnn.github.io/keel/docs/add-keel/retries)
-- **Permissions in code.** Each tool names the system it touches, and an allow list per tenant (each customer you run the agent for) decides before the tool runs. [Permissions](https://hwennnn.github.io/keel/docs/add-keel/permissions)
+- **Permissions in code.** Each tool names the system it touches, and an allow list per tenant (each customer you run the agent for) decides before the tool runs. A wrapped loop is checked only when you pass a `Policy` as `policy=`, or the operator sets `KEEL_TOOL_ALLOW` or `KEEL_POLICY`; with none of them every tool runs. [Permissions](https://hwennnn.github.io/keel/docs/add-keel/permissions)
 - **Approvals on the record.** A tool call waits until a person approves or denies it, and the decision holds only for the arguments they saw. [Approval](https://hwennnn.github.io/keel/docs/add-keel/approval)
 - **A record of every run.** Each model call, tool call, charge, approval and refused call is in a report and a dashboard. [The run record](https://hwennnn.github.io/keel/docs/add-keel/record)
 - **Your agent SDK.** The OpenAI Agents SDK, LangGraph and Pydantic AI run under the same guardrails, one adapter each, tested offline with fake models. [Integrations](https://hwennnn.github.io/keel/docs/guides/integrations)
-- **Your tracing tool.** Every run is OpenTelemetry spans and metrics under the GenAI names, for Langfuse, Datadog or any OTLP collector. [Telemetry](https://hwennnn.github.io/keel/docs/guides/telemetry)
+- **Your tracing tool.** Every run is OpenTelemetry spans and metrics that follow OpenTelemetry's GenAI semantic conventions, for Langfuse, Datadog or any OTLP collector. [Telemetry](https://hwennnn.github.io/keel/docs/guides/telemetry)
 
 Keel is for an agent that spends real money or writes to real systems, for more than one customer or with a person's approval on the record. [Why Keel](https://hwennnn.github.io/keel/docs/why-keel) says when a provider spend limit, a tracing tool or Temporal is enough.
 
 ## Install
 
 ```bash
-pip install git+https://github.com/hwennnn/keel.git
+pip install keel-runtime
 ```
 
-Python 3.11 or newer. Not on PyPI yet; it will be `pip install keel-runtime`. Wrap the `anthropic` or `openai` client you already have; the core adds only `httpx`. The HTTP API and the dashboard (`keel serve`) need the `serve` extra, which adds Jinja2. `provider_client()` builds that SDK's client from the environment and needs its extra (`anthropic` or `openai`): see [Use a live model](https://hwennnn.github.io/keel/docs/guides/live-model).
+Python 3.11 or newer. The package is `keel-runtime` and the import is `keel`. Wrap the `anthropic` or `openai` client you already have; the core adds only `httpx`. The HTTP API and the dashboard (`keel serve`) need the `serve` extra, which adds Jinja2: `pip install "keel-runtime[serve]"`. `provider_client()` builds that SDK's client from the environment and needs its extra (`anthropic` or `openai`): see [Use a live model](https://hwennnn.github.io/keel/docs/guides/live-model). To install a commit that is not released yet: `pip install "keel-runtime @ git+https://github.com/hwennnn/keel.git"`.
 
 ## Quickstart
 
@@ -97,21 +72,28 @@ pip install . && python -m examples.email_loop
 
 ```text
 ana, tenant north: a first contact, so the email waits for a person
-...
+  waiting on review.send.0; emails sent: 0
+  sam approves, and a new process starts the run again
   it died right after the mail server took the email (exit 1)
   started again: Sent a follow-up to Ana.
   model calls: 1 (two turns came from the store)
   emails sent: 1 (send asked the mail server first)
 gus, tenant north: the model keeps asking for the news, at $0.01 a search
   search refused: run email-gus spent $0.04 of its $0.05 cap; this one is $0.01
-...
+  searches run: 4
+di, tenant trial: may read, not send
+  send refused: mail write is not in tenant trial's tools
+  emails sent: 0
 ```
+
+Three runs: an approval that survives a crash without sending twice, a spend cap, and a permission refusal. The example then prints the record of the first run.
 
 ## Status and limits
 
 - Alpha, version 0.1.0, Python only.
 - No streaming: a streamed call is refused before anything is sent. That is `stream=True` and `messages.stream()` on `wrap_messages`, `stream=True` on `wrap_openai`, and the agent SDK adapters' stream methods.
-- `when` rules and check steps need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps). A tool whose write cannot be read back can still write twice after a crash.
+- A wrapped loop has no `when` rules (run a step only if a condition holds) and no check steps (a last step that reads the real system, so the run is done only if it passes). Both need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps), where Keel runs the steps.
+- A tool whose write cannot be read back can still write twice after a crash.
 - `keel serve` has one shared token, not per-user access control.
 - Not tested against a live model provider in CI. [Crash cases](https://hwennnn.github.io/keel/docs/reference/crash-cases) lists what is tested.
 

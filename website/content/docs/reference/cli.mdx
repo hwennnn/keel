@@ -45,7 +45,7 @@ Every subcommand also takes `--schema S` for runs stored in another Postgres sch
 | --- | --- |
 | `runs signal RUN NAME --payload JSON` | Store a wait's payload (no `--by`). `--occurrence`, `--step` and `--signal-id` address a `wait_for` in a wrapped loop. |
 | `runs approve RUN STEP` / `runs deny RUN STEP` | Decide an approval the run is waiting on. `STEP` is the approval's name, such as `review.send.0`, or its label `review`. `--request ID` is required: the id of the request decided on, as `keel runs show` prints it next to a command to copy. Without it the decision is refused; with the id of a request that is not asked now (asked again since, or another run's) it is refused with `StaleApproval`. Nothing is stored either way. Prints what to run next: `keel runs tick`, or, for a run with no task, "start it again from your code". |
-| `runs retry RUN STEP [--only [STEP ...]]` | Run a stopped run again from a step. With `--only`: that step, the named steps and the checks after them. |
+| `runs retry RUN STEP [--only [STEP ...]]` | Run a stopped run again from a step. With `--only`: that step, the named steps, and the checks and approval steps after them. Other steps keep their results. |
 | `runs label RUN hit\|miss [--step S]` | Mark a run, or one step, a hit or a miss. A step the run does not have is refused, and nothing is stored. |
 | `runs cancel RUN [--allow-unknown]` | Cancel at the next step. Only a `done` run is refused; a `failed` or `denied` run reads `cancelled` afterwards. `--allow-unknown` records a cancel for a run the store does not hold yet. |
 | `runs pause RUN` / `runs pause --tenant T` | Pause one run at the next step boundary, or every run and new start of a tenant. A running run stops there and reads `interrupted`; a waiting run keeps its status. Either way `runs list` and `runs show` add `(paused by NAME)`, `tick` skips it, and a start returns `interrupted` (`POST /runs` answers `503`). A `done` or `cancelled` run is refused. |
@@ -63,6 +63,7 @@ Each action is one call. One that takes `by=` stores who did it and when, and th
 | Start or continue a run | `start_run(TASKS, task, run_id, store=, input=)` | `start TASK RUN --app` | `POST /runs` |
 | Wake every ready run | `tick(TASKS, store)` | `tick --app` | none |
 | Approve or deny | `approve(store, run_id, step, by=, request=)`, `deny(...)` | `approve RUN STEP --request ID --by`, `deny ...` | `POST /runs/<id>/approve`, `/deny` |
+| Signal a wait | `signal(store, run_id, name, payload)` | `signal RUN NAME --payload JSON` | none |
 | Retry from a step | `retry_from(store, run_id, step, by=, only=)` | `retry RUN STEP --by [--only ...]` | `POST /runs/<id>/retry` |
 | Pause and resume a run | `pause_run(store, run_id, by=)`, `resume_run(...)` | `pause RUN --by`, `resume RUN --by` | `POST /runs/<id>/pause`, `/resume` |
 | Pause and resume a tenant | `pause_run(store, tenant="north", by=)`, `resume_run(...)` | `pause --tenant north --by`, `resume ...` | none |
@@ -102,6 +103,7 @@ Each try has `at`, a `cause` (`first`, `retry` for the step's `Retry`, `run_agai
 | --- | --- |
 | `create` | Makes the catalog in a store that has none, and builds a missing index again. Prints one line per change, and nothing when the store was right. A store that records another catalog version is refused and left as it is. |
 | `verify` | Writes nothing. Exits non-zero for a store with no catalog or another catalog version, and names each missing table, column or index. A missing index is repaired by `create`; a missing table or column is not: restore from a backup. |
+| `off` | Only connects. Checks and writes nothing. |
 
 ## `keel grants`
 

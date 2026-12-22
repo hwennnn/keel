@@ -28,12 +28,12 @@ Public means a name listed here. Any other name or module path is internal and c
 | `cancel_run` | [Operator actions](/docs/reference/api/operator-actions#cancel_run) | Record a cancel request and return the stored one; a second call keeps the first. |
 | `CancelRefused` | [Errors](/docs/reference/api/errors#cancelrefused) | Raised by `cancel_run` when the run is `done` or is not in the store. |
 | `Cap` | [Spend and policy](/docs/reference/api/spend-and-policy#cap) | A cap in dollars that counts spend over a window: `Cap(5.00, per="day")`. |
-| `cap` (`keel.wrappers.middleware`) | [Middleware](/docs/reference/api/middleware#cap) | Build the cap layer: reserve, then settle, or release when the call fails. |
-| `CapLayer` (`keel.wrappers.middleware`) | [Middleware](/docs/reference/api/middleware#caplayer) | Reserve before the inner call, settle after it, and release on failure. |
+| `cap` (`keel.wrappers.middleware`) | [Middleware](/docs/reference/api/middleware#cap) | Build the cap layer: reserve, then settle. |
+| `CapLayer` (`keel.wrappers.middleware`) | [Middleware](/docs/reference/api/middleware#caplayer) | Reserve before the inner call and settle after it. |
 | `CheckFailed` | [Errors](/docs/reference/api/errors#checkfailed) | A check step read the real system and found the work not done. |
 | `checkpoint` (`keel.wrappers.middleware`) | [Middleware](/docs/reference/api/middleware#checkpoint) | Build the checkpoint layer, which stores a named step after it completes. |
 | `CheckpointLayer` (`keel.wrappers.middleware`) | [Middleware](/docs/reference/api/middleware#checkpointlayer) | Replay `{run_id}:{step}` once it has completed; requests with no `step` always call the model. |
-| `CheckVerdictError` | [Errors](/docs/reference/api/errors#checkverdicterror) | A check returned a non-verdict; it is not retried (it would return the same) and the run reads `error`. |
+| `CheckVerdictError` | [Errors](/docs/reference/api/errors#checkverdicterror) | A check returned a non-verdict; it is not retried (it would return the same) and the run reads `failed`. |
 | `Clock` (`keel.api`) | [Types and constants](/docs/reference/api/types-and-constants#clock) | Wall-clock seconds, and a `sleep` that moves them. |
 | `Completion` (`keel.llm.types`) | [Model calls](/docs/reference/api/model-calls#completion) | One model turn. |
 | `CompletionRequest` (`keel.llm.types`) | [Model calls](/docs/reference/api/model-calls#completionrequest) | Everything the model needs for one turn. |
@@ -70,7 +70,7 @@ Public means a name listed here. Any other name or module path is internal and c
 | `guarded_tool` (`keel.integrations.langgraph`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_tool-1) |  |
 | `guarded_tool` (`keel.integrations.openai_agents`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_tool-2) |  |
 | `HAIKU` (`keel.spend.pricing`) | [Types and constants](/docs/reference/api/types-and-constants#haiku) | The model id `wrap_messages` prices a turn with by default. |
-| `HoldLost` | [Serving and workers](/docs/reference/api/workers#holdlost) | Settle or release did not match the owner token. |
+| `HoldLost` | [Serving and workers](/docs/reference/api/workers#holdlost) | This worker no longer owns the spend row it tried to renew, settle, release or replace. |
 | `InputMismatch` | [Errors](/docs/reference/api/errors#inputmismatch) | A start passed an `input` or a tenant the run was not first started with. |
 | `install_term_stop` (`keel.runtime.drain`) | [Serving and workers](/docs/reference/api/workers#install_term_stop) | Drain on SIGTERM or SIGINT, and exit with `128 + signum` on a second signal. |
 | `instrument` (`keel.telemetry`) | [Telemetry](/docs/reference/api/telemetry#instrument) | Report every run in this process as OpenTelemetry spans and metrics. |

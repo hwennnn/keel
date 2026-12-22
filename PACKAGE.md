@@ -12,10 +12,10 @@ The distribution is `keel-runtime` and the import is `keel`.
 ## Install
 
 ```bash
-pip install git+https://github.com/hwennnn/keel.git
+pip install keel-runtime
 ```
 
-You need Python 3.11 or newer. Keel is not on PyPI yet; it will be `pip install keel-runtime`.
+You need Python 3.11 or newer. Install an extra by name: `pip install "keel-runtime[serve]"`.
 The extras are `serve`, `postgres`, `anthropic`, `openai`, `temporal`, `otel`, `pydantic-ai`,
 `langgraph` and `openai-agents`; `import keel` needs none of them. `keel serve`, the HTTP API
 and the dashboard, needs the `serve` extra. A live model call
@@ -61,7 +61,8 @@ for start in ("first start", "after sam approves"):
     print(start)
     with wrap_messages(client, store="agent.sqlite", run_id="email-ana", spend_cap=0.05) as guarded:
         try:
-            print(f"  {agent_loop(guarded, tools)} Model calls in all: {len(client.calls)}")
+            answer = agent_loop(guarded, tools)  # your loop, unchanged
+            print(f"  {answer} Model calls in all: {len(client.calls)}")
         except RunSuspended:  # the process may exit here and wait for days
             (asked,) = pending_approvals("agent.sqlite", "email-ana")
             print(f"  waiting on {asked['step']}: {asked['arguments']}")
@@ -79,13 +80,13 @@ after sam approves
 In your code `client` is `anthropic.Anthropic()`; `wrap_openai` does the same for OpenAI.
 `run_id` names one piece of work: start it again with the same id and finished calls are read
 from the store, not paid for again. Use a new id for new work. While a run waits,
-`keel runs show RUN --store agent.sqlite` prints the request and the command that approves it.
+`keel runs show email-ana --store agent.sqlite` prints the request and the command that approves it.
 `keel runs report email-ana --store agent.sqlite` prints the run's record.
 
 ## What Keel adds
 
 Spend caps and loop limits checked before each call, writes that happen once through
-`reconcile`, permissions per tenant, approvals bound to the arguments a person saw, and a
+`reconcile`, permissions per tenant (each customer you run the agent for), approvals bound to the arguments a person saw, and a
 record of every run. It works on your own loop and under the OpenAI Agents SDK, LangGraph and
 Pydantic AI, and writes OpenTelemetry spans. The [docs](https://hwennnn.github.io/keel/docs)
 have a page for each.
@@ -94,9 +95,9 @@ have a page for each.
 
 - Alpha, version 0.1.0, Python only.
 - No streaming: a streamed call is refused before anything is sent. That is `stream=True` and `messages.stream()` on `wrap_messages`, `stream=True` on `wrap_openai`, and the agent SDK adapters' stream methods.
-- `when` rules and check steps need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps), not a wrapped loop.
+- A wrapped loop has no `when` rules (run a step only if a condition holds) and no check steps (a last step that reads the real system, so the run is done only if it passes). Both need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps), where Keel runs the steps.
 - A tool whose write cannot be read back can still write twice after a crash.
-- Not tested against a live model provider in CI. [Guarantees](https://github.com/hwennnn/keel/blob/main/docs/guarantees.md) lists what is.
+- Not tested against a live model provider in CI. [Crash cases](https://hwennnn.github.io/keel/docs/reference/crash-cases) lists what is tested.
 
 ## Next steps
 

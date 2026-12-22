@@ -5,61 +5,66 @@ is one pull request that anyone can prepare. The second part needs the owner's
 accounts. The upload itself is done by `.github/workflows/release.yml` when a
 version tag is pushed, after a person approves it.
 
-Nothing here has been done for 0.1.0 yet. Until the package is on PyPI, the
-docs keep saying "install it from a checkout", because that is still true.
+Where 0.1.0 stands: the repository is public, GitHub Pages is on, and the
+trusted publisher is registered on PyPI. Those steps are marked "done for
+0.1.0" below; they stay here for a later move or a new package. The install
+lines already say `pip install keel-runtime` (step 1). What is left is to check
+the rest of step 11, then tag and approve (step 12).
 
 The distribution name is `keel-runtime` (`keel` is taken on PyPI); the import
-package and the command are `keel`. On 2026-12-19 the name was free on PyPI and
-TestPyPI. Nothing holds it until the first upload; step 11 says how to take it.
+package and the command are `keel`. Nothing holds the name until the first
+upload; step 11 says how to take it.
 
-**The release workflow does not publish yet.** Its `publish` job is skipped
-until the owner has done step 11: created the `pypi` environment with a
-required reviewer, added the trusted publisher on PyPI, and set the
-repository variable `PYPI_PUBLISH` to `true`. Until then a pushed tag only
-builds and checks the files.
+**The release workflow publishes only when asked.** Its `publish` job is
+skipped unless the repository variable `PYPI_PUBLISH` is `true`, and it waits
+for a reviewer in the `pypi` environment (step 11). Without the variable a
+pushed tag only builds and checks the files.
 
 ## Before the tag
 
 One pull request, the release commit. Keep it a draft until every step below
 is done, then mark it ready once.
 
-### 1. Change the strings that say "not released"
+### 1. Check the version, the date and the install lines
 
-Change these in the release commit, not before. Each one is true only once
-the package is on PyPI.
+Done for 0.1.0, apart from the date if the tag is pushed on another day. For
+every release, check each row:
 
-| File | What it says now | What it should say |
-| --- | --- | --- |
-| `CHANGELOG.md`, the first heading | `## 0.1.0 - Unreleased` | `## 0.1.0 - YYYY-MM-DD`, the tag date |
-| `PACKAGE.md` and `README.md`, "Install" | `pip install git+https://github.com/hwennnn/keel.git`, then "not on PyPI yet" | `pip install keel-runtime` |
-| `README.md`, "Status and limits" | "not on PyPI yet" | drop the words |
-| `README.md`, the badges | the CI badge only | add `img.shields.io/pypi/v/keel-runtime`, `/pypi/pyversions/keel-runtime` and `/github/license/hwennnn/keel` |
-| `website/app/(home)/page.tsx`, `installCommand` | `pip install git+https://github.com/hwennnn/keel.git` | `pip install keel-runtime` |
-| `website/content/docs/getting-started/quickstart.mdx`, "Install" | "not on PyPI yet", the `git clone` block and `pip install .` | `pip install keel-runtime`; keep the clone, which holds the example |
-| `website/content/docs/why-keel.mdx`, "When not to use Keel" | "Keel is alpha (0.1.0) and not on PyPI yet" | "Keel is alpha (0.1.0)" |
-| `website/content/docs/project/index.mdx` | "not on PyPI yet" | drop the words |
-| `website/content/docs/guides/production.mdx` | `pip install ".[postgres]"` and `".[serve]"` | `pip install "keel-runtime[postgres]"` and `"keel-runtime[serve]"` |
-| `website/content/docs/guides/dashboard.mdx` and `getting-started/quickstart.mdx`, the dashboard | `pip install ".[serve]"` | `pip install "keel-runtime[serve]"` |
-| `website/content/docs/guides/temporal.mdx` | `pip install ".[temporal]"` | `pip install "keel-runtime[temporal]"` |
-| `website/content/docs/guides/integrations.mdx`, and the three commands in `examples/README.md`, "Under an agent SDK" | `pip install ".[pydantic-ai]"`, `".[langgraph]"` and `".[openai-agents]"` | `pip install "keel-runtime[pydantic-ai]"` and so on |
+| File | What it must say |
+| --- | --- |
+| `CHANGELOG.md`, the first heading | `## X.Y.Z - YYYY-MM-DD`, the tag date |
+| `pyproject.toml` and `src/keel/__init__.py` | the version; the packaging test compares the two |
+| `PACKAGE.md` and `README.md`, "Install" | `pip install keel-runtime`, and `pip install "keel-runtime[serve]"` for an extra |
+| `README.md`, the badges | CI, `img.shields.io/pypi/v/keel-runtime`, `/pypi/pyversions/keel-runtime` and `/github/license/hwennnn/keel` |
+| `website/app/(home)/page.tsx`, `installCommand` | `pip install keel-runtime` |
+| `website/content/docs/getting-started/quickstart.mdx`, "Install" | `pip install keel-runtime`; it keeps the `git clone`, which holds the example |
+| `website/content/docs/guides/production.mdx` | `pip install "keel-runtime[postgres]"` and `"keel-runtime[serve]"` |
+| `website/content/docs/guides/dashboard.mdx` and `getting-started/quickstart.mdx`, the dashboard | `pip install "keel-runtime[serve]"` |
+| `website/content/docs/guides/temporal.mdx` | `pip install "keel-runtime[temporal]"` |
+| `website/content/docs/guides/integrations.mdx` | `pip install "keel-runtime[pydantic-ai]"`, `"keel-runtime[langgraph]"` and `"keel-runtime[openai-agents]"` |
+| `website/content/docs/guides/telemetry.mdx` | `pip install "keel-runtime[otel]"` |
+
+No page says "not on PyPI yet" or "once Keel is on PyPI". The
+`git+https://github.com/hwennnn/keel.git` form appears only as the way to
+install a commit that is not released yet. `examples/README.md` keeps
+`pip install ".[pydantic-ai]"` and the like: the examples are not in the wheel,
+so they run from a checkout.
 
 `PACKAGE.md` is the long description PyPI shows. It cannot be edited after
 an upload, so read it once more as a stranger would.
 
 `tests/docs/test_docs.py` and `tests/packaging/test_packaging.py` hold the README
 and `PACKAGE.md` quickstarts and their sentence about extras together: change both at
-once. The hint `keel` prints for a missing extra already names `keel-runtime[...]`.
+once. The hint `keel` prints for a missing extra names `keel-runtime[...]` too.
 
-Find anything the table missed:
+Find anything the table missed. The first two commands must print nothing, and
+the third only the lines for an unreleased commit:
 
 ```bash
 git grep -n -i "not on pypi\|pypi yet\|Unreleased" -- . ':!docs/RELEASING.md'
 git grep -n 'pip install "\.\[' -- README.md PACKAGE.md website/content
+git grep -n -i 'git+https\|is on pypi' -- . ':!docs/RELEASING.md'
 ```
-
-For a later release, also change the version in the two places that hold it,
-`pyproject.toml` and `src/keel/__init__.py`. The packaging test compares
-them.
 
 ### 2. Check the public surface
 
@@ -161,8 +166,9 @@ rebase runs everything again.
 
 ### 8. Remove private names from GitHub
 
-Do this before the repository is made public. A public repository shows its
-whole history, its issues and its pull requests.
+Done for 0.1.0: the repository is public. This step is for a repository that
+is still private. Do it before the repository is made public. A public
+repository shows its whole history, its issues and its pull requests.
 
 1. Issues. Search the issue titles, bodies and comments, open and closed,
    for the name. Delete each issue that has it. An edit is
@@ -184,11 +190,16 @@ whole history, its issues and its pull requests.
 
 ### 9. Tidy the repository
 
+Done for 0.1.0.
+
 A new public repository started from one squashed commit has nothing to tidy: keep
 the old one private and skip this step. Otherwise close the open pull requests that
 are not Keel work, and delete merged and stale branches.
 
 ### 10. Make the repository public and turn on the docs site
+
+Done for 0.1.0: the repository is public and Pages is on (items 1 to 4). After
+each push that changes the site, do items 5 and 6.
 
 1. Check that the account name in `pyproject.toml` `[project.urls]`, `PACKAGE.md`,
    `README.md`, `SECURITY.md` and the site is the one that holds the public repository
@@ -205,7 +216,7 @@ are not Keel work, and delete merged and stale branches.
 7. Set the repository description, the homepage (the docs URL) and topics.
 
 Do this before the upload in step 12. PyPI shows these links, and the long
-description cannot be changed afterwards.
+description of an uploaded version cannot be changed.
 
 ### 11. Set up trusted publishing and take the name
 
@@ -213,8 +224,11 @@ The release workflow publishes with PyPI trusted publishing: PyPI trusts one
 repository, one workflow file and one environment, and GitHub gives the job
 a short-lived token. No PyPI token is stored in GitHub.
 
-1. Check the name is still free: `https://pypi.org/pypi/keel-runtime/json`
-   must answer `404`.
+For 0.1.0 the trusted publisher is registered (item 3). Check items 4 and 5
+before the tag.
+
+1. Before the first upload, check the name is still free:
+   `https://pypi.org/pypi/keel-runtime/json` must answer `404`.
 2. TestPyPI first. Upload the files from step 4 by hand and install from
    there in a fresh virtual environment. This also proves PyPI accepts the
    metadata (hatchling writes metadata version 2.5):

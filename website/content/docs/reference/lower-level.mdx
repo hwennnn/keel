@@ -48,7 +48,7 @@ On Postgres, `keel grants` prints the `GRANT` statements for each role. See [Run
 | `late_billed`, `late_billed_usd` | Settled rows for calls that returned after their lease was lost. |
 | `own`, `with_children`, `child_runs` | The run's own spend, the spend with every run below it, and how many those are. |
 | `waiting`, `wait_name`, `wait_deadline` | A wait is pending, its name, and when it times out (UTC) or `None`. |
-| `cancelled`, `failed`, `stopped_by_cap` | A cancel is stored; the run stopped as failed; a spend cap stopped it. |
+| `cancelled`, `failed`, `stopped_by_cap`, `stopped_by_limit` | A cancel is stored; the run stopped as failed; a spend cap, or a loop limit, stopped it. |
 | `paused`, `pause_reason` | The run or its tenant is paused, and by whom. |
 | `fenced` | Spans whose status is `fenced`: a worker that lost its lease. |
 

@@ -63,7 +63,7 @@ A tenant or account cap counts everything ever spent, unless you give it a windo
 
 The refused run goes on once the window turns: start it again, or let `keel runs tick` do it. In the policy file the window is `tenant_cap_per` or `account_cap_per`.
 
-A window works only on a tenant or account cap. A run's or tool's `spend_cap`, a wrapper's `spend_cap` and a provider cap count everything ever charged, so a `Cap` with a window there raises `ValueError` instead of being ignored.
+A window works only on a tenant or account cap. A run's or tool's `spend_cap`, a wrapper's `spend_cap` and a provider cap count everything ever charged, so a `Cap` with a window there is refused when you build it, instead of being ignored: `WrapError` on a wrapper, `PolicyError` in a policy, `ValueError` on a tool.
 
 ## Stop a runaway loop
 
@@ -97,7 +97,7 @@ Keel reserves the cost before the tool runs, and a call that does not fit raises
 
 ## A model with no price
 
-Keel does not guess what a call costs. A model id its price table does not know raises `UnknownPrice` before the call; give the price with `rates=`:
+Keel does not guess what a call costs. A model id its price table does not know raises `UnknownPrice` before the call (a `KeelError`, in `keel.spend.pricing`); give the price with `rates=`:
 
 <include cwd lang="python" meta='title="docs/snippets/wrapped_runs.py (price)"'>../docs/snippets/wrapped_runs.py#price</include>
 
@@ -105,25 +105,55 @@ Keel does not guess what a call costs. A model id its price table does not know 
 
 ## Limits
 
-- **A cap can be passed by each call in flight.** See [how far a cap can be passed](#how-far-a-cap-can-be-passed) below.
-- **A crash can leave a hold.** A call made outside a step (a loose wrapped call, `SpendGuard.authorize`) reserves with no lease. A wrapped call's process renews the hold every 10 minutes while that call is in flight, so a slow call keeps counting in every window and is not listed as stuck. Renewal is bounded: it stops as soon as the call is gone (it returned, raised, or was dropped without settling), and after 4 hours at most even for a call that hangs, so a leaked hold becomes stuck an hour later. A call that hangs past those 4 hours still counts in every window of its own process until it is settled or released. `SpendGuard.authorize` does not renew; `with guard.authorized(...) as row_id:` does, while the block runs. If the process dies, or renewal stops, before the call settles, the hold counts in every window for one hour, then only in the window it was made in and in lifetime caps. `keel runs health` lists it as a stuck hold; free it with `keel runs release-hold ID --by NAME` or the Release button on the dashboard. Releasing frees the cap room the hold took. If the call answers after all, its charge is still recorded, marked late, and counts toward the caps again; nothing is lost from the bill. See [Run in production](/docs/guides/production#know-that-tick-runs).
-- **`with guard.authorized(...)` never drops a hold the provider may have billed.** It releases the hold only when the call never reached the provider: the block raised `keel.NotSent` (`NetworkDisabled` is one), or called `guard.release(row_id)` itself. In every other case a hold still reserved when the block ends is settled at its full estimate: a timeout, an error after the answer came (your own parsing), a cancel, or a block that never called `settle`. A bare `authorize` hold counts until it is settled, released, or stuck past its hour; it is never dropped.
-- **Each request that went out is charged, and only those.** An anthropic or openai client retries a failed request itself (`max_retries`, 2 by default), unseen by Keel. `wrap_messages` and `wrap_openai` call it as `client.with_options(max_retries=0)` and make `max_retries + 1` tries themselves, keeping your timeout; `max_retries=0` is one try. A request hook on the client's httpx or httpx2 client counts what each try sent. A try is released only on proof that nothing went out: the hook is on the transport the try used, it saw no request, and the try raised `keel.NotSent`, a refused connection, or an error the SDK raises from its own checks before sending (its "streaming is required" refusal, a missing argument). Every other try is charged unless the provider's answer proves it was not billed. So a request over a WebSocket (the Agents SDK's `OpenAIResponsesWSModel`, Pydantic AI's `openai_transport="websocket"`), or any transport the hook does not see, is charged. The OpenAI Agents SDK and Pydantic AI adapters do the same for the inner model's client, and Pydantic AI's per-run `max_retries` sets Keel's tries. A client Keel cannot hook (a fake, your own) is judged by its error alone. Keel's retries honour the provider as the SDKs did: `x-should-retry`, `retry-after-ms` and `Retry-After` in seconds or as an HTTP date; a wait over 60 seconds is ignored for the backoff, and the waits stop at `RetryPolicy.total_seconds`.
-- **A refused connection is not charged.** Keel recognises a connection that never opened from httpx, httpx2 (anthropic 2.x, openai 3.x), requests, urllib3 and aiohttp, behind an SDK's `APIConnectionError` too. A try that failed in a way Keel cannot place is charged at the estimate on a row whose key ends in `#est#billed`. If the provider's usage shows it was not billed, `keel runs void-charge ID --by NAME --note WHY` takes it out. It never voids a bill the provider reported.
+- **A cap can be passed by the calls in flight.** See [how far a cap can be passed](#how-far-a-cap-can-be-passed) below.
+- **A crash can leave a hold.** A hold is a reservation whose call has not settled. `keel runs health` lists one a dead process left as a stuck hold. See [holds a crash leaves](#holds-a-crash-leaves) below.
+- **Each request that went out is charged, and only those.** A failed try is free only on proof that nothing was sent. See [what a failed try costs](#what-a-failed-try-costs) below.
 - **Prices** come from Keel's price table for the model id, from `rates=`, or from the `KEEL_PRICE_*` variables in [Configuration](/docs/reference/configuration).
 
 ## How far a cap can be passed
 
-A cap is checked when a call reserves its estimate, not when it settles. A function model settles at the `call_cost` it reserved, so its run stops at the cap. A provider client reserves an estimate from the prompt and its most output tokens, at the price table's rate, and settles at the price the provider reports. A call priced above its estimate can leave the total past the cap by its price minus its estimate.
+A cap is checked when a call reserves its estimate, not when it settles. A provider client reserves an estimate from the prompt and the most output tokens the call may write, at the price table's rate. It settles at the price the provider reports. A call priced above its estimate can leave the total past the cap by its price minus its estimate.
+
+A [step list](/docs/add-keel/steps) whose model is a plain function is different: it settles at the fixed `call_cost` it reserved, so its run stops at the cap.
 
 - **Calls one after another pass the cap once.** The next reservation sees the total and is refused before it is sent. Under a $0.50 cap, calls priced $0.20 with $0.077 estimates settle $0.60 and stop.
-- **Calls in flight at once each add their own difference.** Each reserved under the cap before any of them settled. Six concurrent calls through one `wrap_model` under a $0.50 cap reserve $0.46 together, are all sent, and settle $1.20. A run's own steps call the model one at a time, so this happens on one run cap only when you call a wrapped client concurrently or child runs spend against a parent's cap. The account and tenant caps cover many runs, so each run with a call in flight adds one.
-- **Two other rows can pass a cap, each the price of a call that already ran.** A late bill (`late_billed`) is a call that returned after its lease was lost; while that lease was due no cap counted the row, so calls reserved meanwhile may have taken its room. A provider's bill for a failed call (`#billed`) is recorded, and the call then raises `BudgetExceeded`.
-- **A window passes its cap by no more than that.** A `Cap` with a window counts every live reservation plus the charges settled in the window. A reservation claimed back after a crash and a late bill count in the window they were claimed or settled in, and a call in flight across midnight counts in the new day. A seeded property test checks the bound over random reservations, settles, crashes and late bills across day and month boundaries.
-- **A run in a tree is checked against the root.** A call in a run with a parent or with child runs is checked against what the root run charged with every run below it (`with_children.charged_usd`), held to the calling run's own `spend_cap`.
-- **A reservation counts while its lease is live,** in the cap check and in every view. One whose lease ran out counts nowhere; the run page lists it as `expired, not counted`.
+- **Calls in flight at once each add their own difference.** Each reserved under the cap before any of them settled. Six calls at once through one wrapped model under a $0.50 cap reserve $0.46 together, are all sent, and settle $1.20. A run's own steps call the model one at a time. So one run passes its cap this way only when you call a wrapped client from several threads or tasks at once, or when child runs (runs started inside another run) spend against the parent's cap. The account and tenant caps cover many runs, so each run with a call in flight adds one.
+- **A late bill can pass a cap.** A lease is the claim a live process keeps renewing on the call it runs. A call that returned after its lease was lost is still charged, on a row marked `late_billed`. Between the lease running out and the call returning, no cap counted that row, so calls reserved meanwhile may have taken its room.
+- **So can a provider's bill for a failed call.** It is recorded on a row whose key ends in `#billed`, and the call then raises `BudgetExceeded`.
+- **A window passes its cap by no more than that.** A `Cap` with a window counts every live reservation plus the charges settled in the window. A reservation claimed back after a crash and a late bill count in the window they were claimed or settled in. A call in flight across midnight counts in the new day.
+- **A run in a tree is checked against the root.** A call in a run with a parent or with child runs is checked against what the root run charged with every run below it (`with_children.charged_usd` in the report), held to the calling run's own `spend_cap`.
+- **A reservation counts while its lease is live,** in the cap check and in every view. One whose lease ran out counts nowhere. The run page lists it as `expired, not counted`.
 
 A cap bounds what Keel sends. It does not promise that a provider charges no more than the estimate.
+
+## Holds a crash leaves
+
+Keel reserves a call's estimate before it sends the call. Until the call settles, that reservation is a hold on the cap.
+
+- **While the call runs,** its process renews the hold every 10 minutes, so a slow call keeps counting and is not listed as stuck. Renewal stops when the call returns or raises. For a call that hangs it stops after 4 hours; the hold still counts in that process until it is settled or released.
+- **If the process dies** before the call settles, the hold counts in every window for one hour. After that it counts only in the window it was made in and in caps with no window, and `keel runs health` lists it as a stuck hold.
+- **Free a stuck hold** with `keel runs release-hold ID --by NAME` or the Release button on the dashboard. That gives back the cap room it took. If the call answers after all, its charge is still recorded, marked late, and counts toward the caps again. Nothing is lost from the bill.
+
+[Run in production](/docs/guides/production#know-that-tick-runs) says how to watch for stuck holds.
+
+`SpendGuard`, in `keel.spend.guard`, is the lower-level class for reserving and settling a call yourself:
+
+- `guard.authorize(...)` does not renew its hold. The hold counts until it is settled, released or stuck past its hour. It is never dropped.
+- `with guard.authorized(...) as row_id:` renews the hold while the block runs. It releases the hold only when the call never reached the provider: the block raised `keel.NotSent` (`NetworkDisabled` is one) or called `guard.release(row_id)`.
+- In every other case, a hold still reserved when the block ends is settled at its full estimate. That covers a timeout, an error after the answer came, a cancel, and a block that never called `settle`. A hold the provider may have billed is never dropped.
+
+## What a failed try costs
+
+An `anthropic` or `openai` client retries a failed request itself (`max_retries`, 2 by default), where Keel cannot see it. So `wrap_messages` and `wrap_openai` call the client with its retries off (`client.with_options(max_retries=0)`) and make the `max_retries + 1` tries themselves, keeping your timeout. `max_retries=0` is one try.
+
+- **A try is released only on proof that nothing went out.** Keel puts a request hook on the client's httpx or httpx2 client, which counts what each try sent. A try is free when the hook is on the transport the try used, it saw no request, and the try raised one of these: `keel.NotSent`, a refused connection, or an error the SDK raises from its own checks before sending (a missing argument, its "streaming is required" refusal).
+- **Every other try is charged,** unless the provider's answer proves it was not billed. That includes a request on a transport the hook does not see, such as a WebSocket (the Agents SDK's `OpenAIResponsesWSModel`, Pydantic AI's `openai_transport="websocket"`).
+- **A client Keel cannot hook** (a fake, your own) is judged by its error alone.
+- **A refused connection is not charged.** Keel recognises a connection that never opened from httpx, httpx2 (anthropic 2.x, openai 3.x), requests, urllib3 and aiohttp, behind an SDK's `APIConnectionError` too.
+- **A try that failed in a way Keel cannot place is charged at the estimate,** on a row whose key ends in `#est#billed`. If the provider's usage shows it was not billed, `keel runs void-charge ID --by NAME --note WHY` takes it out. It never voids a bill the provider reported.
+- **Keel's retries wait as the SDKs do.** They honour `x-should-retry`, `retry-after-ms` and `Retry-After`, in seconds or as an HTTP date. A wait over 60 seconds is ignored for the backoff, and the waits stop at the retry budget, [`RetryPolicy.total_seconds`](/docs/reference/api/types-and-constants#retrypolicy).
+
+The OpenAI Agents SDK and Pydantic AI adapters do the same for the inner model's client. Pydantic AI's per-run `max_retries` sets Keel's tries.
 
 <Note>
 If you can only stop a run after it overspends, it has no budget. Keel decides before the call.

@@ -10,7 +10,7 @@ Use this when you already run Temporal and let Keel run the steps (a [step list]
 One attempt of the run is one activity, not one activity per model call. That is safe here because finished steps are read from the Keel store: a retried attempt repeats none of them and does not bill them again.
 
 ```bash
-pip install ".[temporal]"
+pip install "keel-runtime[temporal]"
 ```
 
 ## The task table

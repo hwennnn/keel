@@ -65,7 +65,7 @@ The body is the one `keel runs show --json` prints. With `--queue`, a run the qu
 | `spend_cap`, `stopped_by_cap`, `stopped_by_limit` | The run's cap, or `null`, and whether a spend cap or a loop limit stopped it. |
 | `own`, `with_children`, `child_runs` | The run's own spend, and the spend with every run below it. |
 | `input` | The input the run was started with, masked as the report masks it. |
-| `waiting_on` | `{"step", "kind", "deadline", "request", "call"}` for a `waiting` run, else `null`. `request` is on an approval only: the id an approve or deny must name. `call` is on a tool call's approval only: the tool and its arguments as the approver sees them (registered secrets and known credential formats masked). |
+| `waiting_on` | `{"step", "kind", "deadline", "request", "call"}` for a `waiting` run, else `null`. `request` is on an approval only: the id an approve or deny must name. `call` is on an approval that has something to show: for a tool call's approval, the tool and its arguments as the approver sees them (registered secrets and known credential formats masked); for an approval step given `shows=`, `{"shows": {...}}`. |
 | `wait` | For a `waiting` run: `{"name", "kind", "occurrence", "step", "request"?}`, the wait row as stored, else `null`. |
 | `reopened` | Each time a start reopened the run because its step list had a step the run never ran. |
 | `steps` | The run's steps in task order, as in the report: `name`, `kind`, `at`, `status`, `result` and `attempts`. |
@@ -91,6 +91,7 @@ Without `--queue`. For a status word (`done`, `waiting`, `denied`, `failed`, `ca
 | `408` | `Request Timeout`: the request stalled for 2 seconds, or took longer than `--request-seconds`. |
 | `413`, `415` | A body larger than 65536 bytes; a `Content-Type` that is not `application/json`. |
 | `422` | `PolicyError`: the policy rejected the run, or a cap is set under a variable Keel no longer reads. |
+| `429` | `LoopLimit`: a wrapped or SDK run reached `max_turns`, `max_tool_calls` or `max_repeats`. Nothing was sent. `keel runs tick` does not start it again. |
 | `500` | `InternalError`. A step that raised is also `500`, and `GET /runs/<id>` then reads `failed` with the step and the error. |
 
 `detail` is the error's message, masked broadly, as every way out but the approval view masks it ([Permissions](/docs/add-keel/permissions#what-counts-as-a-secret)).

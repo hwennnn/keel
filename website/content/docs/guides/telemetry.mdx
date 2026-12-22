@@ -3,7 +3,7 @@ title: Telemetry
 description: Send every Keel run to your observability stack through OpenTelemetry. One line, your OpenTelemetry setup, GenAI convention names, and Keel's own facts as keel.* attributes.
 ---
 
-After this page every run shows up in Langfuse, Phoenix, LangSmith, Datadog, Honeycomb, Grafana Tempo, Jaeger or any OTLP collector. Keel uses OpenTelemetry, not a vendor SDK. Install the extra with `pip install "keel-runtime[otel] @ git+https://github.com/hwennnn/keel.git"`, then add one line where your app starts:
+After this page every run shows up in Langfuse, Phoenix, LangSmith, Datadog, Honeycomb, Grafana Tempo, Jaeger or any OTLP collector. Keel uses OpenTelemetry, not a vendor SDK. Install the extra with `pip install "keel-runtime[otel]"`, then add one line where your app starts:
 
 <include cwd lang="python" meta='title="docs/snippets/telemetry_start.py"'>../docs/snippets/telemetry_start.py#start</include>
 
@@ -78,7 +78,7 @@ Keel follows release v0.1.0 (2026-11-21, status Development) of the GenAI semant
 
 Beside the `gen_ai.*` names above and `error.type`:
 
-- **Attributes:** `keel.approval.by`, `keel.approval.deadline`, `keel.approval.step`, `keel.attempt`, `keel.cap.holder`, `keel.cap.name`, `keel.cost.usd`, `keel.limit.count`, `keel.limit.name`, `keel.limit.value`, `keel.model`, `keel.operator.action`, `keel.operator.by`, `keel.permission.access`, `keel.permission.reason`, `keel.replay.of`, `keel.replayed`, `keel.run.id`, `keel.run.status`, `keel.run.surface`, `keel.spend.late`, `keel.spend.row`, `keel.spend.usd`, `keel.step`, `keel.store`, `keel.task`, `keel.tenant`, `keel.tool.access`, `keel.tool.outcome`, `keel.tool.system`.
+- **Attributes:** `keel.approval.by`, `keel.approval.deadline`, `keel.approval.step`, `keel.attempt`, `keel.cap.holder`, `keel.cap.name`, `keel.cost.usd`, `keel.limit.count`, `keel.limit.name`, `keel.limit.value`, `keel.model`, `keel.operator.action`, `keel.operator.by`, `keel.permission.access`, `keel.replay.of`, `keel.replayed`, `keel.run.id`, `keel.run.status`, `keel.run.surface`, `keel.spend.late`, `keel.spend.row`, `keel.spend.usd`, `keel.step`, `keel.store`, `keel.task`, `keel.tenant`, `keel.tool.access`, `keel.tool.outcome`, `keel.tool.system`.
 - **Tool outcomes** (`keel.tool.outcome`): `already_done`, `failed`, `ran`, `refused`, `replayed`, `stopped`.
 - **Span events:** `keel.approval.approved`, `keel.approval.asked`, `keel.approval.denied`, `keel.cap.refused`, `keel.check.failed`, `keel.limit.refused`, `keel.permission.refused`, `keel.spend.reserved`, `keel.spend.settled`.
 - **Operator actions,** an event on the run's open span or else a short span that carries `keel.run.id`: `keel.operator.cancel`, `keel.operator.pause`, `keel.operator.resume`, `keel.operator.retry`.

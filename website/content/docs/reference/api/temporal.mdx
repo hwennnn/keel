@@ -143,9 +143,12 @@ Run attempts until the task finishes, waking a waiting run on a signal or its de
 
 The `signal`, `approve` and `deny` signals store the same rows as
 `keel.signal` and `keel.approve` before the next attempt. A write the runtime refuses
-because it can never apply is logged and dropped. Any other failed write is retried with
-backoff for as long as it takes: a store that is away for a minute loses no approval and
-no cancel. An `approve` or `deny` must name the request its person read
+because it can never apply is logged and dropped. A write that fails because the store is
+away is retried with backoff for as long as it takes: a store that is away for a minute
+loses no approval and no cancel. Any other failed write is retried `DELIVERY_TRIES`
+times, moved behind the other deliveries, and dropped after `DEFER_LIMIT` rounds.
+
+An `approve` or `deny` must name the request its person read
 (`Decision.request`); one without it is refused and dropped, also one sent before the run
 reached its step, since no request existed then for anyone to read. One whose id is not
 asked yet is kept, up to `KEPT_LIMIT` of them, and delivered when an attempt returns

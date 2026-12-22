@@ -77,7 +77,7 @@ A tenant or account cap can count a window instead of all spend:
 | `KEEL_ALLOW_NETWORK` | `1` allows a provider call to open a socket. Only `1` is true. |
 | `KEEL_PROVIDER` | `anthropic`, `openai`, `gemini` or `anthropic-compatible`. |
 | `KEEL_MODEL` | Model id. Unset is the Haiku id for Anthropic and `gpt-5-mini` for OpenAI. |
-| `KEEL_API_KEY`, `KEEL_BASE_URL` | The Anthropic key and base URL when `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` are unset, and those of an Anthropic-compatible provider. The OpenAI client reads neither. |
+| `KEEL_API_KEY`, `KEEL_BASE_URL` | The Anthropic key and base URL when `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` are unset, and those of an Anthropic-compatible provider. The OpenAI client reads `OPENAI_API_KEY` and `OPENAI_BASE_URL` only, and an `OPENAI_API_KEY` with no `KEEL_PROVIDER` and no Anthropic key selects it. With no `KEEL_PROVIDER` and neither of those keys, `KEEL_BASE_URL`, `KEEL_API_KEY` and `KEEL_MODEL` together name any Chat Completions server. |
 | `KEEL_PRICE_IN_PER_MTOK`, `KEEL_PRICE_OUT_PER_MTOK` | Input and output dollars per million tokens. Set both or neither. |
 | `KEEL_MAX_OUTPUT_TOKENS` | Output tokens assumed when a live call's cost is estimated. Unset is 1024. |
 | `KEEL_SPEND_CAP`, `KEEL_ACCOUNT_CAP` | The run cap (unset is 1) and account cap (unset is 10) for a live call made outside a run. Read by `Policy.from_env()` as `spend_cap` and `account_cap`. |
@@ -103,9 +103,10 @@ A tenant or account cap can count a window instead of all spend:
 | `anthropic`, `openai` | The provider SDKs: to pass your own SDK client to `wrap_messages` or `wrap_openai`, and for `provider_client()`. |
 | `temporal` | `temporalio`, to run a task as a Temporal workflow. |
 | `pydantic-ai`, `langgraph`, `openai-agents` | The agent SDK, for its adapter in [`keel.integrations`](/docs/guides/integrations). |
+| `otel` | The OpenTelemetry API, SDK and OTLP exporter over HTTP, for [`keel.telemetry`](/docs/guides/telemetry). |
 | `dev` | pytest, ruff and the build tools. |
 
-From a checkout: `python -m pip install ".[postgres]"`. `import keel` imports none of them, and the core install depends only on `httpx`. `provider_client()` builds the `anthropic` or `openai` SDK's client, so it needs that extra, and a missing one raises `MissingExtra` with the `pip install` line. It refuses to build one unless `KEEL_ALLOW_NETWORK=1`, so a key on its own never dials out.
+Install one by name: `pip install "keel-runtime[postgres]"`. `import keel` imports none of them, and the core install depends only on `httpx`. `provider_client()` builds the `anthropic` or `openai` SDK's client, so it needs that extra, and a missing one raises `MissingExtra` with the `pip install` line. It refuses to build one unless `KEEL_ALLOW_NETWORK=1`, so a key on its own never dials out.
 
 Set `ANTHROPIC_API_KEY`, or `KEEL_PROVIDER=openai` and `OPENAI_API_KEY`, and pass `model=provider_client()`.
 

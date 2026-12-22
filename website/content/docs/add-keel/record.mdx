@@ -23,7 +23,7 @@ The record needs no extra code. This agent's policy does not allow `mail`, so th
 
 From a shell, `keel runs show` lists every stored step in order:
 
-<include cwd lang="text" meta='title="keel runs show email-ana --store agent.sqlite"'>../docs/snippets/add_record.show.out</include>
+<include cwd lang="text" meta='title="keel runs show email-ana --store PATH"'>../docs/snippets/add_record.show.out</include>
 
 ## Ways to read a run
 
@@ -34,7 +34,7 @@ From a shell, `keel runs show` lists every stored step in order:
 | Status, spend and the stored steps | `keel runs show RUN`, or `run_status(store, run_id)` |
 | Every run in a store | `keel runs list`, or `list_runs(store)` |
 | The run's span tree | `keel traces RUN --store PATH` |
-| A browser | `keel serve --store agent.sqlite`. See [The dashboard](/docs/guides/dashboard). |
+| A browser | `keel serve --store PATH`, which needs the `serve` extra: `pip install "keel-runtime[serve]"`. See [The dashboard](/docs/guides/dashboard). |
 | Your tracing tool | `keel.telemetry.instrument()`. See [Telemetry](/docs/guides/telemetry). |
 
 `wrap_openai` and the agent SDK adapters store the same record, keyed by the `run_id` you pass: see [Agent SDK integrations](/docs/guides/integrations). `keel serve` needs no `--app` to show a wrapped run.

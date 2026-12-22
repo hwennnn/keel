@@ -21,7 +21,10 @@ def cap(
 ) -> CapLayer
 ```
 
-Build the cap layer: reserve, then settle, or release when the call fails.
+Build the cap layer: reserve, then settle.
+
+A failed call is released only when it provably cost nothing; any other failure is billed
+at its estimate.
 
 ### `CapLayer`
 
@@ -37,7 +40,10 @@ class CapLayer(
 )
 ```
 
-Reserve before the inner call, settle after it, and release on failure.
+Reserve before the inner call and settle after it.
+
+A failed call is released only when it provably cost nothing; any other failure is billed
+at its estimate, since the provider may have billed it.
 
 A retry re-entering the layer reuses the open reservation, and a checkpoint replay
 releases its new reservation so a stored answer is not charged again.

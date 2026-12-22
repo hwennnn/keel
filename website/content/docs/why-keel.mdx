@@ -25,7 +25,7 @@ The model proposes; your code decides. Keel is that code, and the store is the p
 
 ## When not to use Keel
 
-- You need a stable API. Keel is alpha (0.1.0) and not on PyPI yet.
+- You need a stable API. Keel is alpha (0.1.0).
 - You stream model output to users. A streamed call is refused before anything is sent: `stream=True` and the `stream()` methods on `wrap_messages` and `wrap_openai`, and the SDK adapters' stream methods.
 - You need per-caller access control over HTTP. `keel serve` has one shared token.
 - You need a language other than Python.

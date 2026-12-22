@@ -49,6 +49,7 @@ Search this page for the start of your error message, or for the status `run()` 
 | `SignalConflict: run <run> approval <name> was asked again after you read it.` | The request changed while you decided: a rerun or a changed input asked it again. Nothing was stored. | Read the request again (`keel runs show`, the dashboard) and decide on what it shows now. |
 | `RetryRefused: run <run> is <status>; it is not retried` | `retry_from` marks only stopped runs: `done`, `failed`, `denied` or `interrupted` by a dead worker. | Wait until the run stops. `has no step <step>` means the run never reached that step. |
 | `UnknownRun: run <run> is not in this store` | No rows for that run id. | Check the store path, the run id and any `schema`. |
+| `RunPruned: run <run> was pruned on <date>; use a new run id` | `keel runs prune` removed the run, and its id stays taken. Nothing was started or charged. | Start the work under a new run id. Keep `--older-than` longer than a retry or a late signal for the same id can take to arrive. |
 
 ## Building a task, and the command line
 
@@ -69,7 +70,7 @@ Search this page for the start of your error message, or for the status `run()` 
 | `UnknownStore: no such store: <path>` | A call or a `keel runs` command named a SQLite file that does not exist. Over HTTP it is `404`. | Check the path and the working directory. Starting a run creates its store. |
 | `MissingExtra: A Postgres store needs the postgres extra. Install it: ...` | The store is a `postgresql://` URL and `psycopg` is not installed. | Run the `pip install` command in the message. |
 | `keel <command>: cannot connect to the store postgresql://user:***@host/db: OperationalError` | The server refused the connection, did not answer, or rejected the user or database. | Check the host, the port and that the server is up. A code after `OperationalError` is the SQLSTATE. |
-| `SchemaMismatch: This store records catalog versions 1, 18, and this Keel opens only catalog 19` | A pre-release Keel wrote the store, or its `schema_migrations` table was changed. Nothing was written. Over HTTP it is `503`. | Point Keel at a new store: a new SQLite file, or a new Postgres schema. This Keel does not upgrade a pre-release store. |
+| `SchemaMismatch: This store records catalog versions 1, 18, and this Keel opens only catalog 19` | The store's `schema_migrations` table records a version other than 19: another build of Keel wrote it, or the table was changed. Nothing was written. Over HTTP it is `503`. | Point Keel at a new store: a new SQLite file, or a new Postgres schema. Keel does not convert the store. |
 | `SchemaMismatch: missing schema version 19` | `keel migrate --mode verify` found a `schema_migrations` table with no version in it. | Run `keel migrate --mode create` on the store as its migrator. |
 | `SchemaMismatch: this store does not match catalog 19:` | A table, column or index is missing, after a partial restore or a change by hand. | Missing indexes: `keel migrate --mode create`. A missing table or column: restore from a backup. |
 | `SchemaMismatch: This store was written by a newer version of Keel` | A newer Keel migrated this store. | Upgrade Keel here. Do not recreate the store. |

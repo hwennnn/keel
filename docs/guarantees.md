@@ -255,7 +255,7 @@ Limits:
   body, every `keel runs` command, `keel traces`, what `keel serve` logs, telemetry content
   capture and Temporal payloads
   (`tests/masking/test_ways_out.py::test_no_route_or_command_shows_a_secret`). It masks the
-  exact values above, whole tokens of a known format (the table in `SECURITY.md`, PEM blocks,
+  exact values above, whole tokens of a known format (the table in [Masking](https://hwennnn.github.io/keel/docs/reference/masking), PEM blocks,
   JWTs), any value under a name with a strong secret word (`password`, `secret`, `api_key`,
   `token` and the rest, plus `KEEL_SECRET_NAMES`), and in text the token after `Bearer`, a
   URL's password and the value after such a name. A text that leaves the process is cut to

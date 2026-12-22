@@ -5,7 +5,7 @@ description: When you'd rather Keel run the steps, write the agent as a list of 
 
 Use this when you'd rather Keel run the steps than keep your own loop. After this page you can write an agent as a list of `Step`s that `run()` runs in order and stores.
 
-A step list (a workflow) fixes the order in your code, and the model fills in the steps. Most agents keep their loop and [wrap it](/docs/add-keel). A step list adds four things a wrapped loop does not have:
+A step list (a workflow) fixes the order in your code, and the model fills in the steps. Most agents keep their loop and [wrap it](/docs/add-keel). A step list adds three things a wrapped loop does not have:
 
 - **An approval with a rule.** `Step(approval=True, when=...)` asks a person only when your function says so, with a deadline.
 - **A check step.** `Step(check=True)` reads the real system at the end, and the run is `done` only if it passes.
@@ -15,7 +15,7 @@ The rest of this page is `examples/email_agent/agent.py`, the email agent as a s
 
 ## What each piece does
 
-The example uses six kinds of piece. The code for each follows.
+The example uses five kinds of piece. The code for each follows.
 
 | Piece | What it does |
 | --- | --- |
@@ -68,7 +68,7 @@ The policy file holds the run's cap, the allow list, and each tenant's grants an
 The example runs five contacts offline, each showing one guardrail. `--dir` keeps the store, so you can read a run afterwards:
 
 ```bash
-python -m examples.email_agent --dir agent
+python -m examples.email_agent --dir examples/.data/steps
 ```
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/email.out</include>
@@ -79,7 +79,7 @@ python -m examples.email_agent --dir agent
 - **di:** tenant `trial` may not send mail, so the run is refused before its first step.
 - **ed:** tenant `north` has spent $0.06 of its $0.07 cap, and the next draft's $0.02 does not fit, so the model is not called.
 
-From a shell, `keel runs report email-cy --store agent/agent.sqlite` prints the denied run's record. None of these runs waits on an approval when the example ends. On a run that does, `keel runs show RUN --store agent/agent.sqlite` prints each request with its id and the `keel runs approve ... --request ID` command that decides it; see [Approval](/docs/add-keel/approval#approve-or-deny). [Run in production](/docs/guides/production) starts the later runs for you.
+From a shell, `keel runs report email-cy --store examples/.data/steps/agent.sqlite` prints the denied run's record. None of these runs waits on an approval when the example ends. On a run that does, `keel runs show RUN --store examples/.data/steps/agent.sqlite` prints each request with its id and the `keel runs approve ... --request ID` command that decides it; see [Approval](/docs/add-keel/approval#approve-or-deny). [Run in production](/docs/guides/production) starts the later runs for you.
 
 ## Next
 

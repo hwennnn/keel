@@ -65,10 +65,12 @@ See what waits, with each request's id, tool and arguments as the call will run 
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/pending.out</include>
 
+Each request's id is random, so yours will differ. The snippet keeps its run, `email-pat`, in `pending.sqlite` in the current folder.
+
 `keel runs show` prints the same from a shell, with the command that decides it:
 
 ```bash
-keel runs show email-ana --store agent.sqlite
+keel runs show email-pat --store pending.sqlite
 ```
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/pending-show.out</include>
@@ -77,9 +79,9 @@ The id is also `waiting_on.request` in a `RunResult` and in `GET /runs/<id>`. Ea
 
 | From | How |
 | --- | --- |
-| Python | `approve(store, "email-ana", "review", by="sam", request="5f0c2a9e41b7", note="good to go")`, or `deny(...)` |
-| The shell | `keel runs approve email-ana review --request 5f0c2a9e41b7 --by sam --note "good to go" --store agent.sqlite`, or `keel runs deny` |
-| HTTP | `POST /runs/email-ana/approve` or `/deny` on `keel serve`, with `request` in the body. See [HTTP](/docs/reference/http). |
+| Python | `approve("pending.sqlite", "email-pat", "review", by="sam", request="5f0c2a9e41b7", note="good to go")`, or `deny(...)` |
+| The shell | `keel runs approve email-pat review --request 5f0c2a9e41b7 --by sam --note "good to go" --store pending.sqlite`, or `keel runs deny` |
+| HTTP | `POST /runs/email-pat/approve` or `/deny` on `keel serve` (needs the `serve` extra), with `request` in the body. See [HTTP](/docs/reference/http). |
 | A browser | The buttons on [the dashboard](/docs/guides/dashboard), which send the id of the request the page shows. |
 
 A decision without the id raises `ApprovalRefused` (`400` over HTTP). One with the id of another request, another run or another tenant, or of a request asked again since, is refused too, and nothing is stored: `StaleApproval` in Python and the CLI, `409` `{"error": "StaleRequest"}` over HTTP. A [Temporal](/docs/guides/temporal) `Decision` needs `request=` as well; one without it is dropped.
@@ -107,7 +109,7 @@ The dict is shown wherever the call is: `pending_approvals`, `keel runs show`, `
 ## Limits
 
 - **Nothing wakes a run by itself.** Start the run id again, or run `keel runs tick` from cron: see [Run in production](/docs/guides/production).
-- **Deadline.** `wait_for_approval(name, timeout=)` (seconds) fails a run nobody answered on its next start with `WaitTimedOut`. A later decision is refused, and the refusal says how to ask again.
+- **Deadline.** `wait_for_approval(name, timeout=)` (seconds) fails a run nobody answered on its next start with `WaitTimedOut`. A later decision is refused, and the refusal says how to ask again. An `approval=` on a tool has no deadline: use `wait_for_approval(name, timeout=)` inside the tool for one. A step list's approval step takes `timeout=` too.
 - **Async.** In an async loop, `await wait_for_approval_async(...)` takes the same arguments.
 
 <Note>

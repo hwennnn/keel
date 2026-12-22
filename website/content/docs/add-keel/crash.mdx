@@ -39,6 +39,8 @@ The same holds with tools. In `examples/email_loop.py`, the program the [Quickst
 | During a model call, before its reply was stored | Calls the model again. A turn that returned is not called again and is billed once. |
 | During a tool that writes | Runs the tool again, unless [`reconcile`](/docs/add-keel/retries) finds the write. |
 
+A stored tool error replays too. It is raised again with the same text, as the same class when that class's module is loaded, and as a [`ReplayedError`](/docs/reference/api/errors#replayederror) otherwise.
+
 `wrap_openai` replays the same way. On an agent SDK, start the run again with the same `store` and `run_id` in a new `guarded_model`: see [Agent SDK integrations](/docs/guides/integrations).
 
 ## Limits

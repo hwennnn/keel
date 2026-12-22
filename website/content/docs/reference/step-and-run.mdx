@@ -21,6 +21,7 @@ Use this page to look up a field of `Step`, an argument of `run()`, or what a re
 | `approval` | `False` | A wait whose signal is a decision from `approve` or `deny`. See [Approval](/docs/add-keel/approval). |
 | `timeout` | `None` | Seconds from the first time the run reaches a wait or approval. Only on those steps. |
 | `until` | `None` | A function that returns the deadline as an aware `datetime`. Not with `timeout`. |
+| `shows` | `None` | On an approval step only: what the approver reads, a dict of JSON values or a function of `prior` and `input` that returns one. Part of the request: when it changes, the approval asks again. |
 | `on_timeout` | `"stop"` | `"stop"` ends the run `failed`. `"continue"` moves on with `{"timed_out": True}`. An approval must stay `"stop"`. |
 | `check` | `False` | Makes a tool step a check: its function decides whether the run is done. |
 | `retry` | `None` | A `Retry`: how often a step that raises is tried again inside one `run()`. Not on a wait or an approval. |

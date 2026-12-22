@@ -56,7 +56,7 @@ One email is sent, and no finished turn runs again. The decision holds for the a
 
 | | Pydantic AI | LangGraph | OpenAI Agents SDK |
 | --- | --- | --- | --- |
-| Install | `pip install "keel-runtime[pydantic-ai] @ git+https://github.com/hwennnn/keel.git"` | `pip install "keel-runtime[langgraph] @ git+https://github.com/hwennnn/keel.git"` | `pip install "keel-runtime[openai-agents] @ git+https://github.com/hwennnn/keel.git"` |
+| Install | `pip install "keel-runtime[pydantic-ai]"` | `pip install "keel-runtime[langgraph]"` | `pip install "keel-runtime[openai-agents]"` |
 | Import from | `keel.integrations.pydantic_ai` | `keel.integrations.langgraph` | `keel.integrations.openai_agents` |
 | Build the agent | `Agent(model, tools=[...])` | `create_agent(model, [...])`, from `langchain.agents` | `Agent(name=, model=model, tools=[...])` |
 | Run it | `agent.run_sync(prompt)` | `agent.invoke({"messages": [...]})` | `await run_agent(agent, prompt)` |
@@ -64,7 +64,7 @@ One email is sent, and no finished turn runs again. The decision holds for the a
 | A tool is | A Pydantic AI tool | A `KeelTool`, a LangChain `StructuredTool` | A function tool |
 | Full program | [`pydantic_ai_email.py`](https://github.com/hwennnn/keel/blob/main/examples/integrations/pydantic_ai_email.py) | [`langgraph_email.py`](https://github.com/hwennnn/keel/blob/main/examples/integrations/langgraph_email.py) | [`openai_agents_email.py`](https://github.com/hwennnn/keel/blob/main/examples/integrations/openai_agents_email.py) |
 
-No SDK is installed with Keel. Importing an adapter without its SDK raises `MissingExtra` with the install line. Once Keel is on PyPI, the install is `pip install "keel-runtime[pydantic-ai]"`. A real model needs its provider's key, and a model id Keel has no price for needs `priced_as=`: see [Use a live model](/docs/guides/live-model).
+No SDK is installed with Keel. Importing an adapter without its SDK raises `MissingExtra` with the install line. A real model needs its provider's key, and a model id Keel has no price for needs `priced_as=`: see [Use a live model](/docs/guides/live-model).
 
 Two details differ:
 

@@ -9,11 +9,11 @@ Use this page to read a store with SQL, to check or repair one, or to keep one s
 
 A store that already holds a table of one of these names that Keel did not make, such as another tool's `schema_migrations` or `events`, is refused and left as it is: give Keel its own SQLite file or Postgres schema.
 
-A store from a newer Keel is refused, for reads too: upgrade Keel, do not recreate the store. A store that records any other catalog version, such as one a pre-release Keel wrote, is refused for reads and writes alike and left as it is: point Keel at a new store.
+A store from a newer Keel is refused, for reads too: upgrade Keel, do not recreate the store. A store that records any other catalog version is refused for reads and writes alike and left as it is: point Keel at a new store.
 
 ## `events`
 
-The audit log. Keel appends rows and never deletes one. `entity` is the run, `field` says what happened and `value` is JSON. `event_id` is unique, so a run started again does not append the same decision twice.
+The audit log. Keel appends rows; only `keel runs prune` deletes them. `entity` is the run, `field` says what happened and `value` is JSON. `event_id` is unique, so a run started again does not append the same decision twice.
 
 One write changes a row in place: a step's `step_attempt` event is amended as the try ends.
 
@@ -156,7 +156,7 @@ The owner and fence counter of a run's current attempt. Each attempt writes a ne
 
 ## `schema_migrations`
 
-The catalog version this store was created at: one row, 19. Pre-release catalogs recorded 1 to 18, and a store that records any of them is refused.
+The catalog version this store was created at: one row, 19. A store that records a lower version is refused.
 
 [//]: # (columns:schema_migrations)
 
@@ -169,7 +169,7 @@ The catalog version this store was created at: one row, 19. Pre-release catalogs
 
 ## Checking and repairing a store
 
-Any open creates the catalog in a store that has none. `keel migrate --mode verify` checks the version, every table, column and index, and changes nothing. `keel migrate --mode create`, or a caller whose policy has the `migrator` role, also builds a missing or invalid index again, as after a restore that left indexes out; it does not put back a lost table or column.
+An open with no policy creates the catalog in a store that has none. With a policy, only the migrator does: run `keel migrate` once. `keel migrate --mode verify` checks the version, every table, column and index, and changes nothing. `keel migrate --mode create`, or a caller whose policy has the `migrator` role, also builds a missing or invalid index again, as after a restore that left indexes out; it does not put back a lost table or column.
 
 A repair is one transaction that holds the store's write lock, so writers wait and a failed repair changes nothing. On Postgres the indexes are built first with `CREATE INDEX CONCURRENTLY`, so workers keep writing; a build that is stopped is dropped and built again by the next `keel migrate`. After a restore, run `keel migrate --mode verify`.
 
@@ -197,7 +197,7 @@ keel runs prune --older-than 30d --store "$KEEL_STORE"
 - **What it leaves.** A run that is `running`, `waiting`, `queued` or `interrupted`; a finished run with a live lease, deadline, spend hold or queued job; and any run tree that contains one of those. A run goes together with every run below it or not at all.
 - **Caps stay correct.** The account, provider and tenant caps are sums over the ledger. Before a run's rows go, its dollars are added to one kept row per provider, tenant and UTC day under the run id `keel|pruned`, stamped with the day's start, so the sums read the same and a windowed cap counts them in the day they were charged. A run id may not start with `keel|`.
 - **It is safe to interrupt.** It deletes in batches of 100 runs, one transaction each, and checks every run again inside the transaction. It writes one `prune` event with who, the cutoff and the counts.
-- **The run is gone.** Starting the same run id again runs it from its first step and charges again. Keep `--older-than` longer than a retry or a late signal for the same id can take to arrive.
+- **The run is gone, and its id stays taken.** Starting the same run id again raises `RunPruned`: use a new run id. Keep `--older-than` longer than a retry or a late signal for the same id can take to arrive.
 - **Roles and space.** On Postgres, prune as the migrator role; the writer may not delete from most tables. On SQLite the file does not shrink until you run `VACUUM` with the workers stopped.
 
 ## Next

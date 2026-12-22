@@ -40,7 +40,7 @@ To work on an adapter, install its extra as well:
 .venv/bin/pip install -e ".[dev,serve,temporal,postgres,pydantic-ai,langgraph,openai-agents]"
 ```
 
-No API key is required. Tests and the default worker use a scripted
+No API key is required. Tests and the examples use a scripted
 model and do not call a provider.
 
 ## Tests and lint
@@ -52,8 +52,8 @@ model and do not call a provider.
 .venv/bin/pytest
 ```
 
-The line length is 100. Ruff checks the `E`, `F`, `I`, `UP`, and `B`
-rules. `ruff format .` fixes formatting.
+The line length is 100. Ruff checks the `E`, `F`, `I`, `UP` and `B`
+rules and `ASYNC251` (see `[tool.ruff.lint]` in `pyproject.toml`). `ruff format .` fixes formatting.
 
 `mypy` checks `src/keel` and `tests/typing/usage.py` in strict mode.
 The settings are under
@@ -140,7 +140,7 @@ seconds.
 
 Check a change with the local gate. For each of Python 3.11, 3.12,
 3.13, and 3.14 that is on `PATH` or available from `uv`, it builds an
-isolated venv, installs `.[dev,temporal,postgres,anthropic,openai]`,
+isolated venv, installs `.[dev,serve,temporal,postgres,anthropic,openai,otel]`,
 and runs `pytest --strict-markers`.
 
 `ruff check`, `ruff format --check` and `mypy` run once. On 3.14 it also runs `tests/money/test_provider_calls.py` with
@@ -186,7 +186,7 @@ python -m examples.production_quickstart
 | `src/keel/api.py`, `errors.py` | The values a task is built from and returns, and every exception a caller catches. |
 | `src/keel/runtime/` | The in-process runner: the step loop, model and tool steps, waits, control marks, drain, leased jobs. |
 | `src/keel/spend/` | The spend ledger, the caps it checks, the pre-call cap check, and pricing. |
-| `src/keel/llm/` | The model clients. A scripted fake, and provider clients that stay off unless you opt in. |
+| `src/keel/llm/` | The model clients. A scripted fake, and `provider_client()`, which builds the official SDK's client and stays off unless you opt in. |
 | `src/keel/wrappers/` | `wrap`, the middleware layers, and the Anthropic and OpenAI loop wrappers. |
 | `src/keel/store/` | The database: connection, catalog, idempotency, the audit log, traces, Postgres, migrations. |
 | `src/keel/ops/` | Approvals, retry and cancel, the run report, labels and replay, and `keel runs`. |
@@ -215,9 +215,9 @@ Write the description in four parts:
 The [pull request template](.github/PULL_REQUEST_TEMPLATE.md) has these
 headings.
 
-### CI minutes cost money
+### Keep CI runs few
 
-Run the checks above on your machine before you push. CI confirms that a
+Run the checks above before you push. CI confirms that a
 change works. It is not the place to find out.
 
 - Keep a pull request as a draft while it is changing. CI does not run
@@ -237,8 +237,10 @@ the same pull request. Some tests read the docs:
 
 | What | Must be | Test |
 | --- | --- | --- |
-| The README and `PACKAGE.md` program | The whole of `docs/snippets/readme_loop.py`, named in a `<!-- program: ... -->` comment above it, with its output from `docs/snippets/readme_loop.out`; the landing page and the quickstart show the same file | `tests/docs/test_docs.py`, `tests/packaging/test_packaging.py` |
-| The README quickstart | `python -m examples.email_loop`, showing lines of `docs/snippets/email-loop.out` | `tests/docs/test_docs.py` |
+| The `PACKAGE.md` program | The whole of `docs/snippets/readme_loop.py`, named in a `<!-- program: ... -->` comment above it, with its output from `docs/snippets/readme_loop.out`; the landing page and the quickstart show the same file | `tests/docs/test_docs.py`, `tests/packaging/test_packaging.py` |
+| The README snippet | Each line is a line of `docs/snippets/readme_loop.py`, and the output block is `docs/snippets/readme_loop.out` | `tests/docs/test_docs.py` |
+| The README quickstart | `python -m examples.email_loop`, showing the first lines of `docs/snippets/email-loop.out` | `tests/docs/test_docs.py` |
+| The table of known key formats on the Masking page | The formats the masking corpus and the detectors hold | `tests/masking/test_masking_corpus.py` |
 | The configuration and HTTP reference pages | A list of what the code reads | `tests/docs/test_docs.py` |
 | Every link to the site | A page that exists | `tests/docs/test_docs.py` |
 | The examples and every Python block in the docs | Imports of names on the Python API page only | `tests/docs/test_docs.py` |
@@ -275,11 +277,10 @@ not there can change in a 0.x release.
 
 `python -m scripts.gen_api_mdx` regenerates the Python API page from
 the docstrings, and `python -m scripts.gen_spend_svg` regenerates the
-spend figure. `tests/docs/test_docs.py` and `tests/docs/test_docs.py` fail
-when either is stale.
+spend figure. `tests/docs/test_docs.py` fails when either is stale.
 
 After a change to the catalog DDL in
-`store/catalog.py`, run `python -m scripts.gen_schema_docs` to rewrite
+`src/keel/store/catalog.py`, run `python -m scripts.gen_schema_docs` to rewrite
 the column tables in `website/content/docs/reference/schema.mdx`;
 `tests/docs/test_docs.py` fails until you do.
 

@@ -9,7 +9,7 @@ Use this page when your agent leaves your laptop: more than one worker, runs tha
 
 Workers share caps and approvals because they share a store. The store also keeps two workers from running one step at the same time.
 
-A SQLite file serves one host. For more than one host use Postgres (`pip install ".[postgres]"`): it times each worker's claim on a step by the server's clock, not each host's.
+A SQLite file serves one host. For more than one host use Postgres (`pip install "keel-runtime[postgres]"`): it times each worker's claim on a step by the server's clock, not each host's.
 
 ```bash
 keel migrate --store "postgresql://migrator@db/keel" --role migrator
@@ -110,7 +110,7 @@ Finish a run on the step list it started with. Deploy a renamed or removed step 
 
 ## Serve tasks over HTTP
 
-`keel serve` puts the same task table behind HTTP. It needs the `serve` extra (`pip install ".[serve]"`). With `--queue` a `POST /runs` is stored as a queued run and answered `202`, and a worker in the pool runs it.
+`keel serve` puts the same task table behind HTTP. It needs the `serve` extra (`pip install "keel-runtime[serve]"`). With `--queue` a `POST /runs` is stored as a queued run and answered `202`, and a worker in the pool runs it.
 
 ```bash
 keel serve --app production_tasks:TASKS --queue \
