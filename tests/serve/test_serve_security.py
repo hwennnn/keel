@@ -300,11 +300,14 @@ def test_a_public_host_requires_a_token_and_the_secret_stays_off_the_wire(tmp_pa
         pytest.param(
             ["--token", "alpha-token", "--token-file", "{other}"],
             None,
-            "token sources disagree",
+            "--token, --token-file and KEEL_SERVE_TOKEN give different tokens; set one",
             id="flag-and-file",
         ),
         pytest.param(
-            ["--token", "alpha-token"], "beta-token", "token sources disagree", id="flag-and-env"
+            ["--token", "alpha-token"],
+            "beta-token",
+            "--token, --token-file and KEEL_SERVE_TOKEN give different tokens; set one",
+            id="flag-and-env",
         ),
         pytest.param(["--token", "tök"], None, "token must be ASCII", id="not-ascii"),
         pytest.param(

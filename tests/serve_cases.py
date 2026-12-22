@@ -6,11 +6,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from tests.serve_support import _call, _hold_claims
-
-
-def _release_queue_env() -> None:
-    _hold_claims(None)
+from tests.serve_support import _call
 
 
 def _post_status(base: str, path: str) -> tuple[int, dict]:

@@ -283,7 +283,7 @@ def test_a_lone_jobs_table_is_not_a_sqlite_catalog(tmp_path: Path) -> None:
         ("CREATE TABLE events (id TEXT)", "not a Keel catalog"),
         (
             "CREATE TABLE keel_schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT)",
-            "a pre-release Keel made it",
+            "not a catalog this Keel opens",
         ),
     ],
 )

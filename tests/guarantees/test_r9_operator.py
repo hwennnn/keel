@@ -99,7 +99,8 @@ def _http(base: str, path: str, body: dict | None = None, auth: bool = True) -> 
         with _OPENER.open(request, timeout=10) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read())
+        with exc:
+            return exc.code, json.loads(exc.read())
 
 
 @contextlib.contextmanager

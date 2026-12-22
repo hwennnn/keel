@@ -318,7 +318,7 @@ def test_the_package_md_quickstart_is_the_readme_program() -> None:
     """PACKAGE.md is read from an install, so its program imports only ``keel``."""
 
     package = _python_fence((_ROOT / "PACKAGE.md").read_text())
-    assert package == _python_fence((_ROOT / "README.md").read_text())
+    assert package == (_ROOT / "docs" / "snippets" / "readme_loop.py").read_text()
     assert [line for line in package.splitlines() if "import" in line] == [
         "from keel import FakeMessages, RunSuspended, ScriptedTurn, ToolCall",
         "from keel import approve, durable_tool, pending_approvals, wrap_messages",

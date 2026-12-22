@@ -189,7 +189,7 @@ def _claim(store: str, run_id: str, key: str, cost: float | None, token: str = T
 
 
 def _forget_owner(store: str, key: str) -> None:
-    """Make a stored outcome look like one an earlier Keel stored, with no owner token."""
+    """Strip the owner token from a stored outcome."""
     with Store(store, policy=None) as db, db.transaction() as conn:
         row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
         body = json.loads(row["result"])

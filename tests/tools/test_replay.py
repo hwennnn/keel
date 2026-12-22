@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 import importlib
 import json
 import os
@@ -180,6 +181,14 @@ def _again(exc: BaseException) -> BaseException:
     return rebuild(_stored(exc))
 
 
+def _close(*errors: BaseException) -> None:
+    """Close an error that holds a file, as urllib's HTTPError does: Python 3.14 warns if not."""
+
+    for exc in errors:
+        with contextlib.suppress(Exception):
+            getattr(exc, "close", lambda: None)()
+
+
 @pytest.fixture(scope="module")
 def lazy_path() -> Any:
     sys.path.insert(0, str(DATA))
@@ -203,6 +212,7 @@ def test_each_error_is_as_the_corpus_says_and_replays_as_it_was_raised(case: Cas
     for path in case.catches:
         assert isinstance(live, _class(path)), path
         assert isinstance(got, _class(path)), path
+    _close(live, got)
 
 
 def test_each_error_replays_as_it_was_raised_in_a_fresh_process(lazy_path: None) -> None:
@@ -231,12 +241,13 @@ def test_each_error_replays_as_it_was_raised_in_a_fresh_process(lazy_path: None)
         assert (got["text"], got["shown"]) == (str(live), repr(live)), case.label
         assert all(got["caught"]), (case.label, got["mro"])
     for live, got in zip(lazy, results[len(cases) :], strict=True):
-        # H5: the class is not loaded, and the replay does not import it to load it. It is a
+        # The class is not loaded, and the replay does not import it to load it. It is a
         # ReplayedError with the live error's text, so the resume matches the live run.
         assert not got["lazy_loaded"]
         assert "keel.errors:ReplayedError" in got["mro"]
         assert (got["text"], got["shown"]) == (str(live), repr(live))
         assert got["caught"] == [True]
+    _close(*(live for live, _ in cases))
 
 
 def test_a_replay_never_runs_a_loaded_packages_getattr(lazy_path: None) -> None:
@@ -544,7 +555,7 @@ def _custom_validation(**args: Any) -> str:
 
 
 def _lazy_google_style(**args: Any) -> str:
-    # H5: its replay rebuilt the text from ``.message`` and changed it, so the model saw other
+    # Its replay rebuilt the text from ``.message`` and changed it, so the model saw other
     # text on resume and the run was refused.
     errors = importlib.import_module("replay_lazypkg.errors")
     raise errors.NotFound(f"bucket gs://exports/{args['order_id']} not found")

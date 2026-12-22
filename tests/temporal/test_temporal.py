@@ -625,6 +625,10 @@ asyncio.SelectorEventLoop(selectors.SelectSelector()).run_until_complete(main())
 def test_a_child_forked_under_an_activity_reports_nothing_for_it(
     tmp_path: Path, backend: str, where: str
 ) -> None:
+    if where == "loop" and sys.version_info >= (3, 14):
+        # Python 3.14 refuses to wake a task on a loop copied by fork, so the copied
+        # activity cannot run in the child at all.
+        pytest.skip("Python 3.14 does not run a forked copy of a running event loop")
     store, run_id = store_case(tmp_path, backend, f"fork-{where}")
     done = subprocess.run(
         [sys.executable, "-W", "ignore::DeprecationWarning", "-c"]

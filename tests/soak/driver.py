@@ -524,7 +524,8 @@ class Soak:
             with urllib.request.urlopen(request, timeout=10) as response:
                 return int(response.status)
         except urllib.error.HTTPError as err:
-            return int(err.code)
+            with err:
+                return int(err.code)
         except (urllib.error.URLError, http.client.HTTPException, OSError):
             return 0
 

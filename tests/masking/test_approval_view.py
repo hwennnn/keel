@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import datetime as dt
 import enum
 import html
@@ -815,7 +816,7 @@ def test_a_registered_value_in_a_key_is_masked_by_both_views(
     report = run_report(store, "r")
     assert REGISTERED not in json.dumps(report, default=str)
     assert REGISTERED not in render_report(report)
-    with sqlite3.connect(store) as db:
+    with contextlib.closing(sqlite3.connect(store)) as db:
         assert REGISTERED in "\n".join(db.iterdump())
 
 
@@ -1037,6 +1038,10 @@ def json_body(draw: st.DrawFn, pool: Pool = EVERY_CREDENTIAL) -> tuple[Any, list
         shown.append(user)
     body = dict(_shuffled(draw, items))
     form = draw(st.sampled_from(("object", "compact", "spaced", "repr")))
+    if form == "repr" and any(str(value).lstrip()[:1] in ("{", "[") for value in hidden):
+        # A document kept as text inside a Python repr is text inside text, and a list under
+        # a secret name there is shown (reference/masking, "Known gaps").
+        form = "spaced"
     if form == "repr":
         return repr(body), shown, hidden
     if form == "compact":

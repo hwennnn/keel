@@ -67,7 +67,8 @@ def _exchange(
         with _OPENER.open(request, timeout=timeout) as response:
             return response.status, response.read(), response.headers
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read(), exc.headers
+        with exc:
+            return exc.code, exc.read(), exc.headers
 
 
 def _post(

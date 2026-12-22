@@ -892,7 +892,7 @@ def test_concurrent_resumes_read_the_same_reply_text(fresh_store: str) -> None:
 
 @pytest.mark.parametrize("status", ["settled", "reserved"])
 def test_an_old_row_without_a_reply_calls_the_model_again(fresh_store: str, status: str) -> None:
-    """A row an older Keel left with no checkpoint is a bill, not a reply."""
+    """A row with no checkpoint is a bill, not a reply."""
 
     reserved = status == "reserved"
     with Store(fresh_store) as db, db.transaction() as conn:

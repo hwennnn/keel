@@ -852,7 +852,8 @@ def _post(base: str, body: dict) -> tuple[int, dict]:
         with urllib.request.urlopen(request, timeout=5) as response:
             return response.status, json.loads(response.read().decode())
     except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode())
+        with exc:
+            return exc.code, json.loads(exc.read().decode())
 
 
 def _get(base: str, run_id: str) -> dict:

@@ -1537,7 +1537,7 @@ def test_a_start_that_adds_a_step_and_fails_before_it_reopens_the_done_run(
 def test_a_drained_start_hands_on_a_run_an_earlier_keel_stored_done_over_its_added_step(
     tmp_path: Path, backend: str
 ) -> None:
-    # An earlier Keel stores done while the new start runs ``audit``, and SIGTERM arrives there.
+    # Another process stores done while the new start runs ``audit``, and SIGTERM arrives there.
     store, run_id = store_case(tmp_path, backend, "earlier-keel")
     case = _Lists(store, run_id)
     assert case.start(OLD).status == "done"

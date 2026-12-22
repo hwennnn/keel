@@ -372,7 +372,7 @@ def test_lint_runs_once_and_the_other_jobs_wait_for_it() -> None:
 def test_the_adapters_job_installs_the_sdks_and_checks_their_types() -> None:
     adapters = _jobs(_CI)["adapters"]
     exclude = tomllib.loads(_read("pyproject.toml"))["tool"]["mypy"]["exclude"]
-    extras = "dev,serve,temporal,postgres,pydantic-ai,langgraph,openai-agents"
+    extras = "dev,serve,temporal,postgres,anthropic,otel,pydantic-ai,langgraph,openai-agents"
     assert f'pip install -e ".[{extras}]"' in adapters
     for module in ("pydantic_ai", "langgraph", "openai_agents"):
         # The plain mypy run leaves the module out; this job names it on the command line.
@@ -1060,7 +1060,7 @@ _README_PROGRAM = _ROOT / "docs" / "snippets" / "readme_loop.py"
 
 
 def test_the_readme_program_runs_as_written_and_prints_what_the_readme_shows(tmp_path) -> None:
-    program = _fence(_read("README.md"), "python", "# Keel")
+    program = _README_PROGRAM.read_text(encoding="utf-8")
     assert "import" in program.splitlines()[0]  # complete: it starts with its imports
     # A whole tool loop with an approval, and it still fits on one screen.
     assert len(program.splitlines()) <= 40
@@ -1080,9 +1080,14 @@ def test_the_readme_program_runs_as_written_and_prints_what_the_readme_shows(tmp
 
 def test_the_readme_program_is_the_snippet_with_its_output_on_every_front_page() -> None:
     readme = _read("README.md")
-    program = _fence(readme, "python", "# Keel")
-    assert program == _README_PROGRAM.read_text(encoding="utf-8")
-    assert "<!-- program: docs/snippets/readme_loop.py -->\n```python\n" in readme
+    program = _README_PROGRAM.read_text(encoding="utf-8")
+    # The README shows only the Keel lines. Each one is a line of the program it links to.
+    lines = {line.strip() for line in program.splitlines()}
+    shown_code = [line.strip() for line in _fence(readme, "python", "# Keel").splitlines()]
+    assert len(shown_code) <= 8
+    for line in shown_code:
+        assert not line or line.startswith("from keel import") or line in lines, line
+    assert "](docs/snippets/readme_loop.py)" in readme
     shown = _fence(readme, "text", "# Keel")
     assert shown == _README_PROGRAM.with_suffix(".out").read_text(encoding="utf-8")
     # A person decides the waiting send by its request id, as every approval must.
@@ -1102,17 +1107,8 @@ def test_the_readme_quickstart_runs_the_email_loop_and_shows_its_committed_outpu
     assert "python -m examples.email_loop\n" in _fence(_read("README.md"), "bash", "## Quickstart")
     shown = _fence(_read("README.md"), "text", "## Quickstart").splitlines()
     rest = _read("docs/snippets/email-loop.out").splitlines()
-    assert shown
-    # Every line left out is marked with ``...``, and the lines shown keep their order.
-    for index, line in enumerate(shown):
-        if line == "...":
-            assert rest, line
-            continue
-        assert line in rest, line
-        skipped = rest.index(line)
-        assert skipped == 0 or (shown[index - 1] if index else "") == "...", line
-        rest = rest[skipped + 1 :]
-    assert not rest or shown[-1] == "..."
+    # The README shows the start of the output, with nothing left out.
+    assert len(shown) >= 5 and shown == rest[: len(shown)]
 
 
 def test_the_configuration_page_lists_exactly_the_env_names_the_code_reads() -> None:

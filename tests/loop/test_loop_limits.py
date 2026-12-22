@@ -157,7 +157,7 @@ def test_the_counter_rows_stay_out_of_the_report(tmp_path: Path, backend: str) -
     with _block(store, run_id, max_tool_calls=3):
         look("a")
         look("b")
-    # A run an earlier Keel wrote keeps its admitted keys in one row under the run.
+    # A run can keep its admitted keys in one row under the run.
     with Store(store) as db, db.transaction() as conn:
         conn.execute(
             "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
