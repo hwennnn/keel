@@ -1,4 +1,4 @@
-"""Limit what an agent may touch: plain tools, then tools checked against an allow list."""
+"""Limit what an agent may touch: plain tools, then tools under an allow list."""
 
 import tempfile
 from pathlib import Path
@@ -27,10 +27,18 @@ def send(to: str, body: str) -> str:
     return "sent"
 
 
-def agent_loop(client) -> str:  # your loop: here, one model call and the tools it asked for
+# your loop: here, one model call and the tools it asked for
+def agent_loop(client) -> str:
     contact = TOOLS["read_contact"]("ana")
-    messages = [{"role": "user", "content": f"Draft a short follow-up to {contact['name']}."}]
-    draft = client.messages.create(model="claude-haiku-5-5", max_tokens=1024, messages=messages)
+    messages = [
+        {
+            "role": "user",
+            "content": f"Draft a short follow-up to {contact['name']}.",
+        }
+    ]
+    draft = client.messages.create(
+        model="claude-haiku-5-5", max_tokens=1024, messages=messages
+    )
     return TOOLS["send"](contact["email"], draft.content[0].text)
 
 
@@ -39,7 +47,7 @@ def anthropic_client() -> FakeMessages:  # anthropic.Anthropic() in your code
 
 
 # region before
-TOOLS = {"read_contact": read_contact, "send": send}  # the model may call any of them
+TOOLS = {"read_contact": read_contact, "send": send}  # the model may call either
 # endregion
 
 # region after
@@ -49,15 +57,23 @@ TOOLS = {
 }
 POLICY = Policy(
     spend_cap=0.10,
-    tools=frozenset({"crm", "mail"}),  # the most any workspace may touch
-    tenant_tools={"north": None, "trial": frozenset({"crm", "mail:read"})},  # trial may not send
+    tools=frozenset({"crm", "mail"}),  # the most any tenant may touch
+    tenant_tools={
+        "north": None,
+        "trial": frozenset({"crm", "mail:read"}),  # trial may not send
+    },
 )
 
 
-def follow_up(client, workspace: str) -> str:
-    run = f"email-ana-{workspace}"
+def follow_up(client, tenant: str) -> str:
+    run = f"email-ana-{tenant}"
     with wrap_messages(
-        client, store=STORE, spend_cap=0.10, run_id=run, tenant_id=workspace, policy=POLICY
+        client,
+        store=STORE,
+        spend_cap=0.10,
+        run_id=run,
+        tenant_id=tenant,
+        policy=POLICY,
     ) as checked:
         return agent_loop(checked)  # your loop, unchanged
 
@@ -66,12 +82,13 @@ def follow_up(client, workspace: str) -> str:
 
 print("::part refused")
 # region refused
-for workspace in ("north", "trial"):
+for tenant in ("north", "trial"):
     try:
-        print(f"{workspace}: {follow_up(anthropic_client(), workspace)}")
+        print(f"{tenant}: {follow_up(anthropic_client(), tenant)}")
     except PermissionDenied as err:
-        print(f"{workspace}: {err}")
-print(f"emails sent: {len(SENT)}; trial's run: {run_status(STORE, 'email-ana-trial').status}")
+        print(f"{tenant}: {err}")
+status = run_status(STORE, "email-ana-trial").status
+print(f"emails sent: {len(SENT)}; trial's run: {status}")
 # endregion
 print("::part credential")
 
@@ -83,7 +100,8 @@ def mail_token(tenant_id: str, system: str) -> str:  # your secret manager
 
 @durable_tool(system="mail", access="read")
 def mail_login() -> str:
-    return f"logged in with {current_credential()}"  # a leak, to show what is stored
+    # a leak, to show what is stored
+    return f"logged in with {current_credential()}"
 
 
 with wrap_messages(

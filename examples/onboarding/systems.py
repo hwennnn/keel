@@ -35,7 +35,9 @@ class _FileSystem:
 class FakeHR(_FileSystem):
     """New hires by id. ``read_hire`` is a read."""
 
-    def __init__(self, path: str | Path, hires: dict[str, dict[str, Any]] | None = None) -> None:
+    def __init__(
+        self, path: str | Path, hires: dict[str, dict[str, Any]] | None = None
+    ) -> None:
         super().__init__(path, {"hires": hires or {}, "calls": []})
 
     def read_hire(self, hire_id: str) -> dict[str, Any]:
@@ -65,7 +67,11 @@ class FakeTickets(_FileSystem):
             if ticket["key"] == key:
                 self._save(state)
                 return dict(ticket)
-        ticket = {"id": f"T-{len(state['tickets']) + 1}", "title": title, "key": key}
+        ticket = {
+            "id": f"T-{len(state['tickets']) + 1}",
+            "title": title,
+            "key": key,
+        }
         state["tickets"].append(ticket)
         self._save(state)
         return dict(ticket)
@@ -75,7 +81,7 @@ class FakeTickets(_FileSystem):
 
 
 class FakeAccounts(_FileSystem):
-    """Accounts in creation order. ``create`` does not dedupe; ``find`` looks up by ``ref``.
+    """Accounts, oldest first. ``create`` does not dedupe; ``find`` uses ``ref``.
 
     This is the system a reconcile hook is for: a repeated create makes
     a second account, but the caller can look up what it wrote before.

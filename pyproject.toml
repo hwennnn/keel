@@ -1,6 +1,6 @@
 [project]
 name = "keel-runtime"
-version = "0.1.0"
+version = "0.1.1"
 description = "Guardrails for AI agents: spend caps, writes that happen once, permissions, approvals and a record of every run."
 readme = "PACKAGE.md"
 requires-python = ">=3.11"
@@ -163,3 +163,8 @@ select = ["E", "F", "I", "UP", "B", "ASYNC251"]
 # The README program keeps the stand-ins and the Keel names on two import lines, so the
 # second line reads as what Keel adds.
 "docs/snippets/readme_loop.py" = ["I001"]
+
+[tool.ruff.format]
+# Their Python is docs/snippets/readme_loop.py, which that folder's ruff.toml wraps at 84
+# columns so it does not scroll sideways. A test checks each copy against the snippet.
+exclude = ["README.md", "PACKAGE.md"]

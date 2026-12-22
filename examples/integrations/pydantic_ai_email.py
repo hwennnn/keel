@@ -1,26 +1,31 @@
-"""A Pydantic AI agent that enriches context and writes an email, with Keel under it.
+"""A Pydantic AI agent that enriches context and writes an email, under Keel.
 
-Pydantic AI keeps the loop: it calls the model, picks the tools and validates the arguments.
-Keel is the guardrail layer under it, through ``keel.integrations.pydantic_ai``:
+Pydantic AI keeps the loop: it calls the model, picks the tools and validates the
+arguments. Keel is the guardrail layer under it, through
+``keel.integrations.pydantic_ai``:
 
-- ``guarded_model`` wraps the Pydantic AI model. Each model request is reserved against the
-  spend cap before it is sent, billed after it, and stored, so a restart replays it for $0.
-- ``guarded_tool`` makes each tool. A finished call replays, ``reconcile`` finds a write that
-  a crash cut off, the allow list refuses a system the tenant was not given, and
-  ``approval=`` makes the run wait for a person before the email goes out.
+- ``guarded_model`` wraps the Pydantic AI model. Each model request is reserved
+  against the spend cap before it is sent, billed after it, and stored, so a restart
+  replays it for $0.
+- ``guarded_tool`` makes each tool. A finished call replays, ``reconcile`` finds a
+  write that a crash cut off, the allow list refuses a system the tenant was not
+  given, and ``approval=`` makes the run wait for a person before the email goes
+  out.
 
-Everything is offline: the model is a Pydantic AI ``FunctionModel`` and the systems are JSON
-files. Pydantic AI is not installed with Keel::
+Everything is offline: the model is a Pydantic AI ``FunctionModel`` and the systems
+are JSON files. Pydantic AI is not installed with Keel::
 
     pip install ".[pydantic-ai]"
 
     python -m examples.integrations.pydantic_ai_email --dir email-demo
-    python -m examples.integrations.pydantic_ai_email --dir email-demo --approve dana --request ID
+    python -m examples.integrations.pydantic_ai_email --dir email-demo \\
+        --approve dana --request ID
     python -m examples.integrations.pydantic_ai_email --dir email-demo
 
-The first start reads the CRM, the past conversations and the web, drafts the email and stops
-``waiting``. The second command stores the approval. The third start replays every finished
-model turn and tool call, sends the email once, logs the CRM note and prints the run report.
+The first start reads the CRM, the past conversations and the web, drafts the email
+and stops ``waiting``. The second command stores the approval. The third start
+replays every finished model turn and tool call, sends the email once, logs the CRM
+note and prints the run report.
 """
 
 from __future__ import annotations
@@ -65,13 +70,13 @@ DEFAULT_CAP = 0.50
 GRANTS = frozenset({"crm", "inbox:read", "search:read", "mail:write"})
 APPROVAL = "review"
 PROMPT = f"Write to {CONTACT} about their weekly report."
-# "send" kills the process after the email is written and before Keel stores the result.
+# "send" kills the process after the email is written, before Keel stores a result.
 # "model" kills it inside the model call that follows the send.
 CRASH_ENV = "KEEL_EXAMPLE_CRASH"
 
 
 class World:
-    """The fake CRM, inbox, web and mail systems, kept in files so a restart sees them."""
+    """The fake CRM, inbox, web and mail systems, kept in files across restarts."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -87,7 +92,10 @@ class World:
         path = self.root / f"{name}.jsonl"
         if not path.exists():
             return []
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        return [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+        ]
 
     def find(self, name: str, key: str) -> dict[str, Any] | None:
         return next((row for row in self.rows(name) if row.get("key") == key), None)
@@ -117,7 +125,7 @@ def tenant_model(
     policy: Policy | None = None,
     lease_seconds: float = 30.0,
 ) -> KeelModel:
-    """``model`` under Keel for one run of the tenant. Use it as a ``with`` block."""
+    """``model`` under Keel for one run of the tenant. Use as a ``with`` block."""
 
     policy = policy or policy_for()
     return guarded_model(
@@ -131,8 +139,10 @@ def tenant_model(
     )
 
 
-def build_agent(model: KeelModel, world: World, *, lease_seconds: float = 30.0) -> Agent[None, str]:
-    """The Pydantic AI agent. Run it inside ``with model:``, which its tools take the run from.
+def build_agent(
+    model: KeelModel, world: World, *, lease_seconds: float = 30.0
+) -> Agent[None, str]:
+    """The Pydantic AI agent. Run it in ``with model:``, so its tools get the run.
 
     ``lease_seconds`` is how long the send stays held after its process dies.
     """
@@ -164,14 +174,16 @@ def build_agent(model: KeelModel, world: World, *, lease_seconds: float = 30.0) 
         """Send the email. A person has to approve it first."""
 
         key = current_step_key()
-        world.log("outbox", {"key": key, "to": to, "subject": subject, "body": body})
+        world.log(
+            "outbox", {"key": key, "to": to, "subject": subject, "body": body}
+        )
         if os.environ.get(CRASH_ENV) == "send":
             # The email is out and Keel has not stored the result yet.
             os.kill(os.getpid(), os_signal.SIGKILL)
         return {"sent": to, "key": key}
 
     def find_sent(to: str, subject: str, body: str) -> dict[str, str] | None:
-        """Ask the mail system. Keel calls this before every send, under the same step key."""
+        """Ask the mail system. Keel calls this before each send, with its key."""
 
         found = world.find("outbox", current_step_key())
         return None if found is None else {"sent": found["to"], "key": found["key"]}
@@ -179,7 +191,10 @@ def build_agent(model: KeelModel, world: World, *, lease_seconds: float = 30.0) 
     def log_sent(contact_id: str, note: str) -> str:
         """Add a note to the contact's CRM record."""
 
-        world.log("notes", {"key": current_step_key(), "contact": contact_id, "note": note})
+        world.log(
+            "notes",
+            {"key": current_step_key(), "contact": contact_id, "note": note},
+        )
         return "logged"
 
     def note_logged(contact_id: str, note: str) -> str | None:
@@ -187,7 +202,10 @@ def build_agent(model: KeelModel, world: World, *, lease_seconds: float = 30.0) 
 
     return Agent(
         model,
-        instructions="Enrich the contact, write a personal email, send it, and log a CRM note.",
+        instructions=(
+            "Enrich the contact, write a personal email, "
+            "send it, and log a CRM note."
+        ),
         tools=[
             guarded_tool(read_contact, system="crm", access="read"),
             guarded_tool(past_threads, system="inbox", access="read"),
@@ -201,13 +219,15 @@ def build_agent(model: KeelModel, world: World, *, lease_seconds: float = 30.0) 
                 cost=0.001,
                 lease_seconds=lease_seconds,
             ),
-            guarded_tool(log_sent, system="crm", access="write", reconcile=note_logged),
+            guarded_tool(
+                log_sent, system="crm", access="write", reconcile=note_logged
+            ),
         ],
     )
 
 
 def scripted_model(world: World) -> FunctionModel:
-    """A fake model: it asks for the three reads, drafts and sends, logs the note, then stops.
+    """A fake model: asks for the three reads, drafts, sends, logs the note, stops.
 
     Every real call is appended to the ``model`` log, so a test can count them.
     """
@@ -218,14 +238,22 @@ def scripted_model(world: World) -> FunctionModel:
         turn = sum(isinstance(message, ModelResponse) for message in messages)
         world.log("model", {"turn": turn})
         if turn == 2 and os.environ.get(CRASH_ENV) == "model":
-            # The email is sent and stored. This turn is reserved and never answered.
+            # The email is sent and stored. This turn is reserved, never answered.
             os.kill(os.getpid(), os_signal.SIGKILL)
         if turn == 0:
             parts: list[Any] = [
-                ToolCallPart("read_contact", {"contact_id": CONTACT}, tool_call_id="call_crm"),
-                ToolCallPart("past_threads", {"contact_id": CONTACT}, tool_call_id="call_past"),
                 ToolCallPart(
-                    "company_news", {"query": "Dana Reyes operations"}, tool_call_id="call_web"
+                    "read_contact", {"contact_id": CONTACT}, tool_call_id="call_crm"
+                ),
+                ToolCallPart(
+                    "past_threads",
+                    {"contact_id": CONTACT},
+                    tool_call_id="call_past",
+                ),
+                ToolCallPart(
+                    "company_news",
+                    {"query": "Dana Reyes operations"},
+                    tool_call_id="call_web",
                 ),
             ]
         elif turn == 1:
@@ -236,8 +264,9 @@ def scripted_model(world: World) -> FunctionModel:
                 if isinstance(part, ToolReturnPart)
             }
             body = (
-                f"Hi {found['read_contact']['name'].split()[0]}, congratulations on the second "
-                "warehouse. You asked about a faster weekly report in March; it is ready."
+                f"Hi {found['read_contact']['name'].split()[0]}, "
+                "congratulations on the second warehouse. "
+                "You asked about a faster weekly report in March; it is ready."
             )
             email = {
                 "to": found["read_contact"]["email"],
@@ -257,13 +286,19 @@ def scripted_model(world: World) -> FunctionModel:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse(argv)
-    root = Path(args.dir) if args.dir else Path(tempfile.mkdtemp(prefix="keel-pydantic-ai-"))
+    root = (
+        Path(args.dir)
+        if args.dir
+        else Path(tempfile.mkdtemp(prefix="keel-pydantic-ai-"))
+    )
     world = World(root)
     store = str(root / "keel.sqlite")
     print(f"store: {store}")
     if args.approve:
         try:
-            approve(store, args.run_id, APPROVAL, by=args.approve, request=args.request)
+            approve(
+                store, args.run_id, APPROVAL, by=args.approve, request=args.request
+            )
         except KeelError as refused:  # no --request, or one that is not asked now
             print(f"refused: {refused}")
             return 1
@@ -284,7 +319,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"waiting on {suspended.name}")
         for asked in pending_approvals(store, args.run_id):
             print(f"  {asked['tool']} {json.dumps(asked['arguments'])}")
-            print(f"approve it with --approve NAME --request {asked['request']}, then start again")
+            print(
+                f"approve it with --approve NAME --request {asked['request']}, "
+                "then start again"
+            )
         return 0
     except KeelError as stopped:
         print(f"stopped: {type(stopped).__name__}: {stopped}")
@@ -297,12 +335,24 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="An email agent on Pydantic AI, guarded by Keel.")
-    parser.add_argument("--dir", default=None, help="Keep the store and the fake systems here.")
-    parser.add_argument("--run-id", default="email-1", help="The run to start or continue.")
-    parser.add_argument("--approve", default=None, metavar="NAME", help="Approve the email.")
-    parser.add_argument("--request", default=None, metavar="ID", help="The request approved.")
-    parser.add_argument("--spend-cap", type=float, default=DEFAULT_CAP, help="Dollars per run.")
+    parser = argparse.ArgumentParser(
+        description="An email agent on Pydantic AI, guarded by Keel."
+    )
+    parser.add_argument(
+        "--dir", default=None, help="Keep the store and the fake systems here."
+    )
+    parser.add_argument(
+        "--run-id", default="email-1", help="The run to start or continue."
+    )
+    parser.add_argument(
+        "--approve", default=None, metavar="NAME", help="Approve the email."
+    )
+    parser.add_argument(
+        "--request", default=None, metavar="ID", help="The request approved."
+    )
+    parser.add_argument(
+        "--spend-cap", type=float, default=DEFAULT_CAP, help="Dollars per run."
+    )
     parser.add_argument(
         "--lease-seconds",
         type=float,

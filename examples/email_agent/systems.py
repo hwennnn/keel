@@ -1,7 +1,7 @@
 """Mock CRM, inbox, search and mail systems for the email agent.
 
-Nothing here opens a socket. The records are fictional and fixed in this file. What the
-agent writes (CRM notes, sent emails) is kept in one JSON file, so a second
+Nothing here opens a socket. The records are fictional and fixed in this file. What
+the agent writes (CRM notes, sent emails) is kept in one JSON file, so a second
 process sees what the first one did, the way a real system would after a crash.
 """
 
@@ -75,14 +75,17 @@ class MailDown(ConnectionError):
 class Systems:
     """Every system the agent touches, as one object with one state file.
 
-    ``on_call`` is called with the name of each call before it is served; the demo seeder
-    uses it to move a fake clock, so steps take as long as a real call would. Set
-    ``mail_down`` to make every send fail, ``lose_next_reply`` to make the next send go out
-    and then time out, the way a lost reply looks to the caller, and ``crash_after_send`` to
-    end the process right after the mail server took an email.
+    ``on_call`` is called with the name of each call before it is served; the demo
+    seeder uses it to move a fake clock, so steps take as long as a real call would.
+    Set ``mail_down`` to make every send fail, ``lose_next_reply`` to make the next
+    send go out and then time out, the way a lost reply looks to the caller, and
+    ``crash_after_send`` to end the process right after the mail server took an
+    email.
     """
 
-    def __init__(self, root: str | Path, on_call: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self, root: str | Path, on_call: Callable[[str], None] | None = None
+    ) -> None:
         self.root = Path(root)
         self.path = self.root / "systems.json"
         self.on_call = on_call
@@ -91,8 +94,10 @@ class Systems:
         self.crash_after_send = False
 
     @classmethod
-    def beside(cls, store: str | Path, on_call: Callable[[str], None] | None = None) -> Systems:
-        """The systems that belong to ``store``: a folder next to it, ``<store>.systems``."""
+    def beside(
+        cls, store: str | Path, on_call: Callable[[str], None] | None = None
+    ) -> Systems:
+        """The systems of ``store``: a folder next to it, ``<store>.systems``."""
 
         return cls(str(store) + ".systems", on_call)
 
@@ -104,7 +109,9 @@ class Systems:
 
     def _save(self, state: dict[str, Any]) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(state, sort_keys=True, indent=1), encoding="utf-8")
+        self.path.write_text(
+            json.dumps(state, sort_keys=True, indent=1), encoding="utf-8"
+        )
 
     def _called(self, name: str) -> dict[str, Any]:
         if self.on_call is not None:
@@ -134,10 +141,14 @@ class Systems:
         return COMPANIES.get(company, "")
 
     def sent(self, reference: str | None = None) -> list[dict[str, str]]:
-        """Every email the mail server took, or only those sent under ``reference``."""
+        """Every email the mail server took, or only those under ``reference``."""
 
         rows = self._load()["sent"]
-        return [dict(row) for row in rows if reference is None or row["reference"] == reference]
+        return [
+            dict(row)
+            for row in rows
+            if reference is None or row["reference"] == reference
+        ]
 
     # Writes.
 
@@ -159,14 +170,21 @@ class Systems:
             self._save(state)
         return {"note": note["note"], "contact": contact}
 
-    def send(self, to: str, subject: str, body: str, *, reference: str) -> dict[str, str]:
-        """Send one email. The mail server does not dedupe: a repeated send goes out again."""
+    def send(
+        self, to: str, subject: str, body: str, *, reference: str
+    ) -> dict[str, str]:
+        """Send one email. The mail server does not dedupe a repeated send."""
 
         with _LOCK:
             state = self._called(f"mail.send:{to}")
             if self.mail_down:
                 raise MailDown("the mail server answered 503")
-            row = {"to": to, "subject": subject, "body": body, "reference": reference}
+            row = {
+                "to": to,
+                "subject": subject,
+                "body": body,
+                "reference": reference,
+            }
             state["sent"].append(row)
             self._save(state)
         if self.crash_after_send:
@@ -177,7 +195,7 @@ class Systems:
         return dict(row)
 
     def find_sent(self, reference: str) -> dict[str, str] | None:
-        """The email sent under ``reference``, or None. This is what a reconcile reads."""
+        """The email sent under ``reference``, or None. A reconcile reads this."""
 
         with _LOCK:
             state = self._called(f"mail.find:{reference}")
@@ -190,7 +208,11 @@ class Systems:
 
     def notes(self, contact: str | None = None) -> list[dict[str, str]]:
         rows = self._load()["notes"]
-        return [dict(row) for row in rows if contact is None or row["contact"] == contact]
+        return [
+            dict(row)
+            for row in rows
+            if contact is None or row["contact"] == contact
+        ]
 
     def calls(self) -> list[str]:
         return list(self._load()["calls"])

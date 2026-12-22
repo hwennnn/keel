@@ -1,2 +1,2 @@
 HTTP 409
-{"error": "Finished"}
+{"error": "Finished", "detail": "run greet-1 is finished. It was not cancelled."}

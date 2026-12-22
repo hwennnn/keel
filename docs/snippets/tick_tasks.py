@@ -1,7 +1,7 @@
-"""A task table for keel runs start and keel runs tick, and the commands run against it.
+"""A task table for keel runs start and keel runs tick, and the commands run on it.
 
-Imported as ``tick_tasks``, the file only defines ``TASKS``. Run as a script, it runs the
-shell commands the page shows, in order, and prints each with its output.
+Imported as ``tick_tasks``, the file only defines ``TASKS``. Run as a script, it
+runs the shell commands the page shows, in order, and prints each with its output.
 """
 
 # region tasks

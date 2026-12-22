@@ -1,30 +1,35 @@
 """A LangGraph agent that enriches context and writes an email, with Keel under it.
 
-LangGraph keeps the loop: the agent ``langchain.agents.create_agent`` builds on it decides
-which tool runs next. Keel is the guardrail layer under it, through
+LangGraph keeps the loop: the agent ``langchain.agents.create_agent`` builds on it
+decides which tool runs next. Keel is the guardrail layer under it, through
 ``keel.integrations.langgraph``:
 
-- ``guarded_model`` wraps the chat model, so each turn is reserved against the spend cap
-  before the call, billed from the reply's token counts, and replayed after a crash;
-- ``guarded_tool`` makes every tool, with a ``system`` and an ``access``, so an allow list
-  refuses a tool before it runs, and a finished call replays and does not run again;
+- ``guarded_model`` wraps the chat model, so each turn is reserved against the spend
+  cap before the call, billed from the reply's token counts, and replayed after a
+  crash;
+- ``guarded_tool`` makes every tool, with a ``system`` and an ``access``, so an
+  allow list refuses a tool before it runs, and a finished call replays and does not
+  run again;
 - ``approval=`` parks the run until a person approves the email;
-- ``reconcile`` asks the mail system whether the email already went out, so it is sent once.
+- ``reconcile`` asks the mail system whether the email already went out, so it is
+  sent once.
 
-The agent reads a CRM record, past conversations and a web search, drafts an email, waits for
-approval, sends it, and logs a CRM note. Everything is offline: the systems are JSON files and
-the chat model is a scripted LangChain ``BaseChatModel``.
+The agent reads a CRM record, past conversations and a web search, drafts an email,
+waits for approval, sends it, and logs a CRM note. Everything is offline: the
+systems are JSON files and the chat model is a scripted LangChain ``BaseChatModel``.
 
-It needs LangGraph and LangChain's ``create_agent``, which are not installed with Keel::
+It needs LangGraph and LangChain's ``create_agent``, which are not installed with
+Keel::
 
     pip install ".[langgraph]"
     python -m examples.integrations.langgraph_email
 
-After a crash, call ``agent.invoke`` again with the same input and the same Keel ``run_id``.
-The graph runs from the top, every finished model turn and tool call replays from the Keel
-store, and the first unfinished call is the first real one. This graph has no LangGraph
-checkpointer. One works too: a tool call is keyed by the model's tool-call id, so a graph
-that skips its finished nodes still finds each call's step.
+After a crash, call ``agent.invoke`` again with the same input and the same Keel
+``run_id``. The graph runs from the top, every finished model turn and tool call
+replays from the Keel store, and the first unfinished call is the first real one.
+This graph has no LangGraph checkpointer. One works too: a tool call is keyed by the
+model's tool-call id, so a graph that skips its finished nodes still finds each
+call's step.
 """
 
 import argparse
@@ -69,8 +74,9 @@ CRASH_ENV = "KEEL_LANGGRAPH_CRASH"
 
 
 class Systems:
-    """A CRM, a web search and a mail system. Each keeps its rows in a file under ``folder``,
-    so a second process sees what the first one wrote. ``calls`` lists every real call."""
+    """A CRM, a web search and a mail system. Each keeps its rows in a file under
+    ``folder``, so a second process sees what the first one wrote. ``calls`` lists
+    every real call."""
 
     def __init__(self, folder: str | os.PathLike[str]) -> None:
         self.folder = Path(folder)
@@ -80,7 +86,11 @@ class Systems:
         path = self.folder / f"{name}.jsonl"
         if not path.exists():
             return []
-        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        return [
+            json.loads(line)
+            for line in path.read_text().splitlines()
+            if line.strip()
+        ]
 
     def add(self, name: str, row: dict[str, Any]) -> None:
         with open(self.folder / f"{name}.jsonl", "a", encoding="utf-8") as handle:
@@ -99,7 +109,7 @@ class Systems:
 
 
 def crash_here(point: str) -> None:
-    """Stop the process without any cleanup when ``KEEL_LANGGRAPH_CRASH`` names ``point``."""
+    """Die without cleanup when ``KEEL_LANGGRAPH_CRASH`` names ``point``."""
 
     if os.environ.get(CRASH_ENV, "") == point:
         os._exit(70)
@@ -107,12 +117,13 @@ def crash_here(point: str) -> None:
 
 # region fake
 class ScriptedChat(BaseChatModel):
-    """A fake chat model: the reply is chosen by how many replies the transcript holds.
+    """A fake chat model: the transcript's reply count chooses the reply.
 
-    A restarted process therefore gets the same reply for the same turn. ``systems`` logs each
-    real call as ``model:{turn}``. ``turns`` replaces the email script. LangChain's own fakes
-    do not fit here: they have no ``bind_tools``, which ``create_agent`` calls, and they reply
-    from a list that starts again at its first reply in a new process.
+    A restarted process therefore gets the same reply for the same turn. ``systems``
+    logs each real call as ``model:{turn}``. ``turns`` replaces the email script.
+    LangChain's own fakes do not fit here: they have no ``bind_tools``, which
+    ``create_agent`` calls, and they reply from a list that starts again at its
+    first reply in a new process.
     """
 
     systems: Any
@@ -143,19 +154,29 @@ class ScriptedChat(BaseChatModel):
 
 
 def _script() -> list[AIMessage]:
-    def reply(turn: int, text: str, *calls: tuple[str, dict[str, Any]]) -> AIMessage:
+    def reply(
+        turn: int, text: str, *calls: tuple[str, dict[str, Any]]
+    ) -> AIMessage:
         return AIMessage(
             content=text,
             tool_calls=[
-                {"name": name, "args": args, "id": f"call-{turn}-{name}"} for name, args in calls
+                {"name": name, "args": args, "id": f"call-{turn}-{name}"}
+                for name, args in calls
             ],
-            usage_metadata={"input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500},
+            usage_metadata={
+                "input_tokens": 1200,
+                "output_tokens": 300,
+                "total_tokens": 1500,
+            },
         )
 
     email = {
         "to": "ada@oakline.example",
         "subject": "Your renewal",
-        "body": "Hi Ada, last time you asked about seats. The new plan adds ten. Shall we talk?",
+        "body": (
+            "Hi Ada, last time you asked about seats. "
+            "The new plan adds ten. Shall we talk?"
+        ),
     }
     note = {"contact_id": "c-17", "note": "Sent the renewal email."}
     return [
@@ -176,13 +197,18 @@ def _script() -> list[AIMessage]:
 
 
 def build_tools(systems: Systems, *, lease_seconds: float = 30.0) -> list[Any]:
-    """The five tools. Each takes its run from the ``with guarded_model(...)`` block it is
-    called in, and is keyed by the tool-call id the model gave the call."""
+    """The five tools. Each takes its run from the ``with guarded_model(...)`` block
+    it is called in, and is keyed by the tool-call id the model gave the call."""
 
     def read_contact(contact_id: str) -> dict[str, str]:
         """Read one contact's CRM record."""
         systems.called("read_contact")
-        return {"id": contact_id, "name": "Ada", "company": "Example Co", "plan": "team"}
+        return {
+            "id": contact_id,
+            "name": "Ada",
+            "company": "Example Co",
+            "plan": "team",
+        }
 
     def past_threads(contact_id: str) -> list[str]:
         """Read the past conversations with one contact."""
@@ -198,12 +224,14 @@ def build_tools(systems: Systems, *, lease_seconds: float = 30.0) -> list[Any]:
         """Send one email. A person has to approve it first."""
         key = current_step_key()
         systems.called("send")
-        systems.add("outbox", {"key": key, "to": to, "subject": subject, "body": body})
+        systems.add(
+            "outbox", {"key": key, "to": to, "subject": subject, "body": body}
+        )
         crash_here("after-send")
         return {"sent": key}
 
     def find_sent(to: str, subject: str, body: str) -> dict[str, str] | None:
-        """Ask the mail system for this call's email. ``None`` means it was never sent."""
+        """Ask the mail system for this call's email. ``None``: never sent."""
         key = current_step_key()
         return {"sent": key} if systems.find("outbox", key) else None
 
@@ -221,7 +249,9 @@ def build_tools(systems: Systems, *, lease_seconds: float = 30.0) -> list[Any]:
     return [
         guarded_tool(read_contact, system="crm", access="read"),
         guarded_tool(past_threads, system="inbox", access="read"),
-        guarded_tool(company_news, system="search", access="read", cost=SEARCH_COST),
+        guarded_tool(
+            company_news, system="search", access="read", cost=SEARCH_COST
+        ),
         guarded_tool(
             send,
             system="mail",
@@ -257,7 +287,9 @@ def build_agent(
         run_id=run_id,
         spend_cap=spend_cap,
         tenant_id=tenant_id,
-        policy=Policy(spend_cap=spend_cap, tools=allow, tenant_caps={tenant_id: tenant_cap}),
+        policy=Policy(
+            spend_cap=spend_cap, tools=allow, tenant_caps={tenant_id: tenant_cap}
+        ),
         priced_as=HAIKU,
         lease_seconds=lease_seconds,
     )
@@ -277,7 +309,8 @@ def start(
 ) -> str:
     """Start the run, or start it again. Returns the answer, or ``waiting {name}``.
 
-    Every start gives the graph the same input. What already finished replays from the store.
+    Every start gives the graph the same input. What already finished replays from
+    the store.
     """
 
     agent, model = build_agent(
@@ -298,14 +331,22 @@ def start(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="The email agent on LangGraph, under Keel.")
-    parser.add_argument("--dir", default=None, help="Keep the store and the systems here.")
+    parser = argparse.ArgumentParser(
+        description="The email agent on LangGraph, under Keel."
+    )
+    parser.add_argument(
+        "--dir", default=None, help="Keep the store and the systems here."
+    )
     parser.add_argument("--run-id", default="email-1")
     parser.add_argument("--spend-cap", type=float, default=SPEND_CAP)
     parser.add_argument("--lease-seconds", type=float, default=30.0)
     parser.add_argument("--once", action="store_true", help="One start, then exit.")
-    parser.add_argument("--approve", default=None, metavar="WHO", help="Approve the email.")
-    parser.add_argument("--request", default=None, metavar="ID", help="The request approved.")
+    parser.add_argument(
+        "--approve", default=None, metavar="WHO", help="Approve the email."
+    )
+    parser.add_argument(
+        "--request", default=None, metavar="ID", help="The request approved."
+    )
     args = parser.parse_args(argv)
     folder = Path(args.dir or tempfile.mkdtemp(prefix="example-"))
     store = str(folder / "keel.sqlite")
@@ -322,7 +363,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.approve:
         try:
-            approve(store, args.run_id, APPROVAL, by=args.approve, request=args.request)
+            approve(
+                store, args.run_id, APPROVAL, by=args.approve, request=args.request
+            )
         except KeelError as refused:  # no --request, or one that is not asked now
             print(f"refused: {refused}")
             return 1
@@ -333,8 +376,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     print(f"store: {store}")
     print(f"first start: {go()}")
-    (asked,) = pending_approvals(store, args.run_id)  # the call, its arguments and id
-    approve(store, args.run_id, APPROVAL, by="sam", request=asked["request"], note="Reads well.")
+    # the call, its arguments and id
+    (asked,) = pending_approvals(store, args.run_id)
+    approve(
+        store,
+        args.run_id,
+        APPROVAL,
+        by="sam",
+        request=asked["request"],
+        note="Reads well.",
+    )
     print("sam approved the email")
     print(f"second start: {go()}")
     print(f"real calls: {', '.join(systems.calls())}")

@@ -1,0 +1,2 @@
+$ keel runs signal email-fay reply --payload '{"ok": true}'
+signaled email-fay reply

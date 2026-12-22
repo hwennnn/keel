@@ -37,5 +37,10 @@ for run_id, error in (("fix-1", "E42"), ("fix-2", "E99")):
         tool_allow={"logs:read", "jobs"},
         input={"error": error},
     )
-    print(run_id, result.outputs["apply_fix"], result.skipped, f"${result.charged_usd:.2f}")
+    print(
+        run_id,
+        result.outputs["apply_fix"],
+        result.skipped,
+        f"${result.charged_usd:.2f}",
+    )
 # endregion

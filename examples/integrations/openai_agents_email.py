@@ -1,20 +1,23 @@
-"""An email agent on the OpenAI Agents SDK, with Keel under it as the guardrail layer.
+"""An email agent on the OpenAI Agents SDK, with Keel under it as the guardrails.
 
-The agent is the SDK's: ``Agent``, ``Runner`` and function tools. It reads a CRM record, past
-conversations and a web search, drafts an email, and sends it after a person approves. Then it
-logs a CRM note. Keel adds what the SDK leaves to you:
+The agent is the SDK's: ``Agent``, ``Runner`` and function tools. It reads a CRM
+record, past conversations and a web search, drafts an email, and sends it after a
+person approves. Then it logs a CRM note. Keel adds what the SDK leaves to you:
 
 - a spend cap for the run and one for the tenant, reserved before each call;
 - an allow list, checked before a tool runs;
 - an approval that makes the run wait, with who approved and when;
-- one send, even when the process dies after the email left and before the result was stored;
+- one send, even when the process dies after the email left and before the result
+  was stored;
 - a report of every step and what it cost.
 
 Three names from ``keel.integrations.openai_agents`` join the two:
 
-- ``guarded_model`` wraps any SDK ``Model``, so each model turn is a stored, capped step;
+- ``guarded_model`` wraps any SDK ``Model``, so each model turn is a stored, capped
+  step;
 - ``guarded_tool`` makes a function tool whose calls are ``durable_tool`` steps;
-- ``run_agent`` is ``Runner.run`` that raises Keel's own errors, not the SDK's wrapper.
+- ``run_agent`` is ``Runner.run`` that raises Keel's own errors, not the SDK's
+  wrapper.
 
 Run it, approve, and run it again with the same folder and run id. ``E`` stands for
 ``python -m examples.integrations.openai_agents_email --dir examples/.data/email``::
@@ -23,8 +26,8 @@ Run it, approve, and run it again with the same folder and run id. ``E`` stands 
     E --run-id email-1 --approve sales-lead --request ID
     E --run-id email-1
 
-The model is the SDK's ``ScriptedModel``. Nothing opens a socket and no key is read. The
-example needs ``pip install ".[openai-agents]"``.
+The model is the SDK's ``ScriptedModel``. Nothing opens a socket and no key is read.
+The example needs ``pip install ".[openai-agents]"``.
 """
 
 from __future__ import annotations
@@ -41,7 +44,13 @@ from typing import Any
 
 from agents import Agent, ModelSettings, Usage, set_tracing_disabled
 from agents.models.interface import Model
-from agents.testing import ModelCall, ModelStep, ScriptedModel, assistant_message, function_call
+from agents.testing import (
+    ModelCall,
+    ModelStep,
+    ScriptedModel,
+    assistant_message,
+    function_call,
+)
 from agents.tool import FunctionTool
 
 from keel import (
@@ -57,19 +66,19 @@ from keel import (
 from keel.integrations.openai_agents import guarded_model, guarded_tool, run_agent
 from keel.spend.pricing import GPT5_MINI
 
-# ---------------------------------------------------------------------------------------------
-# The systems the agent touches. All fake, kept in files so a second process sees them.
-# ---------------------------------------------------------------------------------------------
+# ----------------------------------------------------------------------------------
+# The systems the agent touches: fake, kept in files so a second process sees them.
+# ----------------------------------------------------------------------------------
 
 CONTACT = "c-104"
 APPROVAL = "review"
 TENANT = "north"
-# Tests set this to kill the process after the email left and before Keel stored the result.
+# Tests set this to kill the process after the email left, before Keel stored it.
 KILL_AFTER_SEND = "KEEL_EMAIL_KILL_AFTER_SEND"
 
 
 class World:
-    """A CRM, a conversation archive, a search engine and a mail server, as files in ``root``."""
+    """A CRM, a conversation archive, a search engine and a mail server: files."""
 
     def __init__(self, root: str | os.PathLike[str]) -> None:
         self.root = Path(root)
@@ -79,7 +88,10 @@ class World:
         path = self.root / f"{name}.jsonl"
         if not path.exists():
             return []
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        return [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+        ]
 
     def add(self, name: str, row: dict[str, Any]) -> None:
         with open(self.root / f"{name}.jsonl", "a", encoding="utf-8") as handle:
@@ -92,19 +104,23 @@ class World:
 
 
 def build_tools(world: World) -> list[FunctionTool]:
-    """The agent's tools. Each says what system it touches, and what a call costs if priced."""
+    """The agent's tools. Each names the system it touches and a price, if any."""
 
     def read_contact(contact_id: str) -> str:
         """Read a contact's CRM record."""
 
         world.add("calls", {"tool": "read_contact"})
-        return json.dumps({"id": contact_id, "name": "Mira", "email": "mira@oakline.example"})
+        return json.dumps(
+            {"id": contact_id, "name": "Mira", "email": "mira@oakline.example"}
+        )
 
     def past_threads(contact_id: str) -> str:
         """Read the last conversations with a contact."""
 
         world.add("calls", {"tool": "past_threads"})
-        return "Mira asked about the migration guide in March and has not heard back."
+        return (
+            "Mira asked about the migration guide in March and has not heard back."
+        )
 
     def company_news(query: str) -> str:
         """Search the web."""
@@ -117,13 +133,15 @@ def build_tools(world: World) -> list[FunctionTool]:
 
         key = current_step_key()
         world.add("calls", {"tool": "send"})
-        world.add("outbox", {"key": key, "to": to, "subject": subject, "body": body})
+        world.add(
+            "outbox", {"key": key, "to": to, "subject": subject, "body": body}
+        )
         if os.environ.get(KILL_AFTER_SEND, "").strip():
             os.kill(os.getpid(), signal.SIGKILL)
         return f"sent to {to}"
 
     def find_sent(to: str, subject: str, body: str) -> str | None:
-        """Ask the mail server. Keel calls this before every send, under the same step key."""
+        """Ask the mail server. Keel calls this before each send, with its key."""
 
         found = world.find("outbox", current_step_key())
         return None if found is None else f"sent to {found['to']}"
@@ -132,7 +150,10 @@ def build_tools(world: World) -> list[FunctionTool]:
         """Add a note to a contact's CRM record."""
 
         world.add("calls", {"tool": "log_sent"})
-        world.add("notes", {"key": current_step_key(), "contact": contact_id, "note": note})
+        world.add(
+            "notes",
+            {"key": current_step_key(), "contact": contact_id, "note": note},
+        )
         return "noted"
 
     def noted_already(contact_id: str, note: str) -> str | None:
@@ -149,7 +170,9 @@ def build_tools(world: World) -> list[FunctionTool]:
     return [
         guarded_tool(read_contact, system="crm", access="read"),
         guarded_tool(past_threads, system="inbox", access="read"),
-        guarded_tool(company_news, system="search", access="read", cost=SEARCH_COST),
+        guarded_tool(
+            company_news, system="search", access="read", cost=SEARCH_COST
+        ),
         guarded_tool(
             send,
             system="mail",
@@ -158,41 +181,54 @@ def build_tools(world: World) -> list[FunctionTool]:
             reconcile=find_sent,
             lease_seconds=lease,
         ),
-        guarded_tool(log_sent, system="crm", access="write", reconcile=noted_already),
+        guarded_tool(
+            log_sent, system="crm", access="write", reconcile=noted_already
+        ),
         # On the agent, but not on the allow list below.
         guarded_tool(export_contacts, system="warehouse", access="write"),
     ]
     # endregion
 
 
-# ---------------------------------------------------------------------------------------------
-# The scripted model: it answers from the transcript, so a restart gets the same turns.
-# ---------------------------------------------------------------------------------------------
+# ----------------------------------------------------------------------------------
+# The scripted model answers from the transcript, so a restart gets the same turns.
+# ----------------------------------------------------------------------------------
 
 TURN_IN = 2_000
 TURN_OUT = 400
 MAX_TOKENS = 1_024
 SEARCH_COST = 0.01
 DEFAULT_CAP = 0.50
-EMAIL_BODY = "Hi Mira, I owe you the migration guide. Your event sourcing post is a good fit."
+EMAIL_BODY = (
+    "Hi Mira, I owe you the migration guide. "
+    "Your event sourcing post is a good fit."
+)
 FINAL = "The email is sent and the CRM has a note."
 
 
 def scripted_model(world: World, *, overreach: bool = False) -> ScriptedModel:
-    """The SDK's own test model. ``overreach`` makes it also ask for ``export_contacts``."""
+    """The SDK's test model. ``overreach`` makes it call ``export_contacts`` too."""
 
     def decide(call: ModelCall) -> ModelStep:
         done = _tools_called(call.input)
         world.add("calls", {"model": len(done)})
         if "read_contact" not in done:
             output = [
-                function_call("read_contact", {"contact_id": CONTACT}, call_id="call_crm"),
-                function_call("past_threads", {"contact_id": CONTACT}, call_id="call_history"),
-                function_call("company_news", {"query": "Mira's team"}, call_id="call_search"),
+                function_call(
+                    "read_contact", {"contact_id": CONTACT}, call_id="call_crm"
+                ),
+                function_call(
+                    "past_threads", {"contact_id": CONTACT}, call_id="call_history"
+                ),
+                function_call(
+                    "company_news", {"query": "Mira's team"}, call_id="call_search"
+                ),
             ]
             if overreach:
                 output.append(
-                    function_call("export_contacts", {"segment": "all"}, call_id="call_export")
+                    function_call(
+                        "export_contacts", {"segment": "all"}, call_id="call_export"
+                    )
                 )
         elif "send" not in done:
             email = {
@@ -202,7 +238,10 @@ def scripted_model(world: World, *, overreach: bool = False) -> ScriptedModel:
             }
             output = [function_call("send", email, call_id="call_send")]
         elif "log_sent" not in done:
-            note = {"contact_id": CONTACT, "note": "Sent the migration guide follow-up."}
+            note = {
+                "contact_id": CONTACT,
+                "note": "Sent the migration guide follow-up.",
+            }
             output = [function_call("log_sent", note, call_id="call_note")]
         else:
             output = [assistant_message(FINAL)]
@@ -227,9 +266,9 @@ def _tools_called(items: Any) -> set[str]:
     }
 
 
-# ---------------------------------------------------------------------------------------------
+# ----------------------------------------------------------------------------------
 # The run.
-# ---------------------------------------------------------------------------------------------
+# ----------------------------------------------------------------------------------
 
 # region run
 # What the tenant's agents may touch. ``warehouse`` is not here.
@@ -237,7 +276,9 @@ ALLOWED = frozenset({"crm", "inbox:read", "search:read", "mail:write"})
 
 
 def policy(tenant_cap: float = 5.0) -> Policy:
-    return Policy(spend_cap=DEFAULT_CAP, tools=ALLOWED, tenant_caps={TENANT: tenant_cap})
+    return Policy(
+        spend_cap=DEFAULT_CAP, tools=ALLOWED, tenant_caps={TENANT: tenant_cap}
+    )
 
 
 async def run_email(
@@ -249,7 +290,7 @@ async def run_email(
     spend_cap: float = DEFAULT_CAP,
     tenant_cap: float = 5.0,
 ) -> str:
-    """Run the agent once. Raises ``RunSuspended`` while the approval is not given."""
+    """Run the agent once. Raises ``RunSuspended`` until the approval is given."""
 
     set_tracing_disabled(True)
     with guarded_model(
@@ -263,7 +304,9 @@ async def run_email(
     ) as model:
         agent = Agent(
             name="Outreach",
-            instructions="Read what we know about the contact, then send one personal email.",
+            instructions=(
+                "Read what we know about the contact, then send one personal email."
+            ),
             model=model,
             model_settings=ModelSettings(max_tokens=MAX_TOKENS),
             tools=list(build_tools(world)),
@@ -294,15 +337,17 @@ def main(argv: list[str] | None = None) -> int:
     inner = scripted_model(world, overreach=args.overreach)
     try:
         answer = asyncio.run(
-            run_email(inner, world, store=store, run_id=run_id, spend_cap=args.spend_cap)
+            run_email(
+                inner, world, store=store, run_id=run_id, spend_cap=args.spend_cap
+            )
         )
     except RunSuspended as waiting:
         print(f"waiting for approval: {waiting.name}")
         for asked in pending_approvals(store, run_id):
             print(f"  {asked['tool']} {json.dumps(asked['arguments'])}")
             print(
-                f"approve with: --dir {home} --run-id {run_id} --approve sales-lead "
-                f"--request {asked['request']}"
+                f"approve with: --dir {home} --run-id {run_id} "
+                f"--approve sales-lead --request {asked['request']}"
             )
         return 0
     except KeelError as stopped:
@@ -316,12 +361,19 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="An Agents SDK email agent under Keel.")
-    parser.add_argument("--run-id", default=None, help="Reuse this run id. The default is new.")
+    parser = argparse.ArgumentParser(
+        description="An Agents SDK email agent under Keel."
+    )
+    parser.add_argument(
+        "--run-id", default=None, help="Reuse this run id. The default is new."
+    )
     parser.add_argument(
         "--dir",
         default=None,
-        help="Where the store and the fake systems are kept. The default is a new temp folder.",
+        help=(
+            "Where the store and the fake systems are kept. "
+            "The default is a new temp folder."
+        ),
     )
     parser.add_argument(
         "--spend-cap",

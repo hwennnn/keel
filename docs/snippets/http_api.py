@@ -1,7 +1,7 @@
-"""Send the requests the HTTP pages show to a real ``keel serve`` and print each response.
+"""Send the HTTP pages' requests to a real ``keel serve`` and print each response.
 
-The server runs the ``greet`` task from ``my_tasks.py``. Each ``::part`` is one response on
-the HTTP API page or the operator service guide.
+The server runs the ``greet`` task from ``my_tasks.py``. Each ``::part`` is one
+response on the HTTP API page or the operator service guide.
 """
 
 import json
@@ -15,10 +15,15 @@ import urllib.request
 from pathlib import Path
 
 
-def request(base: str, part: str, method: str, path: str, body: dict | None = None) -> str:
+def request(
+    base: str, part: str, method: str, path: str, body: dict | None = None
+) -> str:
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(
-        base + path, data=data, method=method, headers={"Content-Type": "application/json"}
+        base + path,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"},
     )
     try:
         with urllib.request.urlopen(req) as resp:
@@ -45,7 +50,11 @@ if __name__ == "__main__":
     try:
         banner = server.stdout.readline()
         base = re.search(r"http://\S+?/", banner).group(0).rstrip("/")
-        start = {"task": "greet", "run_id": "greet-1", "input": {"goal": "Welcome Dana"}}
+        start = {
+            "task": "greet",
+            "run_id": "greet-1",
+            "input": {"goal": "Welcome Dana"},
+        }
         request(base, "start", "POST", "/runs", start)
         request(base, "status", "GET", "/runs/greet-1")
         refused = {"step": "answer", "by": "dana", "request": "5f0c2a9e41b7"}
@@ -54,16 +63,33 @@ if __name__ == "__main__":
         request(base, "cancel-done", "POST", "/runs/greet-1/cancel", cancel)
         request(base, "pool", "GET", "/pool")
         request(base, "health", "GET", "/health")
-        label = {"verdict": "miss", "by": "dana", "step": "answer", "note": "too short"}
+        label = {
+            "verdict": "miss",
+            "by": "dana",
+            "step": "answer",
+            "note": "too short",
+        }
         request(base, "label", "POST", "/runs/greet-1/label", label)
         retry = {"step": "answer", "by": "dana", "note": "new prompt"}
         request(base, "retry", "POST", "/runs/greet-1/retry", retry)
         request(base, "status-queued", "GET", "/runs/greet-1")
         request(base, "start-again", "POST", "/runs", start)
         request(base, "status-again", "GET", "/runs/greet-1")
-        request(base, "start-review", "POST", "/runs", {"task": "review", "run_id": "review-1"})
-        waiting = json.loads(request(base, "status-waiting", "GET", "/runs/review-1"))
-        decide = {"step": "send_ok", "by": "dana", "request": waiting["waiting_on"]["request"]}
+        request(
+            base,
+            "start-review",
+            "POST",
+            "/runs",
+            {"task": "review", "run_id": "review-1"},
+        )
+        waiting = json.loads(
+            request(base, "status-waiting", "GET", "/runs/review-1")
+        )
+        decide = {
+            "step": "send_ok",
+            "by": "dana",
+            "request": waiting["waiting_on"]["request"],
+        }
         request(base, "approve", "POST", "/runs/review-1/approve", decide)
     finally:
         server.send_signal(signal.SIGTERM)

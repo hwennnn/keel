@@ -1,7 +1,8 @@
-"""The lower-level SDK in one offline program: wrap, wrap_model, Policy, Store, roles, grants.
+"""The lower-level SDK offline: wrap, wrap_model, Policy, Store, roles, grants.
 
-Run it from a checkout: ``python docs/snippets/sdk_tour.py``. It writes ``sdk.sqlite`` and
-``policy.json`` in the current directory and prints the model's reply.
+Run it from a checkout: ``python docs/snippets/sdk_tour.py``. It writes
+``sdk.sqlite`` and ``policy.json`` in the current directory and prints the model's
+reply.
 """
 
 import asyncio
@@ -67,7 +68,9 @@ assert composed_text == "Noted: hello"
 # endregion
 
 # region policy
-Path("policy.json").write_text('{"spend_cap": 0.5, "role": "writer", "store": "sdk.sqlite"}\n')
+Path("policy.json").write_text(
+    '{"spend_cap": 0.5, "role": "writer", "store": "sdk.sqlite"}\n'
+)
 from_file = Policy.from_file("policy.json")
 from_env = Policy.from_env(
     {

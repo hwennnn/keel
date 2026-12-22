@@ -1,4 +1,4 @@
-"""Your first agent: steps that build on each other, an approval, and a run started again."""
+"""Your first agent: steps that build on each other, an approval and a restart."""
 
 # region agent
 from keel import Step, StepInput, Tool, run, run_status
@@ -11,11 +11,12 @@ def lookup_contact(name: str) -> dict:
 
 
 def write(step: StepInput) -> str:
-    """Stand in for a provider: answer from the goal, the step's prompt and earlier outputs."""
+    """Stand in for a provider: answer from the goal, prompt and earlier outputs."""
 
     if step.step == "outline":
         return "the demo on Tuesday and a call on Friday"
-    return f"Hi {step.prior['lookup']['name']}, a note about {step.prior['outline']['text']}."
+    name, outline = step.prior["lookup"]["name"], step.prior["outline"]["text"]
+    return f"Hi {name}, a note about {outline}."
 
 
 def send_note(prior: dict) -> str:
@@ -28,7 +29,12 @@ result = run(
     name="note",
     goal="Follow up with Dana",
     steps=(
-        Step("lookup", tool="lookup_contact", args={"name": "Dana"}, system="directory"),
+        Step(
+            "lookup",
+            tool="lookup_contact",
+            args={"name": "Dana"},
+            system="directory",
+        ),
         Step("outline", prompt="List what the note covers."),
         Step("draft", prompt="Write the note from the outline."),
         Step("send_ok", approval=True),
@@ -51,11 +57,15 @@ result = run(
 print("status:", result.status)
 if result.waiting_on is not None:
     print("waiting on:", result.waiting_on.step)
-    print(f"decide with: keel runs show note-1 --store {STORE}")  # prints the approve command
+    # keel runs show prints the approve command
+    print(f"decide with: keel runs show note-1 --store {STORE}")
 print("draft:", result.outputs["draft"]["text"])
 print("replayed:", ", ".join(result.replayed) or "nothing")
 status = run_status(STORE, "note-1")
-print(f"settled={status.settled} released={status.released} charged=${status.charged_usd:.2f}")
+print(
+    f"settled={status.settled} released={status.released}"
+    f" charged=${status.charged_usd:.2f}"
+)
 if result.status == "done":
     print(open("sent.txt", encoding="utf-8").read(), end="")
 # endregion

@@ -1,0 +1,39 @@
+$ keel runs list
+email-ana  done  reserved $0.00  settled $0.02  cap $0.10
+email-ben  done  reserved $0.00  settled $0.02  cap $0.10
+email-cy  denied  reserved $0.00  settled $0.02  cap $0.10
+email-di  denied  reserved $0.00  settled $0.00  cap $0.10
+email-ed  failed (stopped by a spend cap)  reserved $0.00  settled $0.00  cap $0.10
+$ keel runs show email-cy
+run email-cy
+status denied
+spend reserved $0.00 settled $0.02 cap $0.10
+input {"contact": "cy"}
+wait none
+steps
+  tool contact done
+  tool history done
+  tool research done
+  model draft done
+  tool log_draft done
+  approval review denied
+$ keel runs label email-ben miss --by dana --note 'too long'
+miss email-ben by dana
+$ keel runs pause email-cy --by dana
+email-cy: paused by dana
+$ keel runs list --status paused
+email-cy  denied (paused by dana)  reserved $0.00  settled $0.02  cap $0.10
+$ keel runs resume email-cy --by dana
+email-cy: resumed by dana
+$ keel runs retry email-ben draft --by dana
+queued email-ben from draft by dana
+$ keel runs list --limit 2
+email-ana  done  reserved $0.00  settled $0.02  cap $0.10
+email-ben  queued (ready)  reserved $0.00  settled $0.02  cap $0.10
+omitted 3
+$ keel runs cancel email-ben --by dana
+cancelled email-ben
+$ keel runs signal email-fay reply --payload '{"ok": true}'
+signaled email-fay reply
+$ keel runs show email-zed
+no such run: email-zed

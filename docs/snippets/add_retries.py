@@ -1,4 +1,4 @@
-"""Make a tool that writes safe to retry: a plain send, then the same send asked about first."""
+"""Make a write safe to retry: a plain send, then the send asked about first."""
 
 import tempfile
 from pathlib import Path
@@ -11,7 +11,7 @@ ANA = ("ana@oakline.example", "A quick note for Ana")
 
 
 class MailServer:
-    """A mail server that does not dedupe. Once, the process dies right after it took an email."""
+    """A mail server that does not dedupe. Once, the process dies on a delivery."""
 
     def __init__(self) -> None:
         self.sent: list[dict] = []
@@ -46,12 +46,15 @@ MAIL = MailServer()
 
 # region after
 def send(to: str, subject: str) -> str:
-    MAIL.deliver(to=to, subject=subject, reference=current_step_key())  # same on every retry
+    # the reference is the same on every retry
+    MAIL.deliver(to=to, subject=subject, reference=current_step_key())
     return "sent"
 
 
 def find_sent(to: str, subject: str) -> str | None:  # asked before send runs again
-    found = [email for email in MAIL.sent if email["reference"] == current_step_key()]
+    found = [
+        email for email in MAIL.sent if email["reference"] == current_step_key()
+    ]
     return "sent" if found else None  # None: it is not there, so send runs
 
 
@@ -59,15 +62,18 @@ TOOLS = {"send": durable_tool(send, system="mail", reconcile=find_sent)}
 # endregion
 
 
-def start() -> str:  # one start of the agent: here, the one tool call a model asked for
-    with wrap_messages(FakeMessages([]), store=STORE, spend_cap=0.10, run_id="email-ana"):
+# one start of the agent: here, the one tool call a model asked for
+def start() -> str:
+    with wrap_messages(
+        FakeMessages([]), store=STORE, spend_cap=0.10, run_id="email-ana"
+    ):
         return TOOLS["send"](*ANA)
 
 
 try:
     start()
 except SystemExit:
-    # Instead of waiting out the dead process's 30-second lease, move Keel's clock past it.
+    # Rather than wait out the dead process's 30-second lease, move Keel's clock on.
     with fake_clock() as clock:
         clock.advance(seconds=60)
         start()

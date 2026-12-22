@@ -1,2 +1,2 @@
-stopped: run email-gus has made 4 model calls, and max_turns=4 allows no more. No further model call was sent. Raise max_turns= and start the run again, or have the loop stop sooner.
+stopped by max_turns: 4 of 4. The next call was not sent.
 the run reads failed, stopped_by_limit=True

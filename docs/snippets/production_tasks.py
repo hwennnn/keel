@@ -1,7 +1,8 @@
-"""The email agent as a task table, and the commands that start, approve and wake a run.
+"""The email agent as a task table, and commands that start, approve and wake a run.
 
-Imported as ``production_tasks``, the file only defines ``TASKS``. Run as a script, it runs
-the shell commands the page shows, in order, and prints each with its output.
+Imported as ``production_tasks``, the file only defines ``TASKS``. Run as a script,
+it runs the shell commands the page shows, in order, and prints each with its
+output.
 """
 
 # region tasks
@@ -10,7 +11,7 @@ from examples import email_agent
 
 def follow_up(call):  # keel serve, keel runs start and keel runs tick call this
     return email_agent.follow_up(  # the email agent's run() call
-        call.input["contact"],  # stored with the run, so a later start may leave it out
+        call.input["contact"],  # stored with the run; a later start may omit it
         call.store,  # the --store every worker shares
         run_id=call.run_id,
         lease_seconds=call.lease_seconds,
@@ -52,8 +53,17 @@ def _request(store: str, run_id: str) -> str:
 if __name__ == "__main__":
     app = ("--app", "production_tasks:TASKS", "--store", "agent.sqlite")
     print("::part tick")
-    _keel("migrate", "--store", "agent.sqlite", show=False)  # the table list changes by release
-    _keel("runs", "start", "follow_up", "email-ana", *app, "--input", '{"contact": "ana"}')
+    # the table list changes by release
+    _keel("migrate", "--store", "agent.sqlite", show=False)
+    _keel(
+        "runs",
+        "start",
+        "follow_up",
+        "email-ana",
+        *app,
+        "--input",
+        '{"contact": "ana"}',
+    )
     asked = _request("agent.sqlite", "email-ana")  # the id the start printed
     _keel(
         "runs",

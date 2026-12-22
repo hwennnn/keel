@@ -3,16 +3,17 @@
     pip install -e ".[otel]"
     python -m examples.telemetry_otlp
 
-Offline: a scripted model, mock systems and the SDK's console exporter. One line turns the
-export on, ``instrument(...)``. To send the same spans to a collector or a vendor, pass
-``--otlp``: the SDK's OTLP exporter reads the standard variable:
+Offline: a scripted model, mock systems and the SDK's console exporter. One line
+turns the export on, ``instrument(...)``. To send the same spans to a collector or a
+vendor, pass ``--otlp``: the SDK's OTLP exporter reads the standard variable:
 
-    OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 python -m examples.telemetry_otlp --otlp
+    OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \\
+        python -m examples.telemetry_otlp --otlp
 
-What it prints is in ``examples/telemetry_otlp.out``. Each line is one span: its trace, its
-name, then its attributes, then one indented line per event. The run starts twice, before
-and after a person approves the email. Each start is a trace of its own, and both carry the
-run id as ``gen_ai.conversation.id``.
+What it prints is in ``examples/telemetry_otlp.out``. Each line is one span: its
+trace, its name, then its attributes, then one indented line per event. The run
+starts twice, before and after a person approves the email. Each start is a trace of
+its own, and both carry the run id as ``gen_ai.conversation.id``.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ from keel.telemetry import instrument, uninstrument
 
 
 class _Lines:
-    """Format a span as lines with no ids or clock times, so the output is stable."""
+    """Format a span as lines with no ids or clock times, for a stable output."""
 
     def __init__(self) -> None:
         self.traces: list[int] = []
@@ -54,17 +55,25 @@ class _Lines:
                 key: "<time>" if key.endswith(".deadline") else value
                 for key, value in (event.attributes or {}).items()
             }
-            lines.append(f"    event {event.name}  {json.dumps(said, sort_keys=True)}")
+            lines.append(
+                f"    event {event.name}  {json.dumps(said, sort_keys=True)}"
+            )
         return "\n".join(lines) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="The email agent, exported to the console.")
-    parser.add_argument("--otlp", action="store_true", help="export over OTLP, not to stdout")
+    parser = argparse.ArgumentParser(
+        description="The email agent, exported to the console."
+    )
+    parser.add_argument(
+        "--otlp", action="store_true", help="export over OTLP, not to stdout"
+    )
     args = parser.parse_args(argv)
     provider = TracerProvider()
     if args.otlp:
-        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+            OTLPSpanExporter,
+        )
 
         # Reads OTEL_EXPORTER_OTLP_ENDPOINT and the other standard variables.
         provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
@@ -78,8 +87,13 @@ def main(argv: list[str] | None = None) -> int:
             print("# first start: the run stops at the review")
             follow_up("ana", store)
             (asked,) = pending_approvals(store, "email-ana")
-            approve(store, "email-ana", "review", by="sam", request=asked["request"])
-            print("# sam approved. second start: finished steps replay, then the email is sent")
+            approve(
+                store, "email-ana", "review", by="sam", request=asked["request"]
+            )
+            print(
+                "# sam approved. second start: "
+                "finished steps replay, then the email is sent"
+            )
             follow_up("ana", store)
     finally:
         uninstrument()

@@ -1,4 +1,4 @@
-"""Stop a runaway loop with loop limits, and cap a tenant per day instead of for all time."""
+"""Stop a runaway loop with loop limits, and cap a tenant per day, not for ever."""
 
 import json
 import tempfile
@@ -29,21 +29,30 @@ def company_news(company: str) -> str:
 
 
 def agent_loop(client) -> str:  # your loop, with no limit of its own
-    messages: list = [{"role": "user", "content": "Write a follow-up email to Ana."}]
+    messages: list = [
+        {"role": "user", "content": "Write a follow-up email to Ana."}
+    ]
     while True:
-        reply = client.messages.create(model=MODEL, max_tokens=1000, messages=messages)
+        reply = client.messages.create(
+            model=MODEL, max_tokens=1000, messages=messages
+        )
         if reply.stop_reason != "tool_use":
             return reply.content[0].text
         messages.append({"role": "assistant", "content": reply.content})
         results = [
-            {"type": "tool_result", "tool_use_id": block.id, "content": company_news(**block.input)}
+            {
+                "type": "tool_result",
+                "tool_use_id": block.id,
+                "content": company_news(**block.input),
+            }
             for block in reply.content
             if block.type == "tool_use"
         ]
         messages.append({"role": "user", "content": results})
 
 
-def stuck() -> FakeMessages:  # a model that searches for the same thing again and again
+# a model that searches for the same thing again and again
+def stuck() -> FakeMessages:
     search = ToolCall("t1", "company_news", json.dumps({"company": "oakline"}))
     return FakeMessages([ScriptedTurn(tool_calls=(search,))] * 20, model=MODEL)
 
@@ -56,7 +65,12 @@ print("::part limits")
 # region limits
 try:
     with wrap_messages(
-        stuck(), store=STORE, spend_cap=0.50, run_id="email-ana", max_turns=10, max_repeats=3
+        stuck(),
+        store=STORE,
+        spend_cap=0.50,
+        run_id="email-ana",
+        max_turns=10,
+        max_repeats=3,
     ) as client:
         agent_loop(client)
 except LoopLimit as err:

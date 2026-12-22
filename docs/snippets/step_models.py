@@ -1,4 +1,4 @@
-"""Give one model step its own model: triage on a small model, reply on the run's."""
+"""Give one step its own model: triage on a small model, reply on the run's."""
 
 from keel import Step, StepInput, run, run_report
 

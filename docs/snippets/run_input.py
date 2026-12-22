@@ -10,7 +10,9 @@ def read_hire(input: dict) -> dict:
 
 
 def open_ticket(prior: dict, input: dict) -> dict:
-    return {"title": f"Laptop for {prior['read_hire']['name']} ({input['hire_id']})"}
+    return {
+        "title": f"Laptop for {prior['read_hire']['name']} ({input['hire_id']})"
+    }
 
 
 app = App(

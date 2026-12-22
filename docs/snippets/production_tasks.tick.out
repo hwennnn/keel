@@ -4,6 +4,6 @@ email-ana waiting on review (request 5f0c2a9e41b7)
   decide with: keel runs approve email-ana review --request 5f0c2a9e41b7 --by NAME --store agent.sqlite
 $ keel runs approve email-ana review --request 5f0c2a9e41b7 --by sam --store agent.sqlite
 approve email-ana review by sam
-The run is ready and continues the next time it is started: run `keel runs tick --app MODULE:ATTR`, or start it again from your code.
+The run is ready and continues the next time it is started: run `keel runs tick --app MODULE:ATTR`, or start it again from your code. If a Temporal workflow runs it, send the workflow its `resume` signal instead.
 $ keel runs tick --app production_tasks:TASKS --store agent.sqlite
 email-ana follow_up done

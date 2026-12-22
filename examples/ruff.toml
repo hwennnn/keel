@@ -1,0 +1,3 @@
+# Docs code blocks are about 84 characters wide: wider lines scroll sideways on the site.
+extend = "../pyproject.toml"
+line-length = 84

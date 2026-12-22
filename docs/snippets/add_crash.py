@@ -1,4 +1,4 @@
-"""Survive a crash: a loop that pays for a finished turn again, then one that replays it."""
+"""Survive a crash: a loop that pays for a turn twice, then one that replays it."""
 
 import tempfile
 from pathlib import Path
@@ -10,12 +10,15 @@ MODEL = "claude-haiku-5-5"
 
 
 def anthropic_client() -> FakeMessages:  # anthropic.Anthropic() in your code
-    turns = [ScriptedTurn(content="Ana runs Oakline Studio."), ScriptedTurn(content="Hi Ana!")]
+    turns = [
+        ScriptedTurn(content="Ana runs Oakline Studio."),
+        ScriptedTurn(content="Hi Ana!"),
+    ]
     return FakeMessages(turns, model=MODEL)
 
 
 class DiesAfterFirstTurn:
-    """A plain client that counts model calls, and kills the process after the first one."""
+    """A plain client that counts model calls and dies after the first one."""
 
     def __init__(self, client: FakeMessages, die: bool) -> None:
         self.messages, self.client, self.die, self.calls = self, client, die, 0
@@ -30,9 +33,13 @@ class DiesAfterFirstTurn:
 
 # region before
 def agent_loop(client) -> str:  # your loop: here, two model turns
-    messages = [{"role": "user", "content": "Research Ana, then draft a follow-up email."}]
+    messages = [
+        {"role": "user", "content": "Research Ana, then draft a follow-up email."}
+    ]
     for _turn in range(2):
-        reply = client.messages.create(model=MODEL, max_tokens=1024, messages=messages)
+        reply = client.messages.create(
+            model=MODEL, max_tokens=1024, messages=messages
+        )
         messages.append({"role": "assistant", "content": reply.content[0].text})
         messages.append({"role": "user", "content": "Go on."})
     return reply.content[0].text
@@ -40,7 +47,9 @@ def agent_loop(client) -> str:  # your loop: here, two model turns
 
 # endregion
 
-first, second = (DiesAfterFirstTurn(anthropic_client(), die) for die in (True, False))
+first, second = (
+    DiesAfterFirstTurn(anthropic_client(), die) for die in (True, False)
+)
 try:
     agent_loop(first)
 except SystemExit:
@@ -51,7 +60,11 @@ print(f"plain loop, started again: {first.calls + second.calls} model calls")
 # region after
 def follow_up(client, after_turn=None) -> str:
     with wrap_messages(
-        client, store=STORE, spend_cap=0.10, run_id="email-ana", after_turn=after_turn
+        client,
+        store=STORE,
+        spend_cap=0.10,
+        run_id="email-ana",
+        after_turn=after_turn,
     ) as durable:
         return agent_loop(durable)  # your loop, unchanged
 
@@ -60,7 +73,8 @@ def follow_up(client, after_turn=None) -> str:
 
 
 # region kill
-def die(turn: int) -> None:  # called after each real model call, once its reply is stored
+# called after each real model call, once its reply is stored
+def die(turn: int) -> None:
     raise SystemExit("the process died")
 
 
@@ -69,7 +83,8 @@ try:
     follow_up(first, after_turn=die)
 except SystemExit:
     print(f"same run id, started again: {follow_up(second)}")
-print(f"wrapped loop, started again: {len(first.calls) + len(second.calls)} model calls")
+calls = len(first.calls) + len(second.calls)
+print(f"wrapped loop, started again: {calls} model calls")
 follow_up(third)
 print(f"the finished run, started once more: {len(third.calls)} model calls")
 # endregion

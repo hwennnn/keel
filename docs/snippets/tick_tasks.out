@@ -4,7 +4,7 @@ note-1 waiting on send_ok (request 5f0c2a9e41b7)
 $ keel runs tick --app tick_tasks:TASKS
 $ keel runs approve note-1 send_ok --request 5f0c2a9e41b7 --by sam --store notes.sqlite
 approve note-1 send_ok by sam
-The run is ready and continues the next time it is started: run `keel runs tick --app MODULE:ATTR`, or start it again from your code.
+The run is ready and continues the next time it is started: run `keel runs tick --app MODULE:ATTR`, or start it again from your code. If a Temporal workflow runs it, send the workflow its `resume` signal instead.
 $ keel runs show note-1 --store notes.sqlite
 run note-1
 status waiting (ready to continue)

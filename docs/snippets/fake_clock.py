@@ -32,7 +32,13 @@ def test_an_answer_on_day_two_is_in_time():
     with fake_clock() as clock:
         asked = access.run("req-2").waiting_on
         clock.advance(days=2)
-        approve("fake_clock.sqlite", "req-2", "manager_ok", by="dana", request=asked.request)
+        approve(
+            "fake_clock.sqlite",
+            "req-2",
+            "manager_ok",
+            by="dana",
+            request=asked.request,
+        )
         assert access.run("req-2").status == "done"
 
 

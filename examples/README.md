@@ -9,8 +9,8 @@ no API key is read.
 
 `email_loop.py` is an email agent written the usual way: a plain Anthropic tool loop. Keel is
 added in a few lines around it: `wrap_messages` around the client, and `durable_tool` around
-each tool. It is the program of the
-[quickstart](https://hwennnn.github.io/keel/docs/getting-started/quickstart), which shows what
+each tool. The page
+[Run the full example](https://hwennnn.github.io/keel/docs/getting-started/examples) shows what
 it prints and explains each run.
 
 ```bash
@@ -67,7 +67,8 @@ guide walks through them.
 ```bash
 pip install ".[pydantic-ai]"
 python -m examples.integrations.pydantic_ai_email --dir email-demo
-python -m examples.integrations.pydantic_ai_email --dir email-demo --approve dana --request ID
+python -m examples.integrations.pydantic_ai_email --dir email-demo \
+  --approve dana --request ID
 python -m examples.integrations.pydantic_ai_email --dir email-demo
 ```
 
@@ -78,9 +79,12 @@ python -m examples.integrations.langgraph_email   # add --dir PATH to keep the f
 
 ```bash
 pip install ".[openai-agents]"
-python -m examples.integrations.openai_agents_email --dir examples/.data/email --run-id email-1
-python -m examples.integrations.openai_agents_email --dir examples/.data/email --run-id email-1 --approve sales-lead --request ID
-python -m examples.integrations.openai_agents_email --dir examples/.data/email --run-id email-1
+python -m examples.integrations.openai_agents_email \
+  --dir examples/.data/email --run-id email-1
+python -m examples.integrations.openai_agents_email \
+  --dir examples/.data/email --run-id email-1 --approve sales-lead --request ID
+python -m examples.integrations.openai_agents_email \
+  --dir examples/.data/email --run-id email-1
 ```
 
 The first start of the Pydantic AI and Agents SDK examples stops at the approval and prints the

@@ -63,7 +63,9 @@ def show_grants(root: Path) -> None:
             name="grant-check",
             goal="Try to change the HR record",
             steps=(Step("update_hire", tool="update_hire", system="hr"),),
-            tools=(Tool("update_hire", lambda: hr.update_hire(HIRE_ID, title="x")),),
+            tools=(
+                Tool("update_hire", lambda: hr.update_hire(HIRE_ID, title="x")),
+            ),
             store=str(root / "grant-check.sqlite"),
             model=lambda step: step.goal,
             run_id="grant-check",
@@ -76,13 +78,20 @@ def show_grants(root: Path) -> None:
 
 def day_one(store: str, systems: Systems, config: Config) -> None:
     phase("Day 1: read the hire, open the laptop ticket, create the account")
-    systems.accounts.lose_next_reply = True  # the create commits, then the reply is lost
+    # the create commits, then the reply is lost
+    systems.accounts.lose_next_reply = True
     result = onboard(store, systems, config, hire_id=HIRE_ID)
     hire = recording(store, RUN_ID).outputs["read_hire"]
-    say(f"read_hire used {TENANT}'s HR token; the stored result says {hire['auth']!r}")
+    say(
+        f"read_hire used {TENANT}'s HR token; "
+        f"the stored result says {hire['auth']!r}"
+    )
     say("create_account committed, then timed out; the retry asked reconcile first")
     say(f"account system calls: {systems.accounts.calls()}")
-    say(f"accounts that exist: {[a['id'] for a in systems.accounts.accounts()]} (one, not two)")
+    say(
+        "accounts that exist: "
+        f"{[a['id'] for a in systems.accounts.accounts()]} (one, not two)"
+    )
     status = run_status(store, RUN_ID).status
     say(f"run {result.status} on {result.waiting_on.step!r}; status {status}")
     say("the process could exit now; nothing polls while the laptop ships")
@@ -93,7 +102,10 @@ def laptop_ships(store: str, systems: Systems, config: Config) -> None:
     signal(store, RUN_ID, "laptop_shipped", {"tracking": "1Z-EXAMPLE-0042"})
     say("signal('laptop_shipped', tracking 1Z-EXAMPLE-0042) stored")
     result = onboard(store, systems, config)
-    say(f"run {result.status} on {result.waiting_on.step!r}: admin access needs a person")
+    say(
+        f"run {result.status} on {result.waiting_on.step!r}: "
+        "admin access needs a person"
+    )
 
 
 def it_approves(store: str, systems: Systems, config: Config) -> None:
@@ -107,28 +119,49 @@ def it_approves(store: str, systems: Systems, config: Config) -> None:
         request=asked["request"],
         note="standard engineer access",
     )
-    say(f"approval recorded: {decision['decision']} by {decision['by']} at {decision['at']}")
+    say(
+        "approval recorded: "
+        f"{decision['decision']} by {decision['by']} at {decision['at']}"
+    )
     result = onboard(store, systems, config)
     say(f"run {result.status}: {result.reason}")
-    say(f"status {run_status(store, RUN_ID).status}; the model's welcome does not make it done")
-    say(f"manager message went to {systems.chat.messages()[-1]['to']!r} (config field 'mgr')")
+    say(
+        f"status {run_status(store, RUN_ID).status}; "
+        "the model's welcome does not make it done"
+    )
+    say(
+        f"manager message went to {systems.chat.messages()[-1]['to']!r} "
+        "(config field 'mgr')"
+    )
 
 
 def ops_retries(store: str, systems: Systems, config: Config) -> None:
     phase("Day 4: ops fixes the config and retries from notify_manager")
     config.manager_field = "manager"
-    retry_from(store, RUN_ID, "notify_manager", by="ops-oncall", note="fixed manager field")
+    retry_from(
+        store, RUN_ID, "notify_manager", by="ops-oncall", note="fixed manager field"
+    )
     say("retry_from('notify_manager', by='ops-oncall') stored")
     result = onboard(store, systems, config)
     say(f"run {result.status}; check passed: {result.outputs['verify']}")
     say(f"status {run_status(store, RUN_ID).status}")
-    say(f"tickets: {len(systems.tickets.tickets())}, accounts: {len(systems.accounts.accounts())}")
+    say(
+        f"tickets: {len(systems.tickets.tickets())}, "
+        f"accounts: {len(systems.accounts.accounts())}"
+    )
     say(f"messages sent to: {[m['to'] for m in systems.chat.messages()]}")
 
 
 def hr_labels(store: str) -> None:
     phase("HR labels the step that went wrong")
-    label(store, RUN_ID, "miss", by="hr-lead", step="notify_manager", note="went to nobody first")
+    label(
+        store,
+        RUN_ID,
+        "miss",
+        by="hr-lead",
+        step="notify_manager",
+        note="went to nobody first",
+    )
     say("notify_manager labelled miss by hr-lead")
 
 
@@ -137,7 +170,8 @@ def replay_fix(store: str, root: Path, live_root: Path) -> None:
     for name, field in (("old config", "mgr"), ("fixed config", "manager")):
         scratch = root / f"replay-{field}"
         scratch.mkdir()
-        for system in ("hr", "tickets", "accounts"):  # a scratch copy, chat starts empty
+        # a scratch copy, chat starts empty
+        for system in ("hr", "tickets", "accounts"):
             shutil.copy(live_root / f"{system}.json", scratch / f"{system}.json")
         systems = Systems.at(scratch)
         again = replay(
@@ -153,7 +187,10 @@ def replay_fix(store: str, root: Path, live_root: Path) -> None:
             tenant_id=TENANT,
             credentials=resolve_credential,
         )
-        say(f"{name}: {again.status}" + (f": {again.reason}" if again.reason else ""))
+        say(
+            f"{name}: {again.status}"
+            + (f": {again.reason}" if again.reason else "")
+        )
 
 
 def show_report(store: str) -> str:
@@ -168,12 +205,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m examples.onboarding", description=__doc__.splitlines()[0]
     )
-    parser.add_argument("--dir", help="keep the store and fake systems here (default: temp)")
+    parser.add_argument(
+        "--dir", help="keep the store and fake systems here (default: temp)"
+    )
     args = parser.parse_args(argv)
     if args.dir:
         root = Path(args.dir)
         if root.exists() and any(root.iterdir()):
-            parser.error(f"--dir {root} must be new or empty; the demo starts a fresh run")
+            parser.error(
+                f"--dir {root} must be new or empty; the demo starts a fresh run"
+            )
         root.mkdir(parents=True, exist_ok=True)
         return _demo(root)
     with tempfile.TemporaryDirectory(prefix="onboarding-") as tmp:

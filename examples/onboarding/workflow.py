@@ -1,11 +1,10 @@
 """The onboarding workflow: its steps, its tools, and one call that runs it.
 
-``onboard`` is the whole program, and it serves every hire: the hire id is
-the run's input. Call it again with the same run id and it picks up where
-the run stopped: finished steps replay from their checkpoints, the next
-step runs, and Keel hands back the stored input. It returns ``waiting`` while the run
-waits on a person or another system, and ``failed`` when the final check
-finds a system that disagrees.
+``onboard`` is the whole program, and it serves every hire: the hire id is the run's
+input. Call it again with the same run id and it picks up where the run stopped:
+finished steps replay from their checkpoints, the next step runs, and Keel hands
+back the stored input. It returns ``waiting`` while the run waits on a person or
+another system, and ``failed`` when the final check finds a system that disagrees.
 """
 
 from __future__ import annotations
@@ -15,12 +14,25 @@ from pathlib import Path
 from typing import Any
 
 from examples.onboarding.systems import FakeAccounts, FakeChat, FakeHR, FakeTickets
-from keel import Retry, Step, StepInput, Tool, current_credential, current_step_key, run
+from keel import (
+    Retry,
+    Step,
+    StepInput,
+    Tool,
+    current_credential,
+    current_step_key,
+    run,
+)
 
 TENANT = "example-co"
 RUN_ID = "onboard-sam-lee"
 HIRE_ID = "h-1"
-HIRE = {"name": "Sam Lee", "username": "sam.lee", "manager": "m-9", "start": "2027-01-04"}
+HIRE = {
+    "name": "Sam Lee",
+    "username": "sam.lee",
+    "manager": "m-9",
+    "start": "2027-01-04",
+}
 DAY = 86400.0
 
 # region credentials
@@ -42,8 +54,13 @@ GRANTS = {"hr:read", "tickets", "accounts", "chat"}
 STEPS = (
     Step("read_hire", tool="read_hire", system="hr", access="read"),
     Step("open_ticket", tool="open_ticket", system="tickets"),
-    # The account tool has a reconcile, so this write may be tried again after a lost reply.
-    Step("create_account", tool="create_account", system="accounts", retry=Retry(max_attempts=2)),
+    # The account tool has a reconcile, so a lost reply may be followed by a retry.
+    Step(
+        "create_account",
+        tool="create_account",
+        system="accounts",
+        retry=Retry(max_attempts=2),
+    ),
     Step("laptop_shipped", wait=True, timeout=14 * DAY),
     Step("admin_ok", approval=True, timeout=3 * DAY),
     Step("grant_admin", tool="grant_admin", system="accounts"),
@@ -69,7 +86,9 @@ class Systems:
     chat: FakeChat
 
     @classmethod
-    def at(cls, root: Path, *, hires: dict[str, dict[str, Any]] | None = None) -> Systems:
+    def at(
+        cls, root: Path, *, hires: dict[str, dict[str, Any]] | None = None
+    ) -> Systems:
         root.mkdir(parents=True, exist_ok=True)
         return cls(
             hr=FakeHR(root / "hr.json", hires),
@@ -92,7 +111,8 @@ def build_tools(systems: Systems, config: Config) -> tuple[Tool, ...]:
     # region read
     def read_hire(input: dict) -> dict:
         token = current_credential()  # example-co's HR token, for this step only
-        hire = systems.hr.read_hire(input["hire_id"])  # the run's input names the hire
+        # the run's input names the hire
+        hire = systems.hr.read_hire(input["hire_id"])
         # A careless client echoes the header back. The runtime redacts it.
         return {**hire, "auth": f"Bearer {token}"}
         # endregion
@@ -103,7 +123,9 @@ def build_tools(systems: Systems, config: Config) -> tuple[Tool, ...]:
         return systems.tickets.create(title, key=current_step_key())
 
     def create_account(prior: dict) -> dict:
-        return systems.accounts.create(prior["read_hire"]["username"], ref=current_step_key())
+        return systems.accounts.create(
+            prior["read_hire"]["username"], ref=current_step_key()
+        )
 
     def find_account(prior: dict) -> dict | None:
         # Runs before every call of create_account, under the same step key.
@@ -129,9 +151,15 @@ def build_tools(systems: Systems, config: Config) -> tuple[Tool, ...]:
         title = f"Laptop for {hire['name']}"
         if len([t for t in systems.tickets.tickets() if t["title"] == title]) != 1:
             problems.append("expected exactly one laptop ticket")
-        mine = [a for a in systems.accounts.accounts() if a["username"] == hire["username"]]
+        mine = [
+            a
+            for a in systems.accounts.accounts()
+            if a["username"] == hire["username"]
+        ]
         if len(mine) != 1:
-            problems.append(f"expected one account for {hire['username']}, found {len(mine)}")
+            problems.append(
+                f"expected one account for {hire['username']}, found {len(mine)}"
+            )
         elif mine[0]["role"] != "admin":
             problems.append("admin access was not granted")
         if not any(m["to"] == hire["manager"] for m in systems.chat.messages()):
@@ -159,7 +187,7 @@ def onboard(
     run_id: str = RUN_ID,
     hire_id: str | None = None,
 ):
-    """Run onboarding once. The first call names the hire; a later call continues the run."""
+    """Run onboarding once. The first call names the hire; a later call goes on."""
 
     return run(
         name="onboard",

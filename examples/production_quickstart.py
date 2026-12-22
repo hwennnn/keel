@@ -54,8 +54,9 @@ TASKS = tasks("prod.sqlite")
 async def run_offline(store: str) -> dict:
     """Start ``email-ana``, approve it once it parks, and return its outputs.
 
-    The workflow's result has the run's status and step names. The outputs stay in the
-    store: starting the finished run again replays it, bills nothing, and returns them.
+    The workflow's result has the run's status and step names. The outputs stay in
+    the store: starting the finished run again replays it, bills nothing, and
+    returns them.
     """
 
     from temporalio.testing import WorkflowEnvironment
@@ -64,9 +65,12 @@ async def run_offline(store: str) -> dict:
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with build_worker(env.client, table):
             handle = await start_task(env.client, "follow_up", "email-ana")
-            while not (Path(store).exists() and run_status(store, "email-ana").waiting):
+            while not (
+                Path(store).exists() and run_status(store, "email-ana").waiting
+            ):
                 await asyncio.sleep(0.05)
-            (asked,) = pending_approvals(store, "email-ana")  # the request and its id
+            # the request and its id
+            (asked,) = pending_approvals(store, "email-ana")
             decision = Decision("review", by="sam", request=asked["request"])
             await handle.signal(RunWorkflow.approve, decision)
             outcome = await handle.result()

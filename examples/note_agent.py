@@ -18,7 +18,7 @@ DATA = Path(__file__).resolve().parent / ".data"
 
 
 def _kept(name: str) -> str:
-    """A path in ``examples/.data/`` (ignored by git), the same from any directory and process."""
+    """A path in ``examples/.data/`` (ignored by git), the same from any process."""
 
     DATA.mkdir(exist_ok=True)
     return str(DATA / name)
@@ -40,7 +40,12 @@ def build(path: str) -> App:
         name="email-note",
         goal="Email Dana",
         steps=(
-            Step("lookup", tool="get_contact", args={"name": "Dana"}, system="directory"),
+            Step(
+                "lookup",
+                tool="get_contact",
+                args={"name": "Dana"},
+                system="directory",
+            ),
             Step("draft", tool="draft_note", system="notes"),
         ),
         spend_cap=0.50,
@@ -59,11 +64,16 @@ def build(path: str) -> App:
 def main(argv: list[str] | None = None) -> int:
     """Run the note once. Prints the draft, and which steps were replayed."""
 
-    parser = argparse.ArgumentParser(description="Run the note example on a local store.")
+    parser = argparse.ArgumentParser(
+        description="Run the note example on a local store."
+    )
     parser.add_argument(
         "--store",
         default=None,
-        help="SQLite path. Defaults to examples/.data/note.sqlite, so a second run replays.",
+        help=(
+            "SQLite path. "
+            "Defaults to examples/.data/note.sqlite, so a second run replays."
+        ),
     )
     parser.add_argument("--run-id", default="note-1")
     args = parser.parse_args(argv)

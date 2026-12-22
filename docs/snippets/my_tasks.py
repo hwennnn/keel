@@ -1,7 +1,7 @@
 """A task table for keel serve --app, and a run of the real server against it.
 
-Imported as ``my_tasks``, the file only defines ``TASKS``. Run as a script, it starts
-``keel serve --app my_tasks:TASKS`` on a free port, sends three requests, and
+Imported as ``my_tasks``, the file only defines ``TASKS``. Run as a script, it
+starts ``keel serve --app my_tasks:TASKS`` on a free port, sends three requests, and
 prints each response.
 """
 
@@ -30,7 +30,8 @@ TASKS = {"greet": greet}
 # endregion
 
 
-def review(call):  # waits for a person: the HTTP page reads its request and approves it
+# waits for a person: the HTTP page reads its request and approves it
+def review(call):
     return run(
         name="review",
         goal="Send the welcome note",
@@ -53,7 +54,10 @@ def _request(base: str, method: str, path: str, body: dict | None = None) -> Non
 
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(
-        base + path, data=data, method=method, headers={"Content-Type": "application/json"}
+        base + path,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"},
     )
     try:
         with urllib.request.urlopen(req) as resp:

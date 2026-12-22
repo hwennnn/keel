@@ -36,7 +36,10 @@ print("wait output:", result.outputs["laptop_shipped"])
 timer = run(
     name="reminder",
     goal="Nudge the manager",
-    steps=(Step("cool_off", wait=True, timeout=0, on_timeout="continue"), Step("nudge")),
+    steps=(
+        Step("cool_off", wait=True, timeout=0, on_timeout="continue"),
+        Step("nudge"),
+    ),
     store=STORE,
     model=lambda step: f"Sent: {step.goal}",
     run_id="nudge-1",

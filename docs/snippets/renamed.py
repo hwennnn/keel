@@ -1,4 +1,4 @@
-"""A deploy renames a write step while a run waits: the start is refused and changes nothing."""
+"""A write step renamed while a run waits: the start is refused, nothing changes."""
 
 from keel import Step, TaskChanged, Tool, run, signal
 
@@ -19,7 +19,12 @@ def renewal(write: str, **extra):
         name="renewal",
         goal="Renew the contract",
         steps=(
-            Step(write, tool="create_po", args={"key": "contract-2027"}, system="purchasing"),
+            Step(
+                write,
+                tool="create_po",
+                args={"key": "contract-2027"},
+                system="purchasing",
+            ),
             Step("countersigned", wait=True),
         ),
         tools=(Tool("create_po", create_po, reconcile=find_po),),
@@ -32,13 +37,14 @@ def renewal(write: str, **extra):
 
 print(renewal("create_po").status)
 
-# The new release calls the step raise_po. The run already wrote a PO under create_po.
+# The new release calls the step raise_po. The run already wrote a PO as create_po.
 try:
     renewal("raise_po")
 except TaskChanged as err:
     print(type(err).__name__, err.missing)
 
-# The run finishes on the step list it started with; the new list starts under a new run id.
+# The run finishes on the step list it started with; the new list starts under a
+# new run id.
 signal("renewal.sqlite", "renewal-1", "countersigned", {"by": "vendor"})
 done = renewal("create_po")
 print(done.status, done.replayed, len(ORDERS))

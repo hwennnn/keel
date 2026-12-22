@@ -18,10 +18,13 @@ STORE = "rows.sqlite"
 def show(label: str) -> None:
     db = sqlite3.connect(STORE)
     print(f"== {label}")
-    for row in db.execute("SELECT id, step_key, status, cost_usd, claims FROM spend ORDER BY id"):
+    for row in db.execute(
+        "SELECT id, step_key, status, cost_usd, claims FROM spend ORDER BY id"
+    ):
         print("spend      ", row)
     for row in db.execute(
-        "SELECT key, status, result FROM idempotency WHERE key LIKE '%:draft' ORDER BY key"
+        "SELECT key, status, result FROM idempotency"
+        " WHERE key LIKE '%:draft' ORDER BY key"
     ):
         print("idempotency", row)
     db.close()
@@ -58,7 +61,9 @@ show("3-4 checkpoint, then settle")
 
 # region crash
 env = {**os.environ, "KILL_DURING_CALL": "1"}
-child = subprocess.run([sys.executable, __file__], env=env, stdout=subprocess.DEVNULL)
+child = subprocess.run(
+    [sys.executable, __file__], env=env, stdout=subprocess.DEVNULL
+)
 print("child exit code:", child.returncode)
 show("5 crash: the reservation is left behind")
 # endregion

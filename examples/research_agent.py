@@ -1,10 +1,11 @@
 """A research task on the public plug-in API.
 
-Plan, fetch four notes, summarise them, then answer from the summary. Each model step gets
-the goal, its prompt and every earlier step's output, so ``summarise`` reads the notes the
-fetches stored and ``answer`` reads the summary. Each fetch appends one line to a local
-file, keyed by ``current_step_key()``, so a crash during the fetch does not write a second
-line. The model is scripted unless you opt in. This file is not in the installed wheel.
+Plan, fetch four notes, summarise them, then answer from the summary. Each model
+step gets the goal, its prompt and every earlier step's output, so ``summarise``
+reads the notes the fetches stored and ``answer`` reads the summary. Each fetch
+appends one line to a local file, keyed by ``current_step_key()``, so a crash during
+the fetch does not write a second line. The model is scripted unless you opt in.
+This file is not in the installed wheel.
 
     python -m examples.research_agent --store research.sqlite --effects notes.txt
 
@@ -12,7 +13,8 @@ A live model needs both flags. ``--spend-cap`` is the spend cap in dollars.
 If you set ``KEEL_POLICY`` or ``KEEL_TOOL_ALLOW``, include
 ``sources``, or the tool step is denied.
 
-    python -m examples.research_agent --live --i-understand-this-spends --spend-cap 0.25
+    python -m examples.research_agent --live --i-understand-this-spends \\
+        --spend-cap 0.25
 """
 
 from __future__ import annotations
@@ -23,20 +25,28 @@ import sys
 import time
 from pathlib import Path
 
-from keel import App, Step, StepInput, Tool, current_step_key, provider_client, run_status
+from keel import (
+    App,
+    Step,
+    StepInput,
+    Tool,
+    current_step_key,
+    provider_client,
+    run_status,
+)
 
 DATA = Path(__file__).resolve().parent / ".data"
 
 
 def _kept(name: str) -> str:
-    """A path in ``examples/.data/`` (ignored by git), the same from any directory and process."""
+    """A path in ``examples/.data/`` (ignored by git), the same from any process."""
 
     DATA.mkdir(exist_ok=True)
     return str(DATA / name)
 
 
 GOAL = "Find out why the nightly job queue backs up, and what to do about it"
-# What each source says; the fetch tool returns it, as a search or a docs read would.
+# What each source says; the fetch tool returns it, like a search or a docs read.
 NOTES = {
     "alpha": "batch jobs all start at 02:00, so the queue spikes at once",
     "beta": "most retries come from one flaky payments endpoint",
@@ -58,8 +68,15 @@ DEFAULT_CAP = 1.0
 def crash_points() -> tuple[str, ...]:
     """Enter and mid points for every step, in run order."""
 
-    names = ("plan", *(f"fetch_{source}" for source in SOURCES), "summarise", "answer")
-    return tuple(point for name in names for point in (f"enter:{name}", f"mid:{name}"))
+    names = (
+        "plan",
+        *(f"fetch_{source}" for source in SOURCES),
+        "summarise",
+        "answer",
+    )
+    return tuple(
+        point for name in names for point in (f"enter:{name}", f"mid:{name}")
+    )
 
 
 def _park(point: str) -> None:
@@ -93,13 +110,18 @@ def _remember(path: Path, key: str, text: str) -> str:
 
 
 def scripted(step: StepInput) -> str:
-    """Stand in for the model. It only rearranges what the step receives, so the output shows
-    what each step was given: the notes for ``summarise``, the summary for ``answer``."""
+    """Stand in for the model. It only rearranges what the step receives, so the
+    output shows what each step was given: the notes for ``summarise``, the summary
+    for ``answer``."""
 
     if step.step == "plan":
         return f"Read {', '.join(SOURCES)} in order, then summarise and answer."
     if step.step == "summarise":
-        notes = [out["value"] for name, out in step.prior.items() if name.startswith("fetch_")]
+        notes = [
+            out["value"]
+            for name, out in step.prior.items()
+            if name.startswith("fetch_")
+        ]
         bullets = (
             f"Load: {notes[0]}.",
             f"Errors: {notes[1]}; {notes[2]}.",
@@ -107,7 +129,8 @@ def scripted(step: StepInput) -> str:
         )
         return "\n".join(f"- {line}" for line in bullets)
     load, errors, fix = (
-        line.split(": ", 1)[1].rstrip(".") for line in step.prior["summarise"]["text"].splitlines()
+        line.split(": ", 1)[1].rstrip(".")
+        for line in step.prior["summarise"]["text"].splitlines()
     )
     return (
         f"The queue backs up because {load}, and {errors}. "
@@ -115,8 +138,10 @@ def scripted(step: StepInput) -> str:
     )
 
 
-def build(store: str, effects: Path, *, spend_cap: float, live: bool = False) -> App:
-    """The task, on the scripted model, or on the provider the environment names if ``live``."""
+def build(
+    store: str, effects: Path, *, spend_cap: float, live: bool = False
+) -> App:
+    """The task on the scripted model or, if ``live``, the configured provider."""
 
     def fetch(source: str) -> str:
         step = f"fetch_{source}"
@@ -132,12 +157,17 @@ def build(store: str, effects: Path, *, spend_cap: float, live: bool = False) ->
         _park(f"mid:{step.step}")
         return text
 
-    # A live client gets StepInput.messages(); each call is reserved against spend_cap.
+    # A live client gets StepInput.messages(); spend_cap is checked on each call.
     model = provider_client() if live else reply
 
     steps = [Step("plan", prompt=PROMPTS["plan"])]
     steps.extend(
-        Step(f"fetch_{source}", tool="fetch", args={"source": source}, system="sources")
+        Step(
+            f"fetch_{source}",
+            tool="fetch",
+            args={"source": source},
+            system="sources",
+        )
         for source in SOURCES
     )
     steps.extend(

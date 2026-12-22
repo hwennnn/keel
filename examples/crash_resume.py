@@ -60,7 +60,7 @@ DATA = Path(__file__).resolve().parent / ".data"
 
 
 def _kept(name: str) -> str:
-    """A path in ``examples/.data/`` (ignored by git), the same from any directory and process."""
+    """A path in ``examples/.data/`` (ignored by git), the same from any process."""
 
     DATA.mkdir(exist_ok=True)
     return str(DATA / name)
@@ -68,7 +68,7 @@ def _kept(name: str) -> str:
 
 GOAL = "Write a one-line note"
 MODEL_STEPS = ("plan", "draft", "close")
-# The run's whole step list. Each wait holds the run while the process runs a tool outside it.
+# The run's whole step list. Each wait holds the run while a tool runs outside it.
 STEPS = (
     Step("plan"),
     Step("charged", wait=True),
@@ -192,8 +192,8 @@ def main(argv: list[str] | None = None) -> int:
         seconds = _lease_wait(args.store, args.run_id)
         _say(
             opts,
-            f"lease held on {exc.key or exc}. Retry after {seconds}s, or rerun with "
-            "--expire-lease.",
+            f"lease held on {exc.key or exc}. "
+            f"Retry after {seconds}s, or rerun with --expire-lease.",
             error=True,
         )
         return 1
@@ -219,7 +219,7 @@ def run(
     if crash_after == 1:
         os._exit(1)
     charged = _charge(store, run_id, effects, calls, crash_after, opts)
-    # The same payload on a later pass is accepted again, so a resume may send it twice.
+    # The same payload is accepted again on a later pass: a resume may send twice.
     signal(store, run_id, "charged", {"done": True})
     draft = _model(store, run_id, effects, calls, "draft", opts)
     notified = _notify(store, run_id, effects, calls, crash_after, opts)
@@ -228,9 +228,11 @@ def run(
     return " | ".join((plan, charged, draft, notified, close))
 
 
-def _model(store: str, run_id: str, effects: Path, calls: Path, name: str, opts: _Opts) -> str:
+def _model(
+    store: str, run_id: str, effects: Path, calls: Path, name: str, opts: _Opts
+) -> str:
     def reply(step) -> str:
-        # A start may reach a later model step than ``name`` once its wait has a signal.
+        # Once its wait has a signal, a start may reach a model step after ``name``.
         ran = step.step
         text = TEXTS[ran]
         _say(opts, f"step {ran}")
@@ -238,7 +240,9 @@ def _model(store: str, run_id: str, effects: Path, calls: Path, name: str, opts:
         _wait_hold(opts, ran)
         _remember(effects, f"{run_id}:{ran}", text)
         model = FakeLLM([ScriptedTurn(content=text)])
-        request = CompletionRequest(messages=[Message(role="user", content=step.goal)])
+        request = CompletionRequest(
+            messages=[Message(role="user", content=step.goal)]
+        )
         return asyncio.run(model.complete(request)).content
 
     app = App(
@@ -260,7 +264,12 @@ def _model(store: str, run_id: str, effects: Path, calls: Path, name: str, opts:
 
 
 def _charge(
-    store: str, run_id: str, effects: Path, calls: Path, crash_after: int, opts: _Opts
+    store: str,
+    run_id: str,
+    effects: Path,
+    calls: Path,
+    crash_after: int,
+    opts: _Opts,
 ) -> str:
     ran = {"yes": False}
 
@@ -292,7 +301,12 @@ def _charge(
 
 
 def _notify(
-    store: str, run_id: str, effects: Path, calls: Path, crash_after: int, opts: _Opts
+    store: str,
+    run_id: str,
+    effects: Path,
+    calls: Path,
+    crash_after: int,
+    opts: _Opts,
 ) -> str:
     ran = {"yes": False}
     clock = InstantClock(crash_after)
@@ -312,7 +326,9 @@ def _notify(
         store=store,
         run_id=run_id,
         name="notify",
-        retry=with_retry_clock(Retry(max_attempts=3, backoff=BACKOFF_SECONDS), clock),
+        retry=with_retry_clock(
+            Retry(max_attempts=3, backoff=BACKOFF_SECONDS), clock
+        ),
     )
     value = str(tool(GOAL))
     if ran["yes"]:
@@ -357,7 +373,8 @@ def _expire_leases(store: str, run_id: str) -> None:
     try:
         with db.transaction() as conn:
             conn.execute(
-                "UPDATE spend SET lease_expires_at = ? WHERE run_id = ? AND status = 'reserved'",
+                "UPDATE spend SET lease_expires_at = ? "
+                "WHERE run_id = ? AND status = 'reserved'",
                 (1.0, run_id),
             )
     finally:
@@ -368,7 +385,8 @@ def _lease_wait(store: str, run_id: str) -> int:
     db = Store(store, policy=None)
     try:
         rows = db.fetchall(
-            "SELECT lease_expires_at FROM spend WHERE run_id = ? AND status = 'reserved'",
+            "SELECT lease_expires_at FROM spend "
+            "WHERE run_id = ? AND status = 'reserved'",
             (run_id,),
         )
     finally:
