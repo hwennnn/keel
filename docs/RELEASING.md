@@ -5,7 +5,7 @@ is one pull request that anyone can prepare. The second part needs the owner's
 accounts. The upload itself is done by `.github/workflows/release.yml` when a
 version tag is pushed, after a person approves it.
 
-Where 0.1.0 stands: the repository is public, GitHub Pages is on, and the
+Where the project stands (0.1.0 and 0.1.1 are released): the repository is public, GitHub Pages is on, and the
 trusted publisher is registered on PyPI. Those steps are marked "done for
 0.1.0" below; they stay here for a later move or a new package. The install
 lines already say `pip install keel-runtime` (step 1). What is left is to check

@@ -239,7 +239,7 @@ the same pull request. Some tests read the docs:
 | --- | --- | --- |
 | The `PACKAGE.md` program | The whole of `docs/snippets/readme_loop.py`, named in a `<!-- program: ... -->` comment above it, with its output from `docs/snippets/readme_loop.out`; the landing page and the quickstart show the same file | `tests/docs/test_docs.py`, `tests/packaging/test_packaging.py` |
 | The README snippet | Each line is a line of `docs/snippets/readme_loop.py`, and the output block is `docs/snippets/readme_loop.out` | `tests/docs/test_docs.py` |
-| The README quickstart | `python -m examples.email_loop`, showing the first lines of `docs/snippets/email-loop.out` | `tests/docs/test_docs.py` |
+| The README quickstart | `python -m examples.email_loop`, and a table that says in words what `docs/snippets/email-loop.out` shows | `tests/docs/test_docs.py` |
 | The table of known key formats on the Masking page | The formats the masking corpus and the detectors hold | `tests/masking/test_masking_corpus.py` |
 | The configuration and HTTP reference pages | A list of what the code reads | `tests/docs/test_docs.py` |
 | Every link to the site | A page that exists | `tests/docs/test_docs.py` |
