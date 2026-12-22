@@ -223,7 +223,10 @@ class _Inner:
     async def complete(self, request: CompletionRequest) -> Completion:
         live = _live.get()
         if live is None:
-            raise RuntimeError("KeelModel.request sets the live request before the call")
+            raise RuntimeError(
+                "KeelModel.request sets the live request before the call, and none is set. "
+                "This is a bug in Keel; please report it."
+            )
         messages, settings, parameters = live
         merged = {**(self._model.settings or {}), **(settings or {})}
         if self.quiet:

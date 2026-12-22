@@ -84,7 +84,7 @@ class ReadStore(OwnsConnection):
         would hold the file's shared lock, and a writer in another process could not commit
         until it ended; so ``read`` runs with none open, and runs again when ``PRAGMA
         data_version`` says another connection committed meanwhile. After
-        ``_SQLITE_READS`` reads that each saw a commit, the last runs in a read transaction,
+        ``_SQLITE_READS - 1`` reads that each saw a commit, one more runs in a read transaction,
         and a writer waits that one read.
         """
 
@@ -135,7 +135,7 @@ def open_readonly(
 ) -> ReadStore:
     """Open ``path`` for queries; a missing SQLite file raises ``UnknownStore``.
 
-    A store written by a newer Keel, or by a pre-release catalog, raises ``SchemaMismatch``
+    A store that records any catalog version but this Keel's raises ``SchemaMismatch``
     with the message a write gets: its rows may not mean what this version would read.
     ``any_catalog=True`` skips that check, for a tool that inspects such a store.
     """

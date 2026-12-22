@@ -68,7 +68,10 @@ def prefix_range(prefix: str) -> tuple[str, str]:
 
     head = prefix.rstrip(chr(_LAST_CHAR))
     if not head:
-        raise ValueError("a key prefix must hold a character that has a next one")
+        raise ValueError(
+            "a key prefix must hold a character that has a next one. "
+            "This is a bug in Keel; please report it."
+        )
     following = ord(head[-1]) + 1
     if _SURROGATES[0] <= following <= _SURROGATES[1]:
         following = _SURROGATES[1] + 1

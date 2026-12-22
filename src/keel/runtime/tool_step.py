@@ -342,7 +342,7 @@ def _terminal_from_record(store: Store, key: str, digest: str, record: Stored, d
             "error_qualname": str(
                 record.get("error_qualname") or record.get("error_type") or "Exception"
             ),
-            # A count an earlier build stored has the type only.
+            # A stored count may hold the type only.
             "error_message": str(record.get("error_message") or ""),
             "error_args": record.get("error_args") or [],
             **{
@@ -1512,7 +1512,7 @@ class _ToolBase:
             except HoldLost:
                 raise
             except Exception as exc:
-                return self._failed_attempt(state, index, key, digest, bill, policy, done, exc)
+                return self._failed_attempt(state, key, digest, bill, policy, done, exc)
             else:
                 return self._commit(state, key, digest, value, bill, done + 1, started)
         finally:
@@ -1540,7 +1540,7 @@ class _ToolBase:
             return self._commit(state, key, digest, value, bill, done + 1, started)
 
         def failed(exc: Exception) -> object:
-            return self._failed_attempt(state, index, key, digest, bill, policy, done, exc)
+            return self._failed_attempt(state, key, digest, bill, policy, done, exc)
 
         note = noted_cost.set(None)
         try:
@@ -1558,7 +1558,6 @@ class _ToolBase:
     def _failed_attempt(
         self,
         state: ToolRun,
-        index: int | str,
         key: str,
         digest: str,
         bill: Bill | None,
@@ -1777,8 +1776,8 @@ class _AsyncTool(_ToolBase):
 
 
 # A call that ends with this before its function was entered never ran: a spend cap refused
-# its reservation. It gives back its loop limit place (``_give_back``). A denial is read on a
-# later start than the one that took the place, so it keeps the place.
+# its reservation. It gives back its loop limit place (``release_tool_place``). A denial is
+# read on a later start than the one that took the place, so it keeps the place.
 _NEVER_RAN = (BudgetExceeded,)
 
 # Set by each ``durable_tool`` call to a flag its function's entry turns True

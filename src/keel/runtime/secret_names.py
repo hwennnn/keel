@@ -13,7 +13,7 @@ every way out. Each way out masks what it shows, with the masker its purpose nee
   person decides on what will run, so it masks only what is certainly a secret: an exact
   registered secret (a provider key ``remember_key`` holds, the value of an env var
   ``KEEL_SECRET_ENV`` names), in values and dict keys, and a whole token of a known credential
-  format (``known_tokens``: the formats ``SECURITY.md``'s table lists). It parses no text and
+  format (``known_tokens``: the formats the docs' Masking page lists). It parses no text and
   never hides anything by its name: ``{"password": "Welcome1"}`` is shown.
 - ``mask_secrets``, broad masking: logs, telemetry, the report, list pages, traces, Temporal
   payloads, ``keel runs start`` and ``tick``, every other CLI and HTTP output, a decided

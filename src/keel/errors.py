@@ -58,9 +58,20 @@ class Fenced(KeelError):
     start ran all its steps, but the newest start's step list has a step that has not run: a
     new deploy added it, or a retry sent it back. That start owns the outcome, so this one
     stores no done outcome. ``keel serve --queue`` keeps the job in every case.
+
+    The one argument is the key that was lost: ``<run id>:run`` for a run, or a step's key.
     """
 
     retryable = True
+
+    def __str__(self) -> str:
+        if len(self.args) != 1 or not isinstance(self.args[0], str) or " " in self.args[0]:
+            return super().__str__()
+        return (
+            f"{self.args[0]}: another worker now owns this step or run, so this worker stopped "
+            "and stored no result for it. Start the run again with the same run id: it continues "
+            "from what is stored. If steps often outlast their lease, raise lease_seconds."
+        )
 
 
 class BlockClosed(KeelError, RuntimeError):
@@ -518,9 +529,28 @@ class NetworkDisabled(NotSent, RuntimeError):
 
 
 class HoldLost(KeelError, RuntimeError):
-    """Settle or release did not match the owner token."""
+    """This worker no longer owns the spend row it tried to renew, settle, release or replace.
+
+    A spend row is one reservation in the ledger, held under a lease by the worker that made
+    it. The lease ran out and another worker took the step over, or the row was released, so
+    the write matched no row and changed nothing. Start the run again with the same run id: it
+    continues from what is stored.
+
+    The one argument is the row's id, or a full message where the raise knows more, such as
+    whether the model call was made.
+    """
 
     retryable = True
+
+    def __str__(self) -> str:
+        if len(self.args) != 1 or isinstance(self.args[0], str):
+            return super().__str__()
+        return (
+            f"spend row {self.args[0]} was no longer this worker's to renew, settle, release or "
+            "replace: its lease ran out and another worker took the step over, or the row was "
+            "released. This write changed nothing in the ledger. Start the run again with the "
+            "same run id: it continues from what is stored."
+        )
 
 
 class ForkedStore(KeelError, RuntimeError):
@@ -580,7 +610,7 @@ REPLAYED_REPR = "_keel_replayed_repr"
 
 class CheckVerdictError(KeelError, TypeError):
     """A check returned a non-verdict; it is not retried (it would return the same) and the
-    run reads ``error``."""
+    run reads ``failed``."""
 
 
 class CredentialInError(KeelError, RuntimeError):

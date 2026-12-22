@@ -473,7 +473,7 @@ def replay(
         spend_cap = 1.0 if spend_cap is None else spend_cap
     scratch = Tables(into, into_schema)
     if shares_tables(scratch, Tables(store, schema), policy=policy):
-        raise ValueError("replay into another store, not the run's own")
+        raise ValueError("replay into another store, not the run's own: pass into= a new path")
     ledger = None if policy is None else policy.ledger
     if ledger and not shares_tables(scratch, Tables(ledger, into_schema)):
         raise ValueError(

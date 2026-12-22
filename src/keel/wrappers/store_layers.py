@@ -310,7 +310,8 @@ def _json_object(raw: object) -> dict[str, object]:
 
 
 def checkpoint_owner(store: Store, key: str) -> str | None:
-    """The owner token stored with ``key``'s checkpoint; None for one an earlier Keel stored."""
+    """The owner token stored with ``key``'s checkpoint; None when the checkpoint holds no owner
+    token."""
 
     payload = completed_result(store.fetchone(COMPLETED, (key,)))
     if payload is None:

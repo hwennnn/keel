@@ -1,6 +1,6 @@
 """Turn what the runtime reports (``keel.telemetry.hooks``) into OpenTelemetry spans and metrics.
 
-Imported only by ``keel.telemetry.instrument``, so the OpenTelemetry packages load only when
+Imported only by ``keel.telemetry._setup``, so the OpenTelemetry packages load only when
 telemetry is turned on. ``keel.telemetry.names`` lists every name written here.
 
 Three rules hold throughout. A span carries the type of an error and never its message,

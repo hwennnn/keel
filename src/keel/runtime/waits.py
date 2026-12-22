@@ -558,9 +558,14 @@ def _asked_occurrence(occurrence: int | None, step: str | None, run: str, name: 
     if occurrence is not None and (
         isinstance(occurrence, bool) or not isinstance(occurrence, int) or occurrence < 0
     ):
-        raise ValueError("occurrence is a zero-based index")
+        raise ValueError(
+            f"occurrence is a zero-based index, not {occurrence!r} (wait {name!r} of run {run})"
+        )
     if parsed is not None and occurrence is not None and parsed != occurrence:
-        raise ValueError("occurrence and step name different waits")
+        raise ValueError(
+            f"occurrence={occurrence} and step={step!r} name different waits of run {run}; "
+            "pass one of them"
+        )
     if occurrence is not None:
         return occurrence
     return parsed
@@ -568,7 +573,7 @@ def _asked_occurrence(occurrence: int | None, step: str | None, run: str, name: 
 
 def _occurrence_from_step(step: str, run: str, name: str) -> int:
     if not isinstance(step, str) or not step.strip():
-        raise ValueError("step must name the wait")
+        raise ValueError(f"step must name the wait, as wait:{name}:0 does; got {step!r}")
     text = step.strip()
     full = f"{run}:wait:{name}:"
     short = f"wait:{name}:"
@@ -576,7 +581,10 @@ def _occurrence_from_step(step: str, run: str, name: str) -> int:
         return int(text[len(full) :])
     if text.startswith(short) and text[len(short) :].isdigit():
         return int(text[len(short) :])
-    raise ValueError("step does not name this wait")
+    raise ValueError(
+        f"step {step!r} does not name wait {name!r} of run {run}; "
+        f"its steps read wait:{name}:0, wait:{name}:1 and so on"
+    )
 
 
 def _clean_name(name: str) -> str:

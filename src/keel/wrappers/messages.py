@@ -1,4 +1,4 @@
-"""Wrap an Anthropic Messages client as the harness model.
+"""Wrap an Anthropic Messages client as a model Keel calls.
 
 The core does not import the Anthropic SDK: pass any object whose ``messages.create`` takes the
 Messages API keyword arguments and returns ``content``, ``stop_reason`` and ``usage``. A
@@ -241,7 +241,7 @@ def wrap_messages(
     Args:
         spend_cap: The spend cap in dollars.
         rates: ``(input dollars per million, output dollars per million)``, replacing the
-            Haiku table for this client only.
+            price table for this client only.
         after_turn: Called with the count of real model calls after each one returns.
         lease_seconds: How long a crashed reservation stays held; unset, the middleware default.
         tenant_id: The tenant the run is for. The run is recorded under it, so

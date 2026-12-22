@@ -180,7 +180,9 @@ def resolve_token(*, text: str | None, path: str | None, environ: str | None) ->
     if not found:
         return None
     if any(value != found[0] for value in found):
-        raise ServeError(1, "token sources disagree")
+        raise ServeError(
+            1, "--token, --token-file and KEEL_SERVE_TOKEN give different tokens; set one"
+        )
     return found[0]
 
 

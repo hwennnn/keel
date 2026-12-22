@@ -15,7 +15,7 @@ from typing import Any, Protocol, TypeAlias
 class ToolSpec:
     """One tool as the model sees it: a name, a description, a JSON schema.
 
-    The schema tells the model which arguments exist. The harness still
+    The schema tells the model which arguments exist. Keel still
     checks them. A description is a hint, not a permission.
     """
 
@@ -29,7 +29,7 @@ class ToolCall:
     """One request from the model.
 
     ``arguments`` is the raw JSON string the model produced. It may be
-    malformed. The harness parses it later; we keep the original so a
+    malformed. Keel parses it later; we keep the original so a
     retry of the same turn sees the same bytes, and so a bad payload
     can be reported instead of crashing the run.
 
@@ -62,12 +62,12 @@ class CompletionRequest:
     """Everything the model needs for one turn.
 
     The message list is the whole transcript so far, including earlier
-    tool calls and their results. Tools are the registry's specs.
+    tool calls and their results. ``tools`` are the tools passed to the call.
     """
 
     messages: list[Message]
     tools: list[ToolSpec] = field(default_factory=list)
-    # Set by the activity when it chose a model for this call. Providers
+    # Set by the caller when it chose a model for this call. Providers
     # otherwise use the model they were constructed with.
     model: str | None = None
     # Checkpoint key suffix. Unset means the checkpoint layer does not store

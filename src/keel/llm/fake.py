@@ -4,11 +4,11 @@ The script is a list of turns. Which turn we return depends on how many
 assistant messages are already in the transcript, not on how many times
 ``complete`` has been called.
 
-That choice is the whole point. A retried activity sends the same
+That choice is the whole point. A retried step sends the same
 messages again. A counter would advance and hand back the *next* turn,
 so the retry would skip a step or crash. Indexing by the transcript
-returns the same completion for the same request, which is what an
-activity retry needs.
+returns the same completion for the same request, which is what a
+retry needs.
 
 Two different runs can share one ``FakeLLM``. Each run starts with zero
 assistant messages, so each run starts at turn 0. A global counter would

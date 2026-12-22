@@ -572,7 +572,7 @@ def build_trace(
         "measured": not root["estimated"],
         "cap": report["spend"]["spend_cap"],
         "nodes": [root, *steps],
-        "markers": _markers(report, steps, opened)
+        "markers": _markers(report, opened)
         + [
             {"at": _iso(moment) or "", "kind": "start", "label": "started again"}
             for moment in again
@@ -643,9 +643,7 @@ def _mark_loop_replays(
                 node["marks"].insert(0, "replayed")
 
 
-def _markers(
-    report: RunReport, steps: Sequence[Mapping[str, Any]], opened: datetime | None
-) -> list[dict[str, str]]:
+def _markers(report: RunReport, opened: datetime | None) -> list[dict[str, str]]:
     """Moments to mark on the time axis: each start, each operator action, each approval
     asked again."""
 

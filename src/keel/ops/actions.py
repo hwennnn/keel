@@ -315,10 +315,6 @@ def send_back(
 RETRY_STARTED = "retry_started"
 
 
-def _exists_key(conn: Conn, key: str) -> bool:
-    return conn.execute("SELECT 1 FROM idempotency WHERE key = ?", (key,)).fetchone() is not None
-
-
 def _recorded_done(conn: Conn, run: str) -> bool:
     """True when the run's last attempt stored that every step finished."""
 

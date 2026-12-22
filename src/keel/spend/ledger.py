@@ -10,7 +10,8 @@ than forgetting the call.
 
 ``reserve_within`` reads the totals and inserts the row in one ``BEGIN IMMEDIATE`` transaction,
 so a second caller waits for the first commit and sees its row instead of both passing the cap.
-Every settle and release goes through ``SpendLedger._transition``, one guarded ``UPDATE``.
+``settle``, ``release`` and their variants go through ``SpendLedger._transition``, one guarded
+``UPDATE``; a reservation that replaces a row, and the takeover paths, run their own.
 """
 
 from __future__ import annotations
@@ -628,15 +629,16 @@ class SpendLedger(OwnsConnection):
     ) -> bool:
         """Move one row out of ``was``: settled at ``cost``, or released (zeroed) when None.
 
-        Every settle and release is this one statement; True when it matched. ``owner`` must
-        hold the row with this ledger's fence. ``left_behind`` matches a row a stored outcome
-        left: one whose lease ran out, or one ``owner`` holds; a live row under another token
-        is a call a second worker took over and is still making. ``live`` refuses a lease
-        that ran out: the cap stopped counting it, so settling would charge twice. ``late``
-        True marks a late bill; None marks one once the lease ran out, since a reservation
-        made meanwhile may have taken its room. ``holds`` is what a ``HOLD_PROVIDER`` row
-        does: ``settle`` (a priced one becomes provider ``tool`` in the same update, so the
-        charge cannot hide), ``skip``, or ``drop`` (deleted: a hold carries no charge).
+        ``settle``, ``release`` and their variants are this one statement; True when it matched.
+        ``owner`` must hold the row with this ledger's fence. ``left_behind`` matches a row a
+        stored outcome left: one whose lease ran out, or one ``owner`` holds; a live row under
+        another token is a call a second worker took over and is still making. ``live`` refuses
+        a lease that ran out: the cap stopped counting it, so settling would charge twice.
+        ``late`` True marks a late bill; None marks one once the lease ran out, since a
+        reservation made meanwhile may have taken its room. ``holds`` is what a
+        ``HOLD_PROVIDER`` row does: ``settle`` (a priced one becomes provider ``tool`` in the
+        same update, so the charge cannot hide), ``skip``, or ``drop`` (deleted: a hold carries
+        no charge).
         """
 
         self._require_write()

@@ -25,7 +25,10 @@ def check_ident(value: str, label: str) -> str:
     """Reject a schema that is not a single identifier."""
 
     if not _IDENT.fullmatch(value) or len(value.encode()) > _MAX_IDENT_BYTES:
-        raise ValueError(f"invalid {label} {value!r}")
+        raise ValueError(
+            f"invalid {label} {value!r}: use letters, digits and underscores, starting with a "
+            f"letter or underscore, at most {_MAX_IDENT_BYTES} bytes"
+        )
     return value
 
 

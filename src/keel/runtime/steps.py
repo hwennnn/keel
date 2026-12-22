@@ -261,7 +261,7 @@ def run_steps(app: RunConfig, store: Store, ledger: SpendLedger, start: Start) -
             status = stopped.status
             break
         except RunSuspended as parked:
-            status, waiting = "waiting", _waiting_on(store, step, parked.step, run_id)
+            status, waiting = "waiting", _waiting_on(store, step, parked.step)
             detail = "RunSuspended"
             break
         except ApprovalDenied as denied:
@@ -428,7 +428,7 @@ _RUN_SPANS = {
 }
 
 
-def _waiting_on(store: Store, step: Step, wait_key: str, run_id: str = "") -> Waiting:
+def _waiting_on(store: Store, step: Step, wait_key: str) -> Waiting:
     row = store.fetchone("SELECT result FROM idempotency WHERE key = ?", (wait_key,))
     body = json.loads(row["result"]) if row is not None else {}
     deadline = body.get("deadline")
@@ -1759,7 +1759,7 @@ class _Tries:
             if body.get("step") == step.name and body.get(_ADOPTED) == event_id:
                 return str(row["event_id"]), body
         # This try committed the event before it came back here, and events are not deleted.
-        raise AssertionError(f"event {event_id} is gone")
+        raise AssertionError(f"event {event_id} is gone. This is a bug in Keel; please report it.")
 
     def when_raised(self, step: Step, detail: dict[str, Any]) -> None:
         """Record that ``step``'s ``when`` raised; nothing of the step itself was tried."""
@@ -1996,13 +1996,6 @@ class _Tries:
             conn=conn,
         )
         return event_id
-
-
-def _instant(text: str) -> datetime:
-    """A stored ISO time as an aware UTC datetime; a time with no zone is read as UTC."""
-
-    moment = datetime.fromisoformat(text)
-    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
 
 
 def _charged_to(row_key: str, key: str) -> bool:

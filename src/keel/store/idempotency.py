@@ -337,10 +337,10 @@ def renew_until(
 
 
 def _token(fence: int = 0) -> str:
-    # Minted inside the activity, never workflow code, where replay would mint a different
-    # token than history. The fence is the integer prefix, and ``finish`` matches the whole
-    # token, so owner and fence are one predicate; a bare-hex token without a fence still
-    # matches exactly.
+    # Minted where the step runs, never in Temporal workflow code, where replay would mint a
+    # different token than history. The fence is the integer prefix, and ``finish`` matches
+    # the whole token, so owner and fence are one predicate; a bare-hex token without a fence
+    # still matches exactly.
     if fence:
         return f"{int(fence)}:{uuid.uuid4().hex}"
     return uuid.uuid4().hex

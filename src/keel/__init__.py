@@ -21,8 +21,9 @@ What is in this tree, from the values a caller touches down to the database:
 
 The names in ``__all__`` are ``run``, ``App`` and the values a task is built
 from, ``Policy``, the wrap helpers, ``provider_client`` (the live model the
-environment names), the operator actions, labels and replay, and every exception
-a caller is expected to catch. Each of those is a ``KeelError``. The middleware
+environment names), the operator actions, labels and replay, and the exceptions
+most callers catch. Each of those is a ``KeelError``; the rest are imported from the
+module that raises them. The middleware
 layers (``cap``, ``retry``, ``checkpoint``, ``trace``) are in
 ``keel.wrappers.middleware``.
 """
@@ -217,8 +218,8 @@ __version__ = "0.1.0"
 
 
 def __getattr__(name: str) -> object:
-    # Imported on first use: the provider clients pull in httpx, which the Temporal
-    # workflow sandbox refuses when it re-imports this package.
+    # Imported on first use, so importing ``keel`` loads neither ``keel.llm.factory`` nor
+    # ``keel.llm.provider``.
     if name == "provider_client":
         from keel.llm.factory import provider_client
 

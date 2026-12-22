@@ -71,7 +71,10 @@ class _Turn:
     async def complete(self, request: CompletionRequest) -> Completion:
         call = _live.get()
         if call is None:
-            raise RuntimeError("KeelModel sets the live call before the turn")
+            raise RuntimeError(
+                "KeelModel sets the live call before the turn, and none is set. "
+                "This is a bug in Keel; please report it."
+            )
         reply = call()
         if inspect.isawaitable(reply):
             reply = await reply

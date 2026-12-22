@@ -392,8 +392,8 @@ class RunStatus:
     ``waiting``, ``denied``, ``failed``, ``cancelled`` or ``interrupted``. Two more name a run
     that ``run()`` has not returned for: ``queued`` (set to start again by ``retry_from``, or
     accepted by the HTTP queue, and not started yet) and ``running`` (an attempt holds the run
-    now). ``status`` is ``None`` when the store has no trace of the run or the SQLite file is
-    missing.
+    now). ``status`` is ``None`` when the store has no trace of the run. A missing SQLite file
+    raises ``UnknownStore``.
     """
 
     run_id: str

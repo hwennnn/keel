@@ -5,8 +5,9 @@ comes back out in reverse::
 
     cap → retry → checkpoint → trace → model
 
-The cap sits outside retry so every attempt shares one reservation, and a failed call
-releases it instead of leaving it held. Checkpoint stores a call under ``{run_id}:{step}``
+The cap sits outside retry so every attempt shares one reservation. A failed call is
+released only when it provably cost nothing; any other failure is billed at its estimate,
+so no reservation is left held. Checkpoint stores a call under ``{run_id}:{step}``
 only when the request names a ``step``; that row is the durable provider result, usage
 included. It is written before the settle on purpose: a crash between the two leaves the
 reservation, and the resume replays the checkpoint, skips the model, and settles that usage
@@ -156,7 +157,10 @@ call_attempts: ContextVar[int | None] = ContextVar("keel_call_attempts", default
 
 
 class CapLayer:
-    """Reserve before the inner call, settle after it, and release on failure.
+    """Reserve before the inner call and settle after it.
+
+    A failed call is released only when it provably cost nothing; any other failure is billed
+    at its estimate, since the provider may have billed it.
 
     A retry re-entering the layer reuses the open reservation, and a checkpoint replay
     releases its new reservation so a stored answer is not charged again.
@@ -530,7 +534,7 @@ class CapLayer:
         """Store ``cap`` for the run before this layer's first reservation on it.
 
         Not for a call served from a step already charged: nothing is charged under ``cap``,
-        and a run an earlier build wrapped would read a cap it never ran under.
+        and a run that stored no cap would read a cap it never ran under.
         """
 
         if (
@@ -810,7 +814,11 @@ def cap(
     run_id: str | None = None,
     lease_seconds: float = LEASE_SECONDS,
 ) -> CapLayer:
-    """Build the cap layer: reserve, then settle, or release when the call fails."""
+    """Build the cap layer: reserve, then settle.
+
+    A failed call is released only when it provably cost nothing; any other failure is billed
+    at its estimate.
+    """
 
     layer = CapLayer(amount, store=store, policy=policy, run_id=run_id)
     layer.lease_seconds = lease_seconds

@@ -1,17 +1,15 @@
-"""Event log: rows are appended, never deleted.
+"""Event log: the audit rows of a run. Each row has an id that makes a repeated write a no-op.
 
-Customer facts change, arrive twice and arrive late, and updating a row in place would keep
-only the latest write. The log keeps every observation with its source, when it became true
-(``effective_at``) and when it was stored (``recorded_at``); deciding the current value is
-the projector's job. One write changes a row in place: a step's try events are amended as the
+A row keeps its source, when it became true (``effective_at``) and when it was stored
+(``recorded_at``). One write changes a row in place: a step's try events are amended as the
 try ends.
-No row is deleted: the provisional event of a late-billed try, folded into the event a
-replaying start already wrote for that try, becomes a ``step_attempt_folded`` row naming
-that event (``steps._Tries``).
+Rows are removed only when ``keel runs prune`` deletes a run. The provisional event of a
+late-billed try, folded into the event a replaying start already wrote for that try, is kept
+as a ``step_attempt_folded`` row naming that event (``steps._Tries``).
 
-``event_id`` is the dedupe key, so a webhook retry with the same id is stored once. Derive it
-from the source event or from the workflow id plus tool call id, never from ``random()`` at
-insert time, which would store the retry as a second fact.
+``event_id`` is the dedupe key, so a write repeated with the same id is stored once. Derive
+it from what the row records (the run id, the step, the try), never from ``random()`` at
+insert time, which would store the repeat as a second row.
 """
 
 from dataclasses import dataclass
@@ -30,21 +28,6 @@ class Event:
     value: str
     effective_at: datetime
     recorded_at: datetime
-    source: str
-
-
-@dataclass(frozen=True)
-class Observation:
-    """A fact a tool saw, before the activity derives its event id.
-
-    Tools never invent ids: the activity builds one from ``run_id``, call id and field, so a
-    retried activity appends the same event and the log ignores the copy.
-    """
-
-    entity: str
-    field: str
-    value: str
-    effective_at: datetime
     source: str
 
 

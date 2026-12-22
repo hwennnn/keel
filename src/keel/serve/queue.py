@@ -1,7 +1,7 @@
 """The inbox of ``keel serve --queue``: each accepted ``POST /runs``, until a worker starts it.
 
 A job is one ``idempotency`` row keyed ``keel|serve|{run_id}`` (``QUEUED_HEAD``), holding the
-task, run id, input and enqueue time. ``|`` is outside every run id, so no step checkpoint
+task, run id, input and enqueue time. No run id starts with ``keel|``, so no step checkpoint
 (``{run_id}:{step}``) shares the prefix, and a scan matches it with a key range rather than
 ``LIKE``, so ``_`` is never a wildcard.
 

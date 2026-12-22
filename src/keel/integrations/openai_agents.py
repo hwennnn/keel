@@ -65,8 +65,9 @@ class KeelModel(Model):
     so make a new one for each start.
 
     A turn is sent through Keel as a Chat Completions call (``wrap_async_openai``), so the
-    step is ``chat:{n}``, the n-th turn this block made. Start a run again from the top with
-    the same input: a turn that is already stored is returned from the store and the SDK
+    step is ``chat:{n}``, where n counts the assistant messages already in the transcript.
+    Start a run again from the top with the same input: a turn that is already stored is
+    returned from the store and the SDK
     model is not called. The reply Keel keeps is the text and the tool calls, so a reasoning
     item or a hosted tool call in a reply is dropped.
 

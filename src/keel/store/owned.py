@@ -27,8 +27,9 @@ class OwnsConnection:
     def forked(self) -> bool:
         """True in a child ``os.fork`` made after this object was opened.
 
-        The child shares the object's connection with the parent, so every call there raises
-        ``ForkedStore`` (``keel.store.forks``).
+        The child shares the object's connection with the parent. A call there opens a connection
+        of the child's own when the parent had no Keel work in flight at the fork, and raises
+        ``ForkedStore`` otherwise (``keel.store.forks``).
         """
 
         return self._lock.forked()

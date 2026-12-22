@@ -107,6 +107,9 @@ class CallError(KeelError):
 def classify_failure(exc: BaseException) -> Failure:
     """Retry only a rate limit, a 5xx, a connection error, or a timeout.
 
+    The provider's ``x-should-retry`` header overrides that: ``false`` stops, and ``true``
+    retries anything but a quota error.
+
     A 429 that is ``insufficient_quota``, a spend limit or a ramp limit is quota, like a 402.
     A ``billed_usd`` that is not a finite number of zero or more is ignored.
     """

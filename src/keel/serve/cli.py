@@ -146,7 +146,8 @@ def _parser() -> argparse.ArgumentParser:
             "Serve the task table that --app names on 127.0.0.1. A bearer token is "
             "optional on loopback. Any other host requires one, and --allowed-host. "
             "Without --app it starts no run: it serves the dashboard, the run reads and "
-            "the decisions (approve, deny, signal, cancel, retry) for runs started elsewhere."
+            "the decisions (approve, deny, cancel, retry, label, pause, resume) for runs "
+            "started elsewhere."
         ),
     )
     add_store(parser)
@@ -200,7 +201,8 @@ def _parser() -> argparse.ArgumentParser:
         "--lease-seconds",
         default="30",
         metavar="N",
-        help="Step lease, and the claim lease of a queued job. Default 30.",
+        help="Step lease, and how long a queued job is skipped when another process holds its "
+        "run. Default 30.",
     )
     parser.add_argument(
         "--queue",
@@ -211,7 +213,7 @@ def _parser() -> argparse.ArgumentParser:
         "--queue-size",
         default=None,
         metavar="N",
-        help="Most waiting and claimed jobs, with --queue. Default 256.",
+        help="Most jobs in the queue, with --queue. Default 256.",
     )
     parser.add_argument(
         "--request-seconds",

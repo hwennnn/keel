@@ -3,8 +3,8 @@
 The core does not import the OpenAI SDK: any object with ``chat.completions.create`` or
 ``responses.create`` works, a recorded fake included. The request hash follows the Anthropic
 wrapper (every argument except transport knobs; ``None``, ``NotGiven`` and ``Omit`` count as
-omitted), so a changed request at the same step raises ``StepMismatch``. ``max_tokens`` or
-``max_output_tokens`` is what the cap reserves.
+omitted), so a changed request at the same step raises ``StepMismatch``. ``max_completion_tokens``,
+``max_tokens`` or ``max_output_tokens`` is what the cap reserves.
 """
 
 from __future__ import annotations

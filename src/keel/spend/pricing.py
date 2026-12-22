@@ -31,8 +31,9 @@ and the same card's comparison rows for ``gpt-5.4-mini`` and
 ``gpt-5.4-nano``. Cached input is cheaper there ($0.025 for mini).
 This client bills every input token at the full input rate, so a cache
 hit costs more here than on the invoice. The page marks ``gpt-5-mini``
-deprecated. It is the default OpenAI model here because it is the one the
-live suite has run against; set ``KEEL_MODEL`` to use another.
+deprecated. It is the default OpenAI model here because it is the one
+Keel's live smoke script (``scripts/smoke_live.py``) runs against; set
+``KEEL_MODEL`` to use another.
 """
 
 import os
@@ -43,7 +44,6 @@ from keel.errors import KeelError
 # Current generation. The smoke path uses Haiku unless a model is set.
 HAIKU = "claude-haiku-5-5"
 SONNET = "claude-sonnet-5-5"
-OPUS = "claude-opus-5-5"
 GPT5_MINI = "gpt-5-mini"
 # FakeLLM's model id: it calls no provider, so it costs nothing unless it is given a price.
 FAKE = "fake"

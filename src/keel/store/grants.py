@@ -10,9 +10,9 @@ writer reads ``schema_migrations`` and does not write it: only a migration recor
 A table a later migration adds is granted to nobody until the grants are run again, so run
 them after every migration that adds a table; ``keel migrate`` says so when it adds one.
 
-Releases before catalog 19 granted the writer ``INSERT`` and ``UPDATE`` on
-``schema_migrations`` and set default privileges for the whole schema. The statements here
-take both back, so running them on a store set up by an older release is the upgrade.
+The statements here also revoke the writer's ``INSERT`` and ``UPDATE`` on
+``schema_migrations`` and any default privileges set for the whole schema, so a store that
+was granted more ends with only the grants above.
 """
 
 from __future__ import annotations
@@ -92,8 +92,8 @@ def grant_statements(
         for name in TABLES:
             table = f"{schema_sql}.{quote_ident(name, 'table')}"
             lines.append(f"ALTER TABLE {table} OWNER TO {who}")
-        # What a release before catalog 19 set for every table the migrator would create in
-        # the schema. Taking it back twice is not an error.
+        # Default privileges set for every table the migrator would create in the schema.
+        # Taking them back twice is not an error.
         for role, label in ((reader, "reader"), (writer, "writer")):
             if label in wanted:
                 other = quote_ident(check_ident(role, "role"), "role")

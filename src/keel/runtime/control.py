@@ -62,7 +62,7 @@ REASONS_KEPT = 20
 CHECKS_KEPT = 20
 
 # The one status vocabulary: run_status().status, operator_status, the runs CLI, GET /runs/<id>,
-# the run report and the dashboard. The first seven are RunResult.status, with the same meaning.
+# the run report and the dashboard. The first six are RunResult.status, with the same meaning.
 # run() cannot return the last two, because it only returns once the run has stopped:
 # ``queued`` is a run set to start again and not started yet (a retry_from mark, or a job the
 # HTTP queue accepted), and ``running`` is an attempt that holds the run now.
@@ -219,18 +219,6 @@ def run_finished(store: StoreLike, run_id: str, *, conn: Conn | None = None) -> 
     """
 
     return view_run(store, run_id, conn=conn).finished
-
-
-def terminal_marked_at(
-    store: StoreLike, run_id: str, *, conn: Conn | None = None
-) -> datetime | None:
-    """When the mark that finishes this run was written, or None.
-
-    A live claim is a leftover of that attempt only when this time is at or after the claim.
-    """
-
-    view = view_run(store, run_id, conn=conn)
-    return view.marked_at if view.finished else None
 
 
 @dataclass(frozen=True)

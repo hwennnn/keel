@@ -968,12 +968,25 @@ def _wait_step(steps: dict[str, ReportStep], key: str, body: object, row: Row) -
 
 def _flat(value: object) -> str:
     if isinstance(value, dict):
-        text = "; ".join(f"{key}: {_flat(item)}" for key, item in value.items())
+        text = "; ".join(f"{key}: {_flat_item(key, item)}" for key, item in value.items())
     elif isinstance(value, list):
         text = ", ".join(_flat(item) for item in value)
     else:
         text = str(value)
     return _short(text)
+
+
+def _flat_item(key: object, item: object) -> str:
+    """``item`` as ``_flat`` prints it; a number under a key ending ``_usd`` is money."""
+
+    if (
+        isinstance(key, str)
+        and key.endswith("_usd")
+        and isinstance(item, (int, float))
+        and not isinstance(item, bool)
+    ):
+        return usd(float(item))
+    return _flat(item)
 
 
 def _short(value: object) -> str:

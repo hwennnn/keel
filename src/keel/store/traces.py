@@ -1,9 +1,9 @@
-"""Persist one run's span tree (the run, each model turn, tool call and activity) and print it
+"""Persist one run's span tree (the run, each model turn and tool call) and print it
 (``keel traces RUN_ID --store PATH``).
 
-Writing a span id again updates its row, so an activity retry does not grow a second copy of a
-finished step. Workflow code never writes spans, because replay must stay free of the database;
-the activity or in-process harness writes the row once the step has a result.
+Writing a span id again updates its row, so a retry does not grow a second copy of a finished
+step. Temporal workflow code never writes spans, because replay must stay free of the
+database; the runtime writes the row once the step has a result.
 """
 
 import argparse

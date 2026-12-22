@@ -87,8 +87,8 @@ def _parser() -> argparse.ArgumentParser:
         "--mode",
         choices=("create", "verify", "off"),
         default="create",
-        help="create writes missing tables and indexes, verify only checks, off only "
-        "connects. Default create.",
+        help="create makes the catalog in a store that has none and builds a missing index "
+        "again, verify only checks, off only connects. Default create.",
     )
     migrate.add_argument("--schema", default=None, help="Postgres schema.")
     migrate.add_argument("--role", choices=_ROLES, default=None, help="Enforce this role's rights.")

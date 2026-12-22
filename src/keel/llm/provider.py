@@ -24,8 +24,7 @@ from keel.runtime.credentials import remember_key
 from keel.spend.pricing import GPT5_MINI, HAIKU
 
 _ALLOW = "KEEL_ALLOW_NETWORK"
-# A stuck socket must end. The live suite's per-task limit is longer than this, so two hung
-# calls trip it.
+# A stuck socket must end.
 HTTP_TIMEOUT_SECONDS = 60.0
 
 # OpenAI-compatible bases. Anthropic's own Messages API is the default for an Anthropic key;
@@ -215,7 +214,7 @@ def _chat_message(message: Message) -> dict[str, Any]:
             ],
         }
     if message.role == "summary":
-        # Chat Completions has no summary role. The harness still keeps the role in our
+        # Chat Completions has no summary role. Keel still keeps the role in our
         # transcript so compaction can find the note.
         return {"role": "user", "content": message.content}
     if message.role not in {"system", "user", "assistant"}:

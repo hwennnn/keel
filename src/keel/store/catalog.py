@@ -9,8 +9,7 @@ The catalog has one version, ``LATEST``: the tables and indexes in ``DDL`` (and,
 ``POSTGRES_DDL``).
 A store records it in ``schema_migrations`` when it is created. A store that records any
 other version is refused with ``SchemaMismatch`` and left as it is: one a newer Keel wrote
-with a message to upgrade Keel, any other (such as one a pre-release Keel wrote) with a
-message to use a new store.
+with a message to upgrade Keel, any other with a message to use a new store.
 """
 
 import hashlib
@@ -53,7 +52,7 @@ def schema_lock_args(schema: str) -> tuple[int, int]:
     return (_SCHEMA_LOCK_NS, schema_lock_key(schema))
 
 
-# The catalog version a store records. Pre-release catalogs used 1 to 18.
+# The catalog version a store records.
 LATEST = 19
 
 # The catalog's tables, in the order the store schema page lists them.
@@ -173,14 +172,14 @@ def _has_catalog(conn: Conn, postgres: bool, schema: str, tables: set[str]) -> b
 
     Raises ``SchemaMismatch`` for one that holds a table of the catalog's name that is not
     Keel's: another tool's ``schema_migrations`` (it has no ``applied_at``), or a catalog table
-    beside no ``schema_migrations`` at all. A store a pre-release Keel made under the names
-    ``keel_*`` is refused too, so it is left as it is.
+    beside no ``schema_migrations`` at all. A store whose catalog table is named
+    ``keel_schema_migrations`` is refused too, so it is left as it is.
     """
 
     if "keel_schema_migrations" in tables:
         raise SchemaMismatch(
-            "This store has a keel_schema_migrations table: a pre-release Keel made it, and "
-            "this Keel does not open it. " + _NEW_STORE
+            "This store has a keel_schema_migrations table: its tables carry the keel_ prefix, "
+            "which is not a catalog this Keel opens. Nothing was changed. " + _NEW_STORE
         )
 
     if "schema_migrations" in tables:
@@ -576,7 +575,7 @@ def _refuse_unknown(applied: set[int]) -> None:
     shown = ", ".join(str(version) for version in sorted(applied))
     raise SchemaMismatch(
         f"This store records catalog versions {shown}, and this Keel opens only catalog "
-        f"{LATEST}: a pre-release Keel wrote it, or its schema_migrations table was changed. "
+        f"{LATEST}: another build of Keel wrote it, or its schema_migrations table was changed. "
         "Nothing was changed. " + _NEW_STORE
     )
 
@@ -611,7 +610,7 @@ def _applied(conn: Conn) -> set[int]:
 def _refuse_catalog_elsewhere(conn: Conn, schema: str) -> None:
     """Refuse to create the default ``keel`` catalog while ``public`` holds a Keel store.
 
-    A store kept in ``public`` (or under the pre-release ``keel_`` names) and opened without
+    A store kept in ``public`` (or under ``keel_`` table names) and opened without
     ``schema=`` would otherwise get a new, empty catalog in ``keel``, and its runs would look
     gone. It runs only when the default schema does not exist yet: a ``keel`` schema someone
     made on purpose is used as it is.

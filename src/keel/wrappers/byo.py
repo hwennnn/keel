@@ -1,8 +1,8 @@
 """Pieces the Anthropic and OpenAI wrappers share for a client the caller already has.
 
-``hash_call`` is the hash the Anthropic checkpoints were written with: legacy fields stay in the
-body even when omitted, sentinels collapse to ``None``, and transport knobs are left out. Each
-wrapper passes its own field lists, so an OpenAI request cannot change an Anthropic digest.
+``hash_call`` is the request hash both wrappers store with a checkpoint: every ``create``
+argument except the transport knobs the wrapper names in ``ignored``. ``None``, ``NotGiven``
+and ``Omit`` count as leaving the argument out.
 """
 
 from __future__ import annotations
@@ -77,8 +77,8 @@ def _sdk_class(value: object) -> bool:
     return module.split(".")[0] in _SDK_PACKAGES
 
 
-def _json_of(value: object, dump: Callable[..., Any]) -> Any:
-    """``value.model_dump(mode="json")``, under pydantic 1 and 2 alike.
+def _json_of(dump: Callable[..., Any]) -> Any:
+    """``dump(mode="json")`` for a pydantic ``model_dump``, under pydantic 1 and 2 alike.
 
     No ``warnings=`` is passed: the SDKs' pydantic 1 shim refuses any value of it. A warning
     pydantic 2 gives about a field the provider filled loosely is not shown.
@@ -104,7 +104,7 @@ def sdk_raw(response: object) -> dict[str, Any] | None:
     if not _sdk_class(response) or not callable(dump):
         return None
     try:
-        body = _json_of(response, dump)
+        body = _json_of(dump)
     except Exception as err:
         raise WrapError(
             f"the SDK's {cls.__qualname__} could not be stored as JSON ({type(err).__name__}), "
@@ -174,7 +174,7 @@ def plain(value: SdkValue) -> SdkValue:
     dump = getattr(value, "model_dump", None)
     if callable(dump) and not isinstance(value, type):
         try:
-            return _json_of(value, dump)
+            return _json_of(dump)
         except Exception as err:
             if _sdk_class(value):
                 raise WrapError(

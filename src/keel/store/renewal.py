@@ -83,6 +83,6 @@ def renew_within(renew: Callable[[], T], lease: float, held_until: float) -> tup
 
 def next_renewal(held_until: float, interval: float) -> float:
     """Seconds to wait before the next renewal: ``interval``, or less once the lease held has
-    no more than two intervals left, as after a renewal that waited long for the lock."""
+    under three intervals left, as after a renewal that waited long for the lock."""
 
     return min(interval, max(0.0, held_until - time.monotonic() - 2 * interval))

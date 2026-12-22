@@ -177,9 +177,12 @@ class RunWorkflow:
 
     The ``signal``, ``approve`` and ``deny`` signals store the same rows as
     ``keel.signal`` and ``keel.approve`` before the next attempt. A write the runtime refuses
-    because it can never apply is logged and dropped. Any other failed write is retried with
-    backoff for as long as it takes: a store that is away for a minute loses no approval and
-    no cancel. An ``approve`` or ``deny`` must name the request its person read
+    because it can never apply is logged and dropped. A write that fails because the store is
+    away is retried with backoff for as long as it takes: a store that is away for a minute
+    loses no approval and no cancel. Any other failed write is retried ``DELIVERY_TRIES``
+    times, moved behind the other deliveries, and dropped after ``DEFER_LIMIT`` rounds.
+
+    An ``approve`` or ``deny`` must name the request its person read
     (``Decision.request``); one without it is refused and dropped, also one sent before the run
     reached its step, since no request existed then for anyone to read. One whose id is not
     asked yet is kept, up to ``KEPT_LIMIT`` of them, and delivered when an attempt returns
@@ -358,7 +361,7 @@ class RunWorkflow:
             raise
 
     async def _deliver_inbox(self) -> None:
-        # Rounds each deferred item has had, by its place in this call. Only this version's
+        # Rounds each deferred item has had, by the item's ``id()``. Only this version's
         # activity raises ``DELIVERY_DEFERRED``, so an older history never reaches it and its
         # commands are unchanged.
         rounds: dict[int, int] = {}
@@ -409,7 +412,8 @@ class RunWorkflow:
         return taken
 
     async def _store(self, item: Delivery) -> str:
-        """Deliver ``item`` to the run's store: ``_STORED``, ``_EARLY`` or ``_DROPPED_ITEM``.
+        """Deliver ``item`` to the run's store: ``_STORED``, ``_EARLY``, ``_DEFERRED`` or
+        ``_DROPPED_ITEM``.
 
         A cancel of the workflow during the delivery is raised, not swallowed: the run loop
         stores the cancel mark for it.

@@ -214,7 +214,8 @@ def _parser() -> argparse.ArgumentParser:
         "--only",
         nargs="*",
         metavar="STEP",
-        help="Run again only STEP given first, these steps, and the checks after them. "
+        help="Run again only STEP given first, these steps, and the checks and approval steps "
+        "after them. "
         "Other steps keep their results. With no names: only the first STEP.",
     )
 
