@@ -3,8 +3,10 @@
 The core does not import the OpenAI SDK: any object with ``chat.completions.create`` or
 ``responses.create`` works, a recorded fake included. The request hash follows the Anthropic
 wrapper (every argument except transport knobs; ``None``, ``NotGiven`` and ``Omit`` count as
-omitted), so a changed request at the same step raises ``StepMismatch``. ``max_completion_tokens``,
-``max_tokens`` or ``max_output_tokens`` is what the cap reserves.
+omitted), so a start whose first request at a step differs from the stored one raises
+``StepMismatch``; a later, different request at the step is a turn of its own
+(``WrappedModel.placed``). ``max_completion_tokens``, ``max_tokens`` or ``max_output_tokens``
+is what the cap reserves.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from keel.llm.adapters import openai_completion, openai_responses_completion
-from keel.llm.types import Completion, CompletionRequest, Message, ToolCall, ToolSpec
+from keel.llm.types import Completion, CompletionRequest, Message, Reply, ToolCall, ToolSpec
 from keel.policy import Policy
 from keel.runtime.credentials import CredentialResolver
 from keel.runtime.loop_limits import loop_limits
@@ -209,7 +211,9 @@ def wrap_openai(
     ``spend_cap``, ``rates``, ``after_turn``, ``tenant_id``, ``policy``, ``credentials``,
     ``task``, ``input``, ``max_turns``, ``max_tool_calls`` and ``max_repeats`` mean what they
     do in ``wrap_messages``. ``create`` returns the SDK's own
-    ``ChatCompletion`` or ``Response``, live and on a replay. ``stream=True`` and ``.stream()``
+    ``ChatCompletion`` or ``Response``, live and on a replay; from a client that is not the
+    SDK's, such as ``FakeOpenAI``, a ``keel.llm.types.Reply`` with the same fields a loop
+    reads and ``model_dump()``. ``stream=True`` and ``.stream()``
     raise ``NotImplementedError`` (also a ``ValueError``) before anything is sent, and a model
     with no price raises ``UnknownPrice`` unless ``rates`` is given. ``FakeOpenAI`` is a
     scripted client for offline use.
@@ -616,12 +620,12 @@ def _text_of(content: object) -> str:
     return str(content)
 
 
-def _chat_response(completion: Completion, model: str) -> SimpleNamespace:
+def _chat_response(completion: Completion, model: str) -> Reply:
     tool_calls = [
-        SimpleNamespace(
+        Reply(
             id=call.call_id,
             type="function",
-            function=SimpleNamespace(name=call.name, arguments=call.arguments or ""),
+            function=Reply(name=call.name, arguments=call.arguments or ""),
         )
         for call in completion.tool_calls
     ]
@@ -631,26 +635,27 @@ def _chat_response(completion: Completion, model: str) -> SimpleNamespace:
         finish = "tool_calls"
     else:
         finish = "stop"
-    message = SimpleNamespace(
+    message = Reply(
         role="assistant",
         content=completion.content or None,
         tool_calls=tool_calls or None,
     )
-    return SimpleNamespace(
+    return Reply(
         model=model,
-        choices=[SimpleNamespace(finish_reason=finish, message=message)],
-        usage=SimpleNamespace(
+        choices=[Reply(finish_reason=finish, message=message)],
+        usage=Reply(
             prompt_tokens=completion.input_tokens,
             completion_tokens=completion.output_tokens,
+            total_tokens=(completion.input_tokens or 0) + (completion.output_tokens or 0),
         ),
     )
 
 
-def _responses_response(completion: Completion, model: str) -> SimpleNamespace:
-    output: list[SimpleNamespace] = []
+def _responses_response(completion: Completion, model: str) -> Reply:
+    output: list[Reply] = []
     for call in completion.tool_calls:
         output.append(
-            SimpleNamespace(
+            Reply(
                 type="function_call",
                 call_id=call.call_id,
                 name=call.name,
@@ -659,28 +664,29 @@ def _responses_response(completion: Completion, model: str) -> SimpleNamespace:
         )
     if completion.content:
         output.append(
-            SimpleNamespace(
+            Reply(
                 type="message",
                 role="assistant",
-                content=[SimpleNamespace(type="output_text", text=completion.content)],
+                content=[Reply(type="output_text", text=completion.content)],
             )
         )
     stop = completion.stop_reason if isinstance(completion.stop_reason, str) else ""
     details = None
     if stop == "max_output_tokens":
         status = "incomplete"
-        details = SimpleNamespace(reason="max_output_tokens")
+        details = Reply(reason="max_output_tokens")
     elif stop.strip():
         status = stop.strip()
     else:
         status = "completed"
-    return SimpleNamespace(
+    return Reply(
         id=completion.response_id,
         model=model,
         status=status,
         incomplete_details=details,
         output=output,
-        usage=SimpleNamespace(
+        output_text=completion.content or "",
+        usage=Reply(
             input_tokens=completion.input_tokens,
             output_tokens=completion.output_tokens,
         ),

@@ -32,7 +32,7 @@ from keel.errors import (
 )
 from keel.runtime.control import ConnReader, fence_done_run, stored_task, view_run, wait_due
 from keel.runtime.keys import check_name, check_run_id, packed, signal_key, wait_key
-from keel.runtime.tool_run import ToolRun, tool_run
+from keel.runtime.tool_run import ToolRun, stopping, tool_run
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, prefix_range, store_path
 from keel.store.idempotency import put_completed
@@ -308,23 +308,25 @@ def _wait(
     decode: Callable[[Any], Any] | None,
 ) -> Any:
     label = _clean_name(name)
-    with resolve_run(store, run_id).in_use() as state:
-        index = state.take_index(f"wait:{label}")
-        key = wait_key(state.run_id, label, index)
-        db = state.db()
-        saved = load_row(db, key)
-        if saved is not None and saved.get("status") == "signaled":
-            return _unwrap(saved.get("payload"), decode)
-        if saved is not None and saved.get("status") == "timed_out":
+    run = resolve_run(store, run_id)
+    with stopping(run.store, run.run_id):
+        with run.in_use() as state:
+            index = state.take_index(f"wait:{label}")
+            key = wait_key(state.run_id, label, index)
+            db = state.db()
+            saved = load_row(db, key)
+            if saved is not None and saved.get("status") == "signaled":
+                return _unwrap(saved.get("payload"), decode)
+            if saved is not None and saved.get("status") == "timed_out":
+                raise WaitTimedOut(state.run_id, key, label)
+            action, payload = _decide(db, key, state.run_id, label, index, timeout)
+        if action == "return":
+            return _unwrap(payload, decode)
+        if action == "timeout":
             raise WaitTimedOut(state.run_id, key, label)
-        action, payload = _decide(db, key, state.run_id, label, index, timeout)
-    if action == "return":
-        return _unwrap(payload, decode)
-    if action == "timeout":
-        raise WaitTimedOut(state.run_id, key, label)
-    if action == "cancelled":
-        raise RunCancelled(state.run_id)
-    raise RunSuspended(state.run_id, key, label)
+        if action == "cancelled":
+            raise RunCancelled(state.run_id)
+        raise RunSuspended(state.run_id, key, label)
 
 
 def _decide(
@@ -541,8 +543,8 @@ def resolve_run(
         if current is None:
             raise ValueError(
                 f"{who} needs a store and a run_id, or a wrapped run. "
-                "Pass store= and run_id=, or use "
-                "with wrap_messages(...) or with wrap_openai(...)."
+                "Pass store= and run_id=, or call it inside with wrap_messages(...), "
+                "with wrap_openai(...) or with guarded_model(...)."
             )
         path = path or current.store
         run = run or current.run_id

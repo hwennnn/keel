@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+from collections.abc import Sequence
 from contextvars import ContextVar
 
 from keel.api import JSON
@@ -19,6 +20,7 @@ from keel.policy import Policy
 from keel.runtime.credentials import (
     REDACTED,
     exact_secrets,
+    known_secrets,
     scope_secrets,
     scrub,
     scrub_result,
@@ -133,7 +135,7 @@ class CheckpointLayer(_StoreLayer):
         # When the call began, kept with the reply so the turn's duration is measured.
         started = self._db.clock().isoformat()
         # Cleaned before it is stored, so this call returns what a replay will.
-        completion = _without_secrets(await nxt(request))
+        completion = _without_secrets(await nxt(request), _run_secrets(self._db, self.run_id))
         stored = _save_checkpoint(
             self._db,
             key,
@@ -320,14 +322,31 @@ def checkpoint_owner(store: Store, key: str) -> str | None:
     return owner if isinstance(owner, str) and owner else None
 
 
-def _without_secrets(completion: Completion) -> Completion:
+def _run_secrets(db: Store, run_id: str | None) -> list[str]:
+    """The secrets this process resolved for the tenant ``run_id`` is recorded under
+    (``wrap(tenant_id=)``), or none for a run with no tenant."""
+
+    if not run_id:
+        return []
+    row = db.fetchone("SELECT result FROM idempotency WHERE key = ?", (f"{run_id}:task",))
+    try:
+        body = json.loads(row["result"]) if row is not None and row["result"] else {}
+    except ValueError:
+        return []
+    tenant = body.get("tenant") if isinstance(body, dict) else None
+    return known_secrets(tenant) if isinstance(tenant, str) and tenant else []
+
+
+def _without_secrets(completion: Completion, secrets: Sequence[str] = ()) -> Completion:
     """``completion`` with provider keys redacted by value from its text and tool arguments.
 
-    Inside a ``run()`` tool step the tenant's secrets go too. No pattern is applied: a reply
-    is data the caller asked for. One that holds no secret is returned as it is.
+    ``secrets`` are those of the run's tenant (``_run_secrets``): each value
+    ``current_credential()`` returned to the tenant in this process goes too, and inside a
+    ``run()`` tool step that step's tenant's. No pattern is applied: a reply is data the
+    caller asked for. One that holds no secret is returned as it is.
     """
 
-    seen = scope_secrets()
+    seen = [*scope_secrets(), *(secret for secret in secrets if secret)]
     content = completion.content
     if isinstance(content, str):
         content = scrub_result(content, seen)

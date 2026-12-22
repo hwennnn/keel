@@ -1064,6 +1064,25 @@ def record_refusal(
         )
 
 
+def refuse_on_done_run(store: str, run_id: str, error: str, message: str) -> bool:
+    """Keep a done run done when a later start of it was refused; False for a run not done.
+
+    For a wrapped block that ended with a refusal that called nothing, such as a
+    ``StepMismatch`` because the start sent another input. The run's outcome stands, and the
+    refusal is appended as ``start_refused``, which the run report lists. ``message`` must
+    already be scrubbed.
+    """
+
+    run = check_run_id(run_id)
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        reader = ConnReader(conn)
+        if not outcome_stands(reader, run):
+            return False
+        fence = fence_number(reader, run)
+    record_refusal(store, run, error, message, fence=fence)
+    return True
+
+
 def reopen_run(conn: Conn, run: str, *, unstamp: bool = True) -> bool:
     """Drop the run's stored outcome: its failed and done marks, and its run span's verdict.
 

@@ -23,7 +23,7 @@ from keel.llm.types import Completion, CompletionRequest, Model
 from keel.runtime.control import ensure_running
 from keel.runtime.keys import check_run_id
 from keel.runtime.stored_errors import stored_class
-from keel.runtime.tool_run import NO_SCOPE, RunScope
+from keel.runtime.tool_run import NO_SCOPE, RunScope, stopping
 from keel.spend.pricing import require_price
 from keel.store.db import Store
 from keel.wrappers.middleware import WrappedModel, wrap
@@ -292,39 +292,48 @@ class DurableStep:
         request = self._request_from(kwargs, self._model)
         token = call_kwargs_var.set(dict(kwargs))
         try:
-            key = f"{self._run_id}:{request.step}"
-            saved = read_checkpoint(self._store, key)
-            if saved is not None:
-                completion, stored_hash = saved
-                if stored_hash != request.request_hash:
-                    raise StepMismatch(self._run_id, str(request.step))
-                # A crash between the checkpoint and the settle left the call reserved.
-                self._wrapped.settle_replayed(
-                    request, completion, owner_token=checkpoint_owner(self._store, key)
-                )
-                return self._response(completion, request)
-            if not self._priced:
-                # Before the run is claimed and before anything is reserved or sent.
-                require_price(
-                    request.model or self._model,
-                    "Pass rates=(input, output), in dollars per million tokens, to "
-                    f"{self._wrapper}, or a model= the table has.",
-                )
-            ensure_running(self._store, self._run_id)
-            before = invocations(self._client)
-            completion = await self._wrapped.complete(request)
-            real = invocations(self._client) > before or not replayed.get()
-            # A replay returns before the client is called. ``replayed`` covers
-            # a client that does not expose a call list.
-            if replayed.get():
-                real = False
-            if real:
-                self._real_calls += 1
-                if self._after_turn is not None:
-                    self._after_turn(self._real_calls)
-            return self._response(completion, request)
+            with (
+                stopping(None, self._run_id, model=True),
+                self._wrapped.placed(request) as at,
+            ):
+                return await self._turn(at)
         finally:
             call_kwargs_var.reset(token)
+
+    async def _turn(self, request: CompletionRequest) -> Any:
+        """One turn, replayed from its checkpoint or sent and stored."""
+
+        key = f"{self._run_id}:{request.step}"
+        saved = read_checkpoint(self._store, key)
+        if saved is not None:
+            completion, stored_hash = saved
+            if stored_hash != request.request_hash:
+                raise StepMismatch(self._run_id, str(request.step))
+            # A crash between the checkpoint and the settle left the call reserved.
+            self._wrapped.settle_replayed(
+                request, completion, owner_token=checkpoint_owner(self._store, key)
+            )
+            return self._response(completion, request)
+        if not self._priced:
+            # Before the run is claimed and before anything is reserved or sent.
+            require_price(
+                request.model or self._model,
+                "Pass rates=(input, output), in dollars per million tokens, to "
+                f"{self._wrapper}, or a model= the table has.",
+            )
+        ensure_running(self._store, self._run_id)
+        before = invocations(self._client)
+        completion = await self._wrapped.complete(request)
+        real = invocations(self._client) > before or not replayed.get()
+        # A replay returns before the client is called. ``replayed`` covers
+        # a client that does not expose a call list.
+        if replayed.get():
+            real = False
+        if real:
+            self._real_calls += 1
+            if self._after_turn is not None:
+                self._after_turn(self._real_calls)
+        return self._response(completion, request)
 
 
 def retry_count(value: object) -> int | None:

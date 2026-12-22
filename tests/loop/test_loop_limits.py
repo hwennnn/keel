@@ -69,15 +69,17 @@ def test_spelling_a_default_out_is_the_same_call(tmp_path: Path, backend: str) -
         paid.append((card, amount))
         return "ok"
 
+    # A limit's refusal stops the block, so each spelling is tried by a start of its own.
+    for again in (
+        lambda: charge("4242", amount=5),
+        lambda: charge("4242", amount=5.0),
+        lambda: charge(card="4242"),
+    ):
+        with pytest.raises(LoopLimit, match="max_repeats"), _block(store, run_id, max_repeats=1):
+            charge("4242")
+            again()
     with _block(store, run_id, max_repeats=1):
         charge("4242")
-        for again in (
-            lambda: charge("4242", amount=5),
-            lambda: charge("4242", amount=5.0),
-            lambda: charge(card="4242"),
-        ):
-            with pytest.raises(LoopLimit, match="max_repeats"):
-                again()
         charge("4242", amount=6)  # a different call
     assert paid == [("4242", 5), ("4242", 6)]
 
@@ -126,20 +128,20 @@ def test_a_denial_keeps_the_place(tmp_path: Path, backend: str) -> None:
     store, run_id = store_case(tmp_path, backend, "denied")
     paid: list[int] = []
     pay = durable_tool(lambda amount: paid.append(amount) or "ok", name="pay", approval="review")
+    other = durable_tool(lambda: paid.append(-1) or "ok", name="other")
 
-    def start() -> None:
+    def start(call) -> None:
         with _block(store, run_id, max_tool_calls=1):
-            try:
-                pay(0)
-            except ApprovalDenied:
-                pass
-            pay(1)
+            call()
 
     with pytest.raises(RunSuspended):
-        start()
+        start(lambda: pay(0))
     deny(store, run_id, "review", by="sam", request=request_of(store, run_id, "review"))
+    with pytest.raises(ApprovalDenied):
+        start(lambda: pay(0))
+    # The denied call still holds the run's one place.
     with pytest.raises(LoopLimit, match="max_tool_calls"):
-        start()
+        start(other)
     assert paid == []
 
 

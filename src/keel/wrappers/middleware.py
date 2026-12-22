@@ -31,12 +31,13 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from keel._checks import as_dollars, dollars
@@ -64,7 +65,7 @@ from keel.runtime.held import held_step, moment
 from keel.runtime.keys import check_run_id
 from keel.runtime.loop_limits import NO_LIMITS, check_turn, loop_limits
 from keel.runtime.permissions import resolve_tenant_cap
-from keel.runtime.tool_run import RunScope, ToolRunScope
+from keel.runtime.tool_run import RunScope, ToolRunScope, stopping
 from keel.spend.caps import (
     billed_past_cap,
     bind_tenant_cap,
@@ -1134,6 +1135,11 @@ class WrappedModel:
         # (store, cap, scope) when ``wrap`` made this from a store path: what ``as_run`` opens.
         self._block: tuple[str, float, RunScope] | None = None
         self._lease_seconds = LEASE_SECONDS
+        # Step -> the hash of the first request this wrapper sent under it (``placed``), and
+        # the steps a turn has finished under.
+        self._claimed: dict[str, str] = {}
+        self._turned: set[str] = set()
+        self._places = threading.Lock()
         for layer in layers:
             if isinstance(layer, CapLayer):
                 layer._model = self._inner
@@ -1150,6 +1156,12 @@ class WrappedModel:
         ``BudgetExceeded``. A wait (``RunSuspended``) leaves it ``waiting``, a cancel
         ``cancelled`` and a refused tool ``denied``. Leaving the block closes the wrapper.
         ``async with`` works the same.
+
+        Once a call in the block has raised ``RunSuspended``, ``ApprovalDenied`` or
+        ``LoopLimit``, or a model call ``BudgetExceeded``, every later ``complete``,
+        ``durable_tool`` call and wait in the block raises that same error and sends
+        nothing, so code that catches the stop cannot go on, and the block stores the stop's
+        outcome whatever its code does next.
 
         Raises:
             WrapError: the wrapper was not made by ``wrap`` from a store path or URL, or was
@@ -1183,12 +1195,70 @@ class WrappedModel:
             if close is not None:
                 close()
 
+    @contextmanager
+    def placed(self, request: CompletionRequest) -> Iterator[CompletionRequest]:
+        """``request`` under the step its turn is stored as, for the turn made in the block.
+
+        A step names a position in the conversation, and the first request this wrapper
+        sends at a position is held to what an earlier start stored there: another request
+        raises ``StepMismatch``, so a restart with a changed prompt replays nothing and calls
+        nothing. Once a turn has been made at the position, a different request there is not
+        a replay gone wrong. It is another turn of the same run: a history the loop trimmed,
+        or a helper call with a conversation of its own. It is stored as
+        ``{step}~{start of its request hash}``, and a later start replays it for the same
+        request, in whatever order the calls come. Only for a wrapper ``wrap`` made from a
+        store path, and a request with a step and a hash.
+        """
+
+        at = self._place(request)
+        step, digest = _position(at), getattr(request, "request_hash", None)
+        try:
+            yield at
+        except BaseException:
+            with self._places:
+                if step not in self._turned and digest and self._claimed.get(step) == digest:
+                    del self._claimed[step]
+            raise
+        if step:
+            with self._places:
+                self._turned.add(step)
+
+    def _place(self, request: CompletionRequest) -> CompletionRequest:
+        step, digest = _position(request), getattr(request, "request_hash", None)
+        db = next((x._db for x in self._layers if isinstance(x, CheckpointLayer)), None)
+        if (
+            self._block is None
+            or db is None
+            or not step
+            or not isinstance(digest, str)
+            or not digest
+            or _OWN_TURN in str(request.step)
+        ):
+            return request
+        with self._places:
+            first = self._claimed.setdefault(step, digest)
+        stored = read_checkpoint(db, f"{self.run_id}:{step}")
+        if stored is not None and stored[1] == digest:
+            return request
+        own = replace(request, step=f"{step}{_OWN_TURN}{digest[:12]}")
+        if first != digest:
+            return own
+        if stored is None or read_checkpoint(db, f"{self.run_id}:{own.step}") is None:
+            # The first request at this position: a new turn, or one held to what is stored.
+            return request
+        return own
+
     async def complete(self, request: CompletionRequest) -> Completion:
         if self._closed:
             raise WrapError(
                 "this wrapped model is closed, so its ledger and store are gone. "
                 "Call wrap again for a new run."
             )
+        # Inside a block whose run a call has stopped, the turn is refused with that stop.
+        with stopping(None, self.run_id, model=True), self.placed(request) as at:
+            return await self._complete(at)
+
+    async def _complete(self, request: CompletionRequest) -> Completion:
         replayed.set(False)
         superseded.set(False)
 
@@ -1306,6 +1376,17 @@ class _Adapted:
         if inspect.isawaitable(result):
             result = await result
         return _as_completion(result)
+
+
+# Between a step and the request hash of a turn stored beside the step's first one.
+_OWN_TURN = "~"
+
+
+def _position(request: CompletionRequest) -> str:
+    """The step ``request`` names, less the mark of a turn stored beside its first."""
+
+    step = getattr(request, "step", None)
+    return step.strip().partition(_OWN_TURN)[0] if isinstance(step, str) else ""
 
 
 def _bind_layer(layer: Middleware, nxt: Next) -> Next:

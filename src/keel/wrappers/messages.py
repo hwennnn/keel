@@ -8,14 +8,18 @@ Each turn is one durable step, keyed by how many assistant messages the transcri
 holds. The checkpoint stores a hash of every ``create`` argument except the transport knobs
 (``extra_headers``, ``timeout``, ``extra_query``, ``idempotency_key``); ``None``, ``NotGiven``
 and ``Omit`` count as leaving the argument out. A later call at that step replays only when the
-hash matches: a different prompt, a trimmed transcript or a real ``thinking`` config raises
-``StepMismatch`` without calling the model. A request that uses only the original fields hashes
-as before, so an older checkpoint replays.
+hash matches. The first call a start makes at a step is held to what the run stored there: a
+different prompt, input or ``thinking`` config raises ``StepMismatch`` without calling the
+model. Once a turn has been made at the step, another request there is a turn of its own, such
+as a transcript the loop trimmed or a helper call with its own messages: it is stored beside
+the first and replays for the same request (``WrappedModel.placed``). A request that uses only
+the original fields hashes as before, so an older checkpoint replays.
 
 ``create`` returns what the client's own ``create`` does. From the Anthropic SDK that is its
 ``Message``, on the live call and on a replay, so ``response.content`` goes back into the
-transcript and ``model_dump()`` works. A recorded fake that returns plain objects gets a
-namespace with ``content``, ``stop_reason``, ``model`` and ``usage``. A streamed call
+transcript and ``model_dump()`` works. From a client that is not the SDK's, such
+as ``FakeMessages``, it is a ``keel.llm.types.Reply`` with ``role``, ``content``,
+``stop_reason``, ``model`` and ``usage``, on which ``model_dump()`` works too. A streamed call
 (``stream=True`` or ``messages.stream``) is refused before anything is sent.
 
 Token counts are priced from the table in ``keel.spend.pricing`` for the response's model,
@@ -31,12 +35,11 @@ import inspect
 import json
 import os
 from collections.abc import Callable, Mapping
-from types import SimpleNamespace
 from typing import Any, NoReturn, Protocol
 
 from keel.errors import StepMismatch
 from keel.llm.adapters import anthropic_completion
-from keel.llm.types import Completion, CompletionRequest, Message, ToolCall, ToolSpec
+from keel.llm.types import Completion, CompletionRequest, Message, Reply, ToolCall, ToolSpec
 from keel.policy import Policy
 from keel.runtime.credentials import CredentialResolver
 from keel.runtime.loop_limits import loop_limits
@@ -237,6 +240,13 @@ def wrap_messages(
     ``ValueError``) before anything is sent; ``messages.count_tokens`` goes to the client.
     A model with no price in ``keel.spend.pricing`` raises ``UnknownPrice`` before the call
     unless ``rates`` is given.
+
+    Let Keel's stops leave the ``with`` block. Once a call inside it has raised
+    ``RunSuspended``, ``ApprovalDenied`` or ``LoopLimit``, or a model call has raised
+    ``BudgetExceeded``, the run has stopped: every later model call, ``durable_tool`` call
+    and wait in the block raises that same error, and nothing is sent or billed. A loop that
+    catches the stop (``except Exception`` around its tools) therefore cannot go on past a
+    pending approval, and the block stores the stop's outcome even if its code returns.
 
     Args:
         spend_cap: The spend cap in dollars.
@@ -486,29 +496,29 @@ def _tool(spec: object) -> ToolSpec:
     )
 
 
-def _to_response(completion: Completion, model: str) -> SimpleNamespace:
-    blocks: list[SimpleNamespace] = []
+def _to_response(completion: Completion, model: str) -> Reply:
+    blocks: list[Reply] = []
     if completion.content:
-        blocks.append(SimpleNamespace(type="text", text=completion.content))
+        blocks.append(Reply(type="text", text=completion.content))
     for call in completion.tool_calls:
         try:
             payload = json.loads(call.arguments or "{}")
         except json.JSONDecodeError:
             payload = {}
-        blocks.append(
-            SimpleNamespace(type="tool_use", id=call.call_id, name=call.name, input=payload)
-        )
+        blocks.append(Reply(type="tool_use", id=call.call_id, name=call.name, input=payload))
     if isinstance(completion.stop_reason, str) and completion.stop_reason.strip():
         stop = completion.stop_reason.strip()
     elif completion.tool_calls:
         stop = "tool_use"
     else:
         stop = "end_turn"
-    return SimpleNamespace(
+    return Reply(
+        type="message",
+        role="assistant",
         stop_reason=stop,
         content=blocks,
         model=model,
-        usage=SimpleNamespace(
+        usage=Reply(
             input_tokens=completion.input_tokens,
             output_tokens=completion.output_tokens,
         ),

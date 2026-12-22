@@ -16,6 +16,7 @@ return. It returns nothing, or the loop's own answer (any value), or lets ``RunS
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import os
 import sys
@@ -46,8 +47,10 @@ class Call:
     ``input`` is the request's ``input`` object. A request with none gets the run's stored
     input, so a run continued by ``keel runs tick``, ``keel runs start`` or a ``POST`` without
     ``input`` sees what it was started with; ``{}`` for a new run. Pass it to
-    ``run(input=call.input)``. ``tenant`` is the tenant the run was started for, ``""`` for a
-    new run.
+    ``run(input=call.input)``. ``tenant`` is the tenant the request named (``"tenant"`` in the
+    body of ``POST /runs``), or else the tenant the run was started for; ``""`` for a new run
+    whose request named none. Pass it to ``run(tenant_id=call.tenant)``: a request that names
+    another tenant than the run started with is then refused, as any start is.
     """
 
     def __init__(
@@ -181,7 +184,7 @@ def call_task(task: Task, call: Call) -> RunResult:
 
     An ``App`` runs with the store and caps it was built with; ``call`` gives it the run id,
     and the input. A function gets the whole ``call``, with the run's stored input
-    when the request has none, and its stored tenant.
+    when the request has none, and its stored tenant when the request names none.
 
     A function that drives a wrapped loop or an agent SDK returns nothing or its own answer,
     or stops on the error that left the run waiting or refused it: ``RunSuspended``,
@@ -200,7 +203,7 @@ def call_task(task: Task, call: Call) -> RunResult:
     stored = _stored(call)
     if not call.input:
         call.input = dict(stored["input"])
-    call.tenant = stored["tenant"]
+    call.tenant = call.tenant or stored["tenant"]
     token = starting_input.set((call.run_id, dict(call.input)))
     try:
         result = task(call)
@@ -208,6 +211,15 @@ def call_task(task: Task, call: Call) -> RunResult:
         return _stored_result(call, str(stopped))
     finally:
         starting_input.reset(token)
+    if inspect.iscoroutine(result):
+        # Nothing ran: the function only made the coroutine. Closed, so Python does not warn
+        # that it was never awaited.
+        result.close()
+        raise TypeError(
+            f"task function {getattr(task, '__name__', 'task')!r} is async, and a task function "
+            "is called, not awaited, so nothing ran. Make it a plain def and run the coroutine "
+            "inside it, such as asyncio.run(run_agent(agent, prompt))."
+        )
     if isinstance(result, RunResult):
         return result
     return _stored_result(call, "", result)

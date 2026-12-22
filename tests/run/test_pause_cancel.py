@@ -183,7 +183,7 @@ def test_http_cancels_a_failed_run_and_refuses_a_done_one(tmp_path: Path, queue:
         _http(base, "/runs", {"task": "onboard", "run_id": "fine"}, **auth)
         settled("fine", "done")
         refused = _http(base, "/runs/fine/cancel", {"by": "ops"}, **auth)
-        assert refused == (409, {"error": "Finished"})
+        assert (refused[0], refused[1]["error"]) == (409, "Finished")
         assert _http(base, "/runs/fine", **auth)[1]["status"] == "done"
     finally:
         service.stop()

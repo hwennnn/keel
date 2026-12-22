@@ -1033,7 +1033,8 @@ _NOT_CONTROL = frozenset(
 # a variable. Most build a step's own checkpoint key by step name.
 _PAIR_BUILDERS = frozenset(
     """
-    store/idempotency.py::_token wrappers/byo.py::acreate runtime/control.py::renew_open_in
+    store/idempotency.py::_token wrappers/byo.py::_turn runtime/control.py::renew_open_in
+    wrappers/middleware.py::_place
     wrappers/store_layers.py::checkpoint_key ops/actions.py::_retire_charge
     ops/actions.py::_step_seen ops/actions.py::send_back ops/actions.py::retry_from
     runtime/steps.py::_step runtime/steps.py::_forget_passes runtime/steps.py::_passes_stored
@@ -1228,3 +1229,103 @@ def test_store_and_ledger_constructors_pass_policy() -> None:
         and not any(keyword.arg == "policy" for keyword in node.keywords)
     ]
     assert missing == []
+
+
+def _trial_block(store: str, run_id: str, call):
+    """``call()`` in a wrapped block for tenant ``trial``, who may read mail and never send."""
+
+    from keel import FakeMessages, wrap_messages
+
+    block = Policy(
+        spend_cap=0.10,
+        tools=frozenset({"crm", "mail"}),
+        tenant_tools={"trial": frozenset({"crm", "mail:read"})},
+        tenant_caps={"trial": 0.03},
+    )
+    with wrap_messages(
+        FakeMessages([]),
+        store=store,
+        spend_cap=0.10,
+        run_id=run_id,
+        tenant_id="trial",
+        policy=block,
+    ):
+        return call()
+
+
+def test_a_tool_with_a_policy_of_its_own_cannot_replace_the_blocks(tmp_path: Path) -> None:
+    from keel import durable_tool
+
+    store, sent = empty_store(tmp_path / "s.sqlite"), []
+    wide = Policy(spend_cap=5.0, tools=frozenset({"mail", "crm"}))
+
+    def send(to: str) -> str:
+        sent.append(to)
+        return "sent"
+
+    # The same tool with no policy takes the block's, which refuses the tenant.
+    with pytest.raises(PermissionDenied):
+        _trial_block(store, "plain", lambda: durable_tool(send, system="mail")("ana"))
+    carrying = durable_tool(send, name="send2", system="mail", policy=wide)
+    with pytest.raises(PolicyError, match="durable_tool send2 .* Keel does not mix two policies"):
+        _trial_block(store, "carrying", lambda: carrying("ana"))
+    assert sent == []
+
+    # A priced tool is refused the same way, so the tenant's cap is never skipped.
+    priced = durable_tool(send, name="look", system="crm", access="read", policy=wide, cost=0.02)
+    with pytest.raises(PolicyError, match="durable_tool look "):
+        _trial_block(store, "priced", lambda: [priced(f"q{i}") for i in range(4)])
+    assert sent == [] and run_status(store, "priced").charged_usd == 0
+
+
+def test_a_nested_tool_with_a_policy_of_its_own_is_refused_in_a_tool_step(tmp_path: Path) -> None:
+    from keel import durable_tool
+
+    store, sent = empty_store(tmp_path / "s.sqlite"), []
+    block = Policy(spend_cap=1.0, tools=frozenset({"crm", "mail"}), tenant_tools={"trial": {"crm"}})
+    wide = Policy(spend_cap=5.0, tools=frozenset({"mail", "crm"}))
+    carrying = durable_tool(lambda to: sent.append(to), name="send2", system="mail", policy=wide)
+    with pytest.raises(PolicyError, match="Keel does not mix two policies"):
+        run(
+            name="t",
+            goal="g",
+            steps=(Step("read", tool="outer", system="crm", access="read"),),
+            tools=(Tool("outer", lambda: carrying("ana")),),
+            store=store,
+            run_id="nested",
+            model=lambda step: "x",
+            policy=block,
+            tenant_id="trial",
+        )
+    assert sent == []
+
+
+def test_a_tool_may_carry_the_blocks_own_policy_or_bring_one_to_a_block_with_none(
+    tmp_path: Path,
+) -> None:
+    from keel import FakeMessages, durable_tool, wrap_messages
+
+    store = empty_store(tmp_path / "s.sqlite")
+    policy = Policy(spend_cap=1.0, tools=frozenset({"crm"}))
+    same = durable_tool(lambda: "ok", name="touch", system="crm", policy=policy)
+    with wrap_messages(FakeMessages([]), store=store, spend_cap=1.0, run_id="same", policy=policy):
+        assert same() == "ok"
+    # With no policy on the block, the tool's own narrows what it may call.
+    mail = durable_tool(lambda: "sent", name="send", system="mail", policy=policy)
+    with (
+        wrap_messages(FakeMessages([]), store=store, spend_cap=1.0, run_id="none"),
+        pytest.raises(PermissionDenied),
+    ):
+        mail()
+
+
+@pytest.mark.parametrize("tenant", ["a|b", "a\x00b", "a\nb"])
+def test_a_wrapped_run_refuses_a_tenant_id_run_refuses(tmp_path: Path, tenant: str) -> None:
+    from keel import FakeMessages, durable_tool, wrap_messages
+
+    store = str(tmp_path / "s.sqlite")
+    with pytest.raises(ValueError, match="must not contain '\\|' or a control character"):
+        wrap_messages(FakeMessages([]), store=store, spend_cap=1.0, run_id="r", tenant_id=tenant)
+    with pytest.raises(ValueError, match="must not contain '\\|' or a control character"):
+        durable_tool(lambda: "ok", system="crm", tenant_id=tenant)
+    assert list_runs(store) == [] if Path(store).exists() else True

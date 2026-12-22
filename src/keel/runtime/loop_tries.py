@@ -18,8 +18,9 @@ from typing import Any
 from keel.runtime.keys import attempts_key, is_tool_call
 from keel.store.types import Row
 
-# A turn ``wrap_openai`` stored: ``chat:{n}``, or ``responses:{the reply it continues}``.
-_OPENAI_TURN = re.compile(r"(?:chat:\d+|responses:[^:]+)\Z")
+# A turn ``wrap_openai`` stored: ``chat:{n}``, or ``responses:{the reply it continues}``. A
+# turn stored beside the first at its position ends ``~{start of its request hash}``.
+_OPENAI_TURN = re.compile(r"(?:chat:\d+(?:~[0-9a-f]+)?|responses:[^:]+)\Z")
 # A row's key tail that is some other record of a step, not its result.
 _OTHER_ROWS = (":attempts", ":denied", ":when", ":tries")
 
@@ -54,7 +55,9 @@ def loop_tries(
     whose every try failed lists only its failures. A tool call has as many tries as its
     count says, each failed one with its own error where the count kept it (an older count
     kept only the last, which those tries then carry). A call whose ``reconcile`` found the
-    write already made has the outcome ``reconciled``. What the step's spend rows settled is
+    write already made has the outcome ``reconciled``. A call whose function ran again after
+    an earlier call stopped inside it lists that call first, with the outcome ``unrecorded``,
+    and its own try with the cause ``run_again``. What the step's spend rows settled is
     charged to its last try.
     """
 
@@ -154,11 +157,16 @@ def _tool_tries(
     }
     own = _own_errors(record.get("tries"))
     tries: list[dict[str, Any]] = []
+    # An earlier call stopped inside the step and stored nothing, and the function ran again
+    # (no ``reconcile`` found the first call's write): that call is a try with no outcome.
+    again = ok and body.get("ran_again") is True
+    if again:
+        tries.append({"at": None, "cause": "first", "outcome": "unrecorded", "charge_usd": 0.0})
     for number in range(1, total + 1):
         last = number == total
         one: dict[str, Any] = {
             "at": at,
-            "cause": "first" if number == 1 else "retry",
+            "cause": ("run_again" if again else "first") if number == 1 else "retry",
             "outcome": "error",
             "charge_usd": cost if last else 0.0,
         }

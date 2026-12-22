@@ -58,7 +58,7 @@ RESERVED_RUN_HEAD = "keel|"
 # The tombstone ``keel runs prune`` keeps for a run id it removed: ``{"tenant", "pruned_at"}``.
 PRUNED_HEAD = "keel|gone|"
 # A run ``keel serve --queue`` has taken and not started yet: ``{task, run_id, input,
-# enqueued_at}`` under ``keel|serve|{run}`` (``keel.serve.queue``).
+# enqueued_at}`` under ``keel|serve|{run}`` (``keel.runtime.queue``).
 QUEUED_HEAD = "keel|serve|"
 
 

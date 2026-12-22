@@ -1305,7 +1305,7 @@ def test_the_overview_counts_a_wrapped_runs_spend_today_and_shows_its_tenant_cap
         found = scan(reader)
     page = render_overview(found, tenant_rows(found.runs, found.tenant_caps, found.tenant_totals))
     assert "no cap known" not in page
-    assert "no cap on record (one set only in code is not shown)" in page
+    assert "no spend cap known to this page" in page
 
 
 def test_a_cap_refusal_keeps_its_message(store: str) -> None:
@@ -1645,7 +1645,7 @@ def test_approve_and_deny_say_what_happens_to_a_run_with_no_task(
     said = decide("deny", "n1")
     assert "is ready and continues" not in said
     assert "The run stops as denied the next time it is started" in said
-    assert "wait_for_approval raises ApprovalDenied" in said
+    assert "the call that asked for this approval raises ApprovalDenied" in said
     assert "`keel runs tick` cannot start it" in said
 
     app = App(
@@ -1897,13 +1897,15 @@ def test_anthropic_loop_gets_the_sdk_message_live_and_on_replay_and_stores_no_ke
         assert replayed == live
         assert all(isinstance(reply, anthropic.types.Message) for reply in replayed)
         assert replayed[0].usage.input_tokens == 10
-        # A changed request is refused on replay.
+    # A start whose first request is another one is refused, and nothing is sent.
+    with wrap_messages(_anthropic_client(again), store=store, spend_cap=1.0, run_id="r1") as client:
         with pytest.raises(StepMismatch):
             client.messages.create(
                 model="claude-opus-5-5",
                 max_tokens=100,
                 messages=[{"role": "user", "content": "something else"}],
             )
+    assert again == []
 
     # The async client gets the SDK's message too.
     first, second = _twice_async(
@@ -2082,6 +2084,84 @@ def test_a_fake_keeps_the_plain_shape_and_names_the_model_asked_for(tmp_path: Pa
         assert not hasattr(client, "beta")
 
 
+def test_a_fake_answers_a_request_that_does_not_extend_the_last_in_call_order() -> None:
+    """A helper call with its own conversation, or a trimmed history, holds no more assistant
+    messages than an earlier request did. It gets the next scripted turn, not that one's."""
+
+    def user(text: str) -> dict[str, str]:
+        return {"role": "user", "content": text}
+
+    def said(text: str) -> dict[str, str]:
+        return {"role": "assistant", "content": text}
+
+    turns = [ScriptedTurn(content=f"t{n}") for n in range(5)]
+    asks = [
+        [user("triage")],  # the first request: by its assistant count
+        [user("triage")],  # the same request again, a retry: the same turn
+        [user("summarise")],  # a helper call with a fresh conversation: the next turn
+        [user("triage"), said("t0"), user("more")],  # back to the first conversation
+        [user("more"), said("t2"), user("last")],  # a trimmed history
+    ]
+    openai = PlainFakeOpenAI(turns)
+    chats = [openai.chat.completions.create(messages=ask) for ask in asks]
+    assert [chat.choices[0].message.content for chat in chats] == ["t0", "t0", "t1", "t2", "t3"]
+    anthropic = FakeMessages(turns)
+    replies = [anthropic.messages.create(messages=ask) for ask in asks]
+    assert [reply.content[0].text for reply in replies] == ["t0", "t0", "t1", "t2", "t3"]
+    # A new process starts where its first live request says: the stored turns were replayed.
+    resumed = FakeMessages(turns).messages.create(messages=[user("a"), said("t0"), user("b")])
+    assert resumed.content[0].text == "t1"
+    # Two runs with their own conversations share a fake whose script one run uses up.
+    shared = FakeMessages(turns[:2])
+    for prompt in ("one", "two"):
+        first = shared.messages.create(messages=[user(prompt)])
+        second = shared.messages.create(messages=[user(prompt), said("t0"), user("go on")])
+        assert (first.content[0].text, second.content[0].text) == ("t0", "t1")
+
+
+def test_a_fakes_reply_dumps_as_the_sdk_objects_do_live_and_replayed(tmp_path: Path) -> None:
+    """``messages.append(message.model_dump(exclude_none=True))`` is a common OpenAI loop line.
+    It reads the same against the fake as against the real client."""
+
+    store = tmp_path / "s.sqlite"
+    asked = [{"role": "user", "content": "x"}]
+    call = {
+        "id": "tu_1",
+        "type": "function",
+        "function": {"name": "look", "arguments": '{"q": "x"}'},
+    }
+    for calls in (1, 0):
+        fake = PlainFakeOpenAI(TOOL_TURNS)
+        with wrap_openai(fake, store=store, spend_cap=1.0, run_id="o") as client:
+            chat = client.chat.completions.create(model="gpt-5-mini", messages=asked)
+        message = chat.choices[0].message
+        assert message.model_dump(exclude_none=True) == {
+            "role": "assistant",
+            "content": "looking",
+            "tool_calls": [call],
+        }
+        assert json.loads(message.model_dump_json()) == message.model_dump() == message.to_dict()
+        assert json.loads(chat.to_json())["choices"][0]["finish_reason"] == "tool_calls"
+        assert chat.model_dump(include={"model"}) == {"model": "gpt-5-mini"}
+        assert chat.usage.total_tokens == chat.usage.prompt_tokens + chat.usage.completion_tokens
+        assert len(fake.calls) == calls
+
+        anthropic = FakeMessages(TOOL_TURNS)
+        with wrap_messages(anthropic, store=store, spend_cap=1.0, run_id="a") as client:
+            reply = client.messages.create(model="claude-haiku-5-5", max_tokens=10, messages=asked)
+        assert reply.role == "assistant"
+        assert reply.model_dump()["content"] == [
+            {"type": "text", "text": "looking"},
+            {"type": "tool_use", "id": "tu_1", "name": "look", "input": {"q": "x"}},
+        ]
+        assert len(anthropic.calls) == calls
+    # The fakes answer in the same shape with no wrapper around them.
+    bare = PlainFakeOpenAI(TOOL_TURNS).chat.completions.create(messages=asked)
+    assert bare.choices[0].message.model_dump(exclude_none=True)["tool_calls"] == [call]
+    said = FakeMessages(TOOL_TURNS).messages.create(messages=asked)
+    assert said.to_dict()["stop_reason"] == "tool_use"
+
+
 @pytest.mark.parametrize("stream", [True, 1])
 def test_anthropic_stream_is_refused_before_anything_is_sent(tmp_path: Path, stream: Any) -> None:
     fake = FakeMessages(TOOL_TURNS)
@@ -2129,3 +2209,511 @@ def test_openai_stream_is_refused_before_anything_is_sent(tmp_path: Path) -> Non
     finally:
         client.close()
     assert awaitable.calls == []
+
+
+# --- a stop ends the block: a loop that catches it cannot go on -----------------------------------
+
+_REFUND_TURNS = [
+    ScriptedTurn(tool_calls=(ToolCall("t1", "lookup", '{"order": "A100"}'),)),
+    ScriptedTurn(tool_calls=(ToolCall("t2", "pay", '{"order": "A100"}'),)),
+    ScriptedTurn(tool_calls=(ToolCall("t3", "email", '{"to": "kim@example.com"}'),)),
+    ScriptedTurn(content="Refunded and emailed."),
+]
+
+
+def _fake(kind: str, is_async: bool, turns: list[ScriptedTurn]) -> Any:
+    if kind == "messages":
+        return FakeMessages(turns)
+    return PlainFakeOpenAI(turns, awaitable=is_async)
+
+
+def _wrapping(kind: str, is_async: bool, client: Any, store: str, run_id: str, **more: Any) -> Any:
+    wrapper = {
+        ("messages", False): wrap_messages,
+        ("messages", True): wrap_async_messages,
+        ("openai", False): wrap_openai,
+        ("openai", True): wrap_async_openai,
+    }[kind, is_async]
+    more.setdefault("spend_cap", 1.0)
+    return wrapper(client, store=store, run_id=run_id, **more)
+
+
+def _create(kind: str, client: Any, messages: list[Any]) -> Any:
+    if kind == "messages":
+        return client.messages.create(model=HAIKU, max_tokens=64, messages=messages)
+    return client.chat.completions.create(model="gpt-5-mini", max_tokens=64, messages=messages)
+
+
+def _asked_calls(kind: str, reply: Any) -> tuple[Any, list[tuple[str, str, dict[str, Any]]], str]:
+    """``(the assistant message to keep, the tool calls asked for, the reply's text)``."""
+
+    if kind == "messages":
+        calls = [(b.id, b.name, b.input) for b in reply.content if b.type == "tool_use"]
+        text = "".join(b.text for b in reply.content if b.type == "text")
+        return {"role": "assistant", "content": reply.content}, calls, text
+    message = reply.choices[0].message
+    asked = message.tool_calls or []
+    calls = [(c.id, c.function.name, json.loads(c.function.arguments)) for c in asked]
+    return message, calls, message.content or ""
+
+
+def _tool_result(kind: str, call_id: str, text: str, failed: bool) -> dict[str, Any]:
+    if kind == "messages":
+        block = {"type": "tool_result", "tool_use_id": call_id, "content": text, "is_error": failed}
+        return {"role": "user", "content": [block]}
+    return {"role": "tool", "tool_call_id": call_id, "content": text}
+
+
+def _swallowing_loop(
+    kind: str, client: Any, tools: dict[str, Any], ask: str = "refund A100"
+) -> str:
+    """A hand-written tool loop that hands every tool error back to the model."""
+
+    messages: list[Any] = [{"role": "user", "content": ask}]
+    for _ in range(8):
+        keep, calls, text = _asked_calls(kind, _create(kind, client, messages))
+        if not calls:
+            return text
+        messages.append(keep)
+        for call_id, name, args in calls:
+            try:
+                out, failed = json.dumps(tools[name](**args)), False
+            except Exception as err:  # the usual line: let the model read the error
+                out, failed = str(err), True
+            messages.append(_tool_result(kind, call_id, out, failed))
+    raise RuntimeError("too many turns")
+
+
+async def _swallowing_loop_async(kind: str, client: Any, tools: dict[str, Any]) -> str:
+    messages: list[Any] = [{"role": "user", "content": "refund A100"}]
+    for _ in range(8):
+        keep, calls, text = _asked_calls(kind, await _create(kind, client, messages))
+        if not calls:
+            return text
+        messages.append(keep)
+        for call_id, name, args in calls:
+            try:
+                out, failed = json.dumps(await tools[name](**args)), False
+            except Exception as err:
+                out, failed = str(err), True
+            messages.append(_tool_result(kind, call_id, out, failed))
+    raise RuntimeError("too many turns")
+
+
+def _refund_tools(world: dict[str, list[str]], is_async: bool) -> dict[str, Any]:
+    def lookup(order: str) -> dict[str, str]:
+        return {"order": order, "status": "delivered"}
+
+    def pay(order: str) -> dict[str, str]:
+        world["paid"].append(order)
+        return {"refunded": order}
+
+    def email(to: str) -> dict[str, bool]:
+        world["emails"].append(to)
+        return {"sent": True}
+
+    def made(fn: Any, **more: Any) -> Any:
+        if not is_async:
+            return durable_tool(fn, name=fn.__name__, **more)
+
+        async def later(**kwargs: Any) -> Any:
+            return fn(**kwargs)
+
+        return durable_tool(later, name=fn.__name__, **more)
+
+    return {
+        "lookup": made(lookup, access="read", system="orders"),
+        "pay": made(pay, system="payments", approval="refund"),
+        "email": made(email, system="mail"),
+    }
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("kind", ["messages", "openai"])
+def test_a_loop_that_hands_tool_errors_to_the_model_cannot_pass_a_pending_approval(
+    store: str, kind: str, is_async: bool
+) -> None:
+    world: dict[str, list[str]] = {"paid": [], "emails": []}
+
+    def start() -> tuple[Any, str]:
+        client, tools = _fake(kind, is_async, _REFUND_TURNS), _refund_tools(world, is_async)
+        if not is_async:
+            with _wrapping(kind, False, client, store, "refund") as guarded:
+                return client, _swallowing_loop(kind, guarded, tools)
+
+        async def go() -> str:
+            async with _wrapping(kind, True, client, store, "refund") as guarded:
+                return await _swallowing_loop_async(kind, guarded, tools)
+
+        try:
+            return client, asyncio.run(go())
+        except RunSuspended as waiting:
+            waiting.client = client  # type: ignore[attr-defined]
+            raise
+
+    # The loop catches the tool's RunSuspended and asks the model again. That call is refused
+    # with the same stop, before it is sent: two model calls, and no email about a refund
+    # nobody approved.
+    with pytest.raises(RunSuspended) as waiting:
+        start()
+    assert waiting.value.name == "refund.pay.0"
+    assert world == {"paid": [], "emails": []}
+    status = run_status(store, "refund")
+    assert (status.status, status.wait_name) == ("waiting", "refund.pay.0")
+    names = [name for name, _kind, _status in _steps(store, "refund")]
+    assert not any(name.endswith(("2", "email:0")) for name in names), names
+    approve(store, "refund", "refund", by="sam", request=request_of(store, "refund", "refund"))
+    client, answer = start()
+    assert answer == "Refunded and emailed."
+    assert world == {"paid": ["A100"], "emails": ["kim@example.com"]}
+    assert len(client.calls) == 2  # the two turns after the approval; the first two replay
+    assert run_status(store, "refund").status == "done"
+
+
+def test_the_refused_calls_send_nothing_and_charge_nothing(store: str) -> None:
+    client, ran = FakeMessages([ScriptedTurn(content="hi")]), []
+    after = durable_tool(lambda: ran.append("after"), name="after", cost=0.2)
+    with wrap_messages(client, store=store, run_id="r", spend_cap=1.0) as guarded:
+        with pytest.raises(RunSuspended) as first:
+            wait_for("go")
+        # Every later model call, tool call and wait raises that same error.
+        for call in (
+            lambda: guarded.messages.create(model=HAIKU, max_tokens=8, messages=_HI),
+            after,
+            lambda: wait_for("other"),
+            lambda: wait_for_approval("review"),
+        ):
+            with pytest.raises(RunSuspended) as again:
+                call()
+            assert again.value is first.value
+    # The block caught the stop and returned: the run is waiting, not done.
+    status = run_status(store, "r")
+    assert (status.status, status.wait_name) == ("waiting", "go")
+    assert (client.calls, ran, _spend_rows(store, "r")) == ([], [], 0)
+    assert _steps(store, "r") == [("go", "wait", "pending")]
+    # The signal arrives and the next start goes on.
+    signal(store, "r", "go", "now")
+    with wrap_messages(client, store=store, run_id="r", spend_cap=1.0) as guarded:
+        assert wait_for("go") == "now"
+        after()
+        guarded.messages.create(model=HAIKU, max_tokens=8, messages=_HI)
+    assert (len(client.calls), ran, run_status(store, "r").status) == (1, ["after"], "done")
+
+
+def test_a_denial_the_loop_caught_stops_the_block(store: str) -> None:
+    ran: list[str] = []
+    pay = durable_tool(lambda: ran.append("pay"), name="pay", approval="refund")
+    email = durable_tool(lambda: ran.append("email"), name="email")
+    with pytest.raises(RunSuspended), _opened("messages", store, "r"):
+        pay()
+    deny(store, "r", "refund", by="sam", request=request_of(store, "r", "refund"))
+    with _opened("messages", store, "r"):
+        with pytest.raises(ApprovalDenied) as denied:
+            pay()
+        with pytest.raises(ApprovalDenied) as again:
+            email()
+        assert again.value is denied.value
+    assert (ran, run_status(store, "r").status) == ([], "denied")
+
+
+def test_a_loop_limit_the_loop_caught_stops_the_block_and_the_run_reads_failed(store: str) -> None:
+    client, ran = FakeMessages([ScriptedTurn(content="hi")]), []
+    look = durable_tool(lambda q: ran.append(q), name="look")
+    with wrap_messages(client, store=store, run_id="r", spend_cap=1.0, max_tool_calls=1) as guarded:
+        look("a")
+        with pytest.raises(keel.LoopLimit) as limit:
+            look("b")
+        with pytest.raises(keel.LoopLimit) as again:
+            guarded.messages.create(model=HAIKU, max_tokens=8, messages=_HI)
+        assert again.value is limit.value
+    status = run_status(store, "r")
+    assert (status.status, status.stopped_by_limit) == ("failed", True)
+    assert (ran, client.calls) == (["a"], [])
+
+
+def test_a_cap_refusal_stops_the_block_only_when_a_model_call_was_refused(store: str) -> None:
+    ran: list[str] = []
+    free = durable_tool(lambda: ran.append("free"), name="free")
+    dear = durable_tool(lambda: ran.append("dear"), name="dear", cost=5.0)
+    # A priced tool that does not fit is the tool's refusal: the loop may tell the model.
+    client = FakeMessages([ScriptedTurn(content="hi")])
+    with wrap_messages(client, store=store, run_id="tool", spend_cap=1.0) as guarded:
+        with pytest.raises(BudgetExceeded):
+            dear()
+        guarded.messages.create(model=HAIKU, max_tokens=8, messages=_HI)
+        free()
+    assert (run_status(store, "tool").status, len(client.calls), ran) == ("done", 1, ["free"])
+    # A model call that does not fit stops the run: nothing after it runs.
+    client = FakeMessages([ScriptedTurn(content="hi")])
+    with wrap_messages(client, store=store, run_id="model", spend_cap=0.0000001) as guarded:
+        with pytest.raises(BudgetExceeded) as capped:
+            guarded.messages.create(model=HAIKU, max_tokens=8, messages=_HI)
+        with pytest.raises(BudgetExceeded) as again:
+            free()
+        assert again.value is capped.value
+    status = run_status(store, "model")
+    assert (status.status, status.stopped_by_cap) == ("failed", True)
+    assert (client.calls, ran) == ([], ["free"])
+
+
+def test_a_stop_in_an_as_run_block_refuses_the_next_complete(store: str) -> None:
+    calls: list[str] = []
+    request = CompletionRequest(messages=[Message(role="user", content="go")], step="plan")
+    wrapped = wrap(_Noted("go", calls), spend_cap=0.50, store=store, run_id="sdk")
+    with wrapped.as_run():
+        with pytest.raises(RunSuspended) as first:
+            wait_for("go")
+        with pytest.raises(RunSuspended) as again:
+            asyncio.run(wrapped.complete(request))
+        assert again.value is first.value
+    assert (calls, run_status(store, "sdk").status) == ([], "waiting")
+
+
+# --- a finished run stays done when a start of it is refused --------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["messages", "openai"])
+def test_a_start_with_another_input_is_refused_and_the_finished_run_stays_done(
+    store: str, kind: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def start(ask: str) -> Any:
+        client = _fake(kind, False, [ScriptedTurn(content="done")])
+        with _wrapping(kind, False, client, store, "ticket") as guarded:
+            _swallowing_loop(kind, guarded, {}, ask)
+        return client
+
+    assert len(start("ticket A100").calls) == 1
+    assert run_status(store, "ticket").status == "done"
+    with pytest.raises(StepMismatch, match="give new work a new run id") as refused:
+        start("another ticket")
+    assert not refused.value.billed
+    # Nothing was called, and what the run did still stands.
+    status = run_status(store, "ticket")
+    assert (status.status, status.failed) == ("done", False)
+    body, text = _show(store, "ticket", capsys)
+    assert body["status"] == "done" and body["last_refusal"]["error"] == "StepMismatch"
+    assert "start refused at" in text
+    page = render_report(run_report(store, "ticket"))
+    assert "a start was refused and changed nothing: StepMismatch" in page
+    # The run's own input still replays.
+    assert start("ticket A100").calls == []
+    assert run_status(store, "ticket").status == "done"
+
+
+def test_a_mismatch_on_a_run_that_is_not_done_reads_failed(store: str) -> None:
+    def start(ask: str) -> None:
+        client = FakeMessages([ScriptedTurn(content="done")])
+        with wrap_messages(client, store=store, run_id="r", spend_cap=1.0) as guarded:
+            _swallowing_loop("messages", guarded, {}, ask)
+            raise KeyError("the code after the loop broke")
+
+    with pytest.raises(KeyError):
+        start("ticket A100")
+    with pytest.raises(StepMismatch):
+        start("another ticket")
+    report = run_report(store, "r")
+    assert (report["status"], report["failed"]["error"]) == ("failed", "StepMismatch")
+    assert report["last_refusal"] is None
+
+
+# --- a second conversation in one run: a trimmed history, a helper call --------------------------
+
+
+class _Died(Exception):
+    """The process stopped here."""
+
+
+def _windowed(kind: str, client: Any, turns: int, first: str = "go") -> None:
+    """A loop that sends its first message and only the last two after it."""
+
+    head, history = {"role": "user", "content": first}, []
+    for n in range(turns):
+        keep, _calls, text = _asked_calls(kind, _create(kind, client, [head, *history[-2:]]))
+        history += [keep if kind == "openai" else {"role": "assistant", "content": text}]
+        history += [{"role": "user", "content": f"and then {n}"}]
+
+
+@pytest.mark.parametrize("kind", ["messages", "openai"])
+def test_a_trimmed_history_is_stored_turn_by_turn_and_replays_after_a_crash(
+    store: str, kind: str
+) -> None:
+    script = [ScriptedTurn(content="first"), ScriptedTurn(content="more")]
+
+    def start(turns: int, first: str = "go", died: bool = False) -> int:
+        client = _fake(kind, False, script)
+        with _wrapping(kind, False, client, store, "trim") as guarded:
+            _windowed(kind, guarded, turns, first)
+            if died:
+                raise _Died
+        return len(client.calls)
+
+    # From the second turn on, every request holds one model reply: the same place in the
+    # conversation, with other messages each time. Each is a turn of the run.
+    with pytest.raises(_Died):
+        start(3, died=True)
+    names = [name for name, _kind, _status in _steps(store, "trim")]
+    head = "chat:" if kind == "openai" else ""
+    assert names[:2] == [f"{head}0", f"{head}1"]
+    assert len(names) == 3 and names[2].startswith(f"{head}1~")
+    # The restart replays the three stored turns and calls the model for the other two.
+    assert start(5) == 2
+    assert start(5) == 0
+    status = run_status(store, "trim")
+    assert (status.status, status.settled) == ("done", 5)
+    # A start that begins with another prompt is still refused, and calls nothing.
+    with pytest.raises(StepMismatch):
+        start(5, first="something else")
+    assert run_status(store, "trim").status == "done"
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("kind", ["messages", "openai"])
+def test_a_helper_call_with_its_own_messages_is_a_turn_of_the_run(
+    store: str, kind: str, is_async: bool
+) -> None:
+    script = [ScriptedTurn(content="triage"), ScriptedTurn(content="closing")]
+    ask = [{"role": "user", "content": "triage the page"}]
+    helper = [{"role": "user", "content": "summarise it in a title"}]
+    last = [*ask, {"role": "assistant", "content": "triage"}, {"role": "user", "content": "close"}]
+
+    def start(order: tuple[list[Any], ...], died: bool = False) -> int:
+        client = _fake(kind, is_async, script)
+
+        async def go() -> None:
+            async with _wrapping(kind, True, client, store, "help") as guarded:
+                for messages in order:
+                    await _create(kind, guarded, messages)
+                if died:
+                    raise _Died
+
+        if is_async:
+            asyncio.run(go())
+        else:
+            with _wrapping(kind, False, client, store, "help") as guarded:
+                for messages in order:
+                    _create(kind, guarded, messages)
+                if died:
+                    raise _Died
+        return len(client.calls)
+
+    # Two requests with no model reply in them: the loop's first turn, and a helper's.
+    with pytest.raises(_Died):
+        start((ask, helper), died=True)
+    names = [name for name, _kind, _status in _steps(store, "help")]
+    head = "chat:" if kind == "openai" else ""
+    assert len(names) == 2 and names[0] == f"{head}0" and names[1].startswith(f"{head}0~")
+    # After the crash both replay, and only the turn the first start never made is called.
+    assert start((ask, helper, last)) == 1
+    # Each is replayed for its own request, in whatever order the calls come.
+    assert start((helper, ask, last, helper)) == 0
+    status = run_status(store, "help")
+    assert (status.status, status.settled) == ("done", 3)
+    # The first call of a start is held to what the run stored: other work needs a new id.
+    with pytest.raises(StepMismatch):
+        start(([{"role": "user", "content": "another page"}], helper))
+    assert run_status(store, "help").status == "done"
+
+
+def test_a_refused_first_call_is_refused_again_whatever_the_loop_sends_next(store: str) -> None:
+    def start(*asks: str) -> Any:
+        client = FakeMessages([ScriptedTurn(content="done")])
+        with wrap_messages(client, store=store, run_id="r", spend_cap=1.0) as guarded:
+            for ask in asks:
+                try:
+                    guarded.messages.create(
+                        model=HAIKU, max_tokens=8, messages=[{"role": "user", "content": ask}]
+                    )
+                except StepMismatch:
+                    pass
+        return client
+
+    assert len(start("ticket A100").calls) == 1
+    # A loop that catches the mismatch and tries other prompts calls the model for none.
+    assert start("another", "and another").calls == []
+    assert [name for name, _kind, _status in _steps(store, "r")] == ["0"]
+
+
+# --- what the shell says ------------------------------------------------------------------------
+
+
+def test_runs_show_says_what_holds_a_run_that_died_and_until_when(
+    store: str, clock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def die() -> None:
+        raise SystemExit(9)
+
+    with pytest.raises(SystemExit):
+        durable_tool(die, store=store, run_id="r", name="pay", lease_seconds=3600)()
+    _body, text = _show(store, "r", capsys)
+    held = next(line for line in text.splitlines() if line.startswith("held by"))
+    assert held.startswith("held by pay:0 until ") or held.startswith("held by tool:pay:0 until ")
+    assert "UTC, unless the holder is still working and renews it" in held
+
+
+def test_runs_show_says_a_capped_run_goes_on_with_a_higher_cap(
+    store: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = FakeMessages([ScriptedTurn(content="hi")])
+    with (
+        pytest.raises(BudgetExceeded),
+        wrap_messages(client, store=store, run_id="r", spend_cap=0.0000001) as guarded,
+    ):
+        guarded.messages.create(model=HAIKU, max_tokens=8, messages=_HI)
+    _body, text = _show(store, "r", capsys)
+    assert "status failed (stopped by a spend cap)" in text
+    assert "to go on: start the run again with a higher spend cap" in text
+    # And it does.
+    with wrap_messages(client, store=store, run_id="r", spend_cap=1.0) as guarded:
+        guarded.messages.create(model=HAIKU, max_tokens=8, messages=_HI)
+    _body, text = _show(store, "r", capsys)
+    assert "status done" in text and "to go on" not in text
+
+
+def test_runs_deny_names_the_call_that_asked_not_wait_for_approval(
+    store: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pay = durable_tool(lambda: "paid", name="pay", approval="refund")
+    with pytest.raises(RunSuspended), _opened("messages", store, "r"):
+        pay()
+    capsys.readouterr()
+    asked = ["--request", request_of(store, "r", "refund")]
+    assert runs_main(["deny", "r", "refund", *asked, "--by", "sam", "--store", store]) == 0
+    said = capsys.readouterr().out
+    assert "the call that asked for this approval raises ApprovalDenied" in said
+    assert "wait_for_approval" not in said
+
+
+def test_the_report_says_a_tool_ran_again_after_a_call_that_did_not_finish(
+    store: str, clock
+) -> None:
+    paid: list[str] = []
+    crash = [True]
+
+    def pay(order: str) -> str:
+        paid.append(order)
+        if crash:
+            crash.clear()
+            raise SystemExit(9)  # the process dies after the payment, before the checkpoint
+        return "paid"
+
+    def tool(**more: Any) -> Any:
+        return durable_tool(pay, store=store, run_id="r", name="pay", lease_seconds=5, **more)
+
+    with pytest.raises(SystemExit):
+        tool()("A100")
+    clock.advance(6)
+    # No reconcile, so the payment is made again. The record does not hide it.
+    assert tool()("A100") == "paid"
+    assert paid == ["A100", "A100"]
+    (step,) = run_report(store, "r")["steps"]
+    assert [(t["cause"], t["outcome"]) for t in step["attempts"]] == [
+        ("first", "unrecorded"),
+        ("run_again", "done"),
+    ]
+    page = render_report(run_report(store, "r"))
+    assert "Try 1: no outcome recorded, as its worker stopped or is still in the step." in page
+    assert "Try 2, run again: done." in page
+    # A replay keeps the record.
+    assert tool()("A100") == "paid" and len(paid) == 2
+    (step,) = run_report(store, "r")["steps"]
+    assert len(step["attempts"]) == 2

@@ -41,6 +41,7 @@ from keel.errors import (
     InputMismatch,
     LeaseHeld,
     PermissionDenied,
+    PolicyError,
     RunCancelled,
     RunSuspended,
     StepMismatch,
@@ -119,7 +120,14 @@ from keel.runtime.tool_hold import (
     wait_owned,
     wait_owned_async,
 )
-from keel.runtime.tool_run import NO_SCOPE, RunScope, ToolRun, run_scope, tool_run
+from keel.runtime.tool_run import (
+    NO_SCOPE,
+    RunScope,
+    ToolRun,
+    run_scope,
+    stopping,
+    tool_run,
+)
 from keel.spend.caps import bind_tenant_cap, no_window, reset_tenant_cap
 from keel.spend.ledger import HoldLost
 from keel.store.db import Store
@@ -536,7 +544,10 @@ def durable_tool(
     that returns is ``done``. With no operator list and no policy, nothing is checked.
 
     ``tenant_id``, ``policy``, ``credentials`` and ``task`` describe the run. Inside a wrapped
-    block the tool takes them from the block, so pass them only on a pinned tool. A pinned
+    block the tool takes them from the block, so pass them only on a pinned tool. A run has
+    one policy: a tool whose own ``policy`` differs from the one of the run it is called in
+    (a wrapped block's, a ``run()`` tool step's) raises ``PolicyError`` before ``fn`` runs,
+    so a tool's policy never replaces the run's grants or its tenant's cap. A pinned
     tool that names no tenant, on a run already recorded under one (by ``wrap(tenant_id=)``
     or an earlier call), runs as that tenant; one that names another raises ``InputMismatch``
     before ``fn`` runs. The run is
@@ -729,11 +740,22 @@ def _with_key(fn: Callable[..., Any], kwargs: ToolKwargs) -> ToolKwargs:
     return {**kwargs, "idempotency_key": current_step_key()}
 
 
-def _merged(own: RunScope, outer: RunScope, run_id: str) -> RunScope:
-    """The tool's own scope over the open run's. A second tenant is refused."""
+def _merged(own: RunScope, outer: RunScope, run_id: str, tool: str) -> RunScope:
+    """The tool's own scope over the open run's. A second tenant is refused, and so is a
+    second policy: the run's policy holds its tenant's grants and caps, and a tool's own
+    would replace them. Two policies have no one meaning, so the call raises ``PolicyError``
+    before anything is checked, reserved or run."""
 
     if own.tenant_id and outer.tenant_id and own.tenant_id != outer.tenant_id:
         raise InputMismatch(run_id, tenants=(outer.tenant_id, own.tenant_id))
+    if own.policy is not None and outer.policy is not None and own.policy != outer.policy:
+        raise PolicyError(
+            f"durable_tool {tool} was built with a policy= of its own, and run {run_id} "
+            "already has a policy. Keel does not mix two policies: the run's policy decides "
+            "what its tenant may call and spend, and the tool's would replace it. The call "
+            "was not run. Remove policy= from the tool, which then takes the run's; a tool's "
+            "own policy= is for a tool pinned with store= and run_id= on a run with none."
+        )
     return RunScope(
         own.tenant_id or outer.tenant_id,
         own.policy or outer.policy,
@@ -813,8 +835,8 @@ class _ToolBase:
             if current is None:
                 raise ValueError(
                     "durable_tool needs a store and a run_id, or a wrapped run. "
-                    "Pass store= and run_id=, or use "
-                    "with wrap_messages(...) or with wrap_openai(...). Inside a run() tool "
+                    "Pass store= and run_id=, or call it inside with wrap_messages(...), "
+                    "with wrap_openai(...) or with guarded_model(...). Inside a run() tool "
                     "step it takes the step's, unless the run was given connection=."
                 )
             path = path or current.store
@@ -849,7 +871,7 @@ class _ToolBase:
             and current.run_id == state.run_id
         ):
             outer = current.scope
-        scope = _merged(self._more.scope, outer, state.run_id)
+        scope = _merged(self._more.scope, outer, state.run_id, self._name)
         where = (state.store, state.run_id)
         if not state.parent and not scope.tenant_id:
             # A tool that names no tenant, on a run a plain ``wrap`` or an earlier call
@@ -1222,6 +1244,10 @@ class _ToolBase:
         if reconciled:
             # ``reconcile`` found the write an earlier call made, and the function was skipped.
             payload["reconciled"] = True
+        elif bill is not None and bill.reclaimed and not attempts:
+            # An earlier call stopped inside this step and stored nothing, and no
+            # ``reconcile`` found its write: the function ran again. The record says so.
+            payload["ran_again"] = True
         # Store the result before settle, so a second worker replays it instead of entering the
         # function once this reservation is released.
         first = _save(state.db(), key, payload)
@@ -1606,7 +1632,7 @@ class _ToolBase:
 
 class _SyncTool(_ToolBase):
     def __call__(self, *args: Any, **kwargs: Any) -> object:
-        with self._state().in_use() as state:
+        with self._state().in_use() as state, stopping(state.store, state.run_id):
             _refuse_after_block(state, self._name)
             scope = self._scope(state)
             key, index, saved, digest = self._take(state, args, kwargs)
@@ -1680,7 +1706,7 @@ class _SyncTool(_ToolBase):
 
 class _AsyncTool(_ToolBase):
     async def __call__(self, *args: Any, **kwargs: Any) -> object:
-        with self._state().in_use() as state:
+        with self._state().in_use() as state, stopping(state.store, state.run_id):
             _refuse_after_block(state, self._name)
             # Store calls run off the loop: opening the store or waiting for its write lock
             # would stall every task on it.

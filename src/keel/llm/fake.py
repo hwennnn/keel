@@ -26,7 +26,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from keel.errors import KeelError
-from keel.llm.types import Completion, CompletionRequest, Message, ToolCall
+from keel.llm.types import Completion, CompletionRequest, Message, Reply, ToolCall
 from keel.spend.pricing import FAKE, GPT5_MINI, HAIKU
 
 
@@ -137,13 +137,58 @@ class FakeLLM:
         return self._steps[name]
 
 
+class _CallOrder:
+    """Which scripted turn a fake client's next ``create`` gets.
+
+    A conversation that grows is answered by its transcript: the first request gets the turn
+    its assistant messages count to, the same request again gets the same turn, and a
+    request that adds to the one before gets the turn that many assistant messages later.
+    So a retried request repeats its turn, and a new process, whose first live request
+    already holds the replayed turns, starts at the right one.
+
+    A request that does not extend the one before (a trimmed history, or a helper call with
+    a conversation of its own) gets the next turn in call order: the one after the last
+    turn handed out. When the script has no such turn, it is chosen by the assistant count,
+    as every request was before, so two runs with their own conversations can share a fake.
+    """
+
+    def __init__(self, turns: int) -> None:
+        self._turns = turns
+        # The last request, as text per message, the assistant messages it held, the turn it
+        # got, and the highest turn handed out.
+        self._sent: list[str] | None = None
+        self._held = 0
+        self._index = 0
+        self._last = -1
+
+    def pick(self, sent: Sequence[Any], held: int) -> int:
+        """The index of the turn for a request of ``sent`` with ``held`` assistant messages."""
+
+        now = [json.dumps(item, default=str, sort_keys=True) for item in sent]
+        before = self._sent
+        if before is None:
+            index = held
+        elif now[: len(before)] == before and held >= self._held:
+            index = self._index + held - self._held
+        else:
+            index = self._last + 1
+            if index >= self._turns:
+                index = held
+        self._sent, self._held, self._index = now, held, index
+        self._last = max(self._last, index)
+        return index
+
+
 class FakeMessages:
     """Play back scripted turns as an Anthropic client would: ``client.messages.create(...)``.
 
     Pass it where a loop takes ``anthropic.Anthropic()``, such as ``wrap_messages``. ``turns``
     is the list ``FakeLLM`` takes for one transcript: the turn returned is chosen by how many
     assistant messages the request's ``messages`` hold, so a replayed or retried request gets
-    the same turn again. A turn's ``content`` becomes a ``text`` block, and each of its
+    the same turn again. A request that does not extend the one before it, such as a trimmed
+    history or a helper call with a conversation of its own, gets the next turn in call
+    order, so script the turns in the order the loop asks for them. A turn's ``content``
+    becomes a ``text`` block, and each of its
     ``tool_calls`` a ``tool_use`` block whose ``input`` is the call's JSON ``arguments``;
     ``stop_reason`` is ``tool_use`` when the turn has calls, else ``end_turn``.
 
@@ -156,6 +201,7 @@ class FakeMessages:
 
     def __init__(self, turns: Sequence[ScriptedTurn], *, model: str = HAIKU) -> None:
         self._turns = list(turns)
+        self._order = _CallOrder(len(self._turns))
         self.model = model
         # The Anthropic client's ``messages`` resource is this object.
         self.messages = self
@@ -163,37 +209,39 @@ class FakeMessages:
         self.calls: list[dict[str, Any]] = []
 
     # The Messages API takes dozens of keyword arguments; the fake reads ``messages`` only.
-    def create(self, **kwargs: Any) -> SimpleNamespace:
+    def create(self, **kwargs: Any) -> Reply:
         """Return the scripted turn for this transcript, shaped like a Messages response."""
 
         self.calls.append(dict(kwargs))
         sent = list(kwargs.get("messages") or ())
-        index = sum(1 for message in sent if _role(message) == "assistant")
+        held = sum(1 for message in sent if _role(message) == "assistant")
+        # ``system`` is part of the conversation: a helper call often differs only there.
+        index = self._order.pick([kwargs.get("system"), *sent], held)
         if index >= len(self._turns):
             raise ScriptExhausted(
                 f"script has {len(self._turns)} turns; transcript asked for index {index}"
             )
         turn = self._turns[index]
-        content: list[SimpleNamespace] = []
+        content: list[Reply] = []
         if turn.content or not turn.tool_calls:
-            content.append(SimpleNamespace(type="text", text=turn.content))
+            content.append(Reply(type="text", text=turn.content))
         for call in turn.tool_calls:
             content.append(
-                SimpleNamespace(
+                Reply(
                     type="tool_use",
                     id=call.call_id,
                     name=call.name,
                     input=json.loads(call.arguments or "{}"),
                 )
             )
-        return SimpleNamespace(
+        return Reply(
             id=f"msg_fake_{index}",
             type="message",
             role="assistant",
             model=str(kwargs.get("model") or self.model),
             content=content,
             stop_reason="tool_use" if turn.tool_calls else "end_turn",
-            usage=SimpleNamespace(
+            usage=Reply(
                 input_tokens=_tokens(json.dumps(sent, default=str)),
                 output_tokens=_tokens(turn.content),
             ),
@@ -206,7 +254,9 @@ class FakeOpenAI:
     Pass it where a loop takes ``openai.OpenAI()``, such as ``wrap_openai``; ``FakeMessages``
     is the same thing for an Anthropic loop. ``client.chat.completions.create(...)`` returns
     the turn chosen by how many assistant messages the request's ``messages`` hold, so a
-    replayed or retried request gets the same turn again. ``client.responses.create(...)``
+    replayed or retried request gets the same turn again; a request that does not extend the
+    one before it (a trimmed history, a helper call with a conversation of its own) gets the
+    next turn in call order. ``client.responses.create(...)``
     chooses by ``previous_response_id`` (the turn after the one that id names), else by how
     many assistant messages and function calls ``input`` holds. A turn's ``tool_calls``
     become ``tool_calls`` on the chat message, or ``function_call`` items in the Responses
@@ -224,6 +274,7 @@ class FakeOpenAI:
         self, turns: Sequence[ScriptedTurn], *, model: str = GPT5_MINI, awaitable: bool = False
     ) -> None:
         self._turns = list(turns)
+        self._order = _CallOrder(len(self._turns))
         self.model = model
         self._awaitable = awaitable
         # A fake records what its caller sent, whatever the arguments were.
@@ -238,11 +289,11 @@ class FakeOpenAI:
             )
         return self._turns[index]
 
-    def _answer(self, response: SimpleNamespace) -> Any:
+    def _answer(self, response: Reply) -> Any:
         if not self._awaitable:
             return response
 
-        async def later() -> SimpleNamespace:
+        async def later() -> Reply:
             return response
 
         return later()
@@ -251,32 +302,32 @@ class FakeOpenAI:
     def _chat_create(self, **kwargs: Any) -> Any:
         self.calls.append(dict(kwargs))
         sent = list(kwargs.get("messages") or ())
-        index = sum(1 for message in sent if _role(message) == "assistant")
-        turn = self._turn(index)
+        held = sum(1 for message in sent if _role(message) == "assistant")
+        turn = self._turn(index := self._order.pick(sent, held))
         tool_calls = [
-            SimpleNamespace(
+            Reply(
                 id=call.call_id,
                 type="function",
-                function=SimpleNamespace(name=call.name, arguments=call.arguments or "{}"),
+                function=Reply(name=call.name, arguments=call.arguments or "{}"),
             )
             for call in turn.tool_calls
         ]
-        message = SimpleNamespace(
+        message = Reply(
             role="assistant", content=turn.content or None, tool_calls=tool_calls or None
         )
         return self._answer(
-            SimpleNamespace(
+            Reply(
                 id=f"chatcmpl_fake_{index}",
                 object="chat.completion",
                 model=str(kwargs.get("model") or self.model),
                 choices=[
-                    SimpleNamespace(
+                    Reply(
                         index=0,
                         finish_reason="tool_calls" if tool_calls else "stop",
                         message=message,
                     )
                 ],
-                usage=SimpleNamespace(
+                usage=Reply(
                     prompt_tokens=_tokens(json.dumps(sent, default=str)),
                     completion_tokens=_tokens(turn.content),
                 ),
@@ -301,7 +352,7 @@ class FakeOpenAI:
             index = 0
         turn = self._turn(index)
         output = [
-            SimpleNamespace(
+            Reply(
                 type="function_call",
                 call_id=call.call_id,
                 name=call.name,
@@ -311,14 +362,14 @@ class FakeOpenAI:
         ]
         if turn.content or not turn.tool_calls:
             output.append(
-                SimpleNamespace(
+                Reply(
                     type="message",
                     role="assistant",
-                    content=[SimpleNamespace(type="output_text", text=turn.content)],
+                    content=[Reply(type="output_text", text=turn.content)],
                 )
             )
         return self._answer(
-            SimpleNamespace(
+            Reply(
                 id=f"{prefix}{index}",
                 object="response",
                 model=str(kwargs.get("model") or self.model),
@@ -326,7 +377,7 @@ class FakeOpenAI:
                 incomplete_details=None,
                 output=output,
                 output_text=turn.content,
-                usage=SimpleNamespace(
+                usage=Reply(
                     input_tokens=_tokens(json.dumps(sent, default=str)),
                     output_tokens=_tokens(turn.content),
                 ),

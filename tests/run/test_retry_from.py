@@ -333,6 +333,56 @@ def test_only_is_still_accepted_for_a_step_that_raised(tmp_path: Path, backend: 
     assert case.run().status == "done"
 
 
+def test_a_retry_keeps_why_the_run_had_stopped(tmp_path: Path, backend: str) -> None:
+    gate = Step("grant_access", tool="grant", system="tickets")
+    case = _Gated(*store_case(tmp_path, backend, "kept"), gate)
+    case.fail_open = True
+    with pytest.raises(LookupError):
+        case.run()
+    assert run_report(case.store, case.run_id)["failed"]["step"] == "open_ticket"
+
+    retry_from(case.store, case.run_id, "open_ticket", by="dana", note="the manager is back")
+
+    # The failed mark is gone with the retry, and the retry's event says what it was.
+    report = run_report(case.store, case.run_id)
+    assert report["status"] == "queued" and report["failed"] is None
+    (event,) = [e for e in report["events"] if e["field"] == "operator_action"]
+    assert (event["value"]["action"], event["value"]["by"]) == ("retry", "dana")
+    was = event["value"]["was"]
+    assert (was["status"], was["step"], was["error"]) == ("failed", "open_ticket", "LookupError")
+    assert was["message"] == "no manager" and was["at"]
+    said = render_report(report)
+    assert (
+        "dana asked to run again from open_ticket. Until then the run had failed at "
+        "open_ticket with LookupError: no manager. Note: the manager is back." in said
+    )
+    # It stays after the run went on and finished.
+    case.fail_open = False
+    assert case.run().status == "done"
+    assert "Until then the run had failed at open_ticket" in render_report(
+        run_report(case.store, case.run_id)
+    )
+
+
+def test_the_cli_retry_keeps_the_same_record_and_a_denial_names_its_step(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    case = _Gated(*store_case(tmp_path, "sqlite", "cli-kept"), Step("sign_off", approval=True))
+    assert case.run().status == "waiting"
+    asked = request_of(case.store, case.run_id, "sign_off")
+    deny(case.store, case.run_id, "sign_off", by="lee", request=asked)
+    assert case.run().status == "denied"
+
+    argv = ["retry", case.run_id, "sign_off", "--by", "dana", "--store", case.store]
+    assert runs_main(argv) == 0
+    capsys.readouterr()
+
+    assert runs_main(["report", case.run_id, "--store", case.store]) == 0
+    said = capsys.readouterr().out
+    assert "dana asked to run again from sign_off. Until then the run had been denied at" in said
+    assert "sign_off: denied by lee." in said
+
+
 class _Killed(BaseException):
     """Stands in for a worker that dies inside the tool: nothing handles it."""
 

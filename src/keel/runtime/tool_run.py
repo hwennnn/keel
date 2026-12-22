@@ -19,14 +19,25 @@ from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Any, Literal, Self
 
-from keel.errors import BudgetExceeded, Fenced, HoldLost, LeaseHeld, LoopLimit, PermissionDenied
-from keel.policy import Policy
+from keel.errors import (
+    ApprovalDenied,
+    BudgetExceeded,
+    Fenced,
+    HoldLost,
+    LeaseHeld,
+    LoopLimit,
+    PermissionDenied,
+    RunSuspended,
+    StepMismatch,
+)
+from keel.policy import Policy, unsafe_tenant_id
 from keel.runtime.control import (
     close_block,
     mark_done,
     mark_failed,
     open_block,
     record_cap,
+    refuse_on_done_run,
     renew_block,
 )
 from keel.runtime.credentials import known_secrets, store_text
@@ -43,6 +54,11 @@ _ANOTHER_HOLDER = (LeaseHeld, Fenced, HoldLost)
 # A refused ``durable_tool`` stored its denial, which already says why the run stopped and makes
 # it read ``denied``, as a refused ``run()`` step does.
 _NOT_A_FAILURE = (*_ANOTHER_HOLDER, PermissionDenied)
+
+# A call inside a wrapped block that ends with one of these has stopped the run: it waits on a
+# signal or a person, a person denied it, or it passed a loop limit. A spend cap's refusal
+# (``BudgetExceeded``) stops it too when the refused call was a model call.
+_STOPS_THE_BLOCK = (RunSuspended, ApprovalDenied, LoopLimit)
 
 # The wrapped run a durable_tool uses when the caller does not pass a store.
 # Set for the body of ``with wrap_messages(...)`` / ``with wrap_openai(...)``
@@ -99,6 +115,12 @@ def run_scope(
 
     if tenant_id is not None and not isinstance(tenant_id, str):
         raise ValueError(f"tenant_id must be text, not {tenant_id!r}")
+    if tenant_id and unsafe_tenant_id(tenant_id):
+        # As ``run()`` refuses it: the id is part of the key the tenant's spend is counted by.
+        raise ValueError(
+            f"tenant_id {tenant_id!r} must not contain '|' or a control character: '|' "
+            "separates the tenant from the run in the spend key"
+        )
     if task is not None and not isinstance(task, str):
         raise ValueError(f"task must be a task name, not {task!r}")
     if policy is not None and not isinstance(policy, Policy):
@@ -153,6 +175,11 @@ class ToolRun:
         # Set when the ``with`` block that holds the run ends: a call that begins after it
         # does not start (``BlockClosed``).
         self.ended = False
+        # Set for a ``with`` block's run when a call inside it stopped the run: the error that
+        # call raised. Every later model call, tool call and wait in the block raises it
+        # again before anything is sent, stored or billed (``stopping``).
+        self.stopped: BaseException | None = None
+        self._block = held
         self._users = 0
         self._lock = threading.Lock()
 
@@ -202,6 +229,13 @@ class ToolRun:
             self._db.close()
             self._db = None
 
+    def stop(self, exc: BaseException) -> None:
+        """Remember the first error that stopped this block's run."""
+
+        with self._lock:
+            if self._block and self.stopped is None:
+                self.stopped = exc
+
     def take_index(self, name: str) -> int:
         with self._lock:
             pending = self._pending.pop(name, None)
@@ -219,12 +253,51 @@ class ToolRun:
                 self._pending[name] = index
 
 
+@contextmanager
+def stopping(store: str | None, run_id: str, *, model: bool = False) -> Iterator[None]:
+    """One model call, tool call or wait of the run, held to the open block's stop.
+
+    Inside ``with wrap_messages(...)``, ``with wrap_openai(...)`` or ``with wrapped.as_run()``,
+    once a call has stopped the run (``_STOPS_THE_BLOCK``), each later call raises that same
+    error here, before it reads, sends, reserves or stores anything. A loop that catches the
+    stop, as one that hands every tool error back to the model does, therefore cannot go on
+    past a pending approval. ``model`` says the call is a model call, which names its run
+    and no store. Outside a block, for another run, and once the block has ended
+    (``BlockClosed``), this does nothing.
+    """
+
+    block = tool_run.get()
+    if (
+        block is None
+        or block.ended
+        or block.run_id != run_id
+        or (store is not None and block.store != store)
+    ):
+        yield
+        return
+    if block.stopped is not None:
+        raise block.stopped
+    try:
+        yield
+    except _STOPS_THE_BLOCK as exc:
+        block.stop(exc)
+        raise
+    except BudgetExceeded as exc:
+        if model:
+            block.stop(exc)
+        raise
+
+
 class ToolRunScope:
     """Bind ``tool_run`` for a ``with`` block and reset it on the way out.
 
     Leaving the block also calls ``close``, so the wrapper's connections end with the block.
     A child ``os.fork`` made inside the block leaves it without either mark, and without
     closing the run's store: the run is the parent's.
+
+    A block whose run a call stopped (``stopping``) stores what that stop says, whether its
+    code then returned or raised something else: the run is waiting, denied or failed, not
+    done.
     """
 
     _tool_store: str
@@ -279,6 +352,10 @@ class ToolRunScope:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> Literal[False]:
+        stopped = self._tool_held.stopped
+        if stopped is not None:
+            # The run is waiting, denied or failed, whatever the block's code did next.
+            exc_type, exc = type(stopped), stopped
         try:
             if self._tool_pid == os.getpid():
                 if exc_type is None:
@@ -394,15 +471,22 @@ def _remember_failure(
 
     A ``BudgetExceeded`` names the cap and the amounts, and a ``LoopLimit`` the limit and the
     count, in words Keel wrote; the tenant's
-    secrets and the provider keys are redacted from it first. Any other error keeps its text
-    to itself: the block's own code raised it, and its message can hold anything. A store
-    error must not replace the caller's exception.
+    secrets and the provider keys are redacted from it first. A ``StepMismatch`` that called
+    nothing leaves a run that had finished ``done`` (``refuse_on_done_run``). Any other error
+    keeps its text to itself: the block's own code raised it, and its message can hold
+    anything. A store error must not replace the caller's exception.
     """
 
     try:
         message = None
-        if isinstance(exc, (BudgetExceeded, LoopLimit)):
+        if isinstance(exc, (BudgetExceeded, LoopLimit, StepMismatch)):
             message = store_text(str(exc), list(known_secrets(tenant)) if tenant else [])
+        if isinstance(exc, StepMismatch) and not exc.billed:
+            # Nothing was replayed and nothing was called. A run that had finished stays
+            # done, and the refused start is an event on its record.
+            if refuse_on_done_run(store, run_id, exc_type.__name__, message or ""):
+                return
+            message = None
         refused = exc.refusal() if isinstance(exc, BudgetExceeded) else None
         mark_failed(store, run_id, exc_type.__name__, message=message, cap=refused)
     except Exception as err:

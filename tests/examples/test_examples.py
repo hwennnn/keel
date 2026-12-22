@@ -902,8 +902,10 @@ def test_a_new_messages_field_is_not_a_replay(tmp_path: Path) -> None:
         assert client.calls == [256]
         assert wrapped.messages.create(**carried).stop_reason == "end_turn"
         assert client.calls == [256]
+    # A start whose first request sets a real thinking config is another request: refused.
+    with _messages(client, store, "think") as changed:
         with pytest.raises(StepMismatch, match="run think step 0"):
-            wrapped.messages.create(**dict(kwargs, thinking=thinking))
+            changed.messages.create(**dict(kwargs, thinking=thinking))
     assert client.calls == [256]
 
     with _messages(client, store, "think") as resumed:
@@ -929,11 +931,13 @@ def test_a_different_request_at_the_same_step_is_not_replayed(tmp_path: Path) ->
         assert wrapped.messages.create(**_turn()).stop_reason == "tool_use"
     assert client.calls == [0]
 
+    # A start whose first request differs from the stored one replays nothing, calls nothing.
+    with _messages(client, store, "same") as changed:
+        with pytest.raises(StepMismatch, match="run same step 0"):
+            changed.messages.create(**_turn(content="A different note."))
+    assert client.calls == [0]
     with _messages(client, store, "same") as again:
         assert again.messages.create(**_turn()).stop_reason == "tool_use"
-        assert client.calls == [0]
-        with pytest.raises(StepMismatch, match="run same step 0"):
-            again.messages.create(**_turn(content="A different note."))
     assert client.calls == [0]
 
     trim_client = byo_anthropic.client_for()
@@ -948,9 +952,19 @@ def test_a_different_request_at_the_same_step_is_not_replayed(tmp_path: Path) ->
     with _messages(trim_client, store, "trim") as finished:
         assert byo_anthropic.run_loop(finished) == byo_anthropic.EXAMPLE_ANSWER
         assert trim_client.calls == [0, 1]
-        with pytest.raises(StepMismatch, match="run trim step 1"):
-            finished.messages.create(**trimmed)
-    assert trim_client.calls == [0, 1]
+        # A trimmed transcript later in the same start is not answered from the stored turn:
+        # it is a turn of its own, sent to the model and stored beside the first.
+        assert finished.messages.create(**trimmed).stop_reason == "end_turn"
+    assert trim_client.calls == [0, 1, 1]
+    assert sorted(row.step_key.partition("~")[0] for row in _settled(store, "trim")) == [
+        "trim:0",
+        "trim:1",
+        "trim:1",
+    ]
+    with _messages(trim_client, store, "trim") as replayed:
+        assert byo_anthropic.run_loop(replayed) == byo_anthropic.EXAMPLE_ANSWER
+        assert replayed.messages.create(**trimmed).stop_reason == "end_turn"
+    assert trim_client.calls == [0, 1, 1]
 
     other_client = byo_anthropic.client_for()
     with _messages(other_client, store, "other") as other:
@@ -1203,9 +1217,11 @@ def test_chat_and_responses_replay_and_refuse_a_changed_request(tmp_path: Path) 
     with _openai(client, store, "chat") as again:
         assert byo_openai.run_chat(again) == byo_openai.EXAMPLE_ANSWER
         assert client.chat.completions.calls == [0, 1]
-        changed = [{"role": "user", "content": "A different note."}]
+    # A start whose first request differs from the stored one is refused before any call.
+    changed = [{"role": "user", "content": "A different note."}]
+    with _openai(client, store, "chat") as other:
         with pytest.raises(StepMismatch, match="run chat step chat:0"):
-            again.chat.completions.create(model=byo_openai.MODEL, max_tokens=256, messages=changed)
+            other.chat.completions.create(model=byo_openai.MODEL, max_tokens=256, messages=changed)
     assert client.chat.completions.calls == [0, 1]
 
     for _ in range(2):

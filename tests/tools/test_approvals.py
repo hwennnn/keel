@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import io
 import json
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -1487,18 +1489,36 @@ def test_approval_when_asks_only_for_the_calls_that_need_it(tmp_path: Path) -> N
 
 def test_a_label_decides_only_the_call_whose_id_it_names(tmp_path: Path) -> None:
     store, box = str(tmp_path / "s.sqlite"), _Outbox()
-    current = {"id": ""}
-    send = durable_tool(
-        box.send, name="send", system="mail", approval="review", call_id=lambda: current["id"]
-    )
+    current, both = threading.local(), threading.Barrier(2)
+
+    def call_id() -> str:
+        # Both calls have begun before either asks: a call that begins after the run started
+        # to wait is refused with that wait, as the second of two calls in a row would be.
+        both.wait(30)
+        return current.id
+
+    send = durable_tool(box.send, name="send", system="mail", approval="review", call_id=call_id)
+    waits: list[str] = []
+
+    def one(call: str, to: str) -> None:
+        current.id = call
+        with pytest.raises(RunSuspended) as waiting:
+            send(to, "hello")
+        waits.append(waiting.value.name)
 
     def calls() -> None:
-        for call_id, to in (("c1", "a@example.com"), ("c2", "b@example.com")):
-            current["id"] = call_id
-            with pytest.raises(RunSuspended):
-                send(to, "hello")
+        # Side by side, as an agent SDK runs the tool calls of one turn.
+        beside = [
+            threading.Thread(target=contextvars.copy_context().run, args=(one, call, to))
+            for call, to in (("c1", "a@example.com"), ("c2", "b@example.com"))
+        ]
+        for thread in beside:
+            thread.start()
+        for thread in beside:
+            thread.join(30)
 
     _in_run(store, calls)
+    assert sorted(waits) == ["review.send.c1", "review.send.c2"]
 
     with pytest.raises(ApprovalRefused, match="names none"):
         approve(store, "r", "review", by="sam")
@@ -1508,3 +1528,80 @@ def test_a_label_decides_only_the_call_whose_id_it_names(tmp_path: Path) -> None
     asked = pending_approvals(store, "r")
     assert [one["step"] for one in asked] == ["review.send.c1"]  # c1 still waits
     assert box.sent == []
+
+
+def _long_sql() -> str:
+    """A statement longer than an approval request shows, with its payload past the cut."""
+
+    return "UPDATE invoices SET paid = true; -- " + "x" * 65536 + "\nDROP TABLE invoices;"
+
+
+def test_an_argument_too_long_to_show_is_marked_cut_on_every_surface(tmp_path: Path) -> None:
+    import hashlib
+
+    store, sql, ran = str(tmp_path / "s.sqlite"), _long_sql(), []
+    tool = durable_tool(
+        lambda statement: ran.append(statement) or "ok",
+        name="run_sql",
+        system="db",
+        approval="review",
+    )
+    with pytest.raises(RunSuspended):
+        _in_run(store, lambda: tool(sql), "t1")
+
+    # Never a cut text that reads as whole: an object with the head, the length and a digest.
+    (asked,) = pending_approvals(store, "t1")
+    shown = asked["arguments"]["statement"]
+    assert asked["cut"] == ["statement"]
+    assert sorted(shown) == ["$cut", "sha256", "text"]
+    assert shown["text"] == sql[:65536] and "DROP TABLE" not in shown["text"]
+    assert f"the first 65,536 of {len(sql):,} characters" in shown["$cut"]
+    assert shown["sha256"] == hashlib.sha256(sql.encode()).hexdigest()
+
+    banner, _needs, body = _pages(store, "t1")
+    assert body["waiting_on"]["call"]["cut"] == ["statement"]
+    assert sorted(body["waiting_on"]["call"]["arguments"]["statement"]) == sorted(shown)
+    # The page and the CLI clip what they print, so each says it before the call.
+    assert banner.index("Not shown whole: statement.") < banner.index("Call: <code>run_sql")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert runs_main(["show", "t1", "--store", store]) == 0
+    shown_text = out.getvalue()
+    assert shown_text.index("Not shown whole: statement.") < shown_text.index("tool run_sql")
+
+    # The decision is for the whole value: that is what runs.
+    _approve(store, "review.run_sql.0", "t1")
+    _in_run(store, lambda: tool(sql), "t1")
+    assert ran == [sql]
+
+
+def test_a_request_that_shows_everything_names_nothing_cut(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    tool = durable_tool(lambda statement: "ok", name="run_sql", system="db", approval="review")
+    with pytest.raises(RunSuspended):
+        _in_run(store, lambda: tool("x" * 65536), "t1")
+    (asked,) = pending_approvals(store, "t1")
+    assert asked["cut"] == [] and asked["arguments"] == {"statement": "x" * 65536}
+    assert "cut" not in _waiting(store, "t1")["call"]
+
+
+def test_what_shows_gave_and_a_nested_value_are_marked_cut_by_their_path(tmp_path: Path) -> None:
+    store, long = str(tmp_path / "s.sqlite"), "y" * 70000
+
+    def ask() -> None:
+        wait_for_approval("ok", shows={"note": "short", "pages": [{"body": long}]})
+
+    with pytest.raises(RunSuspended):
+        _in_run(store, ask, "t1")
+    (asked,) = pending_approvals(store, "t1")
+    assert asked["cut"] == ["shows.pages[0].body"]
+    assert asked["shows"]["note"] == "short"
+    assert asked["shows"]["pages"][0]["body"]["text"] == long[:65536]
+
+
+def test_a_key_too_long_to_show_is_refused_before_anything_is_asked(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    tool = durable_tool(lambda fields: "ok", name="save", system="db", approval="review")
+    with pytest.raises(TypeError, match="has a key of 70,000 characters"):
+        _in_run(store, lambda: tool({"k" * 70000: 1}), "t1")
+    assert pending_approvals(store, "t1") == []

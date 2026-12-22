@@ -6,9 +6,80 @@ serializes them as JSON, so they stay dataclasses of strings, lists,
 and dicts.
 """
 
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Protocol, TypeAlias
+
+
+class Reply(SimpleNamespace):
+    """A reply, or a part of one, that Keel builds itself: what a fake client answers with,
+    and what a wrapped client returns for a turn that stored no SDK object.
+
+    The fields are attributes, as on the ``anthropic`` and ``openai`` response objects, and
+    the calls a loop commonly makes on those work here too: ``model_dump()`` (with
+    ``exclude_none=``, ``include=`` and ``exclude=`` of top-level names), ``model_dump_json()``,
+    ``to_dict()`` and ``to_json()``. So ``messages.append(message.model_dump(exclude_none=True))``
+    reads the same against a fake and against the real client. It is not the SDK's class: it
+    has the fields a loop reads (role, content, tool calls, the stop reason, token counts),
+    not every field the provider sends, and ``isinstance`` against an SDK type is False.
+    """
+
+    # As ``SimpleNamespace`` prints it. A fake counts a request's tokens from its text, and a
+    # loop puts these objects back into the request, so the name is part of what a script
+    # is billed: it stays the one it had before this class.
+    def __repr__(self) -> str:
+        return "namespace" + super().__repr__()[len(type(self).__name__) :]
+
+    # The other arguments pydantic's ``model_dump`` takes (``mode``, ``by_alias``,
+    # ``exclude_unset``, ``warnings``) change nothing here: every field is plain JSON and set.
+    def model_dump(
+        self,
+        *,
+        include: Any = None,
+        exclude: Any = None,
+        exclude_none: bool = False,
+        **_options: Any,
+    ) -> dict[str, Any]:
+        """The fields as a dict of plain values, nested replies included."""
+
+        body: dict[str, Any] = {}
+        for name, value in vars(self).items():
+            if include is not None and name not in include:
+                continue
+            if exclude is not None and name in exclude:
+                continue
+            if value is None and exclude_none:
+                continue
+            body[name] = _dumped(value, exclude_none)
+        return body
+
+    def model_dump_json(self, *, indent: int | None = None, **options: Any) -> str:
+        """``model_dump`` as JSON text."""
+
+        separators = (",", ":") if indent is None else None
+        return json.dumps(self.model_dump(**options), indent=indent, separators=separators)
+
+    def to_dict(self, **options: Any) -> dict[str, Any]:
+        """``model_dump``, under the name the SDKs also give it."""
+
+        return self.model_dump(**options)
+
+    def to_json(self, *, indent: int | None = 2, **options: Any) -> str:
+        """``model_dump_json``, indented by two spaces as the SDKs' ``to_json`` is."""
+
+        return self.model_dump_json(indent=indent, **options)
+
+
+def _dumped(value: Any, exclude_none: bool) -> Any:
+    if isinstance(value, Reply):
+        return value.model_dump(exclude_none=exclude_none)
+    if isinstance(value, (list, tuple)):
+        return [_dumped(item, exclude_none) for item in value]
+    if isinstance(value, dict):
+        return {key: _dumped(item, exclude_none) for key, item in value.items()}
+    return value
 
 
 @dataclass(frozen=True)

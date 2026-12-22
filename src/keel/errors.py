@@ -302,6 +302,13 @@ class UnknownStore(KeelError, FileNotFoundError):
 class StepMismatch(KeelError, RuntimeError):
     """This step was saved for a different request, so its stored reply is not returned.
 
+    A run id continues one piece of work from what is stored. The first model call a start
+    makes at each position of the conversation must send what the run stored there: a start
+    with another input or prompt raises this, calls nothing, and leaves a run that had
+    finished ``done``. Start the run with what it was first started with, or give new work a
+    new run id. A later, different call at a position (a trimmed history, a helper call with
+    its own messages) is a turn of its own and does not raise.
+
     ``billed`` is True when this call reached the model before the clash was found: another
     worker took the step over and stored its reply first, and this call stays billed. Otherwise
     the model was not called.
@@ -319,7 +326,9 @@ class StepMismatch(KeelError, RuntimeError):
         else:
             message = (
                 f"run {run_id} step {step} was saved for a different request. "
-                "The stored turn was not replayed, and the model was not called again."
+                "The stored turn was not replayed, and the model was not called again. "
+                "A run id continues one piece of work: start this run with the input and "
+                "prompt it was first started with, or give new work a new run id."
             )
         super().__init__(message)
 

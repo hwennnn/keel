@@ -36,8 +36,11 @@ from keel import (
     render_report,
     run_report,
     run_status,
+    start_run,
 )
 from keel.ops.report import _flat, _turn_result
+from keel.spend.pricing import UnknownPrice
+from keel.wrappers.byo import StreamRefused
 
 _ROOT = Path(__file__).resolve().parents[2]
 SDKS = ["pydantic_ai", "langgraph", "openai_agents"]
@@ -830,6 +833,8 @@ async def test_a_streamed_run_is_refused_before_the_model_is_called(
                 streamed = Runner.run_streamed(Agent(name="a", model=model), "hello")
                 async for _event in streamed.stream_events():
                     pass
+    # The error the wrapped clients raise for a stream, so ``except KeelError`` matches it.
+    assert isinstance(refused.value, StreamRefused)
     # The message names the limit and what to call.
     assert "reserves a model turn's cost before the call" in str(refused.value)
     assert ("agent.run()" if sdk == "pydantic_ai" else "Runner.run") in str(refused.value)
@@ -845,8 +850,10 @@ def test_a_model_with_no_name_needs_priced_as(tmp_path: Path, sdk: str) -> None:
     inner = (
         d.ex.ScriptedChat(systems=d.world) if sdk == "langgraph" else d.ex.scripted_model(d.world)
     )
-    with pytest.raises(ValueError, match="priced_as"):
+    # ``UnknownPrice``, as for a name the price table lacks, and still a ``ValueError``.
+    with pytest.raises(UnknownPrice, match="priced_as") as unpriced:
         guarded_model(inner, store=d.store, run_id="n", spend_cap=1.0)
+    assert isinstance(unpriced.value, ValueError)
 
 
 # --- Pydantic AI only ----------------------------------------------------------------------------
@@ -1080,6 +1087,21 @@ def test_the_guide_shows_the_offline_fake_the_example_and_its_crash_tests_use(
     assert d.world.calls() == ["model:0", "model:1", "model:2"]
 
 
+def test_an_async_task_function_is_refused_with_what_to_write(
+    tmp_path: Path, recwarn: pytest.WarningsRecorder
+) -> None:
+    """The Agents SDK is async only, so its task function is the one people write ``async``. A
+    task function is called, not awaited: the error says so, and nothing is left unawaited."""
+
+    async def research(call: Any) -> str:
+        return "never runs"
+
+    with pytest.raises(TypeError, match=r"'research' is async.*asyncio\.run\(") as refused:
+        start_run({"research": research}, "research", "r-1", store=tmp_path / "s.sqlite")
+    assert "RunResult" not in str(refused.value)
+    assert not [w for w in recwarn.list if "never awaited" in str(w.message)]
+
+
 # --- OpenAI Agents SDK only ----------------------------------------------------------------------
 
 
@@ -1100,3 +1122,95 @@ def test_a_reply_keeps_its_text_and_tool_calls_and_drops_a_reasoning_item(tmp_pa
         result = asyncio.run(run_agent(Agent(name="a", model=model), "hi"))
     assert result.final_output == "hello"
     assert [item.type for item in result.new_items] == ["message_output_item"]
+
+
+def _one_tool_agent(store: str, tool: Any, **options: Any) -> tuple[Any, Any]:
+    """An Agents SDK model that calls ``tool`` once and then answers, and its agent."""
+
+    from agents import Agent, Usage
+    from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
+
+    from keel.integrations.openai_agents import guarded_model, guarded_tool
+
+    usage = Usage(requests=1, input_tokens=100, output_tokens=10, total_tokens=110)
+
+    def turn(call: Any) -> Any:
+        asked = not isinstance(call.input, str) and any(
+            isinstance(item, dict) and item.get("type") == "function_call_output"
+            for item in call.input
+        )
+        said = assistant_message("done") if asked else function_call("send", {}, call_id="c1")
+        return ModelStep(output=[said], usage=usage)
+
+    inner = ScriptedModel([ModelStep.respond(turn) for _ in range(4)])
+    model = guarded_model(inner, store=store, run_id="r", spend_cap=1.0, priced_as="gpt-5-mini")
+    agent = Agent(name="a", model=model, tools=[guarded_tool(tool, name="send", **options)])
+    return model, agent
+
+
+def test_a_guarded_tool_outside_the_with_block_raises_and_the_run_does_not_go_on(
+    tmp_path: Path,
+) -> None:
+    """The SDK's default turns a tool's error into text for the model and finishes the run. A
+    guarded tool raises instead, as it does under Pydantic AI and LangGraph."""
+
+    d = _sdk("openai_agents", tmp_path)
+    from keel.integrations.openai_agents import run_agent
+
+    ran: list[str] = []
+
+    def send() -> str:
+        """Send."""
+        ran.append("send")
+        return "sent"
+
+    model, agent = _one_tool_agent(d.store, send, system="mail", approval="review")
+    try:
+        with pytest.raises(ValueError, match=r"with guarded_model\(\.\.\.\)"):
+            asyncio.run(run_agent(agent, "go"))  # no ``with model:``
+    finally:
+        model.keel.close()  # no block closed the wrapped client's store and ledger
+    assert ran == []
+    assert [step["name"] for step in run_report(d.store, "r")["steps"]] == ["chat:0"]
+
+
+def test_an_error_a_guarded_tool_raises_ends_the_run_and_a_retry_runs_it_again(
+    tmp_path: Path,
+) -> None:
+    d = _sdk("openai_agents", tmp_path)
+    from agents import Runner
+    from agents.exceptions import UserError
+
+    from keel.integrations.openai_agents import run_agent
+
+    ran: list[str] = []
+
+    def send() -> str:
+        """Send."""
+        ran.append("send")
+        if len(ran) == 1:
+            raise ConnectionError("mail timed out")
+        return "sent"
+
+    model, agent = _one_tool_agent(d.store, send, system="mail", access="read", retry=True)
+    with pytest.raises(ConnectionError, match="mail timed out"), model:
+        asyncio.run(run_agent(agent, "go"))
+    assert run_status(d.store, "r").status == "failed"
+    # ``retry=True``: the next start runs the tool again and the run finishes.
+    model, agent = _one_tool_agent(d.store, send, system="mail", access="read", retry=True)
+    with model:
+        assert asyncio.run(run_agent(agent, "go")).final_output == "done"
+    assert ran == ["send", "send"]
+    assert run_status(d.store, "r").status == "done"
+
+    # ``Runner.run`` raises the same error inside the SDK's ``UserError``.
+    def broken() -> str:
+        """Send."""
+        raise ConnectionError("mail timed out")
+
+    other = str(tmp_path / "other.sqlite")
+    model, agent = _one_tool_agent(other, broken, system="mail")
+    with pytest.raises(UserError) as raised, model:
+        asyncio.run(Runner.run(agent, "go"))
+    assert isinstance(raised.value.__cause__, ConnectionError)
+    assert run_status(other, "r").status == "failed"

@@ -175,6 +175,9 @@ class Bill:
         # True from the start of the function's body until it raises: what it spent is unknown
         # meanwhile, so a stop keeps the row (``release_stopped``).
         self.spending = False
+        # True when the row was one an earlier call left reserved and never settled or
+        # released: that call's process stopped inside the step.
+        self.reclaimed = False
 
     def forked(self) -> bool:
         """True in a child ``os.fork`` made after this bill was opened."""
@@ -232,7 +235,7 @@ def reserve_tool(
                 spend_cap=cap,
                 run_id=state.run_id,
             ):
-                return Bill(
+                bill = Bill(
                     ledger,
                     row_id,
                     token,
@@ -242,6 +245,8 @@ def reserve_tool(
                     name=name,
                     lease=seconds,
                 )
+                bill.reclaimed = True
+                return bill
             raise LeaseHeld(key)
         try:
             row_id = ledger.reserve_within(
@@ -276,7 +281,9 @@ def _reserve_hold(ledger: SpendLedger, state: ToolRun, key: str, name: str, seco
         if not ledger.claim(held.id, key, token, seconds):
             raise LeaseHeld(key)
         if held.provider == HOLD_PROVIDER:
-            return Bill(ledger, held.id, token, 0.0, key, hold=True, lease=seconds)
+            bill = Bill(ledger, held.id, token, 0.0, key, hold=True, lease=seconds)
+            bill.reclaimed = True
+            return bill
         # Release the leftover priced estimate at zero, then take a hold of our own.
         ledger.release(held.id, owner_token=token)
     try:
