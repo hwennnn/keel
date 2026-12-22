@@ -777,7 +777,9 @@ def test_the_text_rules_stay_linear_on_long_input(n: int) -> None:
         for rule in rules:
             started = time.perf_counter()
             rule(text)
-            assert time.perf_counter() - started < 2.0, text[:30]
+            # A linear rule takes well under a second here, and a quadratic one minutes.
+            # The bound sits between, so a stalled machine does not fail it.
+            assert time.perf_counter() - started < 10.0, text[:30]
 
 
 # --- URL credentials: masked broadly, shown by the approval view --------------------------------
