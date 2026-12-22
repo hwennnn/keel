@@ -3,28 +3,35 @@ title: How a run works
 description: What a run writes to the store at each point of a step, and so what a restart finds.
 ---
 
-Use this page when you need to know what Keel has stored at some point in a run: to read a status, to reason about a crash, or to debug a run that stopped.
+Use this page when you need to know what Keel has stored at some point in a run: to read a status, to reason about a crash, or to debug a run that stopped. It explains the order of events. For one word, see the [glossary](/docs/reference/glossary); for every crash that was tested, see [Crash cases](/docs/reference/crash-cases).
 
-## Words
+## A run, from start to status
 
-Run, task, step and store are defined in the [glossary](/docs/reference/glossary). One more matters here:
+A **run** is one execution of your agent, named by a **run id** you choose. Everything Keel knows about it is in the **store**, a SQLite file or a Postgres database. A **step** is one model call, tool call, wait, approval or check.
 
-| Word | Meaning |
-| --- | --- |
-| Step key | The name of a step's rows: `run_id:step_name`, such as `email-ana:send`. A start finds a step's work by it, which is why a run id never contains `:`. A `durable_tool` call is keyed `run_id:tool:name:index`. |
+1. **You start the run.** You call `run()` with a step list, or enter a wrapped loop, with a run id and a store.
+2. **Keel takes each step in order.** A step with a stored result is finished: Keel returns the result and calls neither the model nor the tool. Any other step runs, and its result is stored.
+3. **The start ends with a status.** `done` when every step finished, or a word that says why it stopped, such as `waiting` or `failed`.
+4. **You start the same run id again to go on.** Finished steps replay, so the run continues where it stopped. Nothing wakes a run by itself: your code, `keel runs tick` or `POST /runs` starts it.
 
-A step with a stored result is finished. A later start reads the result and calls neither the model nor the tool.
+A step's rows are named by its **step key**, `run_id:step_name`, such as `email-ana:send`. A start finds a step's work by that key, which is why a run id never contains `:`. A `durable_tool` call in a wrapped loop is keyed `run_id:tool:name:index`.
 
 ## A model step, in four moves
 
 1. **Reserve.** The call's estimated cost is written as a `reserved` row and checked against the run, tenant, account and provider caps. If it does not fit, `BudgetExceeded` is raised and the model is not called.
-2. **Call.** The model runs. The row carries a lease, renewed about every third of `lease_seconds`, so a second process that starts the same run gets `LeaseHeld`.
+2. **Call.** The model runs. The row carries a lease, a time limit on the claim, renewed about every third of `lease_seconds`. While it is live, a second process that starts the same run gets `LeaseHeld`.
 3. **Settle.** The row becomes `settled` at the priced usage, with the reply text on it.
 4. **Checkpoint.** The step's output is stored under the step key. The step is finished.
 
-A tool step under `run()` takes a lease, calls your function and stores the result. It reserves nothing: only a `durable_tool` you give a `cost=` reserves. A dict result is stored as it is, anything else as `{"value": result}`.
+## A tool step
+
+A tool step under `run()` takes a lease, calls your function and stores the result. A dict result is stored as it is, anything else as `{"value": result}`.
+
+A tool step reserves no spend. Only a `durable_tool` you give a `cost=` reserves.
 
 ## What a crash leaves
+
+Find the row for the moment the process died. The last column is what starting the same run id again does.
 
 | The process dies | The store holds | The next start |
 | --- | --- | --- |
@@ -32,7 +39,7 @@ A tool step under `run()` takes a lease, calls your function and stores the resu
 | During the model call | A `reserved` row with no reply, and a lease. | Inside the lease: `LeaseHeld`. After it: releases the row, which is not charged, and calls once. |
 | After the reply, before the checkpoint | A `reserved` row and a lease, as above. | The same as during the model call: the reply was never stored. |
 | After the checkpoint, before the settle | A checkpoint and a `reserved` row. | Does not call the model. Replays the checkpoint and settles the same row. |
-| After the checkpoint | A settled row and a checkpoint. | Replays the step. |
+| After the settle | A settled row and a checkpoint. | Replays the step. |
 | During a tool function | A lease and no result. The outside system may hold the write. | After the lease: asks the tool's `reconcile`, if it has one. When that finds nothing, calls the function again with the same `current_step_key()`. |
 
 [Survive a crash](/docs/add-keel/crash) shows this on the email agent. [Crash cases](/docs/reference/crash-cases) lists every case with the test that proves it.

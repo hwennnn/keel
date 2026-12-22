@@ -5,17 +5,42 @@ description: Fake Anthropic and OpenAI clients for a wrapped loop, a fake model 
 
 Use this page to write tests for an agent under Keel. After it your tests run caps, approvals, waits and restarts with no key, no network and no real waiting.
 
+Pick the fake that fits how your agent runs:
+
+| Your agent | Use | Section |
+| --- | --- | --- |
+| A loop around an Anthropic or OpenAI client | `FakeMessages` or `FakeOpenAI`, with a list of `ScriptedTurn`s | [A client for a wrapped loop](#a-client-for-a-wrapped-loop) |
+| A step list Keel runs | A function, or `FakeLLM` | [A model for a step list](#a-model-for-a-step-list) |
+| Pydantic AI, LangGraph or the OpenAI Agents SDK | The SDK's own fake model | [Agent SDK integrations](/docs/guides/integrations#test-offline-with-a-fake-model) |
+| Any of them, with deadlines or daily caps | `fake_clock` as well | [A clock you move](#a-clock-you-move) |
+
 ## A client for a wrapped loop
 
-`FakeMessages([ScriptedTurn(...)])` plays turns as an Anthropic client would, and `FakeOpenAI` as an OpenAI client would. Each answers in the shape the real client does, so your loop reads it unchanged.
-
-Each turn reports token counts of about four characters a token, priced as the model it names. Pass `rates=(0.0, 0.0)` for a script that must cost nothing:
+`FakeMessages([ScriptedTurn(...)])` plays turns as an Anthropic client would, and `FakeOpenAI` as an OpenAI client would. Each answers in the shape the real client does, so your loop reads it unchanged. Here `FakeOpenAI` stands where `openai.OpenAI()` would:
 
 <include cwd lang="python" meta='title="docs/snippets/wrapped_runs.py (openai)"'>../docs/snippets/wrapped_runs.py#openai</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/wrapped_runs.openai.out</include>
 
+The output is the scripted turn's text, read the way a real reply is read.
+
 A `ScriptedTurn` with `tool_calls=(ToolCall(id, name, json_arguments),)` asks for tools. [From a plain loop to a guarded one](/docs/guides/from-a-plain-loop#test-it-with-a-stub) tests a whole loop this way.
+
+### What your loop may call on a reply
+
+The reply is not the SDK's own class, but the calls a loop makes on one work: attribute access, `model_dump()` (with `exclude_none=True`), `model_dump_json()`, `to_dict()` and `to_json()`. So `messages.append(message.model_dump(exclude_none=True))` reads the same against the fake and the real client.
+
+### Which turn a request gets
+
+| The request | The turn it gets |
+| --- | --- |
+| The first one, or one that adds to the request before it | The turn its assistant messages count to. A new process after a crash or an approval starts at the right turn, because the stored turns are already in its transcript. |
+| The same request again | The same turn, so a retry does not skip one. |
+| One that does not extend the request before it: a trimmed history, or a helper call with a conversation of its own | The next turn in call order. Script the turns in the order your loop asks for them. |
+
+### What a scripted turn costs
+
+Each turn reports token counts of about four characters a token, priced as the model it names. For a script that must cost nothing, pass `rates=(0.0, 0.0)` to the wrapper, `wrap_messages` or `wrap_openai`, not to the fake.
 
 ## A model for a step list
 
@@ -25,6 +50,8 @@ A function is the simplest model: it gets the `StepInput`, so it can answer by s
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/fake_models.out</include>
 
+Both runs print the same outputs by step name, and `0.0` charged: the first line is the function, the second is `FakeLLM`.
+
 ## A clock you move
 
 `keel.testing.fake_clock(start=None)` yields a clock with `now()`, `advance(seconds=, minutes=, hours=, days=)` and `move_to(moment)`. Inside the block, deadlines, leases, cap windows, `tick` and report times follow it, for the whole process. Your own `datetime.now()` does not.
@@ -32,6 +59,8 @@ A function is the simplest model: it gets the `StepInput`, so it can answer by s
 <include cwd lang="python" meta='title="test_access.py" {11,16,19,26}'>../docs/snippets/fake_clock.py#clock</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/fake_clock.out</include>
+
+The highlighted lines are where the clock is made and moved. The first test waits three days in milliseconds: one hour before the deadline the run still waits, and one hour after it has failed.
 
 ## Next
 

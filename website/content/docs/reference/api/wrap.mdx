@@ -173,6 +173,13 @@ The same `store` and `run_id` replay a finished turn only when the request match
 A model with no price in `keel.spend.pricing` raises `UnknownPrice` before the call
 unless `rates` is given.
 
+Let Keel's stops leave the `with` block. Once a call inside it has raised
+`RunSuspended`, `ApprovalDenied` or `LoopLimit`, or a model call has raised
+`BudgetExceeded`, the run has stopped: every later model call, `durable_tool` call
+and wait in the block raises that same error, and nothing is sent or billed. A loop that
+catches the stop (`except Exception` around its tools) therefore cannot go on past a
+pending approval, and the block stores the stop's outcome even if its code returns.
+
 Args:
     spend_cap: The spend cap in dollars.
     rates: `(input dollars per million, output dollars per million)`, replacing the
@@ -230,7 +237,9 @@ Wrap `client` so each Chat or Responses turn is a durable, capped step.
 `spend_cap`, `rates`, `after_turn`, `tenant_id`, `policy`, `credentials`,
 `task`, `input`, `max_turns`, `max_tool_calls` and `max_repeats` mean what they
 do in `wrap_messages`. `create` returns the SDK's own
-`ChatCompletion` or `Response`, live and on a replay. `stream=True` and `.stream()`
+`ChatCompletion` or `Response`, live and on a replay; from a client that is not the
+SDK's, such as `FakeOpenAI`, a `keel.llm.types.Reply` with the same fields a loop
+reads and `model_dump()`. `stream=True` and `.stream()`
 raise `NotImplementedError` (also a `ValueError`) before anything is sent, and a model
 with no price raises `UnknownPrice` unless `rates` is given. `FakeOpenAI` is a
 scripted client for offline use.

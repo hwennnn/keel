@@ -5,81 +5,257 @@ description: Put Keel under Pydantic AI, LangGraph or the OpenAI Agents SDK. The
 
 After this page your Pydantic AI, LangGraph or OpenAI Agents SDK agent runs under a spend cap and an allow list, waits for a person's approval, and leaves a report of every step.
 
-The SDK keeps the loop: it calls the model and picks the tools. Keel sits under it and checks each call.
-
-## What an SDK run does not get
-
-| Not there | Detail |
-| --- | --- |
-| A real provider in the tests | The adapters are tested offline with fake models. A live model, several agents sharing one guarded model, and the SDKs' own session resume are not covered, so not promised. |
-| Streaming | `agent.run_stream` and `Runner.run_streamed` raise `NotImplementedError` before the model is called. A LangChain `stream` yields the whole reply as one chunk. |
-| `when` rules and check steps | Step lists only. See [Or let Keel run the steps](/docs/add-keel/steps). |
-| `RunContext` in a Pydantic AI tool | A `guarded_tool` function takes no `RunContext`, so pass a tool's dependencies another way, such as a closure. |
-
-## The two names
-
-Each adapter is one module with the same two names:
+The SDK keeps the loop: it calls the model and picks the tools. Keel sits under it and checks each call. You change two things, and they have the same names in all three adapters:
 
 | Name | What it does |
 | --- | --- |
-| `guarded_model(model, *, store, run_id, spend_cap, ...)` | Wraps the SDK's model. Use it as a `with` block around the run. It returns a `KeelModel`. |
-| `guarded_tool(fn, *, approval=None, approval_when=None, ...)` | Makes the SDK's tool from a plain function, sync or async. The other arguments are [`durable_tool`](/docs/reference/api/tools#durable_tool)'s: `system`, `access`, `cost`, `reconcile`, `retry`, `lease_seconds`. |
+| `guarded_model` | Wraps the SDK's model for one run. Use it as a `with` block around the run. It returns a `KeelModel`. |
+| `guarded_tool` | Makes the SDK's tool from a plain function, sync or async. |
 
-Every signature, for each SDK, is in [the API reference](/docs/reference/api/integrations).
+A **run** is one execution of your agent, named by a **run id** you choose. Keel records it in a **store**, a SQLite file or a Postgres database. Start a run again with the same store and run id, and what already finished is read from the store, not done again.
 
-| Argument | Meaning |
+## Set it up for your SDK
+
+Pick your SDK and read only its tab. Each has the same four steps. The samples show the Keel lines; `read_contact`, `send` and `find_sent` are your own plain functions.
+
+<Tabs>
+<Tab title="Pydantic AI">
+
+<Steps>
+<Step title="Install">
+
+```bash
+pip install "keel-runtime[pydantic-ai]"
+```
+
+</Step>
+<Step title="Make the tools">
+
+Give each tool the system it touches and whether it reads or writes. `approval=` makes a call wait for a person. `reconcile=` is a function that finds a write already made, so a restart does not send twice.
+
+```python
+from keel.integrations.pydantic_ai import guarded_model, guarded_tool
+
+tools = [
+    guarded_tool(read_contact, system="crm", access="read"),
+    guarded_tool(
+        send, system="mail", access="write", approval="review", reconcile=find_sent
+    ),
+]
+```
+
+A `guarded_tool` function takes no `RunContext`. Pass a tool's dependencies another way, such as a closure.
+
+</Step>
+<Step title="Run the agent inside the block">
+
+```python
+from pydantic_ai import Agent
+
+with guarded_model(
+    "openai:gpt-5-mini", store="agent.sqlite", run_id="email-ana", spend_cap=0.50
+) as model:
+    agent = Agent(model, tools=tools)
+    result = agent.run_sync("Follow up with Ana.")
+print(result.output)
+```
+
+The model is a name such as `"openai:gpt-5-mini"` or a model object such as `AnthropicModel(...)`.
+
+</Step>
+<Step title="Test it offline">
+
+Use Pydantic AI's `FunctionModel` with a function that counts the `ModelResponse`s in its messages, so that it [answers from the transcript](#test-offline-with-a-fake-model). The full program does this.
+
+</Step>
+</Steps>
+
+| | Pydantic AI |
 | --- | --- |
-| `store`, `run_id` | Name the run. Start it again with the same two, and what finished is read from the store. |
-| `spend_cap` | The run's cap in dollars. |
-| `tenant_id`, `policy` | The tenant (customer) the run is for, and the policy with the tenant's cap and the allow list. |
-| `priced_as` | The model id the token counts are priced as. A model Keel has no price for raises `UnknownPrice`, naming `priced_as=`, and the model is not called. |
-| `task`, `input` | The run's name in your task table and the input it starts with, so [`keel runs tick`](/docs/guides/production#wake-runs-with-tick) and `keel serve` can start it again after an approval or a crash. |
-| `max_turns`, `max_tool_calls`, `max_repeats` | [Loop limits](/docs/add-keel/spend#stop-a-runaway-loop): a call past one raises `LoopLimit` before it is sent. |
+| Full program | [`pydantic_ai_email.py`](https://github.com/hwennnn/keel/blob/main/examples/integrations/pydantic_ai_email.py) |
+| A tool is | A Pydantic AI tool |
+| A model turn's step in the report | `turn-0`, `turn-1`, and so on |
+| A tool call's step in the report | `tool:{name}:id-{call id}` |
+| Output tokens a turn reserves | `ModelSettings(max_tokens=)` on the agent or the run |
+| `lease_seconds` on `guarded_model` | Yes, 30 by default |
+| Not supported | History compaction and batch requests raise `NotImplementedError`. |
 
-## The pattern
+</Tab>
+<Tab title="LangGraph">
 
-This is the OpenAI Agents SDK version, from the tested example. The other two differ only in the rows below.
+<Steps>
+<Step title="Install">
 
-<include cwd lang="python" meta='title="examples/integrations/openai_agents_email.py"'>../examples/integrations/openai_agents_email.py#run</include>
+```bash
+pip install "keel-runtime[langgraph]"
+```
 
-The tools are plain functions made into SDK tools by `guarded_tool`, each with the system it touches. `send` waits for an approval, and `find_sent` is its `reconcile`:
+The extra installs `langchain` too, for `create_agent`.
 
-<include cwd lang="python" meta='title="examples/integrations/openai_agents_email.py (build_tools)"'>../examples/integrations/openai_agents_email.py#tools</include>
+</Step>
+<Step title="Make the tools">
 
-The first start raises `RunSuspended` at `send`, because the tool was made with `approval="review"`. The approval is named for the model's tool-call id, `review.send.call_send`, and shows the call's arguments; `approval_when=` limits it to the calls that need it. Approve it, then start again with the same `store` and `run_id`:
+Give each tool the system it touches and whether it reads or writes. `approval=` makes a call wait for a person. `reconcile=` is a function that finds a write already made, so a restart does not send twice.
+
+```python
+from keel.integrations.langgraph import guarded_model, guarded_tool
+
+tools = [
+    guarded_tool(read_contact, system="crm", access="read"),
+    guarded_tool(
+        send, system="mail", access="write", approval="review", reconcile=find_sent
+    ),
+]
+```
+
+</Step>
+<Step title="Run the agent inside the block">
+
+```python
+from langchain.agents import create_agent
+from langchain_openai import ChatOpenAI
+
+with guarded_model(
+    ChatOpenAI(model="gpt-5-mini"),
+    store="agent.sqlite",
+    run_id="email-ana",
+    spend_cap=0.50,
+) as model:
+    agent = create_agent(model, tools)
+    state = agent.invoke({"messages": [("user", "Follow up with Ana.")]})
+print(state["messages"][-1].content)
+```
+
+Build the agent with `create_agent(model, [...])` from `langchain.agents`: LangGraph 1.x deprecates `create_react_agent`. Any LangChain chat model works, such as `ChatAnthropic(...)`.
+
+A run can be started again from the top, or resumed from a LangGraph checkpointer. Both work.
+
+</Step>
+<Step title="Test it offline">
+
+Write a small `BaseChatModel` that [answers from the transcript](#test-offline-with-a-fake-model). LangChain's own fakes do not fit: they have no `bind_tools`, which `create_agent` calls, and they reply from a list that starts again at its first reply in a new process. This is the model the full program and its crash tests use:
+
+<include cwd lang="python" meta='title="examples/integrations/langgraph_email.py"'>../examples/integrations/langgraph_email.py#fake</include>
+
+Give each scripted `AIMessage` a unique tool-call `id` and `usage_metadata` token counts, as `_script()` in the full program does. Keel names each tool call by its id and bills the turn from the counts; a reply with no `usage_metadata` is billed the whole reservation. Wrap the fake with `guarded_model(..., priced_as=...)`, since it has no model name to price.
+
+</Step>
+</Steps>
+
+| | LangGraph |
+| --- | --- |
+| Full program | [`langgraph_email.py`](https://github.com/hwennnn/keel/blob/main/examples/integrations/langgraph_email.py) |
+| A tool is | A `KeelTool`, a LangChain `StructuredTool` |
+| A model turn's step in the report | `turn-0`, `turn-1`, and so on |
+| A tool call's step in the report | `tool:{name}:id-{call id}` |
+| Output tokens a turn reserves | `max_output_tokens=` on `guarded_model`, else the model's `max_tokens`, else 1024 |
+| `lease_seconds` on `guarded_model` | Yes, 30 by default |
+| Streaming | A LangChain `stream` yields the whole reply as one chunk. |
+| With a checkpointer | Use `guarded_tool`, not a bare `durable_tool`. A bare one is named by its place in the run, and a checkpoint resume changes the count. |
+| Not stored | A stored reply keeps text, tool calls and token counts. Other content blocks are dropped. |
+
+</Tab>
+<Tab title="OpenAI Agents SDK">
+
+<Steps>
+<Step title="Install">
+
+```bash
+pip install "keel-runtime[openai-agents]"
+```
+
+</Step>
+<Step title="Make the tools">
+
+Give each tool the system it touches and whether it reads or writes. `approval=` makes a call wait for a person. `reconcile=` is a function that finds a write already made, so a restart does not send twice.
+
+```python
+from keel.integrations.openai_agents import guarded_model, guarded_tool, run_agent
+
+tools = [
+    guarded_tool(read_contact, system="crm", access="read"),
+    guarded_tool(
+        send, system="mail", access="write", approval="review", reconcile=find_sent
+    ),
+]
+```
+
+</Step>
+<Step title="Run the agent inside the block">
+
+```python
+from agents import Agent, OpenAIResponsesModel
+from openai import AsyncOpenAI
+
+
+async def start() -> str:
+    inner = OpenAIResponsesModel(model="gpt-5-mini", openai_client=AsyncOpenAI())
+    with guarded_model(
+        inner, store="agent.sqlite", run_id="email-ana", spend_cap=0.50
+    ) as model:
+        agent = Agent(name="Outreach", model=model, tools=tools)
+        result = await run_agent(agent, "Follow up with Ana.")
+    return str(result.final_output)
+```
+
+**Use `run_agent`, not `Runner.run`.** The SDK wraps a tool's error in its own `UserError`, so `except RunSuspended` would not match. `run_agent` raises the error as itself. There is no sync version: `Runner.run_sync` raises the `UserError`, so from sync code call `asyncio.run(run_agent(agent, prompt))`.
+
+</Step>
+<Step title="Test it offline">
+
+Use the SDK's `agents.testing.ScriptedModel` with `ModelStep.respond(fn)`, where `fn` reads the input, so that it [answers from the transcript](#test-offline-with-a-fake-model). A `ScriptedModel` given a plain list of steps does not: after a restart it answers with its first step, asks for the first tool again, and the run loops until `MaxTurnsExceeded`. The full program shows the working form.
+
+</Step>
+</Steps>
+
+| | OpenAI Agents SDK |
+| --- | --- |
+| Full program | [`openai_agents_email.py`](https://github.com/hwennnn/keel/blob/main/examples/integrations/openai_agents_email.py) |
+| A tool is | A function tool |
+| A model turn's step in the report | `chat:0`, `chat:1`, and so on, as in a `wrap_openai` loop |
+| A tool call's step in the report | `tool:{name}:id-{call id}` |
+| Output tokens a turn reserves | `ModelSettings(max_tokens=)` on the agent |
+| `lease_seconds` on `guarded_model` | No: a turn's hold lasts 30 seconds |
+| A tool's error | Ends the run. The SDK's default hands the model the text "An error occurred while running the tool." and carries on. A `guarded_tool` turns that off, so an error the function raises, a Keel stop, and a tool used outside the `with` block all raise and the run reads `failed`, as under the other two SDKs. To let the model see a failure and try something else, catch it in the function and return the text. |
+| Not stored | A stored reply keeps text, tool calls and token counts. A reasoning item is dropped. |
+
+</Tab>
+</Tabs>
+
+No SDK is installed with Keel. Importing an adapter without its SDK raises `MissingExtra` with the install line. A real model needs its provider's key, and a model id Keel has no price for needs `priced_as=`: see [Use a live model](/docs/guides/live-model).
+
+## Approve the send and start again
+
+This part is the same for all three. The first start raises `RunSuspended` at `send`, because the tool was made with `approval="review"`. Approve the request, then start again with the same `store` and `run_id`. This is the OpenAI Agents SDK example, where `start()` runs the agent once:
 
 <include cwd lang="python" meta='title="docs/snippets/sdk_email.py"'>../docs/snippets/sdk_email.py#start</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/sdk_email.out</include>
 
-One email is sent, and no finished turn runs again. The decision holds for the arguments shown: a later start whose call has other arguments raises `ApprovedForOtherArguments`, a `StepMismatch`, and runs nothing. A call that differs only in a default is asked again instead, with an `approval_asked_again` event. In a step list, a rerun or a changed earlier output the tool reads asks again too. See [When a decision stops holding](/docs/add-keel/approval#when-a-decision-stops-holding).
+What to look at in the output:
 
-| | Pydantic AI | LangGraph | OpenAI Agents SDK |
-| --- | --- | --- | --- |
-| Install | `pip install "keel-runtime[pydantic-ai]"` | `pip install "keel-runtime[langgraph]"` | `pip install "keel-runtime[openai-agents]"` |
-| Import from | `keel.integrations.pydantic_ai` | `keel.integrations.langgraph` | `keel.integrations.openai_agents` |
-| Build the agent | `Agent(model, tools=[...])` | `create_agent(model, [...])`, from `langchain.agents` | `Agent(name=, model=model, tools=[...])` |
-| Run it | `agent.run_sync(prompt)` | `agent.invoke({"messages": [...]})` | `await run_agent(agent, prompt)` |
-| A real model | `guarded_model("openai:gpt-5-mini", ...)`, or a model object such as `AnthropicModel(...)` | `guarded_model(ChatOpenAI(model="gpt-5-mini"), ...)`, or `ChatAnthropic(...)` | `guarded_model(OpenAIResponsesModel(model="gpt-5-mini", openai_client=AsyncOpenAI()), ...)` |
-| A tool is | A Pydantic AI tool | A `KeelTool`, a LangChain `StructuredTool` | A function tool |
-| Full program | [`pydantic_ai_email.py`](https://github.com/hwennnn/keel/blob/main/examples/integrations/pydantic_ai_email.py) | [`langgraph_email.py`](https://github.com/hwennnn/keel/blob/main/examples/integrations/langgraph_email.py) | [`openai_agents_email.py`](https://github.com/hwennnn/keel/blob/main/examples/integrations/openai_agents_email.py) |
+- **Line 1:** the first start stopped before the send. No email is sent yet. The approval is named for the model's tool-call id, `review.send.call_send`.
+- **Lines 2 and 3:** after the approval, the next start finishes and one email is sent.
+- **Line 4:** the report counts 4 model turns, 5 tool calls and 1 approval. No finished turn ran twice.
 
-No SDK is installed with Keel. Importing an adapter without its SDK raises `MissingExtra` with the install line. A real model needs its provider's key, and a model id Keel has no price for needs `priced_as=`: see [Use a live model](/docs/guides/live-model).
+The decision holds for the arguments the approver saw. A later start whose call has other arguments raises `ApprovedForOtherArguments`, a `StepMismatch`, and runs nothing. A call that differs only in a default is asked again instead. See [When a decision stops holding](/docs/add-keel/approval#when-a-decision-stops-holding). To ask only for some calls, pass `approval_when=`, a function of the call's arguments.
 
-Two details differ:
+## The arguments
 
-- **OpenAI Agents SDK.** Use `run_agent`, not `Runner.run`. The SDK wraps a tool's error in its own `UserError`, so `except RunSuspended` would not match. `ModelSettings(max_tokens=)` is the output each turn is charged for up front.
-- **LangGraph.** A run can be started again from the top, or resumed from a LangGraph checkpointer. Both work. Build the agent with `langchain.agents.create_agent`: LangGraph 1.x deprecates `create_react_agent`, and the `langgraph` extra installs `langchain` for it.
+`guarded_model(model, *, store, run_id, spend_cap, ...)`:
 
-## Test offline with a fake model
+| Argument | Meaning |
+| --- | --- |
+| `store`, `run_id` | Name the run. Start it again with the same two, and what finished is read from the store. |
+| `spend_cap` | The run's cap in dollars. |
+| `tenant_id`, `policy` | The tenant (the customer the run is for), and the policy: the tenant's cap and the allow list, which is the set of systems the tools may touch. |
+| `priced_as` | The model id the token counts are priced as. A model Keel has no price for, or one with no name at all, raises `UnknownPrice` (a `KeelError`), naming `priced_as=`, and the model is not called. |
+| `task`, `input` | The run's name in your [task table](/docs/guides/production#a-task-table) and the input it starts with, so [`keel runs tick`](/docs/guides/production#wake-runs-with-tick) and `keel serve` can start it again after an approval or a crash. |
+| `max_turns`, `max_tool_calls`, `max_repeats` | [Loop limits](/docs/add-keel/spend#stop-a-runaway-loop): a call past one raises `LoopLimit` before it is sent. |
 
-Test the agent with a fake model and fake tools, and no key. Pydantic AI has `FunctionModel` and the OpenAI Agents SDK has `agents.testing.ScriptedModel`; their examples use them.
+`guarded_tool(fn, *, approval=None, approval_when=None, ...)` takes the arguments of [`durable_tool`](/docs/reference/api/tools#durable_tool) too: `system`, `access`, `cost`, `reconcile`, `retry`, `lease_seconds`.
 
-For LangGraph, write a small `BaseChatModel`. LangChain's own fakes do not fit: they have no `bind_tools`, which `create_agent` calls, and they reply from a list that starts again at its first reply in a new process, so a restart after a crash gets the wrong turn. This one picks its reply by how many replies the transcript already holds. It is the model the LangGraph example and its crash tests use:
-
-<include cwd lang="python" meta='title="examples/integrations/langgraph_email.py"'>../examples/integrations/langgraph_email.py#fake</include>
-
-Give each scripted `AIMessage` a unique tool-call `id` and `usage_metadata` token counts, as `_script()` in the example does: Keel keys each tool call by its id and bills the turn from the counts. Wrap the fake with `guarded_model(..., priced_as=...)`, since it has no model name to price.
+Every signature, for each module (`keel.integrations.pydantic_ai`, `keel.integrations.langgraph`, `keel.integrations.openai_agents`), is in [the API reference](/docs/reference/api/integrations).
 
 ## What you get
 
@@ -95,21 +271,51 @@ The same in all three, each proved by a test in [`tests/loop/test_integrations.p
 
 The email is sent once because `reconcile` asks the mail system whether this call's email is already there. Without `reconcile`, a tool whose process died before its result was stored runs again.
 
+## What you do not get
+
+| Not there | Detail |
+| --- | --- |
+| A real provider in the tests | The adapters are tested offline with fake models. A live model, several agents sharing one guarded model, and the SDKs' own session resume are not covered, so not promised. |
+| Streaming | `agent.run_stream` and `Runner.run_streamed` raise `StreamRefused` before the model is called: a `KeelError` and a `NotImplementedError`, the error a wrapped client raises for `stream=True`. The run then reads `failed`. |
+| An `async def` task function | A function in a [task table](/docs/guides/production#a-task-table) is called, not awaited. Make it a plain `def` and run the agent inside it, such as `asyncio.run(run_agent(agent, prompt))`. |
+| `when` rules and check steps | Step lists only. See [Or let Keel run the steps](/docs/add-keel/steps). |
+
+Three more rules hold under every SDK:
+
+- **Tool-call ids must be unique in a run.** Two calls with one id are one step: the second returns the first's result, or raises `StepMismatch` when its arguments differ.
+- **A restart waits out a dead process.** A step a killed process was running raises `LeaseHeld` for 30 seconds (`lease_seconds`), the time a process's claim on a step lasts. Until then `keel runs show` reads `running`: the store cannot tell a dead holder from a slow one before the claim runs out.
+- **A tool call that raised is stored, and raised again on every restart.** The function is not called a second time, so a restart cannot repeat a write. For a call that is safe to make again, pass `retry=True` to `guarded_tool`: the next start then calls the function again.
+
+## Test offline with a fake model
+
+Test the agent with a fake model and fake tools, and no key. Your SDK's tab names the fake to use. Two rules hold for all of them:
+
+- **Pick the reply from the transcript, not from a counter.** A restart after an approval or a crash is a new process. Keel replays the stored turns without calling the model, so the first live call is a later turn. A fake that counts its own calls answers it with turn one.
+- **Give the replies token counts.** A reply with zero usage is billed $0.00 and says nothing about spend.
+
 ## How a run ends
 
 Leaving the `with` block stores how the run ended, as for a wrapped loop: `done`, `waiting`, `denied`, `failed` or `interrupted`. What each means is in [How a wrapped run reads](/docs/add-keel/record#how-a-wrapped-run-reads). A `waiting` run goes on once it is approved and started again, from your code or by `keel runs tick` when it has a `task`.
 
-Leaving the block also closes the model's store connections. Make a new `guarded_model` for each start.
+- **Make a new `guarded_model` for each start.** Leaving the block also closes the model's store connections.
+- **Keep the run inside `with model:`.** A `guarded_tool` called with no block around the run, and no `store=` and `run_id=` of its own, raises `ValueError` and does not run. Nothing stored how that run ended, so do not read its status.
+- **A refused tool call beside others.** Pydantic AI and the Agents SDK leave the block without waiting for the calls they started beside the refused one. A call already running finishes, and is stored and billed once; the run still reads `denied`. A call that only begins once the block has ended raises `BlockClosed`: it does not run, and nothing is sent or billed. LangGraph's tool node waits for its calls inside the block, so those run and are billed as usual.
 
-When one tool call is refused, Pydantic AI and the Agents SDK leave the block without waiting for the calls they started beside it. A call already running finishes, and is stored and billed once; the run still reads `denied`. A call that only begins once the block has ended raises `BlockClosed`: it does not run, and nothing is sent or billed. LangGraph's tool node waits for its calls inside the block, so those run and are billed as usual.
+## Build the agent once
 
-## Other limits
+The samples build the agent inside the `with` block, which is the shortest thing to read. An agent built once at import works too: make a new `guarded_model` for each run and hand it to that run.
 
-- **Tool-call ids must be unique in a run.** Two calls with one id are one step: the second returns the first's result, or raises `StepMismatch` when its arguments differ.
-- **Use `guarded_tool`, not a bare `durable_tool`,** with a LangGraph checkpointer. A bare one is named by its place in the run, and a checkpoint resume changes the count.
-- **A stored reply keeps text, tool calls and token counts.** LangGraph drops other content blocks; the Agents SDK drops a reasoning item.
-- **Pydantic AI:** history compaction and batch requests raise `NotImplementedError`.
-- **A restart waits out a dead process.** A step a killed process was running raises `LeaseHeld` for 30 seconds (`lease_seconds`).
+| SDK | The model for one run |
+| --- | --- |
+| Pydantic AI | `agent.run(prompt, model=model)` |
+| OpenAI Agents SDK | `run_agent(agent, prompt, run_config=RunConfig(model=model))` |
+| LangGraph | The graph holds its model, so build the graph for each run. |
+
+Tools made once with `guarded_tool` can be shared by every run: inside the block each call takes the run of the model whose block it is in. Three runs at once in one event loop each keep their own steps and spend.
+
+## Runs from more than one stack
+
+The step names in each tab are what `run_report` and `keel runs report` list. A plain `wrap_openai` or `wrap_messages` loop names a tool call by its place, `tool:{name}:0`, not by the model's call id. A query over runs from several stacks has to read both forms.
 
 ## Without an adapter
 

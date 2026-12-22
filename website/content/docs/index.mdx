@@ -5,7 +5,7 @@ description: Keel is a Python library that puts guardrails on an AI agent. It ad
 
 Keel is a Python guardrail layer for AI agents. It wraps the model client and the tools of the agent you already have, and adds spend caps, writes that happen once, permissions, approvals and a record of every run.
 
-No server and no account: runs are stored in a SQLite file. Keel is alpha (0.1.0).
+No server and no account: runs are stored in a SQLite file. Keel is alpha (0.1.1).
 
 <RunAnimation />
 
@@ -16,12 +16,12 @@ An agent that calls a paid model and writes to real systems fails in ways a chat
 | What goes wrong | With Keel |
 | --- | --- |
 | A loop ran all night, and the bill was there in the morning. | A model call that does not fit the run's or the tenant's cap is not sent. [Spend](/docs/add-keel/spend) |
-| A retry sent the email twice. | `reconcile` asks the mail server before the tool runs again. [Safe retries](/docs/add-keel/retries) |
-| The model called a tool it should not have. | An allow list per tenant decides before the tool runs. [Permissions](/docs/add-keel/permissions) |
+| A retry sent the email twice. | Before the tool runs again, your `reconcile` function asks the mail server whether the email went out. [Safe retries](/docs/add-keel/retries) |
+| The model called a tool it should not have. | An allow list in your code decides before the tool runs. [Permissions](/docs/add-keel/permissions) |
 | Nobody can say who approved it. | Who, when and why are stored, with a deadline. [Approval](/docs/add-keel/approval) |
 | Nobody can say what a run did or cost. | Each turn, tool call, charge, approval and refusal is on the record. [The run record](/docs/add-keel/record) |
 
-A tenant is the customer a run is for. Every word the docs use is in the [glossary](/docs/reference/glossary).
+A run is one piece of agent work, such as one email to one contact. A tenant is the customer a run is for. Every word the docs use is in the [glossary](/docs/reference/glossary).
 
 ## What kind of guardrails
 
@@ -33,17 +33,21 @@ Keel does not add input or output checks, context management, memory or evals. I
 
 ## Where to start
 
+Read these in order. Each takes a few minutes, and only the second needs a clone.
+
 <Cards>
-  <Card title="Quickstart" href="/docs/getting-started/quickstart">
-    Add Keel to the email agent's loop, offline: a spend cap, an approval, a crash that does not resend, and the record.
+  <Card title="1. Quickstart" href="/docs/getting-started/quickstart">
+    Install Keel from PyPI and run a loop under it, offline: an approval, and the run's record.
   </Card>
-  <Card title="From a plain loop to a guarded one" href="/docs/guides/from-a-plain-loop">
-    One tool loop, with one guardrail added at a time.
+  <Card title="2. Run the full example" href="/docs/getting-started/examples">
+    See every guardrail at work in the email agent from the repository: a spend cap, an approval, a crash that does not resend, and a refused tenant.
   </Card>
-  <Card title="Add Keel to your agent" href="/docs/add-keel">
-    One page per guardrail, each with a before and an after.
+  <Card title="3. From a plain loop to a guarded one" href="/docs/guides/from-a-plain-loop">
+    Learn how it works: one tool loop, with one guardrail added at a time.
   </Card>
-  <Card title="Why Keel" href="/docs/why-keel">
-    When to use it, and when a spend limit, a tracing tool or Temporal is enough.
+  <Card title="4. Add Keel to your agent" href="/docs/add-keel">
+    Put it on the loop you already have. One page per guardrail, each with a before and an after.
   </Card>
 </Cards>
+
+Not sure Keel fits? [Why Keel](/docs/why-keel) says when to use it, and when a spend limit, a tracing tool or Temporal is enough.

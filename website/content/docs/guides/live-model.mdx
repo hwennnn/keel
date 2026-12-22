@@ -5,7 +5,13 @@ description: Swap the offline stand-in for a real Anthropic or OpenAI model, in 
 
 After this page you can run your agent against a real model with the same caps and record as offline. Every example in these docs uses a stand-in, so you need this page once, when you go live.
 
-There are two ways in. In a loop you wrap the client you already have. In a step list you can also let Keel build the client from the environment.
+There are two ways in:
+
+| Your agent | Do this |
+| --- | --- |
+| A loop around a client | [Wrap the client you have](#wrap-the-client-you-have). |
+| A step list Keel runs | [Let Keel build the client](#let-keel-build-the-client) from the environment. |
+| Pydantic AI, LangGraph or the OpenAI Agents SDK | Pass the SDK's real model to `guarded_model`: see [Agent SDK integrations](/docs/guides/integrations). |
 
 ## Wrap the client you have
 
@@ -15,27 +21,45 @@ In a loop, `client` is `anthropic.Anthropic()` or `openai.OpenAI()`, and nothing
 
 <include cwd lang="text" meta='title="Output (offline)"'>../docs/snippets/live_model.wrap.out</include>
 
-For OpenAI, wrap `openai.OpenAI()` with `wrap_openai`; the call is `wrapped.chat.completions.create(...)` or `wrapped.responses.create(...)`. Each call is reserved against the caps before it is sent and settled at the usage the provider reports.
+Offline, that line is the stand-in's reply. With the key set, it is the model's.
+
+For OpenAI, wrap `openai.OpenAI()` with `wrap_openai`; the call is `wrapped.chat.completions.create(...)` or `wrapped.responses.create(...)`.
+
+Each call is reserved against the caps before it is sent, and settled at the usage the provider reports.
 
 ## Let Keel build the client
 
-`provider_client()` returns a client for Anthropic, OpenAI or a compatible endpoint, chosen from the environment, to pass as `run(model=...)`. It builds the official SDK's client, so it needs that SDK's extra: `pip install "keel-runtime[anthropic]"` or `[openai]`; without it, it raises `MissingExtra` with that line. The SDK's own retries are off, so Keel's retry stops at the cap. It builds nothing unless `KEEL_ALLOW_NETWORK=1`, so a key in the environment alone never reaches a provider:
+`provider_client()` returns a client for Anthropic, OpenAI or a compatible endpoint, chosen from the environment, to pass as `run(model=...)`.
+
+- **It needs the SDK's extra,** because it builds the official SDK's client: `pip install "keel-runtime[anthropic]"` or `[openai]`. Without it, it raises `MissingExtra` with that line.
+- **It builds nothing unless `KEEL_ALLOW_NETWORK=1`,** so a key in the environment alone never reaches a provider.
+- **The SDK's own retries are off,** so Keel's retry stops at the cap.
 
 <include cwd lang="python" meta='title="docs/snippets/live_model.py"'>../docs/snippets/live_model.py#provider</include>
 
 <include cwd lang="text" meta='title="Output (without KEEL_ALLOW_NETWORK)"'>../docs/snippets/live_model.provider.out</include>
 
+That is the refusal you get with `KEEL_ALLOW_NETWORK` unset: no client is built and no socket is opened.
+
 To go live, start your program with `ANTHROPIC_API_KEY` and `KEEL_ALLOW_NETWORK=1` set for that process only. `KEEL_PROVIDER`, `KEEL_MODEL` and the base URLs are in [Configuration](/docs/reference/configuration).
 
 ## Give a price to a model Keel does not know
 
-A wrapped client does not guess what a call costs. A model id that is not in Keel's price table raises `UnknownPrice` before the call, and nothing is sent. Pass your price as `rates=(input, output)`, in dollars per million tokens:
+Keel needs a price to hold a call against a spend cap. What happens for a model id that is not in Keel's price table depends on how the agent runs:
+
+| Your agent | An unknown model id | Give it a price with |
+| --- | --- | --- |
+| A wrapped client | Raises `UnknownPrice` before the call, and nothing is sent. Keel does not guess. | `rates=(input, output)`, in dollars per million tokens |
+| An agent SDK adapter | Raises `UnknownPrice`, and the model is not called. | `priced_as=`, the model id to price the token counts as |
+| A step list | `run()` bills it at the highest rate in the table, so it cannot slip under a cap. | `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK` |
+
+A wrapped client, first without a price and then with one:
 
 <include cwd lang="python" meta='title="docs/snippets/wrapped_runs.py"'>../docs/snippets/wrapped_runs.py#price</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/wrapped_runs.price.out</include>
 
-An agent SDK adapter takes `priced_as=`, the model id to price the token counts as. In a step list, `run()` bills an unknown id at the highest rate in the table, so it cannot slip under a cap. To bill it at its own rate, set `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK`.
+Line 1 is the call refused for want of a price. Line 2 is the same call with `rates=`, charged at your price.
 
 ## Next
 

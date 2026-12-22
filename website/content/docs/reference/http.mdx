@@ -11,94 +11,69 @@ The service has one shared token and no per-tenant access control: whoever holds
 
 ## Routes
 
-With a token set, every request except `GET /healthz` needs `Authorization: Bearer <token>`. A `POST` with a body needs `Content-Type: application/json`. Operator routes take `{"by", "note"?}`; `by` is required and is the name the caller gives, not a checked identity.
-
-| Request | Result |
+| Request | Does |
 | --- | --- |
-| `GET /healthz` | `200` `{"ok": true}`. No token and no `Host` check. `HEAD` works too. |
-| `GET /health` | The `keel runs health` check: `{"ok", "last_tick", "tick_age_minutes", "tick_stale", "stale_after_minutes", "ready_runs", "capped_runs", "stuck_runs", "stuck_holds"}`. `200` when healthy, `503` when tick is stale, a run is stuck, or a hold is stuck. Tick is stale when its last stamp is older than the threshold while a run is ready (`ready_runs`) or a run a spend cap stopped waits for tick to retry it (`capped_runs`; paused runs and runs a provider cap stopped are not counted). Needs the token like other routes. |
-| `GET /`, `GET /ui` | `200`. The dashboard overview: runs by status, approvals waiting on a person, spend by tenant against its cap, recent refusals and failures, and stuck holds with a Release button. It reads the newest 2000 runs. See [The dashboard](/docs/guides/dashboard). |
-| `GET /ui/runs` | `200`. The run list, 50 at a time. `?status=` keeps one status (`paused` keeps paused runs), `?tenant=` one tenant, `?q=` runs whose id, tenant, task or input holds the text, and `?offset=N` skips N matches. |
-| `GET /ui/runs/<id>` | `200`. The dashboard page of one run, with buttons that send the `POST` routes below, or the page with `404` for an unknown run. `?offset=N` moves the run list beside it. |
-| `GET /pool` | `200` `{"workers", "busy", "draining"}`, plus `queued` with `--queue`. |
-| `GET /runs/<id>` | `200` and the run's status as JSON, or `404`. See [the status body](#the-status-body). |
-| `GET /runs/<id>/report` | `200` and the JSON of `run_report`: steps, results, every try, waits, approvals, failed checks, errors, refusals, operator actions, labels and spend. `404` for a missing id. |
-| `GET /runs/<id>/trace` | `200` and the tree the dashboard's Trace tab draws: `nodes` (the run, each step, and each try of a step that took more than one), each with `start`, `end`, `took`, `cost`, tokens and `marks`, plus `markers` on the time axis. `404` for a missing id. |
-| `GET /runs/<id>/cursor` | `200` `{"run_id", "cursor"}`. The cursor changes whenever anything of the run is written, so a page can poll it cheaply. `404` for a missing id. |
-| `POST /runs` | Body `{"task", "run_id", "input"?}`. Starts the run, or continues it. See [status codes](#status-codes-on-post-runs). With `--queue`: `202` `{"run_id", "status": "queued"}`. |
-| `POST /runs/<id>/approve`, `/deny` | Body `{"step", "by", "request", "note"?}`. `step` is the approval's name, such as `review.send.0`, or its label `review`. `request` is the id of the request decided on, `waiting_on.request` in `GET /runs/<id>`; `400` without it, and `409` `{"error": "StaleRequest", "detail"}` when it is not the request asked now (asked again since, or another run's), with nothing stored. `200` with `decision`, `by`, `at`, `note` and `step`. The run goes on when it is posted again. The same decision by the same `by` again is `200` and adds no event. |
-| `POST /runs/<id>/retry` | Body `{"step", "by", "note"?, "only"?: [step, ...]}`. Marks a stopped run to run again from `step`. `200` with the mark; the run reads `queued` until it is posted again. |
-| `POST /runs/<id>/label` | Body `{"verdict": "hit" or "miss", "by", "step"?, "note"?}`. `200` with the label. `400` for a bad verdict, `404` `{"error": "unknown step"}` for a step the run does not have. |
-| `POST /runs/<id>/cancel` | Body `{"by", "note"?}`. Cancels as `keel runs cancel` and `cancel_run` do. `200` `{"run_id", "status": "cancelled"}`. `409` `{"error": "Finished"}` for a `done` run, `404` for a run the store does not hold and the queue does not either. A queued run is taken off the queue. A second cancel is `200` and keeps the first `by`. |
-| `POST /runs/<id>/pause` | `200` `{"run_id", "paused": true, "pause": {...}}`. A running run stops at its next step boundary and reads `interrupted`; a waiting run keeps its status. Either way `paused` reads `paused by NAME`, and while paused `POST /runs` for the run answers `503` with an `interrupted` `RunResult`. `409` `{"error": "PauseRefused"}` for a `done`, `cancelled` or unknown run. |
-| `POST /runs/<id>/resume` | `200` `{"run_id", "paused": false}`, or `409` `PauseRefused` when the run is not paused. Starts nothing. A tenant is paused from the CLI or Python only. |
-| `POST /holds/<id>/release` | Body `{"by", "note"?}`. Releases a stuck hold, as `keel runs release-hold` does: `<id>` is its spend row id from `GET /health`. `200` `{"released": true, "hold": {...}}`. A late answer from the call still records its charge, which counts again. `409` `Refused` when the row is not a stuck hold (settled, released, leased, a step's, or renewed in the last hour); `404` for an id that is not a whole number. |
+| [`GET /healthz`](#health) | Says whether the server and its store answer. For a load balancer. |
+| [`GET /health`](#health) | Says whether tick runs and nothing is stuck. For alerts. |
+| [`POST /runs`](#start-a-run) | Starts a run of a task, or continues it. |
+| [`GET /runs/<id>`](#read-a-run) | One run's status as JSON. |
+| [`GET /runs/<id>/report`](#read-a-run) | One run's report as JSON. |
+| [`GET /runs/<id>/trace`](#read-a-run) | The tree the dashboard's Trace tab draws. |
+| [`GET /runs/<id>/cursor`](#read-a-run) | A value that changes when the run does, to poll cheaply. |
+| [`POST /runs/<id>/approve`, `/deny`](#approve-or-deny) | Decides an approval the run waits on. |
+| [`POST /runs/<id>/retry`](#retry) | Marks a stopped run to run again from a step. |
+| [`POST /runs/<id>/cancel`](#cancel) | Cancels a run. |
+| `POST /runs/<id>/pause` | Pauses a run at its next step boundary. A waiting run keeps its status and reads `paused by NAME`; a start then answers `503`. [More](#pause-and-resume). |
+| [`POST /runs/<id>/resume`](#pause-and-resume) | Lifts a pause. |
+| [`POST /runs/<id>/label`](#label) | Records a verdict, `hit` or `miss`, on a run or a step. |
+| [`POST /holds/<id>/release`](#release-a-stuck-hold) | Releases a reservation a crash left behind. |
+| [`GET /pool`](#the-dashboard-and-the-pool) | The server's workers, and how many are busy. |
+| [`GET /`, `/ui`, `/ui/runs`, `/ui/runs/<id>`](#the-dashboard-and-the-pool) | The dashboard pages, as HTML. |
 
-`approve`, `deny` and `retry` answer `400` when `step` or `by` is missing (or `request`, for `approve` and `deny`), `404` when the store does not exist, and `409` `{"error": "Refused", "detail"}` when the run's state does not allow the action.
+Rules for every request:
 
-An approval, a denial, a retry and a cancel each append an `operator_action` event with `action`, `by`, `at`, `step` and `note`, which the report shows.
+- With a token set, every request except `GET /healthz` needs `Authorization: Bearer <token>`. The token is read from that header only: not from the query string, a cookie or the body.
+- A `POST` with a body needs `Content-Type: application/json`.
+- The operator routes (approve, deny, retry, cancel, pause, resume, label, release) take `"by"`, required, and `"note"`, optional. `by` is the name the caller gives, not a checked identity.
+- An error body is `{"error", "detail"?}`. `detail` says what to do next where there is something to do. It is the error's message, masked broadly ([Masking](/docs/reference/masking)).
+- A run the store does not hold answers `404` `{"error": "not found"}` on every route under `/runs/<id>`. A store that does not exist is `404` too.
 
-Other rules that apply to every route:
+The responses on this page are the output of a tested script, `docs/snippets/http_api.py`, that sends each request to a real `keel serve`. Its tasks are in `docs/snippets/my_tasks.py`: `greet` has one model step at a flat $0.01, and `review` waits for an approval.
 
-- A run id follows the rule Python and the CLI use: any text that is not blank (spaces around it are dropped), holds no `:`, and does not start with `keel|`. In a path it is one segment, so quote it: `a/b` is `/runs/a%2Fb`. A bad id is `400`.
-- Only `GET` and `POST` are served, plus `HEAD /healthz`. Any other method is `405` with an `Allow` header.
-- A `POST` a browser sent from another site (`Origin` not the server's own, or `Sec-Fetch-Site` of `cross-site` or `same-site`) is `403`. curl and server-side code are not affected.
-- The token is read from the `Authorization` header only: not from the query string, a cookie or the body.
+## Health
+
+`GET /healthz` is the probe for a load balancer, or a liveness or readiness check. It fails only when the server or its store does not answer.
+
+| Answer | When |
+| --- | --- |
+| `200` `{"ok": true}` | The server answers and its store can be read. A SQLite file that does not exist yet counts as answering. |
+| `503` `{"ok": false}` | The store will not open, or is at another catalog version. |
+
+It needs no token and makes no `Host` check, and `HEAD` works too. Nothing about runs, tenants or caps changes its answer.
+
+`GET /health` is the `keel runs health` check, for monitoring and alerts. It needs the token like other routes. It answers `200` when healthy, and `503` when tick is stale while a run is ready, a run is stuck, a hold is stuck, or a queued run has no server.
 
 ### The health body
 
 <include cwd lang="text" meta='title="GET /health, on a store tick has never read"'>../docs/snippets/http_api.health.out</include>
 
-`last_tick` is `null` until `keel runs tick` reads the store. The answer is `503` when `tick_stale` is true, `stuck_runs` names a run, or `stuck_holds` lists a reservation with no lease made over an hour ago (`{"id", "run_id", "cost_usd", "at", "provider", "model"}`; release one with `keel runs release-hold`). See [Know that tick runs](/docs/guides/production#know-that-tick-runs).
-
-### The status body
-
-<include cwd lang="text" meta='title="GET /runs/greet-1"'>../docs/snippets/http_api.status.out</include>
-
-The body is the one `keel runs show --json` prints. With `--queue`, a run the queue holds reads `queued` until a worker on this server starts it, then `running`.
-
 | Field | Meaning |
 | --- | --- |
-| `status` | One of the [statuses](/docs/reference/how-a-run-works#statuses). A tool step the allow list refused also reads `denied`. |
-| `ready` | `true` when a start would move the run on: post it again. A wrapped or SDK run with no `task` must be started again from your code. |
-| `charged_usd`, `settled_usd`, `reserved_usd`, `settled` | What the run counts against its cap (settled plus reserved), each part, and how many charges settled. |
-| `spend_cap`, `stopped_by_cap`, `stopped_by_limit` | The run's cap, or `null`, and whether a spend cap or a loop limit stopped it. |
-| `own`, `with_children`, `child_runs` | The run's own spend, and the spend with every run below it. |
-| `input` | The input the run was started with, masked as the report masks it. |
-| `waiting_on` | `{"step", "kind", "deadline", "request", "call"}` for a `waiting` run, else `null`. `request` is on an approval only: the id an approve or deny must name. `call` is on an approval that has something to show: for a tool call's approval, the tool and its arguments as the approver sees them (registered secrets and known credential formats masked); for an approval step given `shows=`, `{"shows": {...}}`. |
-| `wait` | For a `waiting` run: `{"name", "kind", "occurrence", "step", "request"?}`, the wait row as stored, else `null`. |
-| `reopened` | Each time a start reopened the run because its step list had a step the run never ran. |
-| `steps` | The run's steps in task order, as in the report: `name`, `kind`, `at`, `status`, `result` and `attempts`. |
-| `failed` | For a `failed` run: `{"step", "error", "message", "reasons", "checks"}`. |
-| `last_refusal` | `{"error", "message", "at"}`: the latest queued start the run refused, or `null`. |
-| `paused` | `"paused by NAME"`, or `""`. |
+| `ok` | `false` when any of the conditions below holds; the answer is then `503`. |
+| `store` | `ok`, or `missing` when the SQLite file does not exist yet. A server started with a policy does not create it: run `keel migrate`. |
+| `last_tick`, `tick_age_minutes` | When `keel runs tick` last read the store; `null` until it has. |
+| `tick_stale`, `stale_after_minutes`, `ready_runs` | `tick_stale` is true, and the answer `503`, when the last tick is older than the threshold, or tick never ran, while `ready_runs` is above 0. |
+| `capped_runs` | Runs a spend cap stopped that tick starts again once the cap has room (paused runs and runs a provider cap stopped are not counted). It never changes `ok` or the status code: a tenant at its cap is that tenant's state. |
+| `stuck_runs` | Runs whose worker died longer ago than the threshold and that nothing started again. Any makes the answer `503`. |
+| `stuck_holds` | Reservations with no lease made over an hour ago, each `{"id", "run_id", "cost_usd", "at", "provider", "model"}`. Any makes the answer `503`; release one with `keel runs release-hold`. |
+| `queued_runs` | Runs `--queue` accepted that are still in the queue, those a worker is running included. |
+| `unserved_runs` | The queued runs nobody is serving: no `keel serve --queue` took jobs from the store for over a minute and the run was accepted longer ago than that. Any makes the answer `503`. Start a `--queue` server on the store, or run `keel runs tick`, which starts them. |
 
-### Status codes on `POST /runs`
+If no `keel runs tick` runs against the store, because your clients post each run again themselves, `tick_stale` is true whenever a run is ready. Alert on `stuck_runs`, `stuck_holds` and `unserved_runs` then, not on the status code. See [Know that tick runs](/docs/guides/production#know-that-tick-runs).
 
-Without `--queue`. For a status word (`done`, `waiting`, `denied`, `failed`, `cancelled`, `interrupted`) the body is the `RunResult`; for an error it is `{"error", "detail"?}`.
+## Start a run
 
-| Code | When |
-| --- | --- |
-| `200` | `done`: every step finished, or replayed. |
-| `202` | `waiting`: the run reached a wait or an approval. Post it again after the signal or decision. |
-| `403` | `denied`: a person denied an approval. Also `PermissionDenied` (a tool step's system is not allowed), `host is not allowed`, and `cross-site request refused`. |
-| `409` | `failed` (a check failed or a wait timed out) or `cancelled`. Also `LeaseHeld` (the id is running or its lease is live: post again later), `Fenced` (another process took the run over; this start stored nothing), `Conflict` (the id was cancelled, or the queue body differs), `InputMismatch` and `TaskChanged` (nothing changed). |
-| `503` | `interrupted`: the server began draining, or the run is paused. Also `Busy` (no free worker, a full queue, or `--max-requests` reached) and `SchemaMismatch` (run `keel migrate`). `Retry-After: 1`. |
-| `400` | Bad JSON, a missing `task`, a bad run id, `input` not an object, or a body that cannot be stored (`NaN`, nesting deeper than 64, invalid UTF-8). Nothing was created or charged. |
-| `401` | `Unauthorized`: the token is missing or wrong. |
-| `402` | `BudgetExceeded`: the run does not fit a cap. |
-| `404` | `unknown task`: the name is not in the task table. |
-| `408` | `Request Timeout`: the request stalled for 2 seconds, or took longer than `--request-seconds`. |
-| `413`, `415` | A body larger than 65536 bytes; a `Content-Type` that is not `application/json`. |
-| `422` | `PolicyError`: the policy rejected the run, or a cap is set under a variable Keel no longer reads. |
-| `429` | `LoopLimit`: a wrapped or SDK run reached `max_turns`, `max_tool_calls` or `max_repeats`. Nothing was sent. `keel runs tick` does not start it again. |
-| `500` | `InternalError`. A step that raised is also `500`, and `GET /runs/<id>` then reads `failed` with the step and the error. |
-
-`detail` is the error's message, masked broadly, as every way out but the approval view masks it ([Permissions](/docs/add-keel/permissions#what-counts-as-a-secret)).
-
-## Examples
-
-Each response is the output of a tested script that sends the request to a real `keel serve`. The task `greet` has one model step at a flat $0.01.
+`POST /runs` with the body `{"task", "run_id", "input"?, "tenant"?}` starts the run, or continues it. Any other field is `400`.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/runs \
@@ -108,17 +83,114 @@ curl -X POST http://127.0.0.1:8000/runs \
 
 <include cwd lang="text" meta='title="POST /runs"'>../docs/snippets/http_api.start.out</include>
 
-<include cwd lang="text" meta='title="POST /runs/greet-1/label"'>../docs/snippets/http_api.label.out</include>
+The body is the `RunResult`: the run's `status`, each step's output and what it was charged. With `--queue` the answer is `202` `{"run_id", "status": "queued"}` and a worker starts the run: see [Queue and drain](#queue-and-drain).
 
-<include cwd lang="text" meta='title="POST /runs/greet-1/retry"'>../docs/snippets/http_api.retry.out</include>
+A run id follows the rule Python and the CLI use: any text that is not blank (spaces around it are dropped), holds no `:`, and does not start with `keel|`. In a path it is one segment, so quote it: `a/b` is `/runs/a%2Fb`. A bad id is `400`.
 
-<include cwd lang="text" meta='title="GET /runs/greet-1, until the run is posted again"'>../docs/snippets/http_api.status-queued.out</include>
+### Status codes on `POST /runs`
 
-<include cwd lang="text" meta='title="POST /runs/greet-1/cancel, on a done run"'>../docs/snippets/http_api.cancel-done.out</include>
+Without `--queue`. For a status word (`done`, `waiting`, `denied`, `failed`, `cancelled`, `interrupted`) the body is the `RunResult`; for an error it is `{"error", "detail"?}`.
 
-### Approve a waiting run
+| Code | When |
+| --- | --- |
+| `200` | `done`: every step finished, or replayed. |
+| `202` | `waiting`: the run reached a wait or an approval. Post it again after the signal or decision. |
+| `400` | Bad JSON, a missing `task`, a bad run id, `input` not an object, `tenant` not text, a field the body does not take, `tenant does not match the task`, or a body that cannot be stored (`NaN`, nesting deeper than 64, invalid UTF-8). Nothing was created or charged. |
+| `401` | `Unauthorized`: the token is missing or wrong. |
+| `402` | `BudgetExceeded`: the run does not fit a cap. |
+| `403` | `denied`: a person denied an approval. Also `PermissionDenied` (a tool step's system is not allowed), `host is not allowed`, and `cross-site request refused`. |
+| `404` | `unknown task`: the name is not in the task table. |
+| `408` | `Request Timeout`: the request stalled for 2 seconds, or took longer than `--request-seconds`. |
+| `409` | `failed` (a check failed or a wait timed out) or `cancelled`. Also `LeaseHeld` (the id is running or its lease is live: post again later; `detail` says until when, where that is known), `Fenced` (another process took the run over; this start stored nothing), `Conflict` (the id was cancelled, or the queue holds another task, input or tenant for it), `InputMismatch` (another input or tenant than the run started with) and `TaskChanged` (nothing changed). |
+| `413`, `415` | A body larger than 65536 bytes; a `Content-Type` that is not `application/json`. |
+| `422` | `PolicyError`: the policy rejected the run, or a cap is set under a variable Keel no longer reads. |
+| `429` | `LoopLimit`: a wrapped or SDK run reached `max_turns`, `max_tool_calls` or `max_repeats`. Nothing was sent. `keel runs tick` does not start it again. |
+| `500` | `InternalError`, with `run_id` and a `detail` that names `GET /runs/<id>`. A step that raised is also `500`, and `GET /runs/<id>` then reads `failed` with the step and the error. The traceback is on the server's stderr, with no timestamp or request id: see [Operating it](/docs/guides/production#operating-it). |
+| `503` | `interrupted`: the server began draining, or the run is paused. Also `Busy` (no free worker, a full queue, or `--max-requests` reached; `detail` says which) and `SchemaMismatch` (run `keel migrate`). `Retry-After: 1`. A paused run stays paused until someone resumes it, so back off instead of posting it every second. |
 
-Start a run that waits for a person, read the request it waits on, and approve that request. The task is `review` in `docs/snippets/my_tasks.py`, and the requests are in `docs/snippets/http_api.py`:
+### Name the tenant
+
+`"tenant": "acme"` in the body of `POST /runs` is the tenant the run is for. A task function reads it as `call.tenant` and passes it on:
+
+```python
+def follow_up(call):
+    return run(..., store=call.store, run_id=call.run_id, input=call.input or None,
+               tenant_id=call.tenant, policy=POLICY)
+```
+
+The run is then checked exactly as a start from your own code is: the tenant's allow list and cap in the policy apply, and a tenant the policy does not name may use nothing (`403` `PermissionDenied`). The tenant is part of the run, like its input. A later `POST` for the same run may leave `tenant` out, and `call.tenant` is then the run's own; one that names another tenant is `409` `InputMismatch`. A function that does not pass `call.tenant` to `run()` starts the run with no tenant, whatever the body said.
+
+An `App` runs for the `tenant_id` it was built with. A body that names another tenant for an `App` task is `400` `tenant does not match the task`.
+
+The token still reads and drives every tenant's runs. `tenant` says whose run it is; it does not check who is asking.
+
+## Read a run
+
+`GET /runs/<id>` answers `200` and the run's status as JSON, or `404`. There is no route that lists runs: see [What the API does not do](#what-the-api-does-not-do).
+
+### The status body
+
+<include cwd lang="text" meta='title="GET /runs/greet-1"'>../docs/snippets/http_api.status.out</include>
+
+The body is the one `keel runs show --json` prints.
+
+| Field | Meaning |
+| --- | --- |
+| `task`, `tenant` | The task name the run started under and the tenant it runs for, each `""` when it has none. |
+| `status` | One of the [statuses](/docs/reference/how-a-run-works#statuses). A tool step the allow list refused also reads `denied`. |
+| `ready` | `true` when a start would move the run on: post it again. A wrapped or SDK run with no `task` must be started again from your code. |
+| `charged_usd`, `settled_usd`, `reserved_usd`, `settled` | What the run counts against its cap (settled plus reserved), each part, and how many charges settled. |
+| `spend_cap`, `stopped_by_cap`, `stopped_by_limit` | The run's cap, or `null`, and whether a spend cap or a loop limit stopped it. |
+| `own`, `with_children`, `child_runs` | The run's own spend, and the spend with every run below it. |
+| `input` | The input the run was started with, masked as the report masks it. |
+| `waiting_on` | `{"step", "kind", "deadline", "request", "call"}` for a `waiting` run, else `null`. See the notes below. |
+| `wait` | For a `waiting` run: `{"name", "kind", "occurrence", "step", "request"?}`, the wait row as stored, else `null`. |
+| `reopened` | Each time a start reopened the run because its step list had a step the run never ran. |
+| `steps` | The run's steps in task order, as in the report: `name`, `kind`, `at`, `status`, `result` and `attempts`. See the notes below. |
+| `failed` | For a `failed` run: `{"step", "error", "message", "reasons", "checks"}`, plus `cap` (`{kind, window, limit, spent, amount}` and the tenant or provider) when a spend cap stopped it. |
+| `last_refusal` | `{"error", "message", "at"}`: the latest queued start the run refused, or `null`. |
+| `paused` | `"paused by NAME"`, or `""`. |
+
+In `waiting_on`:
+
+- `request` is on an approval only: the id an approve or deny must name.
+- `call` is on an approval that has something to show. For a tool call's approval it is the tool and its arguments as the approver sees them, with registered secrets and known credential formats masked. For an approval step given `shows=` it is `{"shows": {...}}`.
+
+In `steps`:
+
+- Every step has a `status`: `done`, `error`, `skipped`, `denied`, `pending` or `started`. `started` is a step that began and has no outcome yet: it is running now, or its worker stopped inside it.
+- A tool step also has `tool`.
+- A refused step has `denied`: `{system, access, reason, by, at, note}`.
+- A wait or approval step has `wait`, what it waits for in words. An approval also has `request` and `call`.
+
+A run `--queue` accepted reads `queued` from the moment of the `202`, on every server that shares the store and in `keel runs show` and `keel runs list`, until a worker starts it; then `running`. Before its first start it has no steps and no spend, and `input` is the input it was queued with.
+
+### Report, trace and cursor
+
+Each answers `200`, or `404` for a missing id.
+
+| Request | Body |
+| --- | --- |
+| `GET /runs/<id>/report` | The JSON of `run_report`: steps, results, every try, waits, approvals, failed checks, errors, refusals, operator actions, labels and spend. |
+| `GET /runs/<id>/trace` | `nodes` and `markers`. A node is the run, a step, or one try of a step that took more than one, each with `start`, `end`, `took`, `cost`, tokens and `marks`. `markers` are points on the time axis. |
+| `GET /runs/<id>/cursor` | `{"run_id", "cursor"}`. The cursor changes whenever anything of the run is written. |
+
+## Decide and control a run
+
+None of these starts the run: it goes on when it is posted again, or at the next `keel runs tick`. An approval, a denial, a retry and a cancel each append an `operator_action` event with `action`, `by`, `at`, `step` and `note`, which the report shows.
+
+`approve`, `deny` and `retry` answer `400` when `step` or `by` is missing, and `409` `{"error": "Refused", "detail"}` when the run's state does not allow the action.
+
+### Approve or deny
+
+`POST /runs/<id>/approve` or `/deny`, with the body `{"step", "by", "request", "note"?}`.
+
+| Field | Meaning |
+| --- | --- |
+| `step` | The approval's name, such as `review.send.0`, or its label, `review`. |
+| `request` | The id of the request decided on: `waiting_on.request` in `GET /runs/<id>`. |
+
+Read the request the run waits on, then decide it:
 
 <include cwd lang="text" meta='title="GET /runs/review-1, while it waits"'>../docs/snippets/http_api.status-waiting.out</include>
 
@@ -130,9 +202,99 @@ curl -X POST http://127.0.0.1:8000/runs/review-1/approve \
 
 <include cwd lang="text" meta='title="POST /runs/review-1/approve"'>../docs/snippets/http_api.approve.out</include>
 
-The run goes on when it is posted again. An approve on a run that waits on no approval is refused:
+| Code | When |
+| --- | --- |
+| `200` | The decision is stored. The body has `decision`, `by`, `at`, `note` and `step`. The same decision by the same `by` again is `200` and adds no event. |
+| `400` | `step`, `by` or `request` is missing. |
+| `409` `StaleRequest` | `request` is not the request asked now: it was asked again since, or it is another run's. Nothing is stored. |
+| `409` `Refused` | The run's state does not allow the decision, as below. |
 
 <include cwd lang="text" meta='title="POST /runs/greet-1/approve, on a run that waits on no approval"'>../docs/snippets/http_api.approve-refused.out</include>
+
+### Retry
+
+`POST /runs/<id>/retry`, with the body `{"step", "by", "note"?, "only"?: [step, ...]}`, marks a stopped run to run again from `step`. It answers `200` with the mark:
+
+<include cwd lang="text" meta='title="POST /runs/greet-1/retry"'>../docs/snippets/http_api.retry.out</include>
+
+The run reads `queued` until it is posted again:
+
+<include cwd lang="text" meta='title="GET /runs/greet-1, until the run is posted again"'>../docs/snippets/http_api.status-queued.out</include>
+
+The retry's event also has `was`, `{status, step, error, message, at}`: why the run had stopped. It stays on record after the retry clears the failed step.
+
+### Cancel
+
+`POST /runs/<id>/cancel`, with the body `{"by", "note"?}`, cancels as `keel runs cancel` and `cancel_run` do.
+
+| Code | When |
+| --- | --- |
+| `200` `{"run_id", "status": "cancelled"}` | The run is cancelled. A queued run is taken off the queue. A second cancel is `200` and keeps the first `by`. |
+| `409` `Finished` | The run is `done`. |
+| `404` | Neither the store nor the queue holds the run. |
+
+<include cwd lang="text" meta='title="POST /runs/greet-1/cancel, on a done run"'>../docs/snippets/http_api.cancel-done.out</include>
+
+### Pause and resume
+
+`POST /runs/<id>/pause` and `POST /runs/<id>/resume`, each with the body `{"by", "note"?}`.
+
+| Request | Code | When |
+| --- | --- | --- |
+| `pause` | `200` `{"run_id", "paused": true, "pause": {...}}` | The run is paused. |
+| `pause` | `409` `PauseRefused` | The run is `done` or `cancelled`. |
+| `resume` | `200` `{"run_id", "paused": false}` | The pause is lifted. Nothing is started. |
+| `resume` | `409` `PauseRefused` | The run is not paused. |
+| either | `404` | The run is unknown. |
+
+- A running run stops at its next step boundary and reads `interrupted`. A waiting run keeps its status.
+- While paused, the status body's `paused` reads `paused by NAME`, and `POST /runs` for the run answers `503` with an `interrupted` `RunResult`.
+- A tenant is paused from the CLI or Python only.
+
+### Label
+
+`POST /runs/<id>/label`, with the body `{"verdict": "hit" or "miss", "by", "step"?, "note"?}`, answers `200` with the label. A bad verdict is `400`, and a step the run does not have is `404` `{"error": "unknown step"}`.
+
+<include cwd lang="text" meta='title="POST /runs/greet-1/label"'>../docs/snippets/http_api.label.out</include>
+
+### Release a stuck hold
+
+`POST /holds/<id>/release`, with the body `{"by", "note"?}`, releases a stuck hold as `keel runs release-hold` does. `<id>` is the hold's spend row id from `GET /health`.
+
+| Code | When |
+| --- | --- |
+| `200` `{"released": true, "hold": {...}}` | The hold is released. A late answer from its call still records its charge, which counts again. |
+| `409` `Refused` | The row is not a stuck hold: settled, released, leased, a step's, or renewed in the last hour. |
+| `404` | The id is not a whole number. |
+
+## The dashboard and the pool
+
+`GET /pool` answers `200` `{"workers", "busy", "draining"}`, plus `queued` with `--queue`:
+
+<include cwd lang="text" meta='title="GET /pool"'>../docs/snippets/http_api.pool.out</include>
+
+The dashboard pages answer `200` with HTML. [The dashboard](/docs/guides/dashboard) shows them.
+
+| Request | Page |
+| --- | --- |
+| `GET /`, `GET /ui` | The overview: runs by status, approvals waiting on a person, spend by tenant against its cap, recent refusals and failures, and stuck holds with a Release button. It reads the newest 2000 runs. |
+| `GET /ui/runs` | The run list, 50 at a time. |
+| `GET /ui/runs/<id>` | One run, with buttons that send the `POST` routes above. An unknown run gets the page with `404`. `?offset=N` moves the run list beside it. |
+
+`GET /ui/runs` takes these query parameters:
+
+| Parameter | Keeps |
+| --- | --- |
+| `?status=` | One status. `paused` keeps paused runs. |
+| `?tenant=` | One tenant. |
+| `?q=` | Runs whose id, tenant, task or input holds the text. |
+| `?offset=N` | Skips N matches. |
+
+## Rules for every route
+
+- Only `GET` and `POST` are served, plus `HEAD /healthz`. Any other method is `405` with an `Allow` header.
+- A `POST` a browser sent from another site (`Origin` not the server's own, or `Sec-Fetch-Site` of `cross-site` or `same-site`) is `403`. curl and server-side code are not affected.
+- Every reply has `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`, so no browser or proxy keeps a run's input or an approval's arguments. A request that does not parse (a malformed request line, a header block that is too long) gets the same headers and a JSON body.
 
 ## Flags
 
@@ -159,11 +321,19 @@ The run goes on when it is posted again. An approve on a run that waits on no ap
 
 ## Queue and drain
 
-- With `--queue`, a full queue returns `503`; a full worker pool does not. The same id and body posted again is accepted; a different body is `409` `Conflict`.
+- With `--queue`, a full queue returns `503`; a full worker pool does not. The same id and body posted again is accepted with `202`, whether the run is still queued (`"status": "queued"`) or a worker has it (`"status": "running"`), so a client that posts again after a timeout is told the run was accepted. A different task, input or tenant for a run that is queued or running is `409` `Conflict`. A run posted again while a worker has it is started once more after that start; a start of a finished run replays it and bills nothing.
+- An accepted run is in the store from the `202` on. `GET /runs/<id>`, `keel runs show` and `keel runs list` read it as `queued`, and `POST /runs/<id>/cancel` on any server takes it off the queue.
+- A queued run needs a `--queue` server to start it. While one is alive it stamps the store every 10 seconds. When none has for a minute, `GET /health` and `keel runs health` list the queued runs as `unserved_runs` and answer `503` and exit 1, and `keel runs tick` starts them with the task, input and tenant they were queued with. A `--queue` server started on the store later starts whatever is still queued.
 - A worker on any server that shares the store starts queued runs, oldest first. The run's own lease and fence let one start run it: a second start is refused and changes nothing. A job leaves the queue once its run stops where a new start would not move it on (`done`, `waiting`, `failed`, `denied`, `cancelled` or paused).
 - A `402`, `422` or `500` from a queued task shows on `GET /runs/<id>` as `failed` with the error, never as `404`. A start that an existing run refused, such as `TaskChanged`, leaves the run's status and shows as `last_refusal`.
 - On `SIGINT` or `SIGTERM` the server drains: a new `POST /runs` is `503`, cancel still works, and reads stay up until the in-flight run finishes or `KEEL_DRAIN_SECONDS` (default 25) pass. Queued jobs stay in the store for another server on the same store and schema.
 - If you set `KEEL_POLICY` or `KEEL_TOOL_ALLOW`, include every system your tasks touch, or those steps are refused.
+
+## What the API does not do
+
+- **No route lists runs, approvals or spend.** `GET /runs`, runs by tenant, the approvals waiting on a person and spend by tenant against its cap are on the dashboard (`/ui`, `/ui/runs?tenant=`) as HTML, and in `keel runs list --json` (each run has `task` and `tenant`), `pending_approvals()` and `list_runs()` from Python.
+- **No route runs tick, sends a signal or pauses a tenant.** Use `keel runs tick`, `keel runs signal` and `keel runs pause --tenant`, or the Python functions. `keel runs tick` imports your task table, so the machine that runs it needs your code.
+- **No access log, no request ids, no metrics route and no rate limit.** See [Operating it](/docs/guides/production#operating-it).
 
 ## Next
 

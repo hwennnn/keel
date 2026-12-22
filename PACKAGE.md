@@ -4,7 +4,7 @@ Keel is a Python library that puts guardrails on the AI agent you already have. 
 model client and the tools, and adds spend caps, writes that happen once, permissions,
 approvals and a record of every run.
 
-No server and no account: runs are stored in a SQLite file. Alpha (0.1.0): the API can still
+No server and no account: runs are stored in a SQLite file. Alpha (0.1.1): the API can still
 change.
 
 The distribution is `keel-runtime` and the import is `keel`.
@@ -37,15 +37,21 @@ def send(to: str, body: str) -> str:  # your tool
     return "sent"
 
 
-def agent_loop(client, tools) -> str:  # your loop: call the model until it stops asking for tools
+def agent_loop(client, tools) -> str:  # your loop: stops when no tool is asked for
     messages = [{"role": "user", "content": "Send Ana a follow-up."}]
     while True:
-        reply = client.messages.create(model="claude-haiku-5-5", max_tokens=1024, messages=messages)
+        reply = client.messages.create(
+            model="claude-haiku-5-5", max_tokens=1024, messages=messages
+        )
         if reply.stop_reason != "tool_use":
             return reply.content[0].text
         calls = [b for b in reply.content if b.type == "tool_use"]
         results = [
-            {"type": "tool_result", "tool_use_id": b.id, "content": tools[b.name](**b.input)}
+            {
+                "type": "tool_result",
+                "tool_use_id": b.id,
+                "content": tools[b.name](**b.input),
+            }
             for b in calls
         ]
         messages.append({"role": "assistant", "content": reply.content})
@@ -53,20 +59,29 @@ def agent_loop(client, tools) -> str:  # your loop: call the model until it stop
 
 
 ask = ToolCall("t1", "send", '{"to": "ana@oakline.example", "body": "Hi Ana"}')
-client = FakeMessages([ScriptedTurn(tool_calls=(ask,)), ScriptedTurn(content="Sent.")])  # stand-in
+turns = [ScriptedTurn(tool_calls=(ask,)), ScriptedTurn(content="Sent.")]
+client = FakeMessages(turns)  # stand-in
 
 # Keel: each turn is capped and stored, and each send waits for a person.
 tools = {"send": durable_tool(send, system="mail", approval="review")}
 for start in ("first start", "after sam approves"):
     print(start)
-    with wrap_messages(client, store="agent.sqlite", run_id="email-ana", spend_cap=0.05) as guarded:
+    with wrap_messages(
+        client, store="agent.sqlite", run_id="email-ana", spend_cap=0.05
+    ) as guarded:
         try:
             answer = agent_loop(guarded, tools)  # your loop, unchanged
             print(f"  {answer} Model calls in all: {len(client.calls)}")
         except RunSuspended:  # the process may exit here and wait for days
             (asked,) = pending_approvals("agent.sqlite", "email-ana")
             print(f"  waiting on {asked['step']}: {asked['arguments']}")
-            approve("agent.sqlite", "email-ana", asked["step"], by="sam", request=asked["request"])
+            approve(
+                "agent.sqlite",
+                "email-ana",
+                asked["step"],
+                by="sam",
+                request=asked["request"],
+            )
 ```
 
 ```text
@@ -93,7 +108,7 @@ have a page for each.
 
 ## Status and limits
 
-- Alpha, version 0.1.0, Python only.
+- Alpha, version 0.1.1, Python only.
 - No streaming: a streamed call is refused before anything is sent. That is `stream=True` and `messages.stream()` on `wrap_messages`, `stream=True` on `wrap_openai`, and the agent SDK adapters' stream methods.
 - A wrapped loop has no `when` rules (run a step only if a condition holds) and no check steps (a last step that reads the real system, so the run is done only if it passes). Both need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps), where Keel runs the steps.
 - A tool whose write cannot be read back can still write twice after a crash.
@@ -101,7 +116,8 @@ have a page for each.
 
 ## Next steps
 
-- [Quickstart](https://hwennnn.github.io/keel/docs/getting-started/quickstart): an email agent's tool loop with Keel added, with an approval, a crash, a spend cap and a refused call.
+- [Quickstart](https://hwennnn.github.io/keel/docs/getting-started/quickstart): install Keel and run a loop under it.
+- [Run the full example](https://hwennnn.github.io/keel/docs/getting-started/examples): an email agent's tool loop with an approval, a crash, a spend cap and a refused call.
 - [Add Keel to your agent](https://hwennnn.github.io/keel/docs/add-keel): one page per guardrail, each with a before and an after.
 - [Why Keel](https://hwennnn.github.io/keel/docs/why-keel): when a provider spend limit, a tracing tool or Temporal is enough.
 - [Run in production](https://hwennnn.github.io/keel/docs/guides/production), and [on Temporal](https://hwennnn.github.io/keel/docs/guides/temporal).

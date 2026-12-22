@@ -65,7 +65,10 @@ Play back scripted turns as an Anthropic client would: `client.messages.create(.
 Pass it where a loop takes `anthropic.Anthropic()`, such as `wrap_messages`. `turns`
 is the list `FakeLLM` takes for one transcript: the turn returned is chosen by how many
 assistant messages the request's `messages` hold, so a replayed or retried request gets
-the same turn again. A turn's `content` becomes a `text` block, and each of its
+the same turn again. A request that does not extend the one before it, such as a trimmed
+history or a helper call with a conversation of its own, gets the next turn in call
+order, so script the turns in the order the loop asks for them. A turn's `content`
+becomes a `text` block, and each of its
 `tool_calls` a `tool_use` block whose `input` is the call's JSON `arguments`;
 `stop_reason` is `tool_use` when the turn has calls, else `end_turn`.
 
@@ -92,7 +95,9 @@ Play back scripted turns as an OpenAI client would, for Chat Completions and Res
 Pass it where a loop takes `openai.OpenAI()`, such as `wrap_openai`; `FakeMessages`
 is the same thing for an Anthropic loop. `client.chat.completions.create(...)` returns
 the turn chosen by how many assistant messages the request's `messages` hold, so a
-replayed or retried request gets the same turn again. `client.responses.create(...)`
+replayed or retried request gets the same turn again; a request that does not extend the
+one before it (a trimmed history, a helper call with a conversation of its own) gets the
+next turn in call order. `client.responses.create(...)`
 chooses by `previous_response_id` (the turn after the one that id names), else by how
 many assistant messages and function calls `input` holds. A turn's `tool_calls`
 become `tool_calls` on the chat message, or `function_call` items in the Responses

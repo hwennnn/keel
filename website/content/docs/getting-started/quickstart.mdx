@@ -1,36 +1,29 @@
 ---
 title: Quickstart
-description: Run an email agent's plain tool loop with Keel added in a few lines, offline. You see an approval decided by its request id, a crash where the email is still sent once, a spend cap refusing a call, a refused tool and the run's record.
+description: Install Keel from PyPI and run a tool loop under it, offline. A send waits for a person's approval, you approve it by its request id, and you read the run's record.
 ---
 
-After this page you have run a tool loop under Keel, approved a send by its request id, and read one run's record. The loop is an email agent: first the short program from the README, then the full example, which also reads a contact, reads past threads and searches the company's news.
-
-Everything is offline: scripted turns stand in for the model, and the CRM, inbox, news search and mail server are local. You need Python 3.11 or newer. The full example runs in under a second.
+After this page you have installed Keel, run a tool loop under it, approved a send, and read the run's record. You need Python 3.11 or newer and nothing else: no clone, no server, no API key. A scripted fake stands in for the model.
 
 <Steps>
 <Step title="Install">
 
-Keel is alpha (0.1.0). The package on PyPI is `keel-runtime`; the import name and the command are `keel`. The examples on this page live in the repository, so clone it first:
-
 ```bash
-git clone https://github.com/hwennnn/keel.git && cd keel
 python3 -m venv .venv && source .venv/bin/activate
 python -m pip install keel-runtime
 ```
 
-In your own project you need only the last line. Keel does not install `anthropic` or `openai`: keep the one you use.
-
-The core install needs no server: runs are stored in a SQLite file. The dashboard needs the `serve` extra. The extras are in [Configuration](/docs/reference/configuration).
+Keel is alpha (0.1.1). The package on PyPI is `keel-runtime`; the import name and the command are `keel`. Keel does not install `anthropic` or `openai`: keep the one you use. Runs are stored in a SQLite file, so there is no server to start. The extras, such as `serve` for the dashboard, are in [Configuration](/docs/reference/configuration).
 
 </Step>
-<Step title="Run the short loop">
+<Step title="Run a loop under Keel">
 
-This is the README's program: your tool loop with one tool, `send`, and Keel around the client and the tool. It runs anywhere Keel is installed:
+Save this as `agent.py`. It is a tool loop with one tool, `send`, and Keel around the client and the tool:
 
 <include cwd lang="python" meta='title="docs/snippets/readme_loop.py"'>../docs/snippets/readme_loop.py</include>
 
 ```bash
-python docs/snippets/readme_loop.py
+python agent.py
 ```
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/readme_loop.out</include>
@@ -40,62 +33,30 @@ The first start stops at the send, which waits for a person; a real process coul
 The program writes `agent.sqlite` in the current folder. Run it again and both starts print `Sent. Model calls in all: 0`: the run is finished, so every call is read from the store. Delete `agent.sqlite` to start over.
 
 </Step>
-<Step title="Read the full loop">
-
-`examples/email_loop.py` is the same agent with four tools. Its loop is written the usual way, and nothing in it knows about Keel:
-
-<include cwd lang="python" meta='title="examples/email_loop.py (your loop)"'>../examples/email_loop.py#loop</include>
-
-Before Keel, `TOOLS` was a dict of the four functions. These are the lines Keel adds. `wrap_messages` wraps the client, and `durable_tool` wraps each tool with the system it touches:
-
-<include cwd lang="python" meta='title="examples/email_loop.py (the lines Keel adds)"'>../examples/email_loop.py#keel</include>
-
-In your code `client` is `anthropic.Anthropic()`. Here it is `FakeMessages`, which plays back scripted turns.
-
-</Step>
-<Step title="Run the full example">
-
-```bash
-python -m examples.email_loop
-```
-
-<include cwd lang="text" meta='title="Output"'>../docs/snippets/email-loop.out</include>
-
-</Step>
-<Step title="Read what happened">
-
-A tenant is the customer a run is for: here `north` and `trial`.
-
-| Contact | What you saw | The line that did it | Guardrail |
-| --- | --- | --- | --- |
-| ana | A first contact, so `send` waits until sam approves. A new process starts the run again and dies right after the mail server took the email. The next start reads the first two turns from the store without calling the model, and `find_sent` finds the email, so it is sent once. | `approval="review", approval_when=first_contact`, `reconcile=find_sent` | [Approval](/docs/add-keel/approval), [safe retries](/docs/add-keel/retries), [crash](/docs/add-keel/crash) |
-| gus | The model keeps asking for the news. Four searches at $0.01 spend $0.04 of the run's $0.05 cap with the turns, and the fifth does not fit, so it is refused before it runs. | `spend_cap=0.05`, `cost=0.01` | [Spend](/docs/add-keel/spend) |
-| di | Tenant `trial` may read mail but not send it, so `send` is refused and nothing is sent. | `tenant_tools={..., "trial": ...}`, `system="mail"` | [Permissions](/docs/add-keel/permissions) |
-| ana | The record: every turn and tool call, the approval, and $0.01 spent. | `store=store` | [The run record](/docs/add-keel/record) |
-
-</Step>
 <Step title="Read the record">
 
-Keep the store with `--dir`, then ask for ana's report:
+Every model call, tool call, charge and approval of the run is in the store:
 
 ```bash
-python -m examples.email_loop --dir examples/.data/loop
-keel runs report email-ana --store examples/.data/loop/agent.sqlite
+keel runs report email-ana --store agent.sqlite
 ```
 
-`examples/.data/` is ignored by git. The runs in a kept store are finished, so a second run with the same `--dir` stops with one line that says so: delete the folder or pass another.
+While a run waits, `keel runs show email-ana --store agent.sqlite` prints the request and the command that approves it, so a person can decide from a shell.
 
-<include cwd lang="markdown" meta='title="Output"'>../docs/snippets/email-loop-report.out</include>
+</Step>
+<Step title="Put it around your own loop">
 
-Step 7 is the send after the crash: Keel asked the mail server first, found the email, and did not send it again.
+In your code `client` is `anthropic.Anthropic()` (`wrap_openai` does the same for OpenAI), and `agent_loop` is the loop you already have. [From a plain loop to a guarded one](/docs/guides/from-a-plain-loop) adds one guardrail at a time.
 
-With the `serve` extra installed (`pip install "keel-runtime[serve]"`), `keel serve --store examples/.data/loop/agent.sqlite` shows the same runs in [the dashboard](/docs/guides/dashboard).
+<Warning>
+Let Keel's stops leave your loop. `RunSuspended`, `ApprovalDenied`, `LoopLimit` and `BudgetExceeded` are ordinary exceptions, so a loop that hands every tool error back to the model with `except Exception` catches them too. Put `except KeelError: raise` before the broad `except`. If the loop catches one anyway, Keel refuses every later model call, tool call and wait in the block with the same error, so the loop cannot go on past a pending approval.
+</Warning>
 
 </Step>
 </Steps>
 
 ## Next
 
-- [From a plain loop to a guarded one](/docs/guides/from-a-plain-loop): the same loop, with one guardrail added at a time.
+- [Run the full example](/docs/getting-started/examples): the same agent with four tools, a crash, a spend cap and a refused tenant. It lives in the repository.
 - [Add Keel to your agent](/docs/add-keel): one page per guardrail, for the agent you already have.
 - [The step list](/docs/add-keel/steps), when you would rather Keel ran the steps: it adds `when` rules and check steps.

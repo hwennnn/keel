@@ -9,7 +9,7 @@ A plain loop leaves only the logs you wrote. A wrapped loop stores each model tu
 
 ## Wrap the loop
 
-The record needs no extra code. This agent's policy does not allow `mail`, so the run is refused at `send`:
+The record needs no extra code: a loop wrapped as in [Add Keel to your agent](/docs/add-keel) already has one. To have something to read, this agent's policy does not allow `mail`, so the run is refused at `send`:
 
 <include cwd lang="python" meta='title="docs/snippets/add_record.py"'>../docs/snippets/add_record.py#after</include>
 
@@ -21,9 +21,13 @@ The record needs no extra code. This agent's policy does not allow `mail`, so th
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/add_record.read.out</include>
 
-From a shell, `keel runs show` lists every stored step in order:
+The first line is the run's status and its spend against the cap. Then each step in order: the contact was read, the model drafted, and `send` was denied. The last line is why.
+
+From a shell, `keel runs show` prints the same run:
 
 <include cwd lang="text" meta='title="keel runs show email-ana --store PATH"'>../docs/snippets/add_record.show.out</include>
+
+The complete file is [`docs/snippets/add_record.py`](https://github.com/hwennnn/keel/blob/main/docs/snippets/add_record.py).
 
 ## Ways to read a run
 
@@ -37,7 +41,7 @@ From a shell, `keel runs show` lists every stored step in order:
 | A browser | `keel serve --store PATH`, which needs the `serve` extra: `pip install "keel-runtime[serve]"`. See [The dashboard](/docs/guides/dashboard). |
 | Your tracing tool | `keel.telemetry.instrument()`. See [Telemetry](/docs/guides/telemetry). |
 
-`wrap_openai` and the agent SDK adapters store the same record, keyed by the `run_id` you pass: see [Agent SDK integrations](/docs/guides/integrations). `keel serve` needs no `--app` to show a wrapped run.
+`wrap_openai` and the agent SDK adapters store the same record, under the `run_id` you pass: see [Agent SDK integrations](/docs/guides/integrations).
 
 ## How a wrapped run reads
 
@@ -50,7 +54,9 @@ From a shell, `keel runs show` lists every stored step in order:
 | `failed` | Anything else left the block: `BudgetExceeded`, `LoopLimit`, your own error. The report names it. |
 | `interrupted` | The process was killed inside the block. It reads `running` until its lease, the claim a live process keeps renewing, runs out 30 seconds later, then `interrupted`. |
 
-A wrapped run continues only when it is started again: from your code, with the same store and run id, or by `keel runs tick` when the wrapper was given `task=`. Keel's messages say "start it again from your code" for a run with no `task`. `input=` is stored with the run and shown in the report and on the dashboard.
+A run that stopped goes on only when it is started again: from your code, with the same store and run id, or by [`keel runs tick`](/docs/guides/production#wake-runs-with-tick) from cron, when you named the function that starts it with `task=`.
+
+Pass `input=` where you wrap the client to store what the run was asked to do. It is shown in the report and on the dashboard.
 
 ## What is stored
 

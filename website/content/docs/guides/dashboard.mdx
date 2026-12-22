@@ -3,13 +3,32 @@ title: The dashboard
 description: keel serve serves pages that show every run in a store, what needs a person, spend against caps, and buttons for the operator actions.
 ---
 
-After this page you can open the dashboard on a store, read each page, and act on a run from it.
+The dashboard is a set of web pages for the people who watch and approve an agent's work. After this page you can read each page, approve or deny a call that waits on you, and retry, pause or cancel a run.
 
-The dashboard is part of `keel serve`, which needs the `serve` extra (`pip install "keel-runtime[serve]"`). It is plain HTML that the server renders from the store: no build step, and nothing loaded from another host. It follows your system's light or dark setting.
+Four words are used throughout:
 
-## Open it on a demo store
+| Word | Meaning |
+| --- | --- |
+| Run | One job the agent did or is doing, such as writing one email. It has a name, such as `email-ana`. |
+| Step | One thing the run did: a question to the model (a turn), a tool call, an approval or a wait. |
+| Tenant | The customer or team a run is for. |
+| Spend cap | The most a run or a tenant may spend. A call that does not fit is refused before it is made. |
 
-The repository has an offline email agent with a seeder that fills a store with runs in every state. From a checkout, with Keel and its `serve` extra installed (`pip install "keel-runtime[serve]"`):
+If someone sent you a link to a run that waits on you, go straight to [Approve or deny](#approve-or-deny).
+
+## Open it
+
+| You have | Do this |
+| --- | --- |
+| A link from your team | Open it. Nothing to install. |
+| Your own store | Start `keel serve` as in [Run in production](/docs/guides/production#serve-tasks-over-http) and open `/`. It needs the `serve` extra: `pip install "keel-runtime[serve]"`. |
+| Nothing yet | Open the demo store below. |
+
+The pages are plain HTML that the server renders from the store, the file or database where Keel records every run. There is no build step, and nothing is loaded from another host. They follow your system's light or dark setting.
+
+### The demo store
+
+The repository has an offline email agent with a seeder that fills a store with runs in every state. This is the repository's example, so it needs [a clone](/docs/getting-started/examples) and the `serve` extra. From the clone:
 
 ```bash
 python -m examples.email_agent.demo --store demo.sqlite
@@ -17,88 +36,160 @@ KEEL_POLICY=examples/email_agent/policy.json \
   keel serve --store demo.sqlite --app examples.email_agent:TASKS --port 8765
 ```
 
-Open `http://127.0.0.1:8765/`. The seeder writes 16 runs for three tenants. Fourteen are the tool loop of the [quickstart](/docs/getting-started/quickstart) under `wrap_messages`: the page shows its turns as `turn 1`, `turn 2`, and each tool call by its tool, such as `send`. Two are the same agent as a [step list](/docs/add-keel/steps), with named steps. Every system the agent calls is a mock and the model is scripted, so nothing is sent and nothing is charged to you.
+Open `http://127.0.0.1:8765/`. Every screenshot on this page is from this store.
 
-On your own store, start `keel serve` as in [Run in production](/docs/guides/production#serve-tasks-over-http) and open `/`.
+The seeder writes 16 runs for three tenants. Every system the agent calls is a mock and the model is scripted, so nothing is sent and nothing is charged to you. Fourteen runs are the tool loop of [the full example](/docs/getting-started/examples): the page shows its turns as `turn 1`, `turn 2`, and each tool call by its tool, such as `send`. Two are the same agent as a [step list](/docs/add-keel/steps), with named steps.
 
 ## Overview
+
+The first page, at `/` and at `/ui`. Read it from the top: when waiting runs were last checked, a tile for each status, then four cards. Start with **Needs a person**, top left: those runs wait for someone like you.
 
 <Img src="/img/dashboard/overview-light.png" alt="The overview page: runs by status, approvals waiting on a person, spend by tenant against its cap, and recent refusals" className="rounded-lg border dark:hidden" />
 <Img src="/img/dashboard/overview-dark.png" alt="The overview page: runs by status, approvals waiting on a person, spend by tenant against its cap, and recent refusals" className="hidden rounded-lg border dark:block" />
 
-`/`, also at `/ui`, says when `keel runs tick` last read the store ("Last tick 3 min ago", or "No tick on record" when it never has; see [Know that tick runs](/docs/guides/production#know-that-tick-runs)). Then it answers four questions:
+The line under the title says when `keel runs tick` last read the store: "Last tick 3 min ago", or "No tick on record" when it never has. `tick` is the scheduled command that starts waiting runs again, so an old time means approved runs are sitting still: see [Know that tick runs](/docs/guides/production#know-that-tick-runs). Then the page answers four questions:
 
-- **How many runs are in each status.** Each tile opens the run list with that status. The tiles add up to the runs in the store: a paused run stays in its status's tile, which says how many of them are paused.
-- **What needs a person.** Every approval a run is waiting on, with the tool and a short summary of its arguments, and its deadline. A step list's approval is named by its step, such as `review`; a tool's approval by the call, such as `review.send.0`.
-- **What each tenant has spent.** Today's spend, and the total against the tenant's cap. The caps come from the policy file named by `KEEL_POLICY`, and from the policy of each served `App`. A cap per day or month reads "$0.10 of $0.60 a day (UTC) · $0.11 in all". A tenant with no cap in either place reads "no cap on record (one set only in code is not shown)".
-- **What was refused or failed.** Runs stopped by a spend cap, by a loop limit, by the allow list, by a denial or by an error, newest first, with the reason.
+- **How many runs are in each status.** Each tile opens the run list with that status, and says what the status means when you point at it. The tiles add up to the runs in the store: a paused run stays in its status's tile, which says how many of them are paused.
+- **What needs a person.** Every approval nobody has decided yet, with the tool and a short summary of its arguments, and its deadline. A step list's approval is named by its step, such as `review`; a tool's approval reads `review of send`, and its stored name, such as `review.send.0`, shows when you point at it. Once someone has decided, the run leaves the table and is listed under it as "Already decided, waiting to be started again" until its next start.
+- **What each tenant has spent.** Today's spend, and the total against the tenant's cap. The caps come from the policy file named by `KEEL_POLICY`, and from the policy of each served `App`. A cap per day or month reads "$0.10 of $0.60 a day (UTC) · $0.11 in all". A tenant with no cap in either place reads "no spend cap known to this page (one set only in the program's code is not shown)".
+- **What was refused or failed.** Runs stopped by a spend cap, by a loop limit, by the allow list (the list of systems the agent may touch), by a denial or by an error, newest first, with the reason. A run the allow list stopped and a run a person denied both have the status `denied`; this card and the run list say which it was.
 
-When a crash left a spend reservation with no lease over an hour ago, a **Stuck holds** card lists each one with its run, model and amount, and a **Release** button that does what `keel runs release-hold` does. Releasing frees the cap room the hold took. If the call answers after all, its charge is still recorded, marked late, and counts toward the caps again; nothing is lost from the bill. See [Know that tick runs](/docs/guides/production#know-that-tick-runs).
+Sometimes a fifth card appears, **Stuck holds**. Before each paid call Keel sets its cost aside under the cap; that is a hold. When a crash left a hold with no owner over an hour ago, the card lists it with its run, model and amount, and a **Release** button that does what `keel runs release-hold` does. Releasing frees the cap room the hold took. If the call answers after all, its charge is still recorded, marked late, and counts toward the caps again; nothing is lost from the bill. See [Know that tick runs](/docs/guides/production#know-that-tick-runs).
 
 The overview reads the newest 2000 runs and says so when the store holds more.
 
 ## Run list
 
+Every run, one per row. Look at the filters above the table and the status beside each run.
+
 <Img src="/img/dashboard/runs-light.png" alt="The run list, with filters for status, tenant and text" className="rounded-lg border dark:hidden" />
 <Img src="/img/dashboard/runs-dark.png" alt="The run list, with filters for status, tenant and text" className="hidden rounded-lg border dark:block" />
 
-`/ui/runs` lists runs with the newest activity first, 50 at a time. Filter by status, by tenant, and by text. The text is looked for in the run id, the tenant, the task name and the run's input.
+`/ui/runs` lists runs with the newest activity first, 50 at a time. Filter by status, by tenant, and by text.
+
+The text is looked for in the run id, the tenant, the task name and the run's input. It is not looked for in what a tool was called with, so a customer's name finds a run only when the run id, the tenant or the input holds it.
+
+What each status means:
+
+| Status | Meaning |
+| --- | --- |
+| `waiting` | Waiting for a person to approve or deny, for a signal, or for a time. |
+| `running` | A program is running it now. |
+| `queued` | Set to start again, by a retry or by the queue, and not started yet. |
+| `interrupted` | The program running it stopped part-way: a crash, a restart or a deploy. It continues from where it stopped at its next start. |
+| `failed` | It stopped on an error, a spend cap or a loop limit. |
+| `denied` | A person denied an approval, or the allow list refused a call. |
+| `cancelled` | Someone cancelled it. |
+| `done` | Every step finished. |
 
 ## One run
 
-`/ui/runs/<id>` is the page for one run. At the top: the banner (why the run is not moving), how long it took, what it cost, its tokens and steps, the actions and the spend. Below are four tabs.
+`/ui/runs/<id>` is the page for one run. From the top it has:
+
+1. **The banner,** which says why the run is not moving.
+2. **Four numbers:** how long it took, what it cost, its tokens and its steps.
+3. **The actions and the spend.**
+4. **Four tabs:** Trace, Events, Report and JSON.
+
+### The banner
+
+| The run is | The banner shows |
+| --- | --- |
+| Waiting | What it waits on. |
+| Waiting, with its approval decided | Who decided, what and when, until its next start. |
+| Failed | The step and the error in words, then the error's name. |
+| Interrupted, queued, denied or cancelled | What happened, and who did it. |
+| Done or running | No banner. |
+
+Each banner also says who starts the run again. For a task `keel serve` knows, that is a worker or `keel runs tick`. A wrapped loop or an agent SDK run reads "run by its own program" beside its status: only that program starts it again.
+
+### The numbers
+
+The Steps number counts the run's steps. Under it, "tried 6 times in all" adds up every try of every step, and "read back, not run again" counts the steps a later start read from the store (`replayed` in the trace). [What the numbers mean](#what-the-numbers-mean) has the rest.
+
+### The tabs
 
 - **Trace.** The run as a tree beside a timeline. Each row is a model turn, a tool call, an approval or a wait, with its status, how long it took and what it cost. A step with more than one try has a row per try under it. Marks say `replayed` (a later start read it from the store), `reconciled` (the write was found already made), `refused`, `retried`, or `asked again` (an approval whose call changed, or a rerun ran past it, so the earlier decision no longer holds). A long wait for a person is squeezed so the work stays readable; untick **Squeeze waiting time** for the real scale.
-- **Events.** Everything that happened, in order: each start, each try, approvals, refusals, operator actions and labels. The approvals, refused calls and operator actions are also listed in full here.
+- **Events.** Everything that happened, in order: each start, each try, approvals, refusals, operator actions and labels. The approvals, refused calls and operator actions are also listed in full here. A retry clears the failed step's own record so that the step can run again, and its line here keeps what had failed: "Dana asked to run again from tool:send:0. Until then the run had failed at tool:send:0 with MailDown: the mail server answered 503." The trace keeps a row for that failure too, marked `before a retry`.
 - **Report.** The same report as `keel runs report`.
 - **JSON.** Links to `GET /runs/<id>/report` and `GET /runs/<id>/trace`, and the stored blocks.
+
+This is the Trace tab of `email-gus`. Read down the left for what the run did, in order: five model turns (M) and four paid news searches (T). Read across for each step's status, time and cost. The bars on the right show when each step ran.
 
 <Img src="/img/dashboard/run-trace-light.png" alt="The trace of email-gus: five model turns and four paid news searches as a tree beside a timeline, each with its status, time and cost" className="rounded-lg border dark:hidden" />
 <Img src="/img/dashboard/run-trace-dark.png" alt="The trace of email-gus: five model turns and four paid news searches as a tree beside a timeline, each with its status, time and cost" className="hidden rounded-lg border dark:block" />
 
-Click a row, or move with the arrow keys, to open its panel: its times, tokens, cost and tries, then tabs for its output, its input, each try with its own error, its spend rows and the raw record. A model call's request is not stored, only its hash, so its Input tab lists the steps it could see. A wrapped loop's tool call shows the arguments its turn asked for. An approval's Input tab shows the call it decides on, and for a step-list tool what the tool reads besides its arguments (`reads`); its Output tab says who decided and when it was asked again. Text is shown as it was stored, with known secrets scrubbed.
+Click a row, or move with the arrow keys, to open its panel. The panel has the step's times, tokens, cost and tries, then five tabs:
+
+| Panel tab | Shows |
+| --- | --- |
+| Output | What the step produced. For an approval: who decided, and when it was asked again. |
+| Input | For a tool call in a wrapped loop: the arguments its turn asked for. For an approval: the call it decides on, and for a step-list tool what the tool reads besides its arguments (`reads`). For a model call: the steps it could see, because the request itself is not stored, only its hash. |
+| Tries | Each try with its own error. |
+| Spend | The step's spend rows. |
+| Raw | The stored record as it is. There a model's tool call keeps its arguments as JSON text, which can hold `\u` codes. |
+
+Text is shown as it was stored and in the script it was written in, with known secrets scrubbed.
+
+This is the panel for turn 2 of `email-ana`. Look at the mark `replayed`, and at the `send` call the turn asked for, with its arguments:
 
 <Img src="/img/dashboard/run-detail-light.png" alt="The panel for turn 2 of email-ana: replayed, 188 tokens in, and the send call it asked for with its arguments" className="rounded-lg border dark:hidden" />
 <Img src="/img/dashboard/run-detail-dark.png" alt="The panel for turn 2 of email-ana: replayed, 188 tokens in, and the send call it asked for with its arguments" className="hidden rounded-lg border dark:block" />
 
 While a run is running, waiting or queued, the page checks `GET /runs/<id>/cursor` every 2 seconds (every 30 in a background tab) and redraws when the run changes, keeping the row you selected.
 
-`email-ana`, the quickstart's run. It waited for sam's approval, and the process died right after the mail server took the email. The next start read the turns and tool calls from the store, and the send found the email already sent, so it was sent once:
+### Two runs to read
+
+**A run that finished after a crash: `email-ana`.** It waited for sam's approval, and the process died right after the mail server took the email. The next start read the turns and tool calls from the store, and the send found the email already sent, so it was sent once. Look at the marks in the trace: the early steps are `replayed`, the `review` row is approved, and the `send` row is `reconciled`, which means the email was found already sent:
 
 <Img src="/img/dashboard/run-done-light.png" alt="The email-ana run, done: three model turns, the contact, history and paid news search, the approval by sam, and a send that found its email already sent" className="rounded-lg border dark:hidden" />
 <Img src="/img/dashboard/run-done-dark.png" alt="The email-ana run, done: three model turns, the contact, history and paid news search, the approval by sam, and a send that found its email already sent" className="hidden rounded-lg border dark:block" />
 
-`email-mia`, waiting on the approval of its send, `review.send.0`. The banner shows the call it waits on, the tool and its arguments as the approver sees them, next to Approve and Deny:
-
-<Img src="/img/dashboard/run-waiting-light.png" alt="The email-mia run, waiting on the approval of its send, with Approve and Deny offered" className="rounded-lg border dark:hidden" />
-<Img src="/img/dashboard/run-waiting-dark.png" alt="The email-mia run, waiting on the approval of its send, with Approve and Deny offered" className="hidden rounded-lg border dark:block" />
-
-`email-gus`, whose model kept asking for the news. Four searches at $0.01 spent $0.04 of its $0.05 cap with the turns, and the fifth did not fit, so it was refused before it ran:
+**A run a spend cap stopped: `email-gus`.** Its model kept asking for the news. Four searches at $0.01 spent $0.04 of its $0.05 cap with the turns, and the fifth did not fit, so it was refused before it ran. Look at the red banner, which names the cap, and at the Cost number:
 
 <Img src="/img/dashboard/run-spend-cap-light.png" alt="The email-gus run, stopped at its $0.05 spend cap after four paid searches: the fifth search was refused before it ran" className="rounded-lg border dark:hidden" />
 <Img src="/img/dashboard/run-spend-cap-dark.png" alt="The email-gus run, stopped at its $0.05 spend cap after four paid searches: the fifth search was refused before it ran" className="hidden rounded-lg border dark:block" />
 
 ## Act on a run
 
-Type your name, add a note if you want one, and press a button. The page sends the same request as the [HTTP API](/docs/reference/http): `POST /runs/<id>/approve`, `deny`, `cancel`, `retry`, `pause` or `resume`, with your name as `by`.
-
-- **Approve and Deny** also send the id of the request the page shows. A request asked again since (a rerun, a changed default or output) is refused, and the page says to read it again.
-- **A button that does not apply** is greyed out, and says why when you point at it. For example, retry is off while the run is running.
-- **Retry from** lists the steps by the names the trace gives them.
-
-**Hit** and **Miss** in a panel label the run or the step, with `POST /runs/<id>/label`.
-
-The action is stored with your name and shows on the page. Deny, cancel and release ask you to confirm first. Release sends `POST /holds/<id>/release`.
-
-An action changes what is stored. It does not start the run again by itself: an approved run moves on at its next start, which is your worker, `keel runs tick`, or a `POST /runs` with the same run id.
+Every action works the same way: type your name under **Actions**, add a note if you want one, and press a button. The action is stored with your name and shows on the page. Deny, cancel, retry and release ask you to confirm first.
 
 <Warning>
 The name you type is not checked. The service has one shared token: it says the caller may act, not who they are.
 </Warning>
 
+### Approve or deny
+
+This is `email-mia`, which waits on the approval of its send. Look at the yellow banner: it shows the call the run waits on, the tool `send` and the arguments it will be called with, next to Approve and Deny. Read the arguments, then decide.
+
+<Img src="/img/dashboard/run-waiting-light.png" alt="The email-mia run, waiting on the approval of its send, with Approve and Deny offered" className="rounded-lg border dark:hidden" />
+<Img src="/img/dashboard/run-waiting-dark.png" alt="The email-mia run, waiting on the approval of its send, with Approve and Deny offered" className="hidden rounded-lg border dark:block" />
+
+- **What you see is what the tool will get,** so that you can check it. A long call is cut at 600 characters, with "Show all of it" under it. A step list's approval has no tool call of its own, so its banner says to read the steps before it in the trace.
+- **Few values are hidden from you.** Only the secrets your team registered and whole tokens of a known key format are hidden in the banner. A value under a name such as `password` or `card_token` is shown there, while the overview, the report and the rest of the page hide it. See [Masking](/docs/reference/masking).
+- **Your decision is for the request on your screen.** Approve and Deny send the id of the request the page shows. A request asked again since (a rerun, a changed default or output) is refused, and the page says to read it again.
+- **After a decision** the banner says who decided, what and when, and Approve and Deny are greyed out: "Approved by Dana on Dec 22, 11:46 UTC. Nothing is left to decide". When someone else decided while your page was open, your click is refused in words ("was already decided: approve by Dana") and the page is read again.
+- **Approving does not start the run.** It moves on at its next start: your team's worker, `keel runs tick`, or a `POST /runs` with the same run id. A wrapped loop or an agent SDK run has no task `keel serve` can start: only the program that owns it starts it again, and its banner says so.
+
+### Retry, pause, resume and cancel
+
+- **A button that does not apply** is greyed out, and says why when you point at it. For example, retry is off while the run is running.
+- **Retry from** lists the steps by the names the trace gives them. It asks first, naming the step, and says what runs again. What had failed stays on record: see the Events tab above.
+- **Like an approval, these change what is stored.** None starts the run again by itself.
+
+What each action does to a run is in [Operate runs](/docs/guides/production#operate-runs).
+
+### Hit and Miss
+
+**Hit** and **Miss** in a panel answer "Was this step right?". A label is a note for your team: it changes nothing in the run.
+
+### What each button sends
+
+The page sends the same requests as the [HTTP API](/docs/reference/http), with your name as `by`: `POST /runs/<id>/approve`, `deny`, `cancel`, `retry`, `pause` or `resume`. Hit and Miss send `POST /runs/<id>/label`. Release, on the overview's Stuck holds card, sends `POST /holds/<id>/release`.
+
 ## Tokens, hosts and browsers
 
-The pages sit behind the same checks as every other route.
+This section is for whoever runs the server. The pages sit behind the same checks as every other route.
 
 - **Token.** With a token set, every page needs `Authorization: Bearer <token>`, so a plain browser tab gets `401`. Reach the dashboard through a proxy that adds the header. When a button gets `401`, the page asks for the token once and keeps it for the tab.
 - **Host.** A request under a `Host` the server does not know is `403`. See [Run in production](/docs/guides/production#serve-tasks-over-http).

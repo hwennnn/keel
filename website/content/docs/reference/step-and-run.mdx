@@ -11,7 +11,7 @@ Use this page to look up a field of `Step`, an argument of `run()`, or what a re
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `name` | required | Unique in the task. No `:` or `#`. Not one of `attempts`, `cancel`, `denied`, `done`, `drain`, `draining`, `failed`, `open`, `paused`, `retry_from`, `run`, `signal`, `spend_cap`, `task`, `tool`, `wait`, `when`, `wrap_cap`, `wrapped_cap`. |
+| `name` | required | Unique in the task. No `:` or `#`, and not a [reserved name](#reserved-step-names). |
 | `prompt` | `""` | The instruction for a model step, passed as `StepInput.prompt`. |
 | `tool` | `None` | The name of a `Tool` passed to the run. `None` makes a model step. |
 | `args` | `{}` | Keyword arguments for the tool function. Stored as given: never put a secret here. |
@@ -27,6 +27,10 @@ Use this page to look up a field of `Step`, an argument of `run()`, or what a re
 | `retry` | `None` | A `Retry`: how often a step that raises is tried again inside one `run()`. Not on a wait or an approval. |
 | `model` | `None` | The model this model step asks, in place of the run's: a function, a client, or a name from `models=`. |
 | `when` | `None` | A function that returns `True` to run the step or `False` to skip it. On every kind of step. |
+
+### Reserved step names
+
+A step may not be named `attempts`, `cancel`, `denied`, `done`, `drain`, `draining`, `failed`, `open`, `paused`, `retry_from`, `run`, `signal`, `spend_cap`, `task`, `tool`, `wait`, `when`, `wrap_cap` or `wrapped_cap`. Building the task raises `ValueError: step name '<name>' is reserved`.
 
 ### `when`
 
@@ -96,7 +100,7 @@ For tests, `FakeLLM` and `keel.testing.fake_clock()` call no provider and move n
 | Argument | Default | Meaning |
 | --- | --- | --- |
 | `name`, `goal`, `steps` | required | The task name, the goal every model step gets, and the ordered steps. |
-| `tools` | `()` | `Tool(name, fn, reconcile=None, approval=None, approval_when=None)` for each tool a step names. See [Safe retries](/docs/add-keel/retries) and [Approval](/docs/add-keel/approval). With `approval="review"`, each step that calls the tool waits for `approve` or `deny` on `review.<tool>.<step>` first, showing the step's `args`; `approval_when` is a function of those `args` (and `prior`, `input`) that returns True for the calls that need it. The decision holds only for the arguments shown. |
+| `tools` | `()` | A [`Tool`](#tool) for each tool a step names. |
 | `store` | required | A SQLite path or a `postgresql://` URL. A missing SQLite file is created, unless you pass `policy`. |
 | `run_id` | required | The run's name in the store. The same id continues the same run. 1 or more characters, no `:`. |
 | `model`, `models` | `None` | A `StepInput -> str` function, a client such as `provider_client()` or `FakeLLM`, or a name from `models`, a dict of name to model. |
@@ -110,6 +114,19 @@ For tests, `FakeLLM` and `keel.testing.fake_clock()` call no provider and move n
 | `lease_seconds` | `30.0` | How long a step's claim stays live after a crash. |
 | `schema`, `connection` | `None` | A Postgres schema (`keel` when omitted), and a DB-API connection you opened, which `run` does not close. |
 | `thread_hook` | `True` | `False` stops a thread a `model=` function starts from inheriting the step. See [Lower-level API](/docs/reference/lower-level). |
+
+### `Tool`
+
+`Tool(name, fn, reconcile=None, approval=None, approval_when=None)` names a function a tool step may call.
+
+| Field | Meaning |
+| --- | --- |
+| `name`, `fn` | The name steps use in `tool=`, and the function. |
+| `reconcile` | A function that reads the real system before the tool is called again. See [Safe retries](/docs/add-keel/retries). |
+| `approval` | A label, such as `"review"`. Each step that calls the tool first waits for `approve` or `deny` on `review.<tool>.<step>`, showing the step's `args`. See [Approval](/docs/add-keel/approval). |
+| `approval_when` | A function of those `args` (and `prior`, `input`) that returns True for the calls that need the approval. |
+
+A decision holds only for the arguments shown.
 
 ### Run input
 

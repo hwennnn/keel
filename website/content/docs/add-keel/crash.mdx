@@ -9,25 +9,25 @@ Keel stores each model turn and tool call as it finishes. A restart reads those 
 
 ## Before
 
-A crash after the first turn loses it. The next start calls the model from the top and pays for that turn again:
+`agent_loop` is a loop of two model turns. A crash after the first turn loses it. The next start calls the model from the top and pays for that turn again:
 
 <include cwd lang="python" meta='title="docs/snippets/add_crash.py (before)"'>../docs/snippets/add_crash.py#before</include>
 
 ## After
 
-Wrap the client and give the run an id. Start the same id again after a crash:
+Wrap the client and give the run an id. `follow_up` is one start of the agent. After a crash, call it again with the same id:
 
 <include cwd lang="python" meta='title="docs/snippets/add_crash.py (after)"'>../docs/snippets/add_crash.py#after</include>
 
-`after_turn` runs after each real model call, once its reply is stored. A test can use it to kill the process:
+To see it, kill the process after the first turn. `after_turn` is a function Keel calls after each real model call, once its reply is stored. Here it exits:
 
 <include cwd lang="python" meta='title="docs/snippets/add_crash.py (kill it after the first turn)"'>../docs/snippets/add_crash.py#kill</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/add_crash.out</include>
 
-The same holds with tools. In `examples/email_loop.py`, the program the [Quickstart](/docs/getting-started/quickstart) runs, the process dies right after the mail server took the email, and the next start sends nothing again:
+Read the counts. The plain loop made 3 model calls for 2 turns: it paid for the first turn twice. The wrapped loop made 2: the second start read the first turn from the store. Started once more after it finished, it made none. The complete file is [`docs/snippets/add_crash.py`](https://github.com/hwennnn/keel/blob/main/docs/snippets/add_crash.py).
 
-<include cwd lang="text" meta='title="python -m examples.email_loop"'>../docs/snippets/email-loop.out</include>
+The same holds for tool calls: a finished one is read from the store. A tool that was writing when the process died needs [`reconcile`](/docs/add-keel/retries) to write once.
 
 ## What a restart does
 
@@ -46,10 +46,11 @@ A stored tool error replays too. It is raised again with the same text, as the s
 ## Limits
 
 - **Send the same request.** A turn replays only when the loop sends the same request for that run id. A timestamp or a fresh search result in the prompt makes it a new request: fetch values that change in a `durable_tool`, whose result is stored.
-- **Wait out a dead process.** A process running a call holds a lease on it, a claim that runs out 30 seconds after the process stops renewing it. A second start before then raises `LeaseHeld` and changes nothing, since Keel cannot tell yet whether the first is still running. Wait and start again.
+- **Wait out a dead process.** A process that runs a call holds a lease on it: a claim it keeps renewing, which runs out 30 seconds after the process stops. A second start before then raises `LeaseHeld` and changes nothing, since Keel cannot tell yet whether the first is still running. Wait and start again.
 - **A tool without `reconcile` runs again** when the process died before its result was stored.
 
 ## Next
 
-- [Or let Keel run the steps](/docs/add-keel/steps): when you'd rather Keel run a list of steps, for `when` rules and check steps.
+- [Run in production](/docs/guides/production): a cron job that starts crashed and approved runs again.
+- [Or let Keel run the steps](/docs/add-keel/steps): write the agent as a list of steps, for a check step at the end and a retry from one step.
 - [How a run works](/docs/reference/how-a-run-works): what is stored, and when.

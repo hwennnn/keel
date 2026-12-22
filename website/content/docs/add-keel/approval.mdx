@@ -13,36 +13,74 @@ The loop sends what the model drafted. Nobody was asked:
 
 ## After
 
-Name an approval on the tool. `approval_when` gets the call's arguments and says which calls need one; leave it out and every call does:
+Wrap the tool and name an approval on it. `approval_when` is optional: it gets the call's arguments and says which calls need a person. Leave it out and every call does.
 
 <include cwd lang="python" meta='title="docs/snippets/add_approval.py (after)"'>../docs/snippets/add_approval.py#after</include>
 
-The first start raises `RunSuspended` at the send, and the process can exit. After the decision, start the same run id again. The finished model turn is read from the store, not called again, and the send runs:
+`follow_up` is one start of the agent, and `email-ana` is its run id: [the names these pages use](/docs/add-keel#the-names-these-pages-use).
+
+## What you see
+
+A call that needs a person does not run. It raises `RunSuspended`, and the process can exit. A person reads the request and decides. Then you start the same run id again: the finished model turn is read from the store, not called again, and the send runs.
 
 <include cwd lang="python" meta='title="docs/snippets/add_approval.py (approve, then start again)"'>../docs/snippets/add_approval.py#decide</include>
+
+The other two endings, a denial and a call that changed after it was approved:
 
 <include cwd lang="python" meta='title="docs/snippets/add_approval.py (a denial, and an approval for other arguments)"'>../docs/snippets/add_approval.py#stopped</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/add_approval.out</include>
 
-- **ana** waits on `review.send.0`: the approval, the tool, and the call. `pending_approvals` lists that request with its id and arguments, and sam approves with the id, so the decision lands on exactly the call sam read.
+Line by line:
+
+- **ana** waits on `review.send.0`: the approval's name, the tool, and which call of it. `pending_approvals` lists that request with its id and arguments, and sam approves with the id, so the decision lands on exactly the call sam read. The next start sends.
 - **ben** has had an email from us, so `approval_when` returns `False` and nothing waits.
 - **cy** is denied: the next start raises `ApprovalDenied`, the run reads `denied`, and nothing is sent.
 - **ed** is approved, then the address changes before the next start. The decision stands for the arguments sam saw, so the call raises `ApprovedForOtherArguments` and is not run. It is a `StepMismatch`: catch that, since the subclass is not exported from `keel`.
 
-## One decision per call
+Two emails went out: ana's and ben's. The complete file is [`docs/snippets/add_approval.py`](https://github.com/hwennnn/keel/blob/main/docs/snippets/add_approval.py).
 
-| The call | Its approval |
+<Warning>
+Let Keel's stops leave your loop. `RunSuspended`, `ApprovalDenied`, `LoopLimit` and `BudgetExceeded` are ordinary exceptions, so a loop that hands every tool error back to the model with `except Exception` catches them too. Put `except KeelError: raise` before the broad `except`. If the loop catches one anyway, Keel refuses every later model call, tool call and wait in the block with the same error, so the loop cannot go on past a pending approval.
+</Warning>
+
+## Approve or deny
+
+A person decides in two moves: read what waits, then approve or deny it by its request id.
+
+Each request gets a random id when it is asked. Every decision must name the id of the request its approver read, so a decision is never applied to a call nobody saw. `pending_approvals` lists what waits, with each request's id, tool and arguments as the call will run them:
+
+<include cwd lang="python" meta='title="docs/snippets/pending.py"'>../docs/snippets/pending.py#pending</include>
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/pending.out</include>
+
+Pass `asked["request"]` to `approve` or `deny`. The id is random, so yours will differ. This snippet keeps its run, `email-pat`, in `pending.sqlite` in the current folder.
+
+`keel runs show` prints the same from a shell, with the command that decides it:
+
+```bash
+keel runs show email-pat --store pending.sqlite
+```
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/pending-show.out</include>
+
+Each row below stores the same decision. The step may be the full name, such as `review.send.0`, or the approval's name, `review`, which then means the call whose request has that id.
+
+| From | How |
 | --- | --- |
-| `durable_tool(send, approval="review")`, the first call | `review.send.0`, then `review.send.1` for the next |
-| A tool keyed by an id, such as an agent SDK's tool-call id | `review.send.<id>` |
-| A step-list `Tool("send", send, approval="review")` | `review.send.<step>` |
+| Python | `approve("pending.sqlite", "email-pat", "review", by="sam", request="5f0c2a9e41b7", note="good to go")`, or `deny(...)` |
+| The shell | `keel runs approve email-pat review --request 5f0c2a9e41b7 --by sam --note "good to go" --store pending.sqlite`, or `keel runs deny` |
+| HTTP | `POST /runs/email-pat/approve` or `/deny` on `keel serve` (needs the `serve` extra), with `request` in the body. See [HTTP](/docs/reference/http). |
+| A browser | The buttons on [the dashboard](/docs/guides/dashboard), which send the id of the request the page shows. |
 
-Each one shows the call's arguments to the approver, in `pending_approvals`, the report, `keel runs show` and the dashboard. `approval_when` works the same on all three, and on `guarded_tool` in the [agent SDK adapters](/docs/guides/integrations).
+A decision that is refused stores nothing:
 
-- A step-list tool that takes `prior` or `input` also shows them under `reads`, since it runs on them too.
-- Secrets read `***` or `[redacted]`: see [Permissions](/docs/add-keel/permissions#what-counts-as-a-secret).
-- A default that is not a number, a bool or empty reads `[default]`. Bytes read as their text, scrubbed, or as `[N bytes]`.
+| The decision | Python and the CLI | HTTP |
+| --- | --- | --- |
+| Names no request id | `ApprovalRefused` | `400` |
+| Names another request, run or tenant, or a request asked again since | `StaleApproval` | `409` `{"error": "StaleRequest"}` |
+
+The id is also `waiting_on.request` in a `RunResult` and in `GET /runs/<id>`. A [Temporal](/docs/guides/temporal) `Decision` needs `request=` as well; one without it is dropped.
 
 ## When a decision stops holding
 
@@ -55,36 +93,30 @@ A decision holds for what its approver was shown, and nothing else:
 | A rerun (`retry_from`) ran a step before the approval | Asked again, even if the output came out the same. |
 | A decision names a request that was asked again since | Refused with `StaleApproval` in Python and the CLI, `409` `{"error": "StaleRequest"}` over HTTP. Nothing is stored. Read the request again. |
 
-## Approve or deny
+## What the approver is shown
 
-Every decision names the id of the exact request its approver read. A decision without one is refused on every surface, and the error says where to look, not what the id is. Each request gets its id when it is asked, and a request asked again gets a new one, so a decision is never applied to a call nobody saw.
+There is one request for each call, named for the approval, the tool and the call:
 
-See what waits, with each request's id, tool and arguments as the call will run them (only registered secrets and known credential formats are masked: register yours with `KEEL_SECRET_ENV`). Pass `asked["request"]` to `approve` or `deny`, as the `decide` piece above does:
-
-<include cwd lang="python" meta='title="docs/snippets/pending.py"'>../docs/snippets/pending.py#pending</include>
-
-<include cwd lang="text" meta='title="Output"'>../docs/snippets/pending.out</include>
-
-Each request's id is random, so yours will differ. The snippet keeps its run, `email-pat`, in `pending.sqlite` in the current folder.
-
-`keel runs show` prints the same from a shell, with the command that decides it:
-
-```bash
-keel runs show email-pat --store pending.sqlite
-```
-
-<include cwd lang="text" meta='title="Output"'>../docs/snippets/pending-show.out</include>
-
-The id is also `waiting_on.request` in a `RunResult` and in `GET /runs/<id>`. Each row stores the same decision. The step may be the full name, such as `review.send.0`, or the label `review`, which then means the call whose request has that id.
-
-| From | How |
+| The call | Its approval |
 | --- | --- |
-| Python | `approve("pending.sqlite", "email-pat", "review", by="sam", request="5f0c2a9e41b7", note="good to go")`, or `deny(...)` |
-| The shell | `keel runs approve email-pat review --request 5f0c2a9e41b7 --by sam --note "good to go" --store pending.sqlite`, or `keel runs deny` |
-| HTTP | `POST /runs/email-pat/approve` or `/deny` on `keel serve` (needs the `serve` extra), with `request` in the body. See [HTTP](/docs/reference/http). |
-| A browser | The buttons on [the dashboard](/docs/guides/dashboard), which send the id of the request the page shows. |
+| `durable_tool(send, approval="review")`, the first call | `review.send.0`, then `review.send.1` for the next |
+| A tool keyed by an id, such as an agent SDK's tool-call id | `review.send.<id>` |
+| A step-list `Tool("send", send, approval="review")` | `review.send.<step>` |
 
-A decision without the id raises `ApprovalRefused` (`400` over HTTP). One with the id of another request, another run or another tenant, or of a request asked again since, is refused too, and nothing is stored: `StaleApproval` in Python and the CLI, `409` `{"error": "StaleRequest"}` over HTTP. A [Temporal](/docs/guides/temporal) `Decision` needs `request=` as well; one without it is dropped.
+Each one shows the call's arguments to the approver, in `pending_approvals`, the report, `keel runs show` and the dashboard. `approval_when` works the same on all three, and on `guarded_tool` in the [agent SDK adapters](/docs/guides/integrations).
+
+Not every value is shown as it is:
+
+| The value | Reads |
+| --- | --- |
+| A registered secret, or a key of a known format | `***` or `[redacted]`. See [What counts as a secret](/docs/add-keel/permissions#what-counts-as-a-secret). |
+| A default that is not a number, a bool or empty | `[default]` |
+| Bytes | Their text, or `[N bytes]` |
+| A text longer than 65,536 characters | Its first 65,536 characters, its full length, and the SHA-256 of all of it. The request names the value in `cut`, and `keel runs show` and the dashboard say `Not shown whole: NAME`. |
+
+The decision is still bound to the whole of a cut value, and the approved call runs with all of it. Deny a request with a `cut` unless you know what the rest holds, or have the tool take a file or an id in place of the text.
+
+A step-list tool that takes `prior` or `input` also shows them under `reads`, since it runs on them too.
 
 ## A wait inside a tool
 
@@ -108,7 +140,7 @@ The dict is shown wherever the call is: `pending_approvals`, `keel runs show`, `
 
 ## Limits
 
-- **Nothing wakes a run by itself.** Start the run id again, or run `keel runs tick` from cron: see [Run in production](/docs/guides/production).
+- **Nothing wakes a run by itself.** After the decision, start the run id again, or run `keel runs tick` from cron: see [Run in production](/docs/guides/production).
 - **Deadline.** `wait_for_approval(name, timeout=)` (seconds) fails a run nobody answered on its next start with `WaitTimedOut`. A later decision is refused, and the refusal says how to ask again. An `approval=` on a tool has no deadline: use `wait_for_approval(name, timeout=)` inside the tool for one. A step list's approval step takes `timeout=` too.
 - **Async.** In an async loop, `await wait_for_approval_async(...)` takes the same arguments.
 

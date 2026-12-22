@@ -3,20 +3,54 @@ title: Telemetry
 description: Send every Keel run to your observability stack through OpenTelemetry. One line, your OpenTelemetry setup, GenAI convention names, and Keel's own facts as keel.* attributes.
 ---
 
-After this page every run shows up in Langfuse, Phoenix, LangSmith, Datadog, Honeycomb, Grafana Tempo, Jaeger or any OTLP collector. Keel uses OpenTelemetry, not a vendor SDK. Install the extra with `pip install "keel-runtime[otel]"`, then add one line where your app starts:
+After this page every run shows up as a trace in the tracing tool you already use: Langfuse, Phoenix, LangSmith, Datadog, Honeycomb, Grafana Tempo, Jaeger or any OTLP collector. Keel uses OpenTelemetry, not a vendor SDK.
+
+It works the same for a wrapped loop (`wrap_messages`, `wrap_openai`), the three SDK adapters and a step list.
+
+## Turn it on
+
+<Steps>
+<Step title="Install the extra">
+
+```bash
+pip install "keel-runtime[otel]"
+```
+
+Without the extra, `import keel` loads nothing of OpenTelemetry.
+
+</Step>
+<Step title="Tell Keel to report">
+
+Pick one:
+
+| Way | How |
+| --- | --- |
+| In code | Call `instrument()` once, where your app starts. |
+| No code change | Set `KEEL_TELEMETRY=1`. It takes effect when the first run starts, so `instrumented()` is `False` until then. |
 
 <include cwd lang="python" meta='title="docs/snippets/telemetry_start.py"'>../docs/snippets/telemetry_start.py#start</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/telemetry_start.out</include>
 
-Or change no code: set `KEEL_TELEMETRY=1`. How Keel finds your setup:
+`True` means Keel now writes a span for every run.
 
-- **Your providers.** Keel writes to the tracer and meter providers you pass to `instrument()`, or else to the process's global ones, so its spans nest under yours. It builds no exporter and never sets the global provider: set up the OpenTelemetry SDK as you do for the rest of your app, or run under `opentelemetry-instrument`, which reads `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` and the other standard variables.
-- **No extra.** Without `otel` installed, `import keel` loads nothing of OpenTelemetry.
+</Step>
+<Step title="Give the process an exporter">
 
-It works the same for a wrapped loop (`wrap_messages`, `wrap_openai`), the three SDK adapters and a step list. [`examples/telemetry_otlp.py`](https://github.com/hwennnn/keel/blob/main/examples/telemetry_otlp.py) prints the email agent's spans to the console.
+Keel builds no exporter and never sets the global provider. It writes to the tracer and meter providers you pass to `instrument()`, or else to the process's global ones, so its spans nest under yours. Your process needs an OpenTelemetry SDK with an exporter:
 
-Every name Keel writes is listed [below](#every-name-keel-writes).
+- **You already have one:** nothing to do. Keel's spans go where your app's spans go.
+- **You have none:** set one up in code, or run under `opentelemetry-instrument` from `opentelemetry-distro`, which the `otel` extra does not install. It reads `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` and the other standard variables:
+
+```bash
+KEEL_TELEMETRY=1 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+  opentelemetry-instrument python app.py
+```
+
+</Step>
+</Steps>
+
+To see spans with no backend at all, [`examples/telemetry_otlp.py`](https://github.com/hwennnn/keel/blob/main/examples/telemetry_otlp.py) prints the email agent's spans to the console.
 
 ## What you see
 
@@ -27,15 +61,11 @@ Every name Keel writes is listed [below](#every-name-keel-writes).
 - **Keel's metrics.** `keel.spend` by tenant, model and task; `keel.cap.refusals`, `keel.limit.refusals` and `keel.permission.refusals`; `keel.run.starts` and `keel.runs` by status; `keel.approvals.waiting` and `keel.approvals.oldest_age`.
 - **`keel.replay <step>`** for a model step replayed from the store. It has no model, token or cost attribute, so no backend counts it as a second paid call.
 
-## Send it somewhere
+The tables of every attribute and event are [further down](#keels-own-attributes-and-events).
 
-Point the OpenTelemetry SDK at the backend; Keel needs nothing more. For example, with `opentelemetry-distro` installed:
+## Send it to a vendor
 
-```bash
-KEEL_TELEMETRY=1 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 opentelemetry-instrument python app.py
-```
-
-Langfuse, Phoenix, LangSmith and Datadog each take OTLP: set `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_HEADERS` as their docs say. What their docs said on 2026-12-19; none was tested against a live account:
+Point the OpenTelemetry SDK at the backend; Keel needs nothing more. Langfuse, Phoenix, LangSmith and Datadog each take OTLP: set `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_HEADERS` as their docs say. This table is what their docs said on 2026-12-19; none was tested against a live account:
 
 | | Endpoint | Headers |
 | --- | --- | --- |
@@ -44,7 +74,19 @@ Langfuse, Phoenix, LangSmith and Datadog each take OTLP: set `OTEL_EXPORTER_OTLP
 | [LangSmith](https://docs.langchain.com/langsmith/trace-with-opentelemetry) | `https://api.smith.langchain.com/otel` | `x-api-key`, `Langsmith-Project` |
 | [Datadog LLM Observability](https://docs.datadoghq.com/llm_observability/instrumentation/otel_instrumentation/) | `https://otlp.<DD_SITE>`, or a Datadog Agent or Collector | `dd-api-key`, `dd-otlp-source=llmobs` |
 
-All four read the run's model, tokens and messages from the convention names. Keel writes those names only, so a vendor's own names (a cost attribute, `session.id`, `openinference.span.kind`, `langsmith.span.kind`, `gen_ai.system`) are not written, and since Keel knows the tenant and not the end user, no vendor's user field is filled. Datadog shows spans three to five minutes late and stores links between traces without drawing them.
+All four read the run's model, tokens and messages from the convention names. What they do not get:
+
+- **A vendor's own names.** Keel writes the convention names only, so a cost attribute, `session.id`, `openinference.span.kind`, `langsmith.span.kind` and `gen_ai.system` are not written.
+- **A user field.** Keel knows the tenant and not the end user.
+
+Datadog shows spans three to five minutes late and stores links between traces without drawing them.
+
+## With Temporal
+
+Under [`keel.temporal`](/docs/guides/temporal) each attempt is a start, so it has the same spans, events and metrics as any other start: `invoke_agent`, `chat`, `execute_tool`, `keel.replay` and the refusals.
+
+- **One trace for the workflow.** By itself Keel does not join Temporal's spans: every attempt is its own trace, and the delivery of a signal has no span. Connect the client with Temporal's `TracingInterceptor` and pass it to `build_worker` ([the worker with your own client](/docs/guides/temporal#connect-with-tls-an-api-key-or-tracing)). Then one trace reads `StartWorkflow > RunWorkflow > StartActivity:keel.attempt > RunActivity > invoke_agent > chat / execute_tool`.
+- **`keel.attempt` is not Temporal's attempt.** It counts Keel's own tries of a step inside one start (`Step(retry=)`), so it is 1 on every Temporal retry. Temporal's attempt number is on its `RunActivity` span.
 
 ## Keel's own attributes and events
 
@@ -64,7 +106,9 @@ All four read the run's model, tokens and messages from the convention names. Ke
 
 By default no prompt, reply, tool argument or tool result leaves the process. `instrument(capture_content=True)` adds them, after Keel's redaction of known secrets and of text that reads as a key. Redaction is a pattern match: it can miss a secret written as plain prose. An error is exported as its type only, never its message.
 
-**With your SDK's own tracing.** If Pydantic AI, LangChain or the OpenAI Agents SDK already traces model calls, you get two spans per call. Use `instrument(spans=("run",))`: Keel then makes only the run span and writes its `keel.*` facts on the span that is current.
+## With your SDK's own tracing
+
+If Pydantic AI, LangChain or the OpenAI Agents SDK already traces model calls, you get two spans per call. Use `instrument(spans=("run",))`: Keel then makes only the run span and writes its `keel.*` facts on the span that is current.
 
 ## The conventions
 
@@ -88,7 +132,9 @@ Beside the `gen_ai.*` names above and `error.type`:
 ## Limits
 
 - A collector that is down or slow does not fail or hold up a run: spans are queued and sent from a background thread, and a failure in telemetry is logged, not raised. A full queue drops spans.
-- Keel knows the tenant, not the end user, and not the model the provider answered with. A step-list model step has no token counts. A Temporal workflow reports spend and approval events only.
+- Keel knows the tenant, not the end user, and not the model the provider answered with.
+- A step-list model that is a function has no token counts: its `chat` span has no token attribute, and the token histograms get no data point for it. It is reported as provider `fake`, model `scripted`, also when the function calls a real model. To name the model, pass it by name: `models={"gpt-5-mini": fn}, model="gpt-5-mini"`. The provider stays `fake`.
+- `keel.run.status` is `denied` both for a person's denial and for a tool the allow list refused. Tell them apart by the span's events: `keel.approval.denied` or `keel.permission.refused`.
 
 ## Next
 

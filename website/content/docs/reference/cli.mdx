@@ -3,56 +3,267 @@ title: CLI
 description: The keel command and its subcommands, runs, serve, migrate, grants, temporal and traces.
 ---
 
-Use this page to look up a `keel` command or flag. `python -m keel` is the same command. `keel COMMAND --help` prints a command's flags, and `keel --version` the version. Every command that reads a store takes `--store PATH` (a SQLite path or a Postgres URL) and uses `KEEL_STORE` when the flag is left out.
+Use this page to look up a `keel` command, its flags and what it prints. It does not list the flags and routes of `keel serve`, which are on [HTTP API](/docs/reference/http), or the Python functions, which are on [Python API](/docs/reference/python-api).
 
 {/* tests/docs/test_docs.py checks that this page has a section for every subcommand `keel --help` lists. */}
 
 | Command | Does |
 | --- | --- |
-| `keel runs` | List, inspect, signal, approve, retry, pause or cancel stored runs, and start the ones that are ready. |
-| `keel serve` | Serve a task table over HTTP. |
+| `keel runs` | Read, start, decide and control stored runs. |
+| `keel serve` | Serve the dashboard and the HTTP routes. |
 | `keel migrate` | Create or verify the store's tables. |
 | `keel grants` | Print, or apply, the Postgres `GRANT` statements for each role. |
 | `keel temporal` | Run tasks as Temporal workflows. Needs the `temporal` extra. |
 | `keel traces` | Print one run's span tree. |
 
+Rules for every command:
+
+- `python -m keel` is the same command. `keel COMMAND --help` prints a command's flags, and `keel --version` prints the version.
+- `--store PATH` names the store: a SQLite path or a Postgres URL. Left out, the command uses `KEEL_STORE`.
+- `--schema S` names another Postgres schema. Every `keel runs` subcommand takes it.
+- A store file that does not exist prints `no such store: PATH` and exits 1. An unknown run prints `no such run: RUN` and exits 1.
+
+The examples ran against the store the repository's email example writes, with `KEEL_STORE=agent/agent.sqlite` set, so they show no `--store`. [Run the full example](/docs/getting-started/examples) makes that store.
+
 ## `keel runs`
 
-Every subcommand also takes `--schema S` for runs stored in another Postgres schema. [Run in production](/docs/guides/production) shows the operator actions in use.
-
-**Read a run.** These open the store read only.
-
 | Command | Does |
 | --- | --- |
-| `runs list [--status S] [--tenant T] [--task NAME] [--label hit\|miss] [--stopped-by-cap] [--limit N] [--json]` | One line per run: id, status, what it waits on, spend and cap. A run a start would move on is marked `(ready)`; a failed run a cap stopped, `(stopped by a spend cap)`; one a loop limit stopped, `(stopped at a loop limit)`. A run with child runs adds their total. |
-| `runs show RUN [--json]` | One run's status, spend, wait and steps, in task order. A run waiting on an approval also prints each request's id, tool and arguments as the approver sees them (less registered secrets and known credential formats, nothing masked by name), and the `keel runs approve ... --request ID` command to copy ([output](/docs/add-keel/approval#approve-or-deny)). `--json` prints the body of `GET /runs/<id>`: `waiting_on`, `ready`, `stopped_by_cap`, `stopped_by_limit`, `last_refusal`, `reopened`, spend, and `steps` as the report lists them (`name`, `kind`, `at`, `status`, `result`, `attempts`). |
-| `runs report RUN [--json]` | One run as a readable page: steps, results, every try, decisions, refusals and spend. |
-| `runs due` | The ids of waiting runs whose signal or deadline has come, one per line. |
-| `runs health [--stale-minutes N] [--json]` | When `runs tick` last read the store. Exits 1 when that is longer ago than `--stale-minutes` (`KEEL_TICK_STALE_MINUTES`, default 10) while a run is ready or a run a spend cap stopped waits for `tick` to retry it (paused runs and runs a provider cap stopped are not counted), or when a run lost its worker that long ago and nothing started it again, or when a reservation with no lease was left by a crash over an hour ago (a stuck hold). `--json` prints one object. |
-| `runs release-hold ID --by NAME [--note TEXT]` | Release a stuck hold: the spend row `ID` that `runs health` lists, a reservation with no lease made over an hour ago and not renewed by a call in flight (renewal stops when the call is gone, and after 4 hours at most). It then counts toward no cap, until a late answer from its call records the charge, marked late, which counts again. An `operator_action` event records who, when, why and the amount. Exits 1 when the row is not a stuck hold: settled or released already, holding a lease, or under an hour old. |
-| `runs void-charge ID --by NAME --note TEXT` | Void Keel's estimate for a failed call: the spend row `ID` whose key ends in `#est#billed` (`GET /runs/<id>/trace` lists it as `spend:<id>`), also one charged for a call with no step (`loose:<row>#est#billed`). Keel charges a call that was sent and then timed out or lost its connection at its estimate, since it cannot tell whether the provider billed it. When the provider's usage shows it did not, this takes the charge out: the row reads `abandoned` and counts toward no cap and no total. `--note` is required: say what shows the call was not billed. An `operator_action` event records who, when, why and the amount. Exits 1, saying why, when the row is not a settled estimate: a bill the provider reported (`#billed`) or a call's own charge is never voided. From Python: `keel.ops.holds.void_billed_charge`. |
+| [`runs list`](#runs-list) | One line per run: id, status, spend and cap. |
+| [`runs show RUN`](#runs-show) | One run's status, spend, wait and steps. |
+| [`runs report RUN`](#runs-report) | One run as a readable page, with every try, decision and refusal. |
+| [`runs start TASK RUN`](#runs-start) | Start a run of a task, or continue it. |
+| [`runs tick`](#runs-tick) | Start every ready run once. Safe to call from cron. |
+| [`runs approve RUN STEP`](#runs-approve-and-runs-deny), `runs deny` | Decide an approval the run waits on. |
+| [`runs signal RUN NAME`](#runs-signal) | Store the payload a wait is waiting for. |
+| [`runs retry RUN STEP`](#runs-retry) | Mark a stopped run to run again from a step. |
+| [`runs cancel RUN`](#runs-cancel) | Cancel a run at its next step. Final. |
+| `runs pause RUN` | Pause a run at its next step boundary. A waiting run keeps its status and reads `(paused by NAME)`; a start over HTTP answers `503`. [More](#runs-pause-and-runs-resume). |
+| [`runs resume RUN`](#runs-pause-and-runs-resume) | Lift a pause. |
+| [`runs label RUN hit\|miss`](#runs-label) | Record a person's verdict on a run or a step. |
+| [`runs due`](#runs-due) | Print the ids of waiting runs that are ready. |
+| [`runs health`](#runs-health) | Check that tick runs and nothing is stuck. Exits 1 when not. |
+| [`runs release-hold ID`](#runs-release-hold) | Release a reservation a crash left behind. |
+| [`runs void-charge ID`](#runs-void-charge) | Take out Keel's estimate for a failed call the provider did not bill. |
+| [`runs prune`](#runs-prune) | Delete the rows of runs that finished long ago. |
 
-**Start and wake runs.** `--app MODULE:ATTR` names a dict from task name to an `App` or a task function. No `--store` is needed when every task is an `App`. Both take `--spend-cap USD` and `--lease-seconds N` for a task function.
+`list`, `show`, `report`, `due` and `health` open the store read only. `approve`, `deny`, `retry`, `cancel`, `pause`, `resume` and `label` take `--by NAME`, required, and `--note TEXT`, and are recorded with who and when. [Run in production](/docs/guides/production) shows the commands in use.
 
-| Command | Does |
+### `runs list`
+
+`keel runs list [--status S] [--tenant T] [--task NAME] [--label hit|miss] [--stopped-by-cap] [--limit N] [--json]`
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/cli_tour.list.out</include>
+
+Each line is the run id, its status, and what it has reserved and settled against its cap.
+
+| Flag | Keeps |
 | --- | --- |
-| `runs start TASK RUN --app MODULE:ATTR [--input JSON] [--json]` | Start run `RUN` with the task `TASK`, or continue it. Prints `RUN STATUS`. A run that waits on an approval also prints each request, masked broadly since a log keeps this output, the command that decides it, and the `keel runs show` command that shows it as the approver sees it. Exits 0 when the run is `done` or `waiting`, else 1. From Python: `start_run(tasks, TASK, RUN, input=...)`. |
-| `runs tick --app MODULE:ATTR [--json]` | Start every ready run once: a wait whose signal, decision or deadline has come, a run `queued` by a retry, an `interrupted` run, and a run a cap stopped once the cap has room. Prints `RUN TASK OUTCOME` per run; a run another process holds, a paused run and a run still over its cap are `skipped`, with the reason. A wrapped or SDK run's cap is the one its code passes on each start: it is skipped while it is still over that cap, and when the code's cap was raised it goes on and its line says from which cap. Exits 1 when a start raised another error. Safe to call from cron. |
+| `--status S` | Runs of one [status](/docs/reference/how-a-run-works#statuses), or `paused` for the runs a pause holds, whatever their status. |
+| `--tenant T`, `--task NAME` | Runs of one tenant, or of one task. |
+| `--label hit\|miss` | Runs a person labelled. |
+| `--stopped-by-cap` | Failed runs a spend cap stopped. |
+| `--limit N` | The first N runs. A last line, `omitted N`, counts the rest. |
+| `--json` | Prints JSON, which adds each run's `task` and `tenant`. |
 
-**Decide and control.** Each takes `--by NAME`, required, and `--note T`, and is recorded with who and when.
+A status can carry a mark:
 
-| Command | Does |
+| Mark | Meaning |
 | --- | --- |
-| `runs signal RUN NAME --payload JSON` | Store a wait's payload (no `--by`). `--occurrence`, `--step` and `--signal-id` address a `wait_for` in a wrapped loop. |
-| `runs approve RUN STEP` / `runs deny RUN STEP` | Decide an approval the run is waiting on. `STEP` is the approval's name, such as `review.send.0`, or its label `review`. `--request ID` is required: the id of the request decided on, as `keel runs show` prints it next to a command to copy. Without it the decision is refused; with the id of a request that is not asked now (asked again since, or another run's) it is refused with `StaleApproval`. Nothing is stored either way. Prints what to run next: `keel runs tick`, or, for a run with no task, "start it again from your code". |
-| `runs retry RUN STEP [--only [STEP ...]]` | Run a stopped run again from a step. With `--only`: that step, the named steps, and the checks and approval steps after them. Other steps keep their results. |
-| `runs label RUN hit\|miss [--step S]` | Mark a run, or one step, a hit or a miss. A step the run does not have is refused, and nothing is stored. |
-| `runs cancel RUN [--allow-unknown]` | Cancel at the next step. Only a `done` run is refused; a `failed` or `denied` run reads `cancelled` afterwards. `--allow-unknown` records a cancel for a run the store does not hold yet. |
-| `runs pause RUN` / `runs pause --tenant T` | Pause one run at the next step boundary, or every run and new start of a tenant. A running run stops there and reads `interrupted`; a waiting run keeps its status. Either way `runs list` and `runs show` add `(paused by NAME)`, `tick` skips it, and a start returns `interrupted` (`POST /runs` answers `503`). A `done` or `cancelled` run is refused. |
-| `runs resume RUN` / `runs resume --tenant T` | Lift a pause. Nothing is started here: the next `tick` or start goes on. Exits 1 when nothing was paused. |
-| `runs prune --older-than DURATION [--status S,...] [--dry-run] [--limit N] [--by NAME]` | Delete every row of runs that finished longer ago than `30d`, `12h` and so on. See [Store size and retention](/docs/reference/schema#store-size-and-retention). |
+| `(ready)` | A start would move the run on. |
+| `(stopped by a spend cap)` | A failed run a cap stopped. |
+| `(stopped at a loop limit)` | A failed run a loop limit stopped. |
+| `(paused by NAME)` | A pause holds the run. |
 
-A store file that does not exist prints `no such store: PATH` and exits 1, except for `runs signal`, which creates it, since a signal may arrive before its run. An unknown run prints `no such run: RUN` and exits 1.
+A waiting run also shows what it waits on, and a run with child runs adds their total. A run `keel serve --queue` accepted is listed as `queued` from its `202`, before any worker starts it.
+
+### `runs show`
+
+`keel runs show RUN [--json]`
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/cli_tour.show.out</include>
+
+The steps are in task order, each with its kind, name and status. Some runs add lines:
+
+| The run | `show` adds |
+| --- | --- |
+| Waits on an approval | Each request's id, tool and arguments, and the `keel runs approve ... --request ID` command to copy. See the [output](/docs/add-keel/approval#approve-or-deny). |
+| Reads `running` | `held by <step or the open block> until <time>`: whose lease is live, and when a dead holder's runs out. |
+| Was stopped by a spend cap | A line saying it goes on when started again with a higher cap. |
+
+- The arguments are shown as the approver sees them: only registered secrets and known credential formats are masked, and nothing is masked by name. See [Masking](/docs/reference/masking).
+- `--json` prints the body of `GET /runs/<id>`. See [the status body](/docs/reference/http#the-status-body).
+
+### `runs report`
+
+`keel runs report RUN [--json]` prints one run as a readable page: steps, results, every try, decisions, refusals and spend. This is the denied run from the email example:
+
+<include cwd lang="markdown" meta='title="keel runs report email-cy"'>../docs/snippets/email-report.out</include>
+
+A step that ran more than once has one entry per try, in order:
+
+<include cwd lang="markdown" meta='title="A report after a failed check and a second start"'>../docs/snippets/check.report.out</include>
+
+`--json` prints the same as data, and so does `run_report(store, run_id)` in Python. Each try in `steps[i]["attempts"]` has:
+
+| Field | Value |
+| --- | --- |
+| `at` | When the try ended. |
+| `cause` | `first`, `retry` for the step's `Retry`, `run_again` or `retry_from`. |
+| `outcome` | `done`, `reconciled` when the write was found in the system, `error` or `check_failed`. |
+| `charge_usd` | What the try was charged. |
+
+[`ReportStep`](/docs/reference/api/reports#reportstep) lists the rest.
+
+### `runs start`
+
+`keel runs start TASK RUN --app MODULE:ATTR [--input JSON] [--spend-cap USD] [--lease-seconds N] [--json]`
+
+Starts run `RUN` of the task `TASK`, or continues it, and prints `RUN STATUS`. `--app` names a dict from task name to an `App` or a task function, your [task table](/docs/guides/production#a-task-table). This example starts a run, approves it and lets `tick` finish it:
+
+<include cwd lang="text" meta='title="Start, approve and tick"'>../docs/snippets/production_tasks.tick.out</include>
+
+- Exits 0 when the run is `done` or `waiting`, else 1.
+- A run that waits on an approval also prints each request and the command that decides it. The request is masked broadly here, since a log keeps this output; `keel runs show` shows it as the approver sees it.
+- `--spend-cap` and `--lease-seconds` apply to a task function. No `--store` is needed when every task is an `App`.
+- From Python: `start_run(tasks, TASK, RUN, input=...)`.
+
+### `runs tick`
+
+`keel runs tick --app MODULE:ATTR [--spend-cap USD] [--lease-seconds N] [--json]`
+
+Starts every ready run once and prints `RUN TASK OUTCOME` per run, as the last command of the example above does. Nothing else wakes a run, so run it from cron or a loop. It starts:
+
+- a wait whose signal, decision or deadline has come;
+- a run `queued` by a retry, and an `interrupted` run;
+- a run a spend cap stopped, once the cap has room;
+- a run `keel serve --queue` accepted, when no `--queue` server took jobs from the store for over a minute. It starts with the task, input and tenant it was queued with. While a queue server is alive, its queue is left to it.
+
+A run another process holds, a paused run and a run still over its cap are printed as `skipped`, with the reason. Exits 1 when a start raised another error.
+
+A wrapped or SDK run's cap is the one its code passes on each start. `tick` skips it while it is over that cap. When the code's cap was raised, the run goes on and its line says from which cap.
+
+### `runs approve` and `runs deny`
+
+`keel runs approve RUN STEP --request ID --by NAME [--note TEXT]`, and the same for `deny`
+
+Decides an approval the run is waiting on. The [start example](#runs-start) shows one.
+
+| Argument | Meaning |
+| --- | --- |
+| `STEP` | The approval's name, such as `review.send.0`, or its label, `review`. |
+| `--request ID` | The id of the request decided on, as `keel runs show` prints it next to a command to copy. Required. |
+
+- Without `--request`, the decision is refused. With the id of a request that is not asked now (asked again since, or another run's), it is refused with `StaleApproval`. Nothing is stored either way.
+- The command starts nothing. It prints what to run next: `keel runs tick`, or, for a run with no task, "start it again from your code".
+
+### `runs signal`
+
+`keel runs signal RUN NAME --payload JSON [--occurrence N] [--step STEP] [--signal-id ID]`
+
+Stores the payload that ends the wait `NAME`. It takes no `--by`.
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/cli_tour.signal.out</include>
+
+- A signal may arrive before its run, so this is the one command that creates a store file that does not exist, and that accepts a run the store does not hold yet.
+- `--occurrence`, `--step` and `--signal-id` address a `wait_for` in a wrapped loop.
+
+### `runs retry`
+
+`keel runs retry RUN STEP --by NAME [--only [STEP ...]] [--note TEXT]`
+
+Marks a stopped run to run again from `STEP`. The run reads `queued` until the next `tick` or start carries it out:
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/cli_tour.retry.out</include>
+
+- Without `--only`, the step you name and every step after it run again. Earlier steps replay, and later approvals are asked again.
+- With `--only`, that step, the steps you name after it, and the checks and approval steps after them run again. Other steps keep their results.
+
+### `runs cancel`
+
+`keel runs cancel RUN --by NAME [--allow-unknown] [--note TEXT]`
+
+Cancels the run at its next step. A cancel is final.
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/cli_tour.cancel.out</include>
+
+- Only a `done` run is refused. A `failed` or `denied` run reads `cancelled` afterwards.
+- `--allow-unknown` records a cancel for a run the store does not hold yet.
+
+### `runs pause` and `runs resume`
+
+`keel runs pause RUN --by NAME`, or `keel runs pause --tenant T --by NAME`; the same for `resume`
+
+Pauses one run at its next step boundary, or every run and new start of a tenant. `resume` lifts the pause.
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/cli_tour.pause.out</include>
+
+- A running run stops at the boundary and reads `interrupted`. A waiting run keeps its status.
+- While paused, `runs list` and `runs show` add `(paused by NAME)`, `tick` skips the run, and a start returns `interrupted` (`POST /runs` answers `503`).
+- A `done` or `cancelled` run is refused.
+- `resume` starts nothing: the next `tick` or start goes on, and approvals sent meanwhile are kept. It exits 1 when nothing was paused.
+
+### `runs label`
+
+`keel runs label RUN hit|miss --by NAME [--step S] [--note TEXT]`
+
+Marks a run, or one step, a hit or a miss. `keel runs list --label miss` finds the runs to look at again.
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/cli_tour.label.out</include>
+
+A step the run does not have is refused, and nothing is stored.
+
+### `runs due`
+
+`keel runs due` prints the ids of waiting runs whose signal or deadline has come, one per line. It prints nothing when no run is due.
+
+### `runs health`
+
+`keel runs health [--stale-minutes N] [--json]`
+
+Says when `runs tick` last read the store, and exits 1 when something needs a person:
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/production_tasks.health.out</include>
+
+| Exits 1 when | Detail |
+| --- | --- |
+| Tick is stale | The last tick is older than `--stale-minutes` (`KEEL_TICK_STALE_MINUTES`, default 10) while a run is ready. |
+| A run is stuck | It lost its worker that long ago and nothing started it again. |
+| A hold is stuck | A reservation with no lease was left by a crash over an hour ago. |
+| A queued run has no server | `keel serve --queue` accepted it, and no `--queue` server took jobs from the store for over a minute. |
+
+- A run a spend cap stopped is printed and counted (`capped_runs`). It does not make the command exit 1.
+- `--json` prints one object, the body of [`GET /health`](/docs/reference/http#the-health-body).
+
+### `runs release-hold`
+
+`keel runs release-hold ID --by NAME [--note TEXT]`
+
+Releases a stuck hold: the spend row `ID` that `runs health` lists.
+
+- A stuck hold is a reservation with no lease, made over an hour ago and not renewed by a call in flight. Renewal stops when the call is gone, and after 4 hours at most.
+- A released hold counts toward no cap. If a late answer from its call arrives, the charge is recorded, marked late, and counts again.
+- An `operator_action` event records who, when, why and the amount.
+- Exits 1 when the row is not a stuck hold: settled or released already, holding a lease, or under an hour old.
+
+### `runs void-charge`
+
+`keel runs void-charge ID --by NAME --note TEXT`
+
+Takes out Keel's estimate for a failed call, once the provider's usage shows the call was not billed.
+
+- Keel charges a call that was sent and then timed out or lost its connection at its estimate, since it cannot tell whether the provider billed it.
+- `ID` is the spend row whose key ends in `#est#billed`. `GET /runs/<id>/trace` lists it as `spend:<id>`. A row charged for a call with no step (`loose:<row>#est#billed`) can be voided too.
+- A voided row reads `abandoned` and counts toward no cap and no total.
+- `--note` is required: say what shows the call was not billed. An `operator_action` event records who, when, why and the amount.
+- Exits 1, saying why, when the row is not a settled estimate. A bill the provider reported (`#billed`) or a call's own charge is never voided.
+- From Python: `keel.ops.holds.void_billed_charge`.
+
+### `runs prune`
+
+`keel runs prune --older-than DURATION [--status S,...] [--dry-run] [--limit N] [--by NAME]`
+
+Deletes every row of runs that finished longer ago than `30d`, `12h` and so on. `--dry-run` prints what would be deleted and deletes nothing. See [Store size and retention](/docs/reference/schema#store-size-and-retention).
 
 ### Operator actions in Python, the CLI and HTTP
 
@@ -70,26 +281,7 @@ Each action is one call. One that takes `by=` stores who did it and when, and th
 | Cancel | `cancel_run(store, run_id, by=)` | `cancel RUN --by` | `POST /runs/<id>/cancel` |
 | Label a run or a step | `label(store, run_id, "miss", by=, step=)` | `label RUN miss --by [--step]` | `POST /runs/<id>/label` |
 
-- **Retry** reruns the step you name and every step after it; earlier steps replay, and later approvals are asked again. `only=()` reruns that one step and the checks after it.
-- **Pause** stops a run at its next step boundary. `resume`, then `tick`, goes on from there, and approvals sent meanwhile are kept. **Cancel** is final.
-- **Retry and resume start nothing.** They mark the run; the next `tick` or start carries it out.
-- **Label** records a person's verdict, `hit` or `miss`. `list_runs(store, label="miss")` finds the runs to look at again.
-
-### The report
-
-After `python -m examples.email_agent --dir agent`, the [quickstart](/docs/getting-started/quickstart)'s example:
-
-```bash
-keel runs report email-cy --store agent/agent.sqlite
-```
-
-<include cwd lang="markdown" meta='title="Output"'>../docs/snippets/email-report.out</include>
-
-A step that ran more than once has one entry per try, in order. `run_report(store, run_id)["steps"][i]["attempts"]` is the same list as data:
-
-<include cwd lang="markdown" meta='title="A report after a failed check and a second start"'>../docs/snippets/check.report.out</include>
-
-Each try has `at`, a `cause` (`first`, `retry` for the step's `Retry`, `run_again`, `retry_from`), an `outcome` (`done`, `reconciled` when the write was found in the system, `error`, `check_failed`) and `charge_usd`. [`ReportStep`](/docs/reference/api/reports#reportstep) lists the rest.
+**Retry and resume start nothing.** They mark the run; the next `tick` or start carries it out.
 
 ## `keel serve`
 
@@ -99,17 +291,28 @@ Each try has `at`, a `cause` (`first`, `retry` for the step's `Retry`, `run_agai
 
 `keel migrate --store URL [--mode create|verify|off] [--schema S] [--role reader|writer|migrator]`
 
+Creates or checks the catalog: the store's tables, indexes and version. The default mode is `create`.
+
 | Mode | Does |
 | --- | --- |
-| `create` | Makes the catalog in a store that has none, and builds a missing index again. Prints one line per change, and nothing when the store was right. A store that records another catalog version is refused and left as it is. |
-| `verify` | Writes nothing. Exits non-zero for a store with no catalog or another catalog version, and names each missing table, column or index. A missing index is repaired by `create`; a missing table or column is not: restore from a backup. |
+| `create` | Makes the catalog in a store that has none, and builds a missing index again. Prints one line per change, and nothing when the store was right. |
+| `verify` | Writes nothing. Exits non-zero for a store with no catalog or another catalog version, and names each missing table, column or index. |
 | `off` | Only connects. Checks and writes nothing. |
+
+- `create` refuses a store that records another catalog version, and leaves it as it is.
+- `create` repairs a missing index. It does not repair a missing table or column: restore from a backup.
 
 ## `keel grants`
 
 `keel grants [--schema S] [--reader NAME] [--writer NAME] [--migrator NAME] [--role R] [--apply --store URL]`
 
-Prints the `GRANT` statements for one schema; `--apply` runs them. The grants name Keel's tables in that schema only and set no default privileges, so run them again after a migration that adds a table. See [Run in production](/docs/guides/production).
+Prints the `GRANT` statements for one schema, and `--apply` runs them. `keel grants --writer app` begins:
+
+```sql
+GRANT USAGE ON SCHEMA "keel" TO "keel_reader";
+```
+
+The grants name Keel's tables in that schema only and set no default privileges, so run them again after a migration that adds a table. See [Run in production](/docs/guides/production).
 
 ## `keel temporal`
 

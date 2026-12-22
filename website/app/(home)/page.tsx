@@ -1,18 +1,22 @@
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
 import Link from 'next/link';
 import { ServerCodeBlock } from 'fumadocs-ui/components/codeblock.rsc';
 import { ArrowRight, Check } from 'lucide-react';
 import { RunAnimation } from '@/components/run-animation';
-import { appName, basePath, repoUrl } from '@/lib/shared';
+import { appName, basePath, repoFile, repoUrl } from '@/lib/shared';
 
-// Build time only: the landing page shows the README's program, the same tested file the
-// quickstart runs first.
-const repo = path.join(process.cwd(), '..');
+// Only the lines Keel adds, as the README shows them. Each is a line of loopFile, the complete
+// program the quickstart runs; the `with` line is wrapped here so the panel does not scroll.
 const loopFile = 'docs/snippets/readme_loop.py';
-const loopCode = readFileSync(path.join(repo, loopFile), 'utf-8');
+const loopCode = `from keel import durable_tool, wrap_messages
 
-// Until the package is on PyPI. docs/RELEASING.md lists this line among those to change.
+tools = {"send": durable_tool(send, system="mail", approval="review")}
+
+with wrap_messages(
+    client, store="agent.sqlite", run_id="email-ana", spend_cap=0.05
+) as guarded:
+    answer = agent_loop(guarded, tools)  # your loop, unchanged
+`;
+
 const installCommand = 'pip install keel-runtime';
 
 // The dashboard `keel serve` serves, on the store examples/email_agent/demo.py seeds.
@@ -32,13 +36,12 @@ const worksWith = [
 ];
 const runsOn = ['SQLite', 'Postgres', 'Temporal'];
 
-// What the code panel beside it adds to the loop, in docs/snippets/readme_loop.py.
+// What the lines in the code panel beside it add to the loop.
 const gains = [
-  "Each model turn under the run's spend cap, checked before the call",
+  'Each model call is checked against the $0.05 spend cap before it is sent',
   "The send waits for a person's approval, and the process may exit while it waits",
-  'The person decides the request they saw, by its id',
-  'The next start reads finished turns from the store: 2 model calls, not 3',
-  'Every turn, tool call and approval on the record',
+  'Starting the same run id again reads finished turns from the store, so nothing is paid for twice',
+  'Every turn, tool call and approval is on the record',
 ];
 
 const values = [
@@ -163,7 +166,9 @@ export default function HomePage() {
         <div>
           <h2 className="text-2xl font-semibold tracking-tight md:text-3xl">Already have an agent?</h2>
           <p className="mt-4 text-fd-muted-foreground">
-            Wrap the model client and the tools. Your loop does not change.
+            Wrap the model client and the tools, and pass them to the loop you already have. Here{' '}
+            <code>client</code> is your Anthropic client, <code>send</code> is your tool and{' '}
+            <code>agent_loop</code> is your loop.
           </p>
           <ul className="mt-6 space-y-2 text-sm">
             {gains.map((gain) => (
@@ -189,7 +194,25 @@ export default function HomePage() {
           </div>
         </div>
         <div className="keel-hero-code min-w-0 text-left">
-          <ServerCodeBlock lang="python" code={loopCode} codeblock={{ title: loopFile }} />
+          <ServerCodeBlock
+            lang="python"
+            code={loopCode}
+            codeblock={{ title: 'The lines Keel adds' }}
+          />
+          <p className="mt-3 text-sm text-fd-muted-foreground">
+            The complete program, about 50 lines, runs offline:{' '}
+            <a href={repoFile(loopFile)} className="font-medium text-fd-primary hover:underline">
+              {loopFile}
+            </a>
+            . The{' '}
+            <Link
+              href="/docs/getting-started/quickstart"
+              className="font-medium text-fd-primary hover:underline"
+            >
+              quickstart
+            </Link>{' '}
+            runs it.
+          </p>
         </div>
       </section>
 

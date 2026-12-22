@@ -3,39 +3,74 @@ title: Add Keel to your agent
 description: Keep the agent and the loop you have. Wrap the model client and the tools, and pick the guardrails you need.
 ---
 
-After this section the agent you already have runs under the guardrails you pick, and its loop does not change. Keel wraps the model client (`wrap_messages` for Anthropic, `wrap_openai` for OpenAI) and each tool (`durable_tool`).
+After this page the loop you already have runs under Keel, and you know which page adds each guardrail. Your loop does not change: you wrap the model client and each tool, and pass them to it.
 
-Install it in your project with `pip install keel-runtime` (Python 3.11 or newer). Keel does not install `anthropic` or `openai`: keep the one you use.
+Install Keel in your project. Nothing here needs the repository:
 
-<include cwd lang="python" meta='title="examples/email_loop.py"'>../examples/email_loop.py#keel</include>
+```bash
+pip install keel-runtime
+```
 
-A runaway loop stops at the spend cap, or sooner at a [loop limit](/docs/add-keel/spend#stop-a-runaway-loop) (`max_turns=`, `max_tool_calls=`, `max_repeats=`).
+Python 3.11 or newer. Keel does not install `anthropic` or `openai`: keep the one you use.
+
+## Before
+
+A tool loop: call the model, run the tools it asks for, and go on until it answers.
+
+<include cwd lang="python" meta='title="docs/snippets/add_keel.py (before)"'>../docs/snippets/add_keel.py#before</include>
+
+## After
+
+Two lines change, and neither is in the loop. `durable_tool` wraps a tool. `wrap_messages` wraps the client:
+
+<include cwd lang="python" meta='title="docs/snippets/add_keel.py (after)"'>../docs/snippets/add_keel.py#after</include>
+
+Both names come from `from keel import durable_tool, wrap_messages`. The loop now runs as a **run**: one piece of agent work, named by its `run_id`. Keel keeps the run in the **store**, here a SQLite file. Every model call is checked against the `spend_cap` (in dollars) before it is sent, and every turn and tool call is stored.
+
+<include cwd lang="text" meta='title="Output"'>../docs/snippets/add_keel.out</include>
+
+The loop answers `Sent.` both times. The last line is what the store now holds for the run: it finished, and it cost a thousandth of a cent.
 
 ## Pick what you need
 
-| I want to... | Page |
-| --- | --- |
-| cap what my agent spends | [Cap what your agent spends](/docs/add-keel/spend) |
-| make my tools safe to retry, so a write happens once | [Make tools safe to retry](/docs/add-keel/retries) |
-| limit which systems my agent may touch | [Limit what your agent may touch](/docs/add-keel/permissions) |
-| require a person's approval | [Require a person's approval](/docs/add-keel/approval) |
-| see what every run did | [See what every run did](/docs/add-keel/record) |
-| survive a crash | [Survive a crash](/docs/add-keel/crash) |
+Each guardrail is one or two more arguments on those two lines. Each page shows the lines before and after, and what you see.
 
-New to all of it? [From a plain loop to a guarded one](/docs/guides/from-a-plain-loop) adds these to one loop, one at a time.
+| I want to... | You add | Page |
+| --- | --- | --- |
+| cap what my agent spends | `spend_cap=` on the client | [Cap what your agent spends](/docs/add-keel/spend) |
+| stop a loop that repeats itself | `max_turns=` on the client | [Stop a runaway loop](/docs/add-keel/spend#stop-a-runaway-loop) |
+| stop a write from happening twice | `reconcile=` on the tool | [Make tools safe to retry](/docs/add-keel/retries) |
+| limit which systems my agent may touch | `system=` on the tool, `policy=` on the client | [Limit what your agent may touch](/docs/add-keel/permissions) |
+| have a person approve a call first | `approval=` on the tool | [Require a person's approval](/docs/add-keel/approval) |
+| see what every run did | Nothing: the run is already stored | [See what every run did](/docs/add-keel/record) |
+| go on after a crash | Nothing: start the same `run_id` again | [Survive a crash](/docs/add-keel/crash) |
+
+To see all of them added to one loop, one at a time, read [From a plain loop to a guarded one](/docs/guides/from-a-plain-loop).
+
+## The names these pages use
+
+Every page in this section uses the same small email agent and the same names. Each page's code is a complete file you can copy and run offline after the install above; the page links to it.
+
+| Name | What it is |
+| --- | --- |
+| `agent_loop(client)` | Your loop. It is never edited. |
+| `anthropic_client()` | Builds the model client. In your code it is `anthropic.Anthropic()`. On these pages it is `FakeMessages`, a stand-in that plays back scripted replies, so nothing is paid for. |
+| `send`, `read_contact` | Your tools. `send` writes (it sends an email); `read_contact` reads. |
+| `STORE` | The path of the SQLite file. |
+| `follow_up(...)` | One start of the agent: it wraps the client and calls `agent_loop`. |
+| `email-ana` | A run id: the follow-up email to the contact ana. |
 
 ## What a wrapped loop does not get
 
 | Not there | What to do |
 | --- | --- |
-| `when` rules and check steps | Write the agent as a [step list](/docs/add-keel/steps). |
-| Streaming | A streamed call is refused before anything is sent: `stream=True` and the `stream()` methods on `wrap_messages` and `wrap_openai`. |
-| A run that wakes by itself | Start the run id again from your code. Or name the function that starts it with `task=` (its name in your task table), and cron's [`keel runs tick`](/docs/guides/production#wake-runs-with-tick) starts it again once it is approved. |
+| Streaming | A streamed call is refused before anything is sent: `stream=True` and the `stream()` methods on the wrapped clients. |
+| A run that wakes by itself | After an approval or a crash, start the run id again from your code. Or name the function that starts it with `task=`, and cron's [`keel runs tick`](/docs/guides/production#wake-runs-with-tick) starts it again. |
+| A check step at the end, and a retry from one step | Write the agent as a [step list](/docs/add-keel/steps), where Keel runs the steps. |
 
-## With an agent SDK
+## Other clients and agent SDKs
 
-On the OpenAI Agents SDK, LangGraph or Pydantic AI, the SDK keeps the loop. The same arguments go on `guarded_model` and `guarded_tool` from your SDK's module in `keel.integrations` (for example `keel.integrations.pydantic_ai`): `guarded_tool` is the SDK form of `durable_tool`, and `durable_tool` the plain-loop form.
-
-The limits above hold there too, and a streamed run is refused. See [Agent SDK integrations](/docs/guides/integrations).
+- **OpenAI:** `wrap_openai` takes the same arguments as `wrap_messages`.
+- **OpenAI Agents SDK, LangGraph, Pydantic AI:** the SDK keeps the loop. The same arguments go on `guarded_model` (for the client) and `guarded_tool` (for a tool). A streamed run is refused there too. See [Agent SDK integrations](/docs/guides/integrations).
 
 Next: [Cap what your agent spends](/docs/add-keel/spend), the first guardrail most agents need.

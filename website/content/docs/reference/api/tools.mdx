@@ -142,7 +142,10 @@ stops the run as `denied`. A loop that catches it and goes on ends as it ends: a
 that returns is `done`. With no operator list and no policy, nothing is checked.
 
 `tenant_id`, `policy`, `credentials` and `task` describe the run. Inside a wrapped
-block the tool takes them from the block, so pass them only on a pinned tool. A pinned
+block the tool takes them from the block, so pass them only on a pinned tool. A run has
+one policy: a tool whose own `policy` differs from the one of the run it is called in
+(a wrapped block's, a `run()` tool step's) raises `PolicyError` before `fn` runs,
+so a tool's policy never replaces the run's grants or its tenant's cap. A pinned
 tool that names no tenant, on a run already recorded under one (by `wrap(tenant_id=)`
 or an earlier call), runs as that tenant; one that names another raises `InputMismatch`
 before `fn` runs. The run is

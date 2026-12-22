@@ -136,6 +136,7 @@ class PendingApproval(TypedDict):
     reads: dict[str, Any] | None
     shows: dict[str, Any] | None
     deadline: str | None
+    cut: list[str]
 ```
 
 One approval request a run waits on, as `pending_approvals` lists it.
@@ -148,6 +149,11 @@ and `wait_for_approval`. `arguments` are the arguments the call runs with and
 nothing by name), or None when there are none. `shows` is what `shows=` gave an
 approval (`wait_for_approval`, `Step`), masked the same way, or None.
 `deadline` is an ISO time or None.
+
+`cut` names each value the approver cannot see whole (`statement`, `reads.report`):
+a text longer than 65,536 characters, shown as `\{"$cut": ..., "sha256": ..., "text":
+...\}` with its first characters, its full length and the digest of all of it. Empty when
+everything is shown whole. A decision applies to the whole value either way.
 
 ### `StaleApproval`
 

@@ -3,42 +3,92 @@ title: Glossary
 description: One term per concept, as the docs and the code use them.
 ---
 
-Use this page to look up a word the docs use. Each term names one thing.
+Use this page to look up a word the docs use. Each term names one thing and is defined in a sentence or two; the link in a row goes to the page that shows it in use. [How a run works](/docs/reference/how-a-run-works) puts the same words in order, from a start to a status.
+
+## Runs and steps
 
 | Term | Meaning |
 | --- | --- |
 | Run | One execution of a task, named by a run id. Starting the same id again continues it. |
-| Task | A name in your task table and what it runs: a step list, or a function that runs your loop. `keel serve`, `keel runs tick` and a Temporal worker start runs from the task table. |
+| Run id | The run's name in the store, which you choose: text with no `:`. New work needs a new run id. |
+| Store | Where runs live: a SQLite file or a Postgres database. Every worker of a run shares it. |
+| Step | One unit of a run: a model call, a tool call, a wait, an approval or a check. In a wrapped loop, each model turn and each `durable_tool` call is a step. |
+| Turn | One model call in a loop: the messages sent and the model's reply. `max_turns` limits them. |
+| Wrapped loop | Your own agent loop, with its client wrapped by `wrap_messages` or `wrap_openai`. A run of one is a wrapped run. See [Add Keel](/docs/add-keel). |
+| `durable_tool` | The decorator that makes a tool call in a wrapped loop a step: checked against the allow list, stored, and replayed on a restart. |
+| SDK run | A run of an agent SDK (Pydantic AI, LangGraph, OpenAI Agents) under its `keel.integrations` adapter. See [Agent SDK integrations](/docs/guides/integrations). |
 | Step list | An ordered list of `Step`s that Keel runs for you with `run()` or `App` (a workflow). The other way to use Keel is to wrap the loop you already have. |
-| Step | One unit of a run: a model call, a tool call, a wait, an approval or a check. In a wrapped loop, each model turn and each `durable_tool` call. |
+| Task | A name in your task table and what it runs: a step list, or a function that runs your loop. |
+| Task table | A dict from task name to an `App` or a task function. `keel serve`, `keel runs tick` and a Temporal worker start runs from it. |
 | Step key | The name of a step's rows, `run_id:step_name`. It is the run's idempotency key for that call. `current_step_key()` returns it inside a tool. |
-| Store | Where runs live: a SQLite file or a Postgres database. |
+| Idempotency key | A value that is the same on every try of one call, so the system you write to can drop a repeat. Keel's is the step key. |
 | Checkpoint | A finished step's stored output. A start that finds it returns it and does not run the step. |
 | Replay | A start replays a finished step: it returns the checkpoint and calls nothing. `replay()` is different: it runs new code against what a run recorded, in another store. |
+| Status | One word for where a run stands, such as `done` or `waiting`. See [Statuses](/docs/reference/how-a-run-works#statuses). |
+| Child run | A run started inside another run. Its spend counts against the parent's cap too. |
+
+## Crashes and workers
+
+| Term | Meaning |
+| --- | --- |
+| Worker | A process that runs steps of a run: your script, a `keel serve` worker or a Temporal worker. |
 | Lease | A time limit on a claim. While a step's lease is live, no other process may run it: a start raises `LeaseHeld`. Set by `lease_seconds`. |
-| Reserve | Write a call's estimated cost to the store before the call. A reservation counts against the caps. |
+| Fenced | What a worker is when another one took over its step after the lease ran out. It stores nothing and gets the error `Fenced`. |
+| Reconcile | A read of the real system, run before a tool is called again. Any value but `None` means the write already happened and becomes the result. See [Safe retries](/docs/add-keel/retries). |
+| Step boundary | The point between two steps. A pause, a cancel and a drain take effect there. |
+| Drain | On `SIGTERM`, a worker finishes the step in flight, takes no new one and leaves the run `interrupted`. |
+| Catalog | The store's tables, indexes and schema version. `keel migrate` creates and checks it. See [Store schema](/docs/reference/schema). |
+| Role | What a process may do to the store: `reader`, `writer` or `migrator`. See [Lower-level API](/docs/reference/lower-level#policy-store-and-roles). |
+
+## Spend
+
+[Cap what your agent spends](/docs/add-keel/spend) shows these in use, and [Spend accounting](/docs/reference/spend-accounting) has the edge cases.
+
+| Term | Meaning |
+| --- | --- |
+| Cap | The most a run (`spend_cap`), a tenant, the whole store (account cap) or a provider may be charged. A call that does not fit is refused and not sent. |
+| Window | The period a tenant or account cap counts: a day or a month, in UTC. Without one, a cap counts all spend. |
+| Estimate | What a call is expected to cost, worked out before it is sent. For a function model it is `call_cost`. |
+| Reserve | Write a call's estimate to the store before the call. A reservation counts against the caps. |
+| Hold | A reservation that is still open. A stuck hold is one a crash left behind, with no lease, over an hour old. |
 | Settle | Turn a reservation into a charge at the amount that counts, and store the reply with it. |
 | Release | Drop the reservation of a call that failed or was abandoned. A released row is not charged. |
 | Charged | What a run counts against its cap: reserved plus settled, in US dollars (`charged_usd`). |
-| Cap | The most a run (`spend_cap`), a tenant, the whole store (account cap) or a provider may be charged. A call that does not fit is refused and not sent. |
-| Refused, denied | Refused: the allow list, the policy or a cap said no, in code. Denied: a person said no to an approval. A run the allow list refused still reads the status `denied`. |
-| Tenant | The customer or workspace a run belongs to, set by `tenant_id`. A tenant has its own grants, cap and credentials. |
+| Late bill | The charge for a call that answered after its worker lost the lease. It is recorded once, as `late_billed`. |
+| Loop limit | A cap on how far a wrapped loop may go: `max_turns`, `max_tool_calls` or `max_repeats`. See [Stop a runaway loop](/docs/add-keel/spend#stop-a-runaway-loop). |
+
+## Permissions and secrets
+
+| Term | Meaning |
+| --- | --- |
 | System | An outside thing a tool touches, named by `system=`, such as `crm` or `mail`. |
 | Grant | One entry of an allow list: `mail` (read and write), `mail:read` or `mail:write`. |
+| Allow list | The grants a run's tools may use. A tool whose system is not on it is refused before it is called. See [Permissions](/docs/add-keel/permissions). |
+| Policy | Caps, allow lists and the role in one object, `Policy`, read from a JSON file or built in code. See [Configuration](/docs/reference/configuration#the-policy-file). |
+| Tenant | The customer or workspace a run belongs to, set by `tenant_id`. A tenant has its own grants, cap and credentials. |
 | Credential | A tenant's secret for one system, read inside a tool with `current_credential()` and redacted from what is stored. |
-| Reconcile | A read of the real system, run before a tool is called again. Any value but `None` means the write already happened and becomes the result. |
-| Check | A tool step with `check=True` whose function reads the real system and decides whether the run is done. |
+| Registered secret | A value Keel knows is secret: a tenant's credential, a provider key it holds, or the value of an env var `KEEL_SECRET_ENV` names. It is masked wherever a run is shown. |
+| Approval view, broad masking | The two ways Keel masks a run when it shows it. The approval view masks little, so the approver sees what will run. See [Masking](/docs/reference/masking). |
+| Refused, denied | Refused: the allow list, the policy or a cap said no, in code. Denied: a person said no to an approval. A run the allow list refused still reads the status `denied`. |
+
+## Waits, approvals and operating
+
+| Term | Meaning |
+| --- | --- |
 | Wait | A step at which the run returns `waiting` until a signal is stored or a deadline passes. No process is held. |
 | Signal | The payload that ends a wait, stored by `signal()` or `keel runs signal`. |
 | Approval | A wait whose signal is a person's decision from `approve` or `deny`, stored with who, when and a note. |
+| Request | What one approval asks, with an id. A decision must name the id, so it cannot land on a request that changed. |
+| Check | A tool step with `check=True` whose function reads the real system and decides whether the run is done. |
 | Ready | A run that a start would move on: its signal, decision or deadline has come, a retry queued it, or it was interrupted. |
 | Tick | One pass that starts every ready run once: `keel runs tick` or `tick()`. Nothing else wakes a run by itself. |
+| Queue | With `keel serve --queue`, a `POST /runs` is stored and answered `202`, and a worker starts the run later. The run reads `queued` until then. |
 | Operator | The person or program that controls runs from outside: approve, deny, retry, pause, cancel, label. |
 | Label | A person's verdict, `hit` or `miss`, on a run or one step. |
 | Record | What the store keeps of a run, its audit log: steps, tries, spend per call, approvals, refusals and operator actions, as `keel runs report` prints them. |
-| Status | One word for where a run stands. See [How a run works](/docs/reference/how-a-run-works#statuses). |
+| Span, trace | A span is the timed record of a run, a step or a retry. A run's spans make its trace, which `keel traces` prints. |
 
 ## Next
 
 - [How a run works](/docs/reference/how-a-run-works): the words in order, from a start to a status.
-- [Quickstart](/docs/getting-started/quickstart): the words in a run you can watch.
+- [Run the full example](/docs/getting-started/examples): the words in a run you can watch.

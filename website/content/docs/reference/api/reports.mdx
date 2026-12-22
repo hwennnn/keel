@@ -100,9 +100,10 @@ One step of a run report.
 step whose `Step(when=...)` answered `False`; such a step has no `result`. Only a
 tool step has
 `tool`, the tool's name, and only a model step has `model`, the name of the model its
-latest try called. `status` is missing for a step
-that started and wrote no outcome. `result` is the stored checkpoint, `wait` says in
-words what a wait or approval is waiting for or got, `call` is `{tool, arguments}`
+latest try called. `status` is `started` for a step
+that started and wrote no outcome: it is running now, or its worker stopped inside it.
+`result` is the stored checkpoint, `wait` says in words what a wait or approval is
+waiting for or got, `call` is `{tool, arguments}`
 for the approval of one tool call (`durable_tool(approval=)`), `request` is the id of
 a pending approval's request (`approve(request=...)`), and `denied` is
 `{system, access, reason, by, at, note}` for a refused step. A `durable_tool` call a

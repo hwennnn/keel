@@ -3,12 +3,12 @@
   "defaultOpen": true,
   "pages": [
     "from-a-plain-loop",
-    "production",
-    "dashboard",
-    "integrations",
-    "live-model",
-    "telemetry",
     "testing",
-    "temporal"
+    "live-model",
+    "integrations",
+    "dashboard",
+    "production",
+    "temporal",
+    "telemetry"
   ]
 }

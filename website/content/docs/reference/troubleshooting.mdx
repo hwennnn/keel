@@ -3,77 +3,306 @@ title: Troubleshooting
 description: The errors and statuses you are most likely to see, by their exact text, with the cause and the fix.
 ---
 
-Search this page for the start of your error message, or for the status `run()` returned. Run, step and file names are placeholders.
+Use this page when a run stopped or a command printed an error. Search the page for the first words of your message: each entry's heading is the text Keel prints, then its cause and the fix. `<run>`, `<step>` and the like stand for your own names.
+
+The page covers Keel's own errors and statuses. An exception your tool or your model raised keeps its own type and message: the run reads `failed`, and starting it again tries the step again.
+
+| Section | What is in it |
+| --- | --- |
+| [A status that is not `done`](#a-status-that-is-not-done) | `waiting`, `denied`, `failed`, `interrupted` |
+| [Spend](#spend) | `BudgetExceeded`, `UnknownPrice`, `LoopLimit`, stuck holds |
+| [Permissions](#permissions) | `PermissionDenied` |
+| [Leases and crashes](#leases-and-crashes) | `LeaseHeld`, `Fenced`, a run that reads `running` |
+| [Waits and approvals](#waits-and-approvals) | `RunSuspended`, `SignalConflict`, `StaleApproval`, `ApprovalRefused` |
+| [Starting a run again](#starting-a-run-again) | `StepMismatch`, `RetryRefused`, `UnknownRun`, `RunPruned` |
+| [Building a task](#building-a-task) | `ValueError`, `MissingExtra`, `unknown task` |
+| [The store](#the-store) | `SchemaMismatch`, `UnknownStore`, connection errors |
 
 ## A status that is not `done`
 
-| `run()` returned | Cause | Fix |
+`run()` returns a status and raises nothing for these. `keel runs show <run>` prints the same word.
+
+| Status and reason | Cause | Fix |
 | --- | --- | --- |
-| `waiting` | Not a failure. The run reached a wait or an approval; `waiting_on` names it. | `signal`, `approve` or `deny`, then start the run again, or let `keel runs tick` do it. See [Approval](/docs/add-keel/approval). |
+| `waiting` | Not a failure. The run reached a wait or an approval, and `waiting_on` names it. | `signal`, `approve` or `deny`. Then start the run again, or let `keel runs tick` do it. See [Approval](/docs/add-keel/approval). |
 | `denied`, reason `<step> denied by <who>: <note>` | A person denied the approval. Every start returns `denied` again. | To ask again, `retry_from` that step. |
-| `failed`, reason `<step> failed: <reasons>` | A check found the work not done. | Fix the real system and start the run again: finished steps replay and the check runs. |
+| `failed`, reason `<step> failed: <reasons>` | A check found the work not done. | Fix the real system and start the run again. Finished steps replay and the check runs. |
 | `failed`, reason `<step> timed out` | A wait's deadline passed with `on_timeout="stop"`. | `retry_from` the wait step, or use `on_timeout="continue"` for a timer. |
-| `interrupted` | The process got `SIGTERM`, or `keel serve` began draining, between two steps. A wrapped or SDK run whose process was killed reads `running` until its lease runs out, then `interrupted`. | Start the run again. Nothing is lost. |
-| `failed`, stopped at a loop limit | A wrapped run reached `max_turns`, `max_tool_calls` or `max_repeats`. `stopped_by_limit` is true. `keel runs tick` does not start it again. | Raise the limit and start the run again from your code, or find why the model repeats itself. |
+| `failed`, stopped at a loop limit | A wrapped run reached `max_turns`, `max_tool_calls` or `max_repeats`. `keel runs tick` does not start it again. | Raise the limit and start the run again from your code, or find why the model repeats itself. |
+| `interrupted` | The process got `SIGTERM`, or `keel serve` began draining, between two steps. | Start the run again. Nothing is lost. |
 
-## Spend, permissions and leases
+A wrapped or SDK run whose process was killed reads `running` until its lease runs out, then `interrupted`.
 
-| Message starts | Cause | Fix |
-| --- | --- | --- |
-| `BudgetExceeded: run <run> spend <x> plus <y> exceeds spend_cap <cap>` | The next call does not fit the cap the message names (`spend_cap`, `account_cap`, the tenant cap or a provider). It was not sent. | Raise that cap or lower `call_cost`, then start the run again. See [Spend](/docs/add-keel/spend). |
-| `BudgetExceeded: tenant <tenant> spend a day (UTC) <x> plus <y> exceeds the tenant cap <cap>` | A cap with a window (`Cap(usd, per="day")` or `"month"`) is spent for the current window. | Wait for the window to turn, then start the run again or let `keel runs tick` do it. Or raise the cap. |
-| `UnknownPrice: Keel has no price for model '<model>'` | The wrapped client's model id is not in Keel's price table, so the call cannot be capped. Nothing was sent. | Pass `rates=(input, output)` per million tokens, `priced_as=` on an agent SDK, or set `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK`. |
-| `LoopLimit: run <run> has made <n> model calls, and max_turns=<n> allows no more.` | The run reached a loop limit (also `tool calls` and `max_tool_calls`, or `called tool <name> <n> times with these arguments` and `max_repeats`). Nothing was sent. | Raise the limit and start the run again, or have the loop stop sooner. See [Spend](/docs/add-keel/spend#stop-a-runaway-loop). |
-| `BudgetExceeded: run <run> has no spend cap, so a priced tool cannot reserve its cost.` | A `durable_tool` with `cost=` ran outside a capped run. | Call it inside `wrap_messages` or `wrap_openai`, or pass `spend_cap=` to `durable_tool`. |
-| `PermissionDenied: system '<system>' is not allowed to <read\|write>: <list> does not grant it` | The tool's `system` and `access` are missing from the list the message names: `tool_allow=`, `KEEL_TOOL_ALLOW`, the policy's tools, or a tenant's tools. No tool was called. | Add the grant to that list. Under `run()`, then `retry_from` the step. In a wrapped loop the refusal is stored with the call: start a new run id after the grant. See [Permissions](/docs/add-keel/permissions). |
-| `LeaseHeld: <run>:<step> is held by another process, or by one that died less than a lease ago` | Another process holds the step, or a crashed one left its lease. The step did not run. | Start again after `err.expires_at`, or let `keel runs tick` do it. A wrapped run with no `task` says "start it again from your code": `tick` cannot start it. Two workers on purpose need two run ids. See [Survive a crash](/docs/add-keel/crash). |
-| `Fenced` | Another worker took the step or the run over after this one's lease expired. This worker stored nothing; a call that returned late is billed once. | Start the run again. Lengthen `lease_seconds` if steps often outlast it. |
-| A model step called the model again after a crash | The earlier call was billed, but its row holds no reply. Both calls are charged. | Nothing. A late bill that holds its reply replays it. |
-| `keel runs health` lists a stuck hold | A reservation with no lease (a loose call's, `SpendGuard.authorize`'s) was made over an hour ago and never settled: the process likely crashed, the call was dropped without settling, or it hung for more than 4 hours. It no longer fills daily or monthly windows, but lifetime caps still count it. | Check the provider's bill for the call. Then `keel runs release-hold ID --by NAME --note WHY`, or Release on the dashboard overview. |
-| A run is over its cap after a provider outage, though nothing was billed | Each try that failed after it may have been sent (a timeout, a dropped connection) is charged at Keel's estimate on a row whose key ends in `#est#billed`. A try that sent no request is not charged. A refused connection is not charged, but an HTTP library whose error Keel does not recognise is counted as sent. | Check the provider's usage for those calls. Then void each estimate it did not bill: `keel runs void-charge ID --by NAME --note WHY`, with the `spend:<id>` rows from `GET /runs/<id>/trace`. |
-| `spend_cap is Cap(..., per='day'), but spend_cap has no window` | A `Cap` with a window was passed where all spend is counted: a run's or tool's `spend_cap`, a wrapper's `spend_cap` or a provider cap. | Pass dollars there. Put the daily cap on `account_cap` or a tenant cap. |
+## Spend
 
-## Waits, approvals and operator actions
+### `BudgetExceeded: run <run> spend <x> plus <y> exceeds spend_cap <cap>`
 
-| Message starts | Cause | Fix |
-| --- | --- | --- |
-| `RunSuspended: run <run> step <key> is waiting on <name>.` | `wait_for` or `wait_for_approval` in a wrapped loop. Not a failure: the process can exit. | The message names the call: `approve` or `deny` for an approval, `signal` for any other wait. Then start the loop again. |
-| `WaitTimedOut: run <run> step ... wait <name> timed out.` | A wrapped loop's wait passed its `timeout`. Every later start raises it again. | Catch it and take your timeout path, or start a new run id. |
-| `SignalConflict: run <run> wait <name> already has a different outcome.` | The wait already took another payload or timed out. | To open a wait step again, `retry_from` it, start the run, then signal. |
-| `SignalConflict: run <run> <name> is an approval. It takes approve or deny, not a signal.` | A plain `signal` was sent to an approval. Nothing was stored. | Use `approve` or `deny` with `request=` (`--request` in the shell). |
-| `StaleApproval: run <run> approval <step> does not ask request <id> now` | The request was asked again since it was read (a rerun, a changed default or output), or the id is another call's, run's or tenant's. Nothing was stored. | Read the request again with `keel runs show <run>` and decide with its id: `--request ID`, or `request=` in Python. |
-| `ApprovalRefused: run <run> approval <step>: a decision must name the request it was made on, and this one names none` | The decision has no request id. Every decision needs one. Nothing was stored. | `keel runs show <run>` prints the request, its id and a command to copy; in Python, `pending_approvals(store, run_id)`. Pass the id as `--request`, `request=` or `"request"`. |
-| `ApprovalRefused: run <run> is not waiting on approval <step>` | The run has not reached that approval or has moved past it, or the name is wrong. Variants: `was already decided`, `expired at <time>`. | Check `keel runs show <run>`. |
-| `ApprovedForOtherArguments: run <run> approval <name> was asked for this call with other arguments` | A tool call reached its approval with arguments other than the ones the approver saw. The call was not run. A changed default, or a changed earlier output the tool reads, is not this error: the approval is asked again. | Keep the call's arguments the same from one start to the next (read them from a stored step), or start a new run. Catch it as `StepMismatch`: the subclass is not exported from `keel`. |
-| A run you retried waits on an approval it had | A rerun that runs steps before an approval asks for it again: the approver saw the old outputs. `retry_from` drops the approval of each tool step it runs again, and runs every approval step after the earliest step it runs again. | Decide the approval again. The request shows what the tool reads under `reads`. |
-| `SignalConflict: run <run> approval <name> was asked again after you read it.` | The request changed while you decided: a rerun or a changed input asked it again. Nothing was stored. | Read the request again (`keel runs show`, the dashboard) and decide on what it shows now. |
-| `RetryRefused: run <run> is <status>; it is not retried` | `retry_from` marks only stopped runs: `done`, `failed`, `denied` or `interrupted` by a dead worker. | Wait until the run stops. `has no step <step>` means the run never reached that step. |
-| `UnknownRun: run <run> is not in this store` | No rows for that run id. | Check the store path, the run id and any `schema`. |
-| `RunPruned: run <run> was pruned on <date>; use a new run id` | `keel runs prune` removed the run, and its id stays taken. Nothing was started or charged. | Start the work under a new run id. Keep `--older-than` longer than a retry or a late signal for the same id can take to arrive. |
+**Cause.** The next call does not fit the cap the message names: `spend_cap`, `account_cap`, the tenant cap or a provider cap. The call was not sent.
 
-## Building a task, and the command line
+**Fix.** Raise that cap or lower `call_cost`, then start the run again. See [Spend](/docs/add-keel/spend).
 
-| Message starts | Cause | Fix |
-| --- | --- | --- |
-| `ValueError: run id '<id>' must not contain ':'` | Every row is keyed `{run}:{step}`. | Use `-`, `_` or `.`. |
-| `ValueError: tool step <step> declares no system` | A tool step needs `system="..."`. Related: `unknown tool: <name>`, `step name '<name>' is reserved`, `step <name> sets a timeout but is not a wait step`. | Fix the step. See [Step and run()](/docs/reference/step-and-run). |
-| `POST /runs` answers `404` `unknown task`, "no task table" | `keel serve` was started without `--app`. It still serves the dashboard, the reads and the decisions. | Pass `--app MODULE:ATTR`, a dict from task name to an `App` or a task function. See [Run in production](/docs/guides/production#a-task-table). |
-| `MissingExtra: keel.integrations.<sdk> needs the <extra> extra` | You imported a `keel.integrations` adapter and that agent SDK is not installed. | Run the `pip install` command in the message. See [Agent SDK integrations](/docs/guides/integrations). |
-| `NotImplementedError: keel.integrations.<sdk> does not stream` | A streamed model turn would not be capped, billed or replayed, so the adapter refuses it before the model is called. | Use `agent.run()` or `agent.run_sync()` on Pydantic AI, and `Runner.run` or `run_agent` on the OpenAI Agents SDK. |
-| `ResourceWarning: unclosed Store('<path>'): call close() or open it in a with block` | Your code dropped a `Store`, `SpendLedger` or wrapper without closing it. | Use a `with` block. `python -X tracemalloc=20 -W always::ResourceWarning` prints where it was opened. |
+### `BudgetExceeded: tenant <tenant> spend a day (UTC) <x> plus <y> exceeds the tenant cap <cap>`
+
+**Cause.** A cap with a window (`Cap(usd, per="day")` or `"month"`) is spent for the current window.
+
+**Fix.** Wait for the window to turn, then start the run again or let `keel runs tick` do it. Or raise the cap.
+
+### `BudgetExceeded: run <run> has no spend cap, so a priced tool cannot reserve its cost.`
+
+**Cause.** A `durable_tool` with `cost=` ran outside a capped run.
+
+**Fix.** Call it inside `wrap_messages` or `wrap_openai`, or pass `spend_cap=` to `durable_tool`.
+
+### `UnknownPrice: Keel has no price for model '<model>'`
+
+**Cause.** The wrapped client's model id is not in Keel's price table, so the call cannot be capped. Nothing was sent.
+
+**Fix.** Pass `rates=(input, output)` per million tokens, or `priced_as=` on an agent SDK. Or set `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK`.
+
+### `LoopLimit: run <run> has made <n> model calls, and max_turns=<n> allows no more.`
+
+**Cause.** The run reached a loop limit. The message names it: model calls and `max_turns`, tool calls and `max_tool_calls`, or `called tool <name> <n> times with these arguments` and `max_repeats`. Nothing was sent.
+
+**Fix.** Raise the limit and start the run again, or have the loop stop sooner. See [Stop a runaway loop](/docs/add-keel/spend#stop-a-runaway-loop).
+
+### `spend_cap is Cap(..., per='day'), but spend_cap has no window`
+
+**Cause.** A `Cap` with a window was passed where all spend is counted: a run's or tool's `spend_cap`, a wrapper's `spend_cap` or a provider cap.
+
+**Fix.** Pass dollars there. Put the daily cap on `account_cap` or a tenant cap.
+
+### `keel runs health` lists a stuck hold
+
+**Cause.** A reservation with no lease (a loose call's, or `SpendGuard.authorize`'s) was made over an hour ago and never settled. The process likely crashed, dropped the call without settling, or hung for more than 4 hours. The hold no longer fills daily or monthly windows, but lifetime caps still count it.
+
+**Fix.** Check the provider's bill for the call. Then run `keel runs release-hold ID --by NAME --note WHY`, or press Release on the dashboard overview.
+
+### A run is over its cap after a provider outage, though nothing was billed
+
+**Cause.** Each try that failed after it may have been sent (a timeout, a dropped connection) is charged at Keel's estimate, on a row whose key ends in `#est#billed`. A try that sent no request is not charged, and neither is a refused connection. An error from an HTTP library that Keel does not recognise is counted as sent.
+
+**Fix.** Check the provider's usage for those calls. Then void each estimate it did not bill: `keel runs void-charge ID --by NAME --note WHY`. `GET /runs/<id>/trace` lists the rows as `spend:<id>`.
+
+### A model step called the model again after a crash
+
+**Cause.** The earlier call was billed, but its row holds no reply. Both calls are charged.
+
+**Fix.** Nothing to do. A late bill that holds its reply replays it instead.
+
+## Permissions
+
+### `PermissionDenied: system '<system>' is not allowed to <read|write>: <list> does not grant it`
+
+**Cause.** The tool's `system` and `access` are missing from the list the message names: `tool_allow=`, `KEEL_TOOL_ALLOW`, the policy's tools, or a tenant's tools. No tool was called.
+
+**Fix.** Add the grant to that list. Then:
+
+- Under `run()`, `retry_from` the step.
+- In a wrapped loop, start a new run id. The refusal is stored with the call, so the old run id returns it again.
+
+See [Permissions](/docs/add-keel/permissions).
+
+## Leases and crashes
+
+### `LeaseHeld: <run>:<step> is held by another process, or by one that died less than a lease ago`
+
+**Cause.** Another process holds the step, or a crashed one left its lease. The step did not run.
+
+**Fix.** Start again after `err.expires_at`, or let `keel runs tick` do it. Two workers on purpose need two run ids. A wrapped run with no `task` says "start it again from your code", because `tick` cannot start it. See [Survive a crash](/docs/add-keel/crash).
+
+### `Fenced`
+
+**Cause.** Another worker took the step or the run over after this one's lease expired. This worker stored nothing. A call that returned late is billed once.
+
+**Fix.** Start the run again. Lengthen `lease_seconds` if steps often outlast it.
+
+### `keel runs show` says `running` and `held by ... until <time>` after a kill
+
+**Cause.** The dead process's lease has not run out yet. Until then a start raises `LeaseHeld`.
+
+**Fix.** Start the run again after the time shown.
+
+## Waits and approvals
+
+### `RunSuspended: run <run> step <key> is waiting on <name>.`
+
+**Cause.** `wait_for` or `wait_for_approval` in a wrapped loop. This is not a failure: the process can exit.
+
+**Fix.** The message names the call to make: `approve` or `deny` for an approval, `signal` for any other wait. Then start the loop again.
+
+### `RunSuspended`, `ApprovalDenied` or `LoopLimit` again, from a later call in the same `with` block
+
+**Cause.** The loop caught the error that stopped the run, often with `except Exception` around its tools, and went on. Keel refuses every later model or tool call in the block with the same error.
+
+**Fix.** Let Keel's errors leave the loop: put `except KeelError: raise` before the broad `except`.
+
+### `WaitTimedOut: run <run> step ... wait <name> timed out.`
+
+**Cause.** A wrapped loop's wait passed its `timeout`. Every later start raises it again.
+
+**Fix.** Catch it and take your timeout path, or start a new run id.
+
+### `SignalConflict: run <run> wait <name> already has a different outcome.`
+
+**Cause.** The wait already took another payload, or timed out.
+
+**Fix.** To open a wait step again, `retry_from` it, start the run, then signal.
+
+### `SignalConflict: run <run> <name> is an approval. It takes approve or deny, not a signal.`
+
+**Cause.** A plain `signal` was sent to an approval. Nothing was stored.
+
+**Fix.** Use `approve` or `deny` with `request=` (`--request` in the shell).
+
+### `SignalConflict: run <run> approval <name> was asked again after you read it.`
+
+**Cause.** The request changed while you decided: a rerun or a changed input asked it again. Nothing was stored.
+
+**Fix.** Read the request again, with `keel runs show` or on the dashboard, and decide on what it shows now.
+
+### `StaleApproval: run <run> approval <step> does not ask request <id> now`
+
+**Cause.** The request was asked again since it was read (a rerun, a changed default or output), or the id belongs to another call, run or tenant. Nothing was stored.
+
+**Fix.** Read the request again with `keel runs show <run>` and decide with its id: `--request ID`, or `request=` in Python.
+
+### `ApprovalRefused: run <run> approval <step>: a decision must name the request it was made on, and this one names none`
+
+**Cause.** The decision has no request id. Every decision needs one. Nothing was stored.
+
+**Fix.** `keel runs show <run>` prints the request, its id and a command to copy. In Python, read it from `pending_approvals(store, run_id)`. Pass the id as `--request`, `request=` or `"request"`.
+
+### `ApprovalRefused: run <run> is not waiting on approval <step>`
+
+**Cause.** The run has not reached that approval, has moved past it, or the name is wrong. The message can also end `was already decided` or `expired at <time>`.
+
+**Fix.** Check `keel runs show <run>`.
+
+### `ApprovedForOtherArguments: run <run> approval <name> was asked for this call with other arguments`
+
+**Cause.** A tool call reached its approval with arguments other than the ones the approver saw. The call was not run. A changed default, or a changed earlier output that the tool reads, does not raise this: the approval is asked again instead.
+
+**Fix.** Keep the call's arguments the same from one start to the next, by reading them from a stored step, or start a new run. Catch the error as `StepMismatch`: the subclass is not exported from `keel`.
+
+### A run you retried waits on an approval it had
+
+**Cause.** `retry_from` drops the approval of each tool step it runs again, and runs every approval step after the earliest step it runs again. The approver saw the old outputs, so the approval is asked again.
+
+**Fix.** Decide the approval again. The request shows what the tool reads under `reads`.
+
+## Starting a run again
+
+### `StepMismatch: run <run> step <step> was saved for a different request.`
+
+**Cause.** A start sent the model something other than what the run stored at that place. Either the run id was used again for other work (another input, prompt, model or tool list), or the loop's code changed between starts. Nothing was replayed and the model was not called. A run that had finished stays `done`, and its report lists the refused start.
+
+**Fix.** Give new work a new run id. To continue the run, start it with the input and prompt it was first started with.
+
+### `RetryRefused: run <run> is <status>; it is not retried`
+
+**Cause.** `retry_from` marks only stopped runs: `done`, `failed`, `denied`, or `interrupted` by a dead worker. The variant `has no step <step>` means the run never reached that step.
+
+**Fix.** Wait until the run stops.
+
+### `UnknownRun: run <run> is not in this store`
+
+**Cause.** The store has no rows for that run id.
+
+**Fix.** Check the store path, the run id and any `schema`.
+
+### `RunPruned: run <run> was pruned on <date>; use a new run id`
+
+**Cause.** `keel runs prune` removed the run, and its id stays taken. Nothing was started or charged.
+
+**Fix.** Start the work under a new run id. Keep `--older-than` longer than a retry or a late signal for the same id can take to arrive.
+
+## Building a task
+
+### `ValueError: run id '<id>' must not contain ':'`
+
+**Cause.** Every row is keyed `{run}:{step}`.
+
+**Fix.** Use `-`, `_` or `.` in the run id.
+
+### `ValueError: tool step <step> declares no system`
+
+**Cause.** A tool step needs `system="..."`. Related messages: `unknown tool: <name>`, `step name '<name>' is reserved`, and `step <name> sets a timeout but is not a wait step`.
+
+**Fix.** Fix the step. See [Step and run()](/docs/reference/step-and-run).
+
+### `POST /runs` answers `404` `unknown task`, "no task table"
+
+**Cause.** `keel serve` was started without `--app`. It still serves the dashboard, the reads and the decisions.
+
+**Fix.** Pass `--app MODULE:ATTR`, a dict from task name to an `App` or a task function. See [A task table](/docs/guides/production#a-task-table).
+
+### `MissingExtra: keel.integrations.<sdk> needs the <extra> extra`
+
+**Cause.** You imported a `keel.integrations` adapter and that agent SDK is not installed.
+
+**Fix.** Run the `pip install` command in the message. See [Agent SDK integrations](/docs/guides/integrations).
+
+### `NotImplementedError: keel.integrations.<sdk> does not stream`
+
+**Cause.** A streamed model turn would not be capped, billed or replayed, so the adapter refuses it before the model is called.
+
+**Fix.** Use `agent.run()` or `agent.run_sync()` on Pydantic AI, and `Runner.run` or `run_agent` on the OpenAI Agents SDK.
+
+### `ResourceWarning: unclosed Store('<path>'): call close() or open it in a with block`
+
+**Cause.** Your code dropped a `Store`, `SpendLedger` or wrapper without closing it.
+
+**Fix.** Use a `with` block. `python -X tracemalloc=20 -W always::ResourceWarning` prints where it was opened.
 
 ## The store
 
-| Message starts | Cause | Fix |
-| --- | --- | --- |
-| `SchemaMismatch: store <path> does not exist. With a policy, Keel does not create stores` | A `run()`, `App` or `replay` was given a `policy` and a SQLite file that is not there. A writer only verifies. The wrappers (`wrap`, `wrap_messages`, `wrap_openai`, `durable_tool`) still create a missing SQLite file with a policy; on Postgres a policy makes them check the tables only (`NoCatalog`). | Create it once: `keel migrate --store <path>`. |
-| `UnknownStore: no such store: <path>` | A call or a `keel runs` command named a SQLite file that does not exist. Over HTTP it is `404`. | Check the path and the working directory. Starting a run creates its store. |
-| `MissingExtra: A Postgres store needs the postgres extra. Install it: ...` | The store is a `postgresql://` URL and `psycopg` is not installed. | Run the `pip install` command in the message. |
-| `keel <command>: cannot connect to the store postgresql://user:***@host/db: OperationalError` | The server refused the connection, did not answer, or rejected the user or database. | Check the host, the port and that the server is up. A code after `OperationalError` is the SQLSTATE. |
-| `SchemaMismatch: This store records catalog versions 1, 18, and this Keel opens only catalog 19` | The store's `schema_migrations` table records a version other than 19: another build of Keel wrote it, or the table was changed. Nothing was written. Over HTTP it is `503`. | Point Keel at a new store: a new SQLite file, or a new Postgres schema. Keel does not convert the store. |
-| `SchemaMismatch: missing schema version 19` | `keel migrate --mode verify` found a `schema_migrations` table with no version in it. | Run `keel migrate --mode create` on the store as its migrator. |
-| `SchemaMismatch: this store does not match catalog 19:` | A table, column or index is missing, after a partial restore or a change by hand. | Missing indexes: `keel migrate --mode create`. A missing table or column: restore from a backup. |
-| `SchemaMismatch: This store was written by a newer version of Keel` | A newer Keel migrated this store. | Upgrade Keel here. Do not recreate the store. |
+### `SchemaMismatch: store <path> does not exist.`
+
+**Cause.** The message goes on: with a policy, Keel does not create stores. A `run()`, `App` or `replay` was given a `policy` and a SQLite file that is not there, and a writer only verifies. The wrappers (`wrap`, `wrap_messages`, `wrap_openai`, `durable_tool`) still create a missing SQLite file with a policy; on Postgres a policy makes them check the tables only (`NoCatalog`).
+
+**Fix.** Create the store once: `keel migrate --store <path>`.
+
+### `UnknownStore: no such store: <path>`
+
+**Cause.** A call or a `keel runs` command named a SQLite file that does not exist. Over HTTP it is `404`.
+
+**Fix.** Check the path and the working directory. Starting a run creates its store.
+
+### `MissingExtra: A Postgres store needs the postgres extra. Install it: ...`
+
+**Cause.** The store is a `postgresql://` URL and `psycopg` is not installed.
+
+**Fix.** Run the `pip install` command in the message.
+
+### `keel <command>: cannot connect to the store postgresql://user:***@host/db: OperationalError`
+
+**Cause.** The server refused the connection, did not answer, or rejected the user or database.
+
+**Fix.** Check the host, the port and that the server is up. A code after `OperationalError` is the SQLSTATE.
+
+### `SchemaMismatch: This store records catalog versions 1, 18, and this Keel opens only catalog 19`
+
+**Cause.** The store's `schema_migrations` table records a version other than 19: another build of Keel wrote it, or the table was changed. Nothing was written. Over HTTP it is `503`.
+
+**Fix.** Point Keel at a new store: a new SQLite file, or a new Postgres schema. Keel does not convert the store.
+
+### `SchemaMismatch: This store was written by a newer version of Keel`
+
+**Cause.** A newer Keel migrated this store.
+
+**Fix.** Upgrade Keel here. Do not recreate the store.
+
+### `SchemaMismatch: missing schema version 19`
+
+**Cause.** `keel migrate --mode verify` found a `schema_migrations` table with no version in it.
+
+**Fix.** Run `keel migrate --mode create` on the store as its migrator.
+
+### `SchemaMismatch: this store does not match catalog 19:`
+
+**Cause.** A table, column or index is missing, after a partial restore or a change by hand.
+
+**Fix.** For a missing index, run `keel migrate --mode create`. For a missing table or column, restore from a backup.
 
 ## Next
 

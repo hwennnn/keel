@@ -9,7 +9,7 @@ A timeout is unknown, not failed. A process can die after the system took the wr
 
 ## Before
 
-Your loop calls a plain function. This mail server does not dedupe:
+Your loop calls a plain function, `send`. `MAIL` is the mail server, and it does not dedupe: send it the same email twice and the contact gets two.
 
 <include cwd lang="python" meta='title="docs/snippets/add_retries.py (before)"'>../docs/snippets/add_retries.py#before</include>
 
@@ -22,9 +22,11 @@ Wrap the tool with `durable_tool` and give it a `reconcile`: a function that rea
 
 <include cwd lang="python" meta='title="docs/snippets/add_retries.py (after)"'>../docs/snippets/add_retries.py#after</include>
 
-The same crash, both ways:
+The same crash, both ways. The process dies right after the mail server took the email, and the call is made again:
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/add_retries.out</include>
+
+The plain tool sent two emails. The wrapped one asked `find_sent` first, found the email, and sent one. The complete file is [`docs/snippets/add_retries.py`](https://github.com/hwennnn/keel/blob/main/docs/snippets/add_retries.py).
 
 `current_step_key()` is the run's idempotency key for that call: the same string on every retry and restart. A finished call is not run again; its stored result is returned.
 
@@ -36,11 +38,20 @@ The same crash, both ways:
 | Does not dedupe | Stamp the write with `current_step_key()` and look it up in `reconcile`, as above. |
 | Cannot be read back | Neither works. A crash in that window can write twice. |
 
-Call the tool inside `with wrap_messages(...)` or `with wrap_openai(...)`: the block gives it the store and the run id. On an agent SDK the same `reconcile=` goes on `guarded_tool`: see [Agent SDK integrations](/docs/guides/integrations). In a step list it is `Tool(reconcile=)`.
+Call the tool inside the `with wrap_messages(...)` block from [Add Keel to your agent](/docs/add-keel): the block gives it the store and the run id. On an agent SDK the same `reconcile=` goes on `guarded_tool`: see [Agent SDK integrations](/docs/guides/integrations). In a step list it is `Tool(reconcile=)`.
 
 <Note>
 Keel does not make a write happen once by itself. `reconcile`, or a key the system dedupes on, does.
 </Note>
+
+## What the record shows
+
+After a call that died inside the tool, [the run's report](/docs/add-keel/record) lists the step's tries, so you can tell which of the two happened:
+
+| The tool has | The report says | Meaning |
+| --- | --- | --- |
+| A `reconcile` that found the write | `Try 1: found already done in the system, so it was not done again` | Written once. |
+| No `reconcile` | `Try 1: no outcome recorded, as its worker stopped or is still in the step`, then `Try 2, run again: done` | The function ran twice. |
 
 ## Next
 

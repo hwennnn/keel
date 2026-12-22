@@ -25,7 +25,7 @@ The model proposes; your code decides. Keel is that code, and the store is the p
 
 ## When not to use Keel
 
-- You need a stable API. Keel is alpha (0.1.0).
+- You need a stable API. Keel is alpha (0.1.1).
 - You stream model output to users. A streamed call is refused before anything is sent: `stream=True` and the `stream()` methods on `wrap_messages` and `wrap_openai`, and the SDK adapters' stream methods.
 - You need per-caller access control over HTTP. `keel serve` has one shared token.
 - You need a language other than Python.
@@ -48,5 +48,6 @@ Check [Temporal](https://docs.temporal.io), [DBOS](https://docs.dbos.dev) and [L
 
 ## Next
 
-- [Quickstart](/docs/getting-started/quickstart): add Keel to the email agent's loop and watch each guardrail work.
+- [Quickstart](/docs/getting-started/quickstart): install Keel and run a loop under it.
+- [Run the full example](/docs/getting-started/examples): the email agent's loop, with each guardrail at work.
 - [From a plain loop to a guarded one](/docs/guides/from-a-plain-loop): one loop, with one guardrail added at a time.

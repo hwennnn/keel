@@ -4,17 +4,20 @@
   "pages": [
     "how-a-run-works",
     "glossary",
+    "troubleshooting",
+    "---Python---",
     "step-and-run",
     "python-api",
     "api",
+    "lower-level",
+    "---Commands and settings---",
     "cli",
     "http",
     "configuration",
-    "troubleshooting",
+    "spend-accounting",
     "masking",
     "---Internals---",
     "crash-cases",
-    "schema",
-    "lower-level"
+    "schema"
   ]
 }

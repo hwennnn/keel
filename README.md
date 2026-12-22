@@ -8,6 +8,14 @@ Keel is a Python library that puts guardrails on the AI agent you already have. 
 
 <p align="center"><img src="docs/assets/keel-run.svg" width="760" alt="The email agent's tool loop under Keel, for ana in tenant north. Each model turn fits the $0.05 run cap, each tool call passes the allow list, and the paid search reserves $0.01. The send waits until sam approves. The process dies right after the email went out; on restart the turns come from the store, reconcile finds the email and it is sent once, where a plain retry would send it twice. The record holds 8 steps and $0.01 spent."></p>
 
+## Install
+
+```bash
+pip install keel-runtime
+```
+
+Python 3.11 or newer. The package is `keel-runtime` and the import is `keel`. Wrap the `anthropic` or `openai` client you already have; the core adds only `httpx`. The HTTP API and the dashboard (`keel serve`) need the `serve` extra, which adds Jinja2: `pip install "keel-runtime[serve]"`. `provider_client()` builds that SDK's client from the environment and needs its extra (`anthropic` or `openai`): see [Use a live model](https://hwennnn.github.io/keel/docs/guides/live-model). To install a commit that is not released yet: `pip install "keel-runtime @ git+https://github.com/hwennnn/keel.git"`.
+
 ## Your loop under Keel
 
 Keep your agent loop. Wrap the client and the tools, and pass them to the loop you already have:
@@ -18,14 +26,16 @@ from keel import durable_tool, wrap_messages
 
 tools = {"send": durable_tool(send, system="mail", approval="review")}
 
-with wrap_messages(client, store="agent.sqlite", run_id="email-ana", spend_cap=0.05) as guarded:
+with wrap_messages(
+    client, store="agent.sqlite", run_id="email-ana", spend_cap=0.05
+) as guarded:
     answer = agent_loop(guarded, tools)  # your loop, unchanged
 ```
 
 - `wrap_messages` checks the spend cap before each model call and stores each turn.
 - `durable_tool` runs `send` once, and makes it wait for a person's approval first.
 
-[`docs/snippets/readme_loop.py`](docs/snippets/readme_loop.py) is this as a complete program of about 40 lines. It uses a fake model, so it runs offline, and it prints:
+[`docs/snippets/readme_loop.py`](docs/snippets/readme_loop.py) is this as a complete program of about 50 lines. It uses a fake model, so it runs offline, and it prints:
 
 ```text
 first start
@@ -53,44 +63,28 @@ The cap is checked before each call; [Spend](https://hwennnn.github.io/keel/docs
 
 Keel is for an agent that spends real money or writes to real systems, for more than one customer or with a person's approval on the record. [Why Keel](https://hwennnn.github.io/keel/docs/why-keel) says when a provider spend limit, a tracing tool or Temporal is enough.
 
-## Install
+## Run the full example
 
-```bash
-pip install keel-runtime
-```
-
-Python 3.11 or newer. The package is `keel-runtime` and the import is `keel`. Wrap the `anthropic` or `openai` client you already have; the core adds only `httpx`. The HTTP API and the dashboard (`keel serve`) need the `serve` extra, which adds Jinja2: `pip install "keel-runtime[serve]"`. `provider_client()` builds that SDK's client from the environment and needs its extra (`anthropic` or `openai`): see [Use a live model](https://hwennnn.github.io/keel/docs/guides/live-model). To install a commit that is not released yet: `pip install "keel-runtime @ git+https://github.com/hwennnn/keel.git"`.
-
-## Quickstart
-
-`examples/email_loop.py` is an email agent's plain tool loop with Keel added in a few lines. It runs offline: scripted turns stand in for the model, and the CRM, inbox, news search and mail server are local. The [quickstart](https://hwennnn.github.io/keel/docs/getting-started/quickstart) walks through it line by line.
+The example lives in the repository, so this is the one place you need a clone:
 
 ```bash
 git clone https://github.com/hwennnn/keel.git && cd keel
 pip install . && python -m examples.email_loop
 ```
 
-```text
-ana, tenant north: a first contact, so the email waits for a person
-  waiting on review.send.0; emails sent: 0
-  sam approves, and a new process starts the run again
-  it died right after the mail server took the email (exit 1)
-  started again: Sent a follow-up to Ana.
-  model calls: 1 (two turns came from the store)
-  emails sent: 1 (send asked the mail server first)
-gus, tenant north: the model keeps asking for the news, at $0.01 a search
-  search refused: run email-gus spent $0.04 of its $0.05 cap; this one is $0.01
-  searches run: 4
-di, tenant trial: may read, not send
-  send refused: mail write is not in tenant trial's tools
-  emails sent: 0
-```
+This runs an email agent three times and prints what Keel did each time. It is offline: scripted turns stand in for the model, and the mail server is local.
 
-Three runs: an approval that survives a crash without sending twice, a spend cap, and a permission refusal. The example then prints the record of the first run.
+| Run | What goes wrong | What Keel does |
+| --- | --- | --- |
+| **ana** | The email is a first contact, and the process dies right after the mail server takes it. | The send waits until a person approves it. On restart, the finished model turns are read from the store, and Keel asks the mail server before sending again. One email goes out, not two. |
+| **gus** | The model keeps asking for a paid search, at $0.01 each. | The fifth search is refused: the run has spent $0.04 of its $0.05 cap. |
+| **di** | The agent tries to send mail for a tenant on a trial plan. | The send is refused: that tenant may read mail, not send it. |
+
+[Run the full example](https://hwennnn.github.io/keel/docs/getting-started/examples) walks through [`examples/email_loop.py`](examples/email_loop.py) line by line, with the full output.
 
 ## Status and limits
 
-- Alpha, version 0.1.0, Python only.
+- Alpha, version 0.1.1, Python only.
 - No streaming: a streamed call is refused before anything is sent. That is `stream=True` and `messages.stream()` on `wrap_messages`, `stream=True` on `wrap_openai`, and the agent SDK adapters' stream methods.
 - A wrapped loop has no `when` rules (run a step only if a condition holds) and no check steps (a last step that reads the real system, so the run is done only if it passes). Both need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps), where Keel runs the steps.
 - A tool whose write cannot be read back can still write twice after a crash.

@@ -5,11 +5,21 @@ description: The seven tables Keel writes, on SQLite and Postgres, how to check 
 
 {/* The column tables are generated from the catalog DDL by scripts/gen_schema_docs.py, and tests/docs/test_docs.py fails when they drift. The prose is written by hand. */}
 
-Use this page to read a store with SQL, to check or repair one, or to keep one small. Keel writes seven tables, under the names below. On SQLite they sit in the file beside any other tables; on Postgres they live in the schema `keel` unless `schema=` (or `--schema`) names another. When the schema `keel` does not exist yet and `public` already holds a Keel store, opening without `schema=` raises `SchemaMismatch` and asks for `schema="public"`, rather than making a new, empty store.
+Use this page to read a store with SQL, to check or repair one, or to keep one small. It lists every table and column Keel writes. What a run writes at each step is on [How a run works](/docs/reference/how-a-run-works).
 
-A store that already holds a table of one of these names that Keel did not make, such as another tool's `schema_migrations` or `events`, is refused and left as it is: give Keel its own SQLite file or Postgres schema.
+Keel writes seven tables:
 
-A store from a newer Keel is refused, for reads too: upgrade Keel, do not recreate the store. A store that records any other catalog version is refused for reads and writes alike and left as it is: point Keel at a new store.
+| Table | Holds |
+| --- | --- |
+| [`events`](#events) | The audit log: decisions, refusals, operator actions and each try of a step. |
+| [`idempotency`](#idempotency) | Step checkpoints, leased claims, queued HTTP jobs and control marks. |
+| [`spans`](#spans) | The span tree of each run. |
+| [`spend`](#spend) | The spend ledger: one row per model call and priced tool call. |
+| [`run_parent`](#run_parent) | Which run is a child of which. |
+| [`run_fence`](#run_fence) | The owner and fence counter of a run's current attempt. |
+| [`schema_migrations`](#schema_migrations) | The catalog version the store was created at. |
+
+On SQLite the tables sit in the file beside any other tables. On Postgres they live in the schema `keel`, unless `schema=` (or `--schema`) names another.
 
 ## `events`
 
@@ -166,6 +176,15 @@ The catalog version this store was created at: one row, 19. A store that records
 | `applied_at` | `TEXT NOT NULL` | same |
 
 [//]: # (/columns:schema_migrations)
+
+## When Keel refuses a store
+
+| The store | What happens | What to do |
+| --- | --- | --- |
+| Holds a table of one of these names that Keel did not make, such as another tool's `schema_migrations` or `events` | Refused and left as it is. | Give Keel its own SQLite file or Postgres schema. |
+| Was written by a newer Keel | Refused, for reads too. | Upgrade Keel. Do not recreate the store. |
+| Records any other catalog version | Refused for reads and writes alike, and left as it is. | Point Keel at a new store. |
+| Is in the Postgres schema `public`, while the schema `keel` does not exist yet and no `schema=` is given | `SchemaMismatch`, which asks for `schema="public"`. Keel does not make a new, empty store. | Pass `schema="public"`. |
 
 ## Checking and repairing a store
 

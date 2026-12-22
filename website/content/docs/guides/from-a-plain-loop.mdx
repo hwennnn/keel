@@ -3,7 +3,7 @@ title: From a plain loop to a guarded one
 description: Start from a 30-line tool loop and add one Keel guardrail at a time, a spend cap, a loop limit, stored steps, a write that happens once, permissions, an approval and the record.
 ---
 
-After this page you have turned a plain agent loop into a guarded one, one guardrail at a time. In a guarded loop, every model call and every tool call passes through code that can say no, and that records what happened.
+After this page you have turned a plain agent loop into a guarded one, one guardrail at a time. In a guarded loop, every model call and every tool call passes through code that can say no, and that records what happened:
 
 ```mermaid
 flowchart LR
@@ -21,22 +21,25 @@ flowchart LR
   S --> M
 ```
 
-Every block on this page is a region of `docs/snippets/guarded_loop.py`, and a test runs it against the output shown. The model is a stub that reads a contact, sends one email, then answers.
+Each section names one failure, shows the lines that change, and shows what the loop prints. The loop itself is written once and never edited.
+
+The page is one file read top to bottom: [`docs/snippets/guarded_loop.py`](https://github.com/hwennnn/keel/blob/main/docs/snippets/guarded_loop.py). To run it, save that file and run `python guarded_loop.py` after `pip install keel-runtime`. It needs no clone and no API key: `scripted()` in it is a stand-in model that reads a contact, sends one email, then answers.
 
 ## Words you need
 
-Four words this page leans on. The rest are in the [glossary](/docs/reference/glossary).
+Five words this page uses. The rest are in the [glossary](/docs/reference/glossary).
 
 | Word | Meaning |
 | --- | --- |
 | Run | One piece of agent work, named by a run id. Starting the same id again continues it. |
+| Store | Where Keel keeps runs: here a SQLite file. |
 | Step | One model turn or one tool call of a run. |
 | Reserve, settle | Write a call's estimated cost before the call; turn it into the real charge after. |
 | Reconcile | Ask the real system whether a write already happened. |
 
 ## The plain loop
 
-This is the loop from [Build a Minimal Coding Agent](https://garden.hwendev.com/ai-infra/minimal-coding-agent), with two tools. `call_tool` never runs a name the model made up, and returns a result or an error for every call id.
+A tool loop with two tools: `read_contact` reads, and `send` writes. `agent_loop` calls the model until it stops asking for tools. `call_tool` runs one tool call, and hands an error back to the model for a name it made up.
 
 <include cwd lang="python" meta='title="docs/snippets/guarded_loop.py (plain)"'>../docs/snippets/guarded_loop.py#plain</include>
 
@@ -46,15 +49,15 @@ It runs whatever the model asks. `MAX_STEPS` is its only brake, and it starts ag
 
 ## A spend cap
 
-**The failure:** a bug keeps the loop calling the model, and you learn it from the bill. **The change:** wrap the client.
+**The failure:** a bug keeps the loop calling the model, and you learn it from the bill. **The change:** wrap the client, and pass the wrapped one to the loop.
 
 <include cwd lang="python" meta='title="docs/snippets/guarded_loop.py (cap)"'>../docs/snippets/guarded_loop.py#cap</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/guarded_loop.cap.out</include>
 
-Read the numbers. Before the first turn, Keel reserves `$0.000517`: the prompt, plus the 1,024 output tokens the call may write. That fits a `$0.10` cap, so the call is sent. The replies were short, so the three turns settle at `$0.000030` together. Under a `$0.0005` cap the same reservation does not fit, and the model is not called.
+Read the numbers. Before the first turn, Keel reserves about `$0.00052`: the prompt, plus the 1,024 output tokens the call may write. That fits a `$0.10` cap, so the call is sent. The replies were short, so the three turns settle at `$0.000030` together. Under a `$0.0005` cap (the last line) the same reservation does not fit, and the model is not called.
 
-**The limit:** the cap is checked against the estimate. A bill above the estimate can pass the cap by that difference, once for each call in flight at the time. The next reservation is refused.
+**The limit:** the cap is checked against the estimate. A bill above the estimate can pass the cap by that difference. The next call is refused. See [how far a cap can be passed](/docs/add-keel/spend#how-far-a-cap-can-be-passed).
 
 ## A loop limit
 
@@ -64,48 +67,43 @@ Read the numbers. Before the first turn, Keel reserves `$0.000517`: the prompt, 
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/guarded_loop.limits.out</include>
 
-The call past a limit is not sent, and the run reads `failed`. The counts are stored with the run, so a restart does not reset them. `max_tool_calls` and `max_repeats` are in [Stop a runaway loop](/docs/add-keel/spend#stop-a-runaway-loop).
+This stand-in model asks for the same contact again and again. The fifth model call is not sent, and the run's status is `failed`. The counts are stored with the run, so starting it again does not reset them. `max_tool_calls` and `max_repeats` are in [Stop a runaway loop](/docs/add-keel/spend#stop-a-runaway-loop).
 
 ## A stored step
 
-**The failure:** a crash after two turns, and the next start pays for both again. **The change:** none. The `run_id` you passed already stores each turn.
+**The failure:** a crash after two turns, and the next start pays for both again. **The change:** none. The `run_id` you passed already stores each turn, and a start with the same id reads them back.
 
-```mermaid
-stateDiagram-v2
-  [*] --> Reserved: the estimate fits the caps
-  Reserved --> Called: the model runs
-  Called --> Settled: the real cost is charged
-  Settled --> Stored: the reply is kept under the run id
-  Stored --> [*]: a restart reads it and calls nothing
-```
+Here the finished run `email-ana` from the first section is started again:
 
 <include cwd lang="python" meta='title="docs/snippets/guarded_loop.py (stored)"'>../docs/snippets/guarded_loop.py#stored</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/guarded_loop.stored.out</include>
 
-No model call was made or paid for. But the email went out a second time: `send` is still a plain function, so the loop ran it again.
+No model call was made or paid for. But the email went out a second time: `send` is still a plain function, so the loop ran it again. The next section fixes that.
+
+**The limit:** a run id is for one piece of work. A start that sends a different first request under the same id raises `StepMismatch` and calls nothing: new work needs a new run id.
 
 ## A write that happens once
 
-- **Symptom:** the contact gets the email twice.
-- **Cause:** the process died after the mail server took the email and before the result was stored. A timeout is unknown, not failed.
-- **Fix:** make each tool a `durable_tool`, and give `send` a `reconcile` that asks the mail server first.
+**The failure:** the contact gets the email twice. The process died after the mail server took the email and before the result was stored, so the next start sent it again. **The change:** make each tool a `durable_tool`, and give `send` a `reconcile`: a function that asks the mail server whether the email is already there.
 
 <include cwd lang="python" meta='title="docs/snippets/guarded_loop.py (once)"'>../docs/snippets/guarded_loop.py#once</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/guarded_loop.once.out</include>
 
-`current_step_key()` is the run's idempotency key for that call: the same on every retry. **The limit:** a system you cannot read back, and that does not dedupe on a key, can still get the write twice.
+The process died right after the send. The next start asked `find_sent` first, found the email, and did not send it again: one email, not two.
+
+`current_step_key()` is a key for that call that is the same on every retry, so `find_sent` can look the email up by it. `start` wraps the client and calls the loop; the sections below use it. **The limit:** a system you cannot read back, and that does not dedupe on a key, can still get the write twice.
 
 ## Permissions
 
-**The failure:** a valid tool call is not an allowed one. The model can call `send` for a customer who must not send. **The change:** each tool already names its `system`; a `Policy` says which tenant (customer) may touch which.
+**The failure:** the model can call `send` for a customer who must not send. A valid tool call is not an allowed one. **The change:** each tool already names its `system`; a `Policy` says which tenant (the customer a run is for) may touch which.
 
 <include cwd lang="python" meta='title="docs/snippets/guarded_loop.py (permissions)"'>../docs/snippets/guarded_loop.py#permissions</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/guarded_loop.permissions.out</include>
 
-One line of your loop changed: `PermissionDenied` joined the errors that go back to the model as a tool result, so the loop goes on and the model can say what happened. **The limit:** the allow list checks the system and read or write, not the arguments.
+Tenant `trial` may read the CRM and nothing else, so `send` is refused and no email goes out. One line of your loop changed: `PermissionDenied` joined the errors that go back to the model as a tool result, so the loop goes on and the model can say what happened. **The limit:** the allow list checks the system and read or write, not the arguments.
 
 ## An approval
 
@@ -115,19 +113,27 @@ One line of your loop changed: `PermissionDenied` joined the errors that go back
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/guarded_loop.approval.out</include>
 
-The first start raises `RunSuspended` at the send and the process can exit. The approval is named for the call, `review.send.0`. `pending_approvals` returns it with the call's arguments and its request id, and the approval names that id, so it holds for the call sam read. The next start reads the two finished turns from the store and goes on from the send.
+The first start raises `RunSuspended` at the send, with no email sent, and the process can exit. The request is named for the call, `review.send.0`. `pending_approvals` returns it with the call's arguments and its request id, and sam's approval names that id, so it holds for the call sam read. The next start reads the two finished turns from the store and goes on from the send.
 
-The decision holds for that call and the arguments sam was shown. A later start that reaches the call with other arguments raises `ApprovedForOtherArguments`, a `StepMismatch`, and sends nothing. If only a default of the tool changed, the approval is asked again instead. In a step list, a rerun or a changed earlier output the tool reads asks again too. See [When a decision stops holding](/docs/add-keel/approval#when-a-decision-stops-holding).
+The decision holds only for the arguments sam was shown: see [When a decision stops holding](/docs/add-keel/approval#when-a-decision-stops-holding).
 
-**The limit:** nothing wakes the run. You start it again, or [`keel runs tick`](/docs/guides/production) does once the loop has a `task=`.
+**The limit:** nothing wakes the run. You start it again, or [`keel runs tick`](/docs/guides/production#wake-runs-with-tick) does from cron, once the loop has a `task=`.
+
+<Warning>
+Let Keel's stops leave your loop. `RunSuspended`, `ApprovalDenied`, `LoopLimit` and `BudgetExceeded` are ordinary exceptions, so a loop that hands every tool error back to the model with `except Exception` catches them too. The loop on this page catches only the errors it names (`TOOL_ERRORS`). If yours has a broad `except`, put `except KeelError: raise` before it. If the loop catches one anyway, Keel refuses every later model call, tool call and wait in the block with the same error, so the loop cannot go on past a pending approval.
+</Warning>
 
 ## Read the record
+
+**The failure:** nobody can say afterwards what a run did or cost. **The change:** none. Every step is already in the store.
 
 <include cwd lang="python" meta='title="docs/snippets/guarded_loop.py (record)"'>../docs/snippets/guarded_loop.py#record</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/guarded_loop.record.out</include>
 
-`keel runs report email-ed --store agent.sqlite` prints the same record as a page, with who approved and when. `label(store, run_id, "miss", by=...)` marks a run to look at again.
+The first line is the run's status and what it was charged. Then each step in order: three model turns, the two tool calls, and the approval before the send.
+
+`keel runs report email-ed --store PATH` prints the same record as a page, with who approved and when.
 
 ## Test it with a stub
 
@@ -153,6 +159,6 @@ The model proposes. Keel is the code that checks the proposal, and the store is 
 
 ## Next
 
-- [Add Keel to your agent](/docs/add-keel): one page per guardrail, with every argument.
+- [Add Keel to your agent](/docs/add-keel): one page per guardrail, with every argument, for the loop you already have.
 - [Run in production](/docs/guides/production): one store for many workers, and a cron that wakes waiting runs.
 - Background: [Durable Runs](https://garden.hwendev.com/ai-infra/durable-runs) on why a timeout is unknown.

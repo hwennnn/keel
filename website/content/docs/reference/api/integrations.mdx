@@ -202,7 +202,7 @@ from keel.integrations.openai_agents import run_agent
 async def run_agent(agent: Agent[Any], input: Any, **options: Any) -> RunResult
 ```
 
-`Runner.run`, with a Keel error from a tool raised as itself.
+`Runner.run`, with an error from a `guarded_tool` raised as itself.
 
 ## Next
 

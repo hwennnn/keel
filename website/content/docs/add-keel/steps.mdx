@@ -11,11 +11,11 @@ A step list (a workflow) fixes the order in your code, and the model fills in th
 - **A check step.** `Step(check=True)` reads the real system at the end, and the run is `done` only if it passes.
 - **A retry from one step.** `retry_from` runs a stopped run again from the step you name.
 
-The rest of this page is `examples/email_agent/agent.py`, the email agent as a step list, in four pieces. It has the same tools, systems and tenants as the loop the [Quickstart](/docs/getting-started/quickstart) runs.
+The rest of this page reads `examples/email_agent/agent.py` from the repository, in four pieces: the email agent as a step list. It has the same tools, systems and tenants as the loop in [Run the full example](/docs/getting-started/examples). You can read the page without a clone; only [the last section](#run-the-step-list) runs it.
 
 ## What each piece does
 
-The example uses five kinds of piece. The code for each follows.
+The example uses five kinds of piece. The code for each follows. A policy holds the run's spend cap and its allow list: the systems each tenant (customer) may touch.
 
 | Piece | What it does |
 | --- | --- |
@@ -63,13 +63,15 @@ The policy file holds the run's cap, the allow list, and each tenant's grants an
 
 `run()` returns a `RunResult`. Its `status` is `done`, `waiting`, `denied`, `failed`, `cancelled` or `interrupted`.
 
-## Run the full example
+## Run the step list
 
-The example runs five contacts offline, each showing one guardrail. `--dir` keeps the store, so you can read a run afterwards:
+This section needs the repository. Clone and install it as in [Run the full example](/docs/getting-started/examples), then run the step list from the clone. `--dir` keeps the store, so you can read a run afterwards:
 
 ```bash
 python -m examples.email_agent --dir examples/.data/steps
 ```
+
+It runs five contacts offline, and each shows one guardrail:
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/email.out</include>
 
@@ -79,7 +81,13 @@ python -m examples.email_agent --dir examples/.data/steps
 - **di:** tenant `trial` may not send mail, so the run is refused before its first step.
 - **ed:** tenant `north` has spent $0.06 of its $0.07 cap, and the next draft's $0.02 does not fit, so the model is not called.
 
-From a shell, `keel runs report email-cy --store examples/.data/steps/agent.sqlite` prints the denied run's record. None of these runs waits on an approval when the example ends. On a run that does, `keel runs show RUN --store examples/.data/steps/agent.sqlite` prints each request with its id and the `keel runs approve ... --request ID` command that decides it; see [Approval](/docs/add-keel/approval#approve-or-deny). [Run in production](/docs/guides/production) starts the later runs for you.
+Read the denied run's record from a shell:
+
+```bash
+keel runs report email-cy --store examples/.data/steps/agent.sqlite
+```
+
+None of these runs waits on an approval when the example ends. On a run that does, `keel runs show RUN --store PATH` prints each request with its id and the command that decides it: see [Approve or deny](/docs/add-keel/approval#approve-or-deny).
 
 ## Next
 
