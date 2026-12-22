@@ -974,17 +974,10 @@ def test_the_doc_agent_survives_sigkill(tmp_path: Path, backend: str) -> None:
 def test_the_quickstart_agent_runs_from_the_wheel(tmp_path: Path) -> None:
     """The program runs from the wheel, not from the checkout on PYTHONPATH."""
 
-    from tests.packaging.test_packaging import _checked, _clean_env, _pip, _python, _venv
+    from tests.packaging.test_packaging import _build, _clean_env, _install, _python
 
     before = _ledger_stamp()
-    dist = tmp_path / "dist"
-    _checked(
-        [sys.executable, "-m", "hatchling", "build", "-t", "wheel", "-d", str(dist)],
-        cwd=_ROOT,
-        env=_clean_env(),
-    )
-    venv = _venv(tmp_path / "venv")
-    _pip(venv, "install", "--no-deps", str(next(dist.glob("*.whl"))))
+    venv = _install(tmp_path / "venv", _build("wheel", tmp_path / "dist"))
     outside = tmp_path / "outside"
     outside.mkdir()
     env = _clean_env()
