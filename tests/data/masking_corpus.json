@@ -2380,7 +2380,7 @@
   "name": "note",
   "value": [
    "mongod",
-   "b+srv://admin:Zx9vQ2mL8kP@cluster0.abcde.mongodb.net/test"
+   "b+srv://admin:Zx§9vQ2mL8kP@cluster0.abcde.mongodb.net/test"
   ],
   "broad": "masked",
   "approval": "shown",
@@ -7803,7 +7803,7 @@
  },
  {
   "id": "991aa4b48bd0944c",
-  "input": "mongodb+srv://admin:Zx9vQ2mL8kP@cluster0.abcde.mongodb.net/test",
+  "input": "mongodb+srv://admin:Zx§9vQ2mL8kP@cluster0.abcde.mongodb.net/test",
   "broad": {
    "hides": [
     "Zx9vQ2mL8kP"
@@ -11514,7 +11514,7 @@
   "input": {
    "$join": [
     "https://api.",
-    "telegram.org/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/sendMessage"
+    "telegram.org/bot123456789:AAH§dqTcvCH1vGWJxfSeofSAs0K5PALDsaw/sendMessage"
    ]
   },
   "broad": {

@@ -217,17 +217,17 @@ def test_every_masked_name_row_names_its_known_format() -> None:
         assert vendor in formats, vendor
 
 
-SECURITY = Path(__file__).parents[2] / "SECURITY.md"
+MASKING_PAGE = Path(__file__).parents[2] / "website/content/docs/reference/masking.mdx"
 # The formats the maskers read outside ``KNOWN_FORMATS``.
 OTHER_FORMATS = {"jwt", "pem", "url-password"}
 
 
 def _security_formats() -> dict[str, str]:
-    """The table of known formats in ``SECURITY.md``: each row's format tag and vendors."""
+    """The table of known formats on the site's masking.mdx page: each row's tag and vendors."""
 
-    text = SECURITY.read_text(encoding="utf-8")
-    start = text.index("<!-- known-formats:start -->")
-    end = text.index("<!-- known-formats:end -->")
+    text = MASKING_PAGE.read_text(encoding="utf-8")
+    start = text.index("{/* known-formats:start")
+    end = text.index("{/* known-formats:end")
     rows: dict[str, str] = {}
     for line in text[start:end].splitlines():
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
@@ -236,14 +236,14 @@ def _security_formats() -> dict[str, str]:
     return rows
 
 
-def test_every_format_security_md_lists_has_a_corpus_case_and_the_detector_reads_it() -> None:
+def test_every_format_the_masking_page_lists_has_a_corpus_case_and_the_detector_reads_it() -> None:
     table = _security_formats()
     corpus = {row["format"] for row in KNOWN}
     assert len(table) >= 50
-    assert set(table) - corpus == set(), "a format in SECURITY.md has no corpus case"
-    assert corpus - set(table) == set(), "a corpus format is missing from SECURITY.md"
+    assert set(table) - corpus == set(), "a format in masking.mdx has no corpus case"
+    assert corpus - set(table) == set(), "a corpus format is missing from masking.mdx"
     detector = {known.vendor for known in KNOWN_FORMATS} | OTHER_FORMATS
-    assert detector == set(table), "SECURITY.md and KNOWN_FORMATS differ"
+    assert detector == set(table), "masking.mdx and KNOWN_FORMATS differ"
 
 
 # Where a known-format value is written in practice: under its own name, under a name that
