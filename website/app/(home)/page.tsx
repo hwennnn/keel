@@ -13,7 +13,7 @@ const loopFile = 'docs/snippets/readme_loop.py';
 const loopCode = readFileSync(path.join(repo, loopFile), 'utf-8');
 
 // Until the package is on PyPI. docs/RELEASING.md lists this line among those to change.
-const installCommand = 'pip install git+https://github.com/hwennnn/keel.git';
+const installCommand = 'pip install keel-runtime';
 
 // The dashboard `keel serve` serves, on the store examples/email_agent/demo.py seeds.
 const dashboardImage = {
