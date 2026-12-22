@@ -1,7 +1,7 @@
 """See what a run waits on: each request's id, tool and arguments, before anyone decides.
 
-The store is ``agent.sqlite`` in the working directory, so ``keel runs show`` reads the same
-run afterwards.
+The store is ``pending.sqlite`` in the working directory, so ``keel runs show`` reads the
+same run afterwards. No other sample uses that file or the run id ``email-pat``.
 """
 
 from keel import (
@@ -13,7 +13,7 @@ from keel import (
     wrap_messages,
 )
 
-STORE = "agent.sqlite"
+STORE = "pending.sqlite"
 ASK = [{"role": "user", "content": "Draft a short follow-up email."}]
 
 
@@ -22,15 +22,15 @@ def send(to: str, body: str) -> str:
     return "sent"
 
 
-client = FakeMessages([ScriptedTurn(content="Hi Ana, following up on our call.")])
+client = FakeMessages([ScriptedTurn(content="Hi Pat, following up on our call.")])
 try:
-    with wrap_messages(client, store=STORE, spend_cap=0.10, run_id="email-ana") as wrapped:
+    with wrap_messages(client, store=STORE, spend_cap=0.10, run_id="email-pat") as wrapped:
         draft = wrapped.messages.create(model="claude-haiku-5-5", max_tokens=1024, messages=ASK)
-        send("ana@oakline.example", draft.content[0].text)
+        send("pat@oakline.example", draft.content[0].text)
 except RunSuspended:
     pass  # the send waits for a person, and the process can exit
 
 # region pending
-for asked in pending_approvals(STORE, "email-ana"):
+for asked in pending_approvals(STORE, "email-pat"):
     print(f"{asked['step']} {asked['tool']} {asked['arguments']} request {asked['request']}")
 # endregion

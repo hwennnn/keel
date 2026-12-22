@@ -31,7 +31,8 @@ for start in ("first start", "after sam approves"):
     print(start)
     with wrap_messages(client, store="agent.sqlite", run_id="email-ana", spend_cap=0.05) as guarded:
         try:
-            print(f"  {agent_loop(guarded, tools)} Model calls in all: {len(client.calls)}")
+            answer = agent_loop(guarded, tools)  # your loop, unchanged
+            print(f"  {answer} Model calls in all: {len(client.calls)}")
         except RunSuspended:  # the process may exit here and wait for days
             (asked,) = pending_approvals("agent.sqlite", "email-ana")
             print(f"  waiting on {asked['step']}: {asked['arguments']}")

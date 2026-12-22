@@ -1,7 +1,7 @@
 """Run the OpenAI Agents SDK email example: wait for the approval, approve it, start it again.
 
-Needs the SDK: ``pip install ".[openai-agents]"``. The model is the example's scripted one, so
-nothing is sent to a provider.
+Needs the SDK: ``pip install "keel-runtime[openai-agents]"``. The model is the example's
+scripted one, so nothing is sent to a provider.
 """
 
 import asyncio

@@ -422,6 +422,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--store", required=True, help="a new SQLite file to fill")
     parser.add_argument("--crash-child", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    # Absolute, because the crash child runs with another working directory.
+    args.store = str(Path(args.store).resolve())
+    Path(args.store).parent.mkdir(parents=True, exist_ok=True)
     if args.crash_child:
         return _crash_child(args.store, args.crash_child)
     try:

@@ -11,8 +11,8 @@ Everything is offline: ``FakeMessages`` plays back scripted turns as an Anthropi
 would, and the CRM, search and mail server are mocks. Swap it for ``anthropic.Anthropic()``
 to use a real model. Run it from the repository root:
 
-    python -m examples.email_loop              # four short runs; the store is deleted after
-    python -m examples.email_loop --dir agent  # keep the store, for keel runs report or serve
+    python -m examples.email_loop             # four short runs; the store is deleted after
+    python -m examples.email_loop --dir PATH  # keep the store, for keel runs report or serve
 """
 
 from __future__ import annotations
@@ -231,6 +231,8 @@ def approval_crash_restart(store: str) -> None:
         env={**os.environ, "PYTHONPATH": os.pathsep.join([str(ROOT), str(ROOT / "src")])},
         check=False,
     )
+    if child.returncode != 1 or emails_to("ana") != 1:  # it must die inside mail_server
+        raise RuntimeError(f"the crash child ended with {child.returncode}, not in the send")
     print(f"  it died right after the mail server took the email (exit {child.returncode})")
     again = scripted("ana")
     # Instead of waiting out the dead process's 30-second lease, move Keel's clock past it.
@@ -280,9 +282,13 @@ def main(argv: list[str] | None = None) -> int:
         follow_up(scripted("ana"), args.crash_child, "ana")
         return 0
     with tempfile.TemporaryDirectory() as scratch:
-        folder = Path(args.dir or scratch)
-        folder.mkdir(parents=True, exist_ok=True)
+        # Absolute, because the crash child runs with another working directory.
+        folder = Path(args.dir or scratch).resolve()
         store = str(folder / "agent.sqlite")
+        if Path(store).exists():  # these run ids are finished there, so nothing would happen
+            print(f"{store} already holds these runs. Delete {folder} or pass another --dir.")
+            return 1
+        folder.mkdir(parents=True, exist_ok=True)
         OUTBOX = folder / "outbox.jsonl"
         approval_crash_restart(store)
         runaway(store)

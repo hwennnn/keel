@@ -103,9 +103,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.crash_child:
         return crash_child(args.crash_child)
     with tempfile.TemporaryDirectory() as scratch:
-        folder = Path(args.dir or scratch)
-        folder.mkdir(parents=True, exist_ok=True)
+        folder = Path(args.dir or scratch).resolve()
         store = folder / "agent.sqlite"
+        if store.exists():  # these run ids are finished there, so nothing would happen
+            print(f"{store} already holds these runs. Delete {folder} or pass another --dir.")
+            return 1
+        folder.mkdir(parents=True, exist_ok=True)
         crash_and_resume(store)
         no_review(store)
         denied(store)
