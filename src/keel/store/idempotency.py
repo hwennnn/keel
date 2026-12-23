@@ -25,6 +25,7 @@ from typing import Any, NoReturn
 
 from keel.errors import KeelError
 from keel.store.db import Store
+from keel.store.patience import rerun
 from keel.store.renewal import next_renewal, renew_within
 from keel.store.types import Conn, Row
 
@@ -127,24 +128,38 @@ class Idempotency:
         """Run ``fn`` once per ``key`` and store its return value as JSON, in one transaction.
 
         ``fn`` gets the open connection and must write on it without committing or calling
-        back into the store.
+        back into the store. It is called at most once: when the connection is lost before its
+        rows are stored, ``StoreUnavailable`` is raised and nothing is.
         """
 
         with self.store.transaction() as conn:
-            row = conn.execute(
-                "SELECT status, result FROM idempotency WHERE key = ?",
-                (key,),
-            ).fetchone()
-            if row is not None and row["status"] == "completed":
-                return OnceResult(value=json.loads(row["result"]), replayed=True)
-            if row is not None and row["status"] == "in_progress":
-                raise LeaseHeld(key)
-            value = fn(conn)
-            # A refusal raises inside the transaction, so what ``fn`` wrote rolls back with it.
-            at = self.store.clock().isoformat()
-            self._insert(conn, (key, "txn", "completed", json.dumps(value), at))
-            return OnceResult(value=value, replayed=False)
+            return self.once_in(conn, key, fn)
 
+    @rerun
+    def keep(self, key: str, value: dict[str, Any]) -> OnceResult:
+        """``once`` for a value the caller has already, which a lost connection does not cost."""
+
+        with self.store.transaction() as conn:
+            return self.once_in(conn, key, lambda conn: value)
+
+    def once_in(self, conn: Conn, key: str, fn: Callable[[Any], dict[str, Any]]) -> OnceResult:
+        """``once`` in the transaction open on ``conn``."""
+
+        row = conn.execute(
+            "SELECT status, result FROM idempotency WHERE key = ?",
+            (key,),
+        ).fetchone()
+        if row is not None and row["status"] == "completed":
+            return OnceResult(value=json.loads(row["result"]), replayed=True)
+        if row is not None and row["status"] == "in_progress":
+            raise LeaseHeld(key)
+        value = fn(conn)
+        # A refusal raises inside the transaction, so what ``fn`` wrote rolls back with it.
+        at = self.store.clock().isoformat()
+        self._insert(conn, (key, "txn", "completed", json.dumps(value), at))
+        return OnceResult(value=value, replayed=False)
+
+    @rerun
     def completed(self, key: str) -> dict[str, Any] | None:
         """The stored result when ``key`` is already done, else None."""
 
@@ -153,6 +168,7 @@ class Idempotency:
         stored: dict[str, Any] | None = completed_result(row)
         return stored
 
+    @rerun
     def claim(self, key: str, lease: timedelta) -> Claim:
         """Try to own ``key`` for ``lease``; an expired lease is taken over with a new token.
 
@@ -194,6 +210,7 @@ class Idempotency:
                 return Claim(owner=False, completed=False, token="")
             return Claim(owner=True, completed=False, token=token, took_over=True, fence=fence)
 
+    @rerun
     def renew(self, key: str, token: str, lease: timedelta) -> bool:
         """Extend the lease while ``token`` owns the in-progress row; after False, store nothing."""
 
@@ -206,6 +223,7 @@ class Idempotency:
             )
             return cursor.rowcount == 1
 
+    @rerun
     def finish(self, key: str, token: str, result: Any) -> None:
         """Record success. A token that lost the lease raises ``StaleToken``."""
 

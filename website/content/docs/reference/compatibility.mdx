@@ -1,0 +1,86 @@
+---
+title: Compatibility
+description: What stays the same between 0.x releases, how a change is announced, which Python and SDK versions work, and what happens to your store.
+---
+
+Use this page to decide how to pin Keel, and to know what a new version may change. Keel is beta. This promise starts with 0.2.0.
+
+## What is public
+
+| Surface | Public means |
+| --- | --- |
+| Python | A name on the [Python API](/docs/reference/python-api) page, imported from where that page says. |
+| Command line | A command, a flag and the exit code on the [CLI](/docs/reference/cli) page, and the fields `--json` prints. |
+| HTTP | A route, a status code, a field and a flag on the [HTTP](/docs/reference/http) page. |
+| Settings | An environment variable or a policy key on the [Configuration](/docs/reference/configuration) page. |
+| Record | An event `field` on the [Store schema](/docs/reference/schema) page, and what a finished run reads. |
+
+Everything else is internal and can change in any release. That includes:
+
+- any other module or name, even one you can import;
+- the wording of messages, reports and the dashboard's pages. Match an exception's class, not its text, and read `--json`, not the printed lines;
+- the price table and what masking matches. Both follow the providers;
+- the store's columns, which you may read with SQL but Keel may lay out again;
+- telemetry names. They follow OpenTelemetry's GenAI conventions, which are still in development.
+
+## What a release may change
+
+| Release | May |
+| --- | --- |
+| A patch, 0.2.0 to 0.2.1 | Fix and add. It breaks nothing on purpose. |
+| A minor, 0.2 to 0.3 | Also change or remove something public. |
+
+- **Every breaking change is under "Changed" in the [changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md),** with what to do.
+- **A public Python name warns before it goes.** It raises `DeprecationWarning` for at least one minor release first. Nothing is deprecated today.
+
+To take fixes and nothing else, pin the minor:
+
+```bash
+pip install "keel-runtime>=0.2,<0.3"
+```
+
+Fixes go to the newest minor only. There are no back-ports.
+
+## Your store
+
+- **A new 0.x release opens a store written by a released 0.x, from 0.1.0 on, and its runs go on.** Finished steps are not run or paid for again, approvals and waits still hold, and caps count what was already spent. There are exceptions for a few 0.1.x runs, below.
+- **All of them use the same catalog so far, catalog 19.** 0.2.0 adds the table `spend_total` to it, and on SQLite a helper table, `spend_total_replaced`. No older table changes. SQLite adds both on open; on Postgres run [two commands](/docs/guides/upgrade#upgrade). A release that changes the catalog must convert the older store, or it is not released.
+- **Going back works while the catalog is the same.** 0.1.0 and 0.1.1 continue a store 0.2.0 wrote or upgraded, with the same exceptions. The database keeps the totals itself, so what an older Keel spends there still counts when you come back.
+- **An older Keel refuses a newer catalog.** It says so in one line and changes nothing in the store.
+
+`tests/upgrade/test_store_upgrade.py` checks this on SQLite and Postgres: it installs 0.1.0 and 0.1.1 from PyPI, writes stores with them, and continues those stores.
+
+**The exceptions are unfinished 0.1.x runs with one kind of approval:** for a tool call whose id is only digits, or for a step whose name starts with `id-`.
+
+- **One approval can cover two calls.** If the same run makes a twin call, with the same tool and arguments and no id (or a step with the same name without `id-`), an approval 0.1.x stored lets the twin run without being asked, as it did on 0.1.x. [Cancel such runs first](/docs/guides/upgrade#cancel-runs-where-one-approval-could-cover-two-calls).
+- **The person is asked again.** The run finishes, but goes on reading `waiting`. [Finish such runs first](/docs/guides/upgrade#finish-runs-whose-approval-has-a-new-name).
+
+A store is not a copy of your code. Renaming a step that has stored work is refused in any version: see [Change a task](/docs/guides/production#change-a-task-while-runs-are-in-flight).
+
+On Temporal, a parked workflow also replays its history. The workflow code has not changed since 0.1.0. No test replays an old history yet, so try one on a test queue first.
+
+## Python and dependencies
+
+Keel is tested on Python 3.11, 3.12, 3.13 and 3.14. Postgres 16 is the only Postgres version tested.
+
+| Installed by | Versions |
+| --- | --- |
+| Core | `httpx>=0.27,<1` |
+| `anthropic` | `anthropic>=0.40,<3` |
+| `openai` | `openai>=1.100,<4` |
+| `pydantic-ai` | `pydantic-ai-slim>=2.82,<3` |
+| `langgraph` | `langgraph>=1.3,<2`, `langchain-core>=1.9,<2`, `langchain>=1.7,<2` |
+| `openai-agents` | `openai-agents>=0.28,<1` |
+| `temporal` | `temporalio>=1.36,<2` |
+| `postgres` | `psycopg[binary]>=3.2.4,<4` |
+| `otel` | `opentelemetry-api>=1.46,<2`, `opentelemetry-sdk>=1.46,<2`, `opentelemetry-exporter-otlp-proto-http>=1.46,<2` |
+| `serve` | `jinja2>=3.1,<4` |
+
+- **CI installs the newest version in each range.** A second job installs the oldest `anthropic`, `openai`, `httpx` and the rest of the core extras, and runs the documented programs on them.
+- **The agent SDKs are tested on the newest version in range only.** Pin the SDK version you tested with.
+- **Support is dropped only in a minor release.** A Python version, or the low end of a range, goes under "Changed" when it does.
+
+## Next
+
+- [Upgrade from 0.1](/docs/guides/upgrade): what 0.2.0 changes and what to do.
+- [Project](/docs/project): status and where to ask.

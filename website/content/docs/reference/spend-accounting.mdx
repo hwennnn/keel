@@ -15,9 +15,31 @@ Three words from that page:
 
 ## How far a cap can be passed
 
-A cap is checked when a call reserves its estimate, not when it settles. A provider client reserves an estimate from the prompt and the most output tokens the call may write, at the price table's rate. It settles at the price the provider reports. A call priced above its estimate can leave the total past the cap by its price minus its estimate.
+A cap is checked when a call reserves its estimate, not when it settles. A provider client reserves an estimate from everything the request sends, `extra_body` included, and the most output tokens the call may write, at the price table's rate. It settles at the price the provider reports. A call priced above its estimate can leave the total past the cap by its price minus its estimate.
 
-The most output a call may write is the limit the request sets (`max_tokens`, `max_completion_tokens`). A request that sets none is estimated at 1,024 output tokens (`KEEL_MAX_OUTPUT_TOKENS`), which is a guess: Keel adds no limit to the request, and the reply can be far longer. Set a limit on every call, so the estimate is the most the call can cost.
+The input estimate is twice a four-characters-per-token count of the whole request: the messages, `system=` or `instructions=`, each tool's name, description and schema, documents, and every other structured argument. Three things in a request cannot be counted from its text:
+
+- **A picture** counts a flat 5,000 tokens, whatever its size.
+- **A document or file sent as base64** counts by its base64 length, which is usually more than it costs.
+- **What a URL or a file id points to, and the earlier turns a Responses `previous_response_id` continues,** are not in the request, so they are not in the estimate. A call that leans on them can settle above its estimate.
+
+The most output a call may write is the limit the request sets (`max_tokens`, `max_completion_tokens`, `max_output_tokens`), times `n` when it asks for several replies. If it gives two limits, the larger counts. Reasoning tokens are inside that limit. A count that is not a whole number, such as `n="4"`, raises `WrapError` before the call. A request that sets none is estimated at 1,024 output tokens (`KEEL_MAX_OUTPUT_TOKENS`), which is a guess: Keel adds no limit to the request, and the reply can be far longer. Set a limit on every call. The estimate is then the most the call can cost, apart from [the exceptions](/docs/add-keel/spend#how-far-a-cap-can-be-passed).
+
+- **`provider_client()` on an OpenAI or compatible endpoint** sends no output limit. Its calls are estimated at `KEEL_MAX_OUTPUT_TOKENS` and can write more. On Claude it sends that number as `max_tokens`.
+- **Pydantic AI** asks Claude for the model's largest output when you set no `max_tokens`, and Keel reserves 1,024 tokens for it. Set `max_tokens`.
+- **`extra_body` can name another model.** That model is the one priced, and the one a policy's `models` is checked against.
+- **A field only your gateway knows,** such as a list of fallback models, is counted as text. What it does to the price is not.
+- **A background response** (`background=True`) has no usage when `create` returns, so it is charged its estimate.
+- **A predicted output** (`prediction`) that the reply does not use is billed as output on top of the reply, and is not in the estimate.
+
+What a reply settles at:
+
+- **Its token counts at the price of the model it names, and never below the model the request named.** A gateway that answers under another name, or under a name the price table lacks, does not make a call cheaper than the one Keel reserved for.
+- **Anthropic cache writes cost more than input:** 1.25 times the input price for the 5-minute cache and 2 times for the 1-hour cache, as the provider's price list has them. A reply that does not say which cache it wrote to is charged the 1-hour rate. A cache write is not in the estimate, so a call that writes a large cache can settle above it.
+- **OpenAI cache writes** cost 1.25 times the input price for the 30-minute cache and 2.5 times for the 12-hour cache, on the models that charge for them. A reply that does not say which cache it wrote to is charged the 30-minute rate, OpenAI's default.
+- **Cache reads cost less than input:** each model's own cached price from its provider's page, for Anthropic and OpenAI, in the client wrappers, the Pydantic AI adapter and the LangGraph adapter. With your own `rates=`, a Claude model's reads cost 0.1 times the input rate you gave, and an unlisted OpenAI model's reads cost the whole rate, so the total runs ahead of the invoice and never behind it.
+- **A long prompt costs more:** past 100,000 input tokens on Haiku 5.5, and past 272,000 on the OpenAI models with long-context rates, the whole request pays the higher rates.
+- **A reply with no usage settles at its estimate.** So does a reply whose token counts no call can have: a negative number, a fraction, a number past a billion, no input tokens at all, or no output tokens for a reply that has text or a tool call. Some gateways report zeros. Such a turn is never free, and the report says `Charged ... at Keel's estimate` with the counts the provider gave.
 
 A [step list](/docs/add-keel/steps) whose model is a plain function is different: it settles at the fixed `call_cost` it reserved, so its run stops at the cap.
 
@@ -31,6 +53,50 @@ A [step list](/docs/add-keel/steps) whose model is a plain function is different
 - **So a call a crash interrupted can pass a cap by its estimate.** The process died after the reservation, and the provider may have got the request. Thirty seconds later (`lease_seconds`) the reservation counts toward no cap. Starting the run again claims it back and checks the caps again. If the run is never started again, the provider's bill for that call is outside every cap, and Keel does not see it. A worker that crashes on a new run id each time repeats this once per crash. Start crashed runs again (`keel runs tick`, `keel serve --queue`), and set a spend limit at the provider as the hard stop.
 
 A cap bounds what Keel sends. It does not promise that a provider charges no more than the estimate.
+
+## Which account cap holds
+
+An account cap covers every run in a store. **Every account cap that was given holds, so the smallest refuses. The built-in $10 per UTC day holds only when none was given.** That is the whole rule, for a wrapped loop, a step list, a paid tool, a server and `keel runs tick` alike.
+
+| Given in | How | The refusal calls it |
+| --- | --- | --- |
+| The environment | `KEEL_ACCOUNT_CAP` | `KEEL_ACCOUNT_CAP` |
+| The `KEEL_POLICY` file | `account_cap` | `account_cap ... from the KEEL_POLICY file` |
+| A policy in code | `Policy(account_cap=)` | `account_cap ... from the policy` |
+| An argument | `run(account_cap=)`, `App(account_cap=)` | `account_cap ... passed as account_cap=` |
+| The server | `keel serve --account-cap` | `account_cap ... change its --account-cap` |
+| Nowhere | | `the built-in account cap $10.00 per day` |
+
+- `KEEL_ACCOUNT_CAP` takes the place of the amount in the `KEEL_POLICY` file, larger or smaller, and keeps the file's `account_cap_per`. As every variable does, it wins over the file.
+- Caps over different windows all hold: `Cap(20, per="day")` in a policy and `KEEL_ACCOUNT_CAP=200` stop at $20 a day and at $200 in all.
+- A cap given to a run or a server also holds the wrapped loops and paid tools inside it, in the same store.
+
+- A cap you give without a window counts everything the store ever spent: `KEEL_ACCOUNT_CAP=10` is $10 in all, not $10 a day. For a daily cap give `Cap(10, per="day")` in code, or `account_cap_per` in the policy file.
+- The built-in cap counts what was charged since midnight UTC, and the calls in flight. Spend from earlier days, by any version of Keel, does not count. A run it stopped can go on after midnight UTC.
+
+Every refusal says which cap refused, where it was given and how to change it:
+
+```text
+account spend $12.00 plus $6.00 exceeds KEEL_ACCOUNT_CAP $13.00 (set in the environment: change KEEL_ACCOUNT_CAP there)
+```
+
+## What a cap check reads
+
+An account or provider cap is checked before every call, so it does not add up the whole ledger. The store keeps a small table of totals, `spend_total`, with one row for each provider and UTC day. A check reads those rows and the calls in flight. How long it takes does not depend on how many calls the store has recorded.
+
+The database keeps the totals with triggers on the `spend` table, in the same transaction as each charge. So they are right whoever writes the row: another worker, an older Keel, or you in a database shell.
+
+- **Amounts are exact to a billionth of a dollar.** Below that, a charge is rounded up and a cap is rounded down. So a call that fits exactly passes, and one that is over by a billionth does not. The most one amount or cap may be is $9 billion: a larger one raises `ValueError` before anything is reserved.
+- **Days are UTC days.** A time written with another offset counts in the UTC day it names, whether it is written to the hour or to the nanosecond. Text that is not a time counts in every window.
+- **On Postgres, your own SQL takes turns with Keel.** A statement that changes `status`, `cost_usd`, `provider` or `at` in `spend`, or adds or deletes rows, first waits for the store's write lock and keeps it until its transaction ends. Keep such a transaction short, and make that statement its first one. If the transaction locked other rows of the store before it, it can deadlock with Keel: Postgres stops one of the two, so run yours again.
+- **Do not turn the triggers off.** Rows changed while they are off, or under `session_replication_role = replica`, are not in the totals, and Keel cannot tell. If that happened, rebuild the totals: drop one trigger, with `DROP TRIGGER spend_total_v1_row ON spend` on Postgres (in the store's schema) or `DROP TRIGGER spend_total_v1_insert` on SQLite, then run `keel migrate` as the store's owner. It builds them again from the ledger.
+
+A store made by Keel 0.1 has no totals until it is upgraded. They start from the spend already in its ledger, so a cap still counts it:
+
+- **SQLite:** nothing to do. The first open adds them. A store that is only opened with a writer's policy, which never changes tables, needs `keel migrate` once.
+- **Postgres:** run `keel migrate` as the store's owner, then `keel grants --apply`. A worker that connects as the owner with no policy adds them itself.
+
+Until then every cap is still right. A check adds up the whole ledger, as 0.1 did, and the log says once which command to run.
 
 ## Holds a crash leaves
 
@@ -48,6 +114,7 @@ This section is about a hold with no lease: `SpendGuard`'s, and that of a wrappe
 
 `SpendGuard`, in `keel.spend.guard`, is the lower-level class for reserving and settling a call yourself:
 
+- A `model` with no price raises `UnknownPrice` and reserves nothing, as in every other way to call a model. Set `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK` for it.
 - `guard.authorize(...)` does not renew its hold. The hold counts until it is settled, released or stuck past its hour. It is never dropped.
 - `with guard.authorized(...) as row_id:` renews the hold while the block runs. It releases the hold only when the call never reached the provider: the block raised `keel.NotSent` (`NetworkDisabled` is one) or called `guard.release(row_id)`.
 - In every other case, a hold still reserved when the block ends is settled at its full estimate. That covers a timeout, an error after the answer came, a cancel, and a block that never called `settle`. A hold the provider may have billed is never dropped.
@@ -62,15 +129,16 @@ An `anthropic` or `openai` client retries a failed request itself (`max_retries`
 - **Every other try is charged,** unless the provider's answer proves it was not billed. That includes a request on a transport the hook does not see, such as a WebSocket (the Agents SDK's `OpenAIResponsesWSModel`, Pydantic AI's `openai_transport="websocket"`).
 - **A client Keel cannot hook** (a fake, your own) is judged by its error alone.
 - **A refused connection is not charged.** Keel recognises a connection that never opened from httpx, httpx2 (anthropic 2.x, openai 3.x), requests, urllib3 and aiohttp, behind an SDK's `APIConnectionError` too.
-- **A try that failed in a way Keel cannot place is charged at the estimate,** on a row whose key ends in `#est#billed`. If the provider's usage shows it was not billed, `keel runs void-charge ID --by NAME --note WHY` takes it out. It never voids a bill the provider reported.
+- **A try that failed in a way Keel cannot place is charged at the estimate,** on a row whose key ends in `#est#billed`. The report and `keel runs report` show the charge on the try that failed, with the row's id: `Charged $0.002 at Keel's estimate, as the call may have been billed (spend row 2)`. `keel traces` prints it as `spend:2`, and each try in `keel runs show --json` lists the ids as `estimate_rows`. If the provider's usage shows it was not billed, `keel runs void-charge ID --by NAME --note WHY` takes it out. It never voids a bill the provider reported.
 - **Keel's retries wait as the SDKs do.** They honour `x-should-retry`, `retry-after-ms` and `Retry-After`, in seconds or as an HTTP date. A wait over 60 seconds is ignored for the backoff, and the waits stop at the retry budget, [`RetryPolicy.total_seconds`](/docs/reference/api/types-and-constants#retrypolicy).
 
-The OpenAI Agents SDK and Pydantic AI adapters do the same for the inner model's client. Pydantic AI's per-run `max_retries` sets Keel's tries.
+The three SDK adapters do the same for the inner model's client. Pydantic AI's per-run `max_retries` sets Keel's tries. Under LangGraph, `guarded_model` calls a copy of your chat model with `max_retries` 0 and its `anthropic` or `openai` client's retries off, and makes the `max_retries + 1` tries itself; your own model object is not changed. A model Keel cannot quiet is called as it is, with Keel's three tries: one with no `max_retries` and no `anthropic` or `openai` client under LangGraph, or a provider other than Anthropic, OpenAI and Groq under Pydantic AI. Turn its own retries off, or one of Keel's tries can send several requests and is charged once.
 
 ## What a failed tool call costs
 
 A paid tool (`durable_tool(..., cost=)`) is treated the other way round from a model call:
 
+- **A tool call the cap refuses stops the run,** as a refused model call does. Inside a wrapped block every later model call, tool call and wait raises the same `BudgetExceeded`, also when the loop caught the first one.
 - **A tool call that raises is charged only what it noted** with `note_tool_cost` before the error. One that noted nothing is charged nothing: its `cost=` reservation is released. That holds when the vendor did the work before the error too, such as a search that timed out after it ran, and for every retry of it.
 - **So if your vendor bills a call that can still fail,** call `note_tool_cost(amount)` as soon as the vendor has the request.
 - `note_tool_cost` raises `ValueError` for an amount that is negative or not a finite number. Unless the tool catches it, that error fails the call like any other.

@@ -2,18 +2,48 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
-from collections.abc import Mapping
+import sys
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, TypeVar
+
+T = TypeVar("T")
 
 
 def require_text(value: object, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be non-empty text")
     return value.strip()
+
+
+def signature_of(fn: Callable[..., Any]) -> inspect.Signature:
+    """``inspect.signature``, also when an annotation names something imported for type
+    checkers only.
+
+    From Python 3.14 an unquoted annotation is evaluated when it is read, and that raises
+    ``NameError``. Such a name stays a ``ForwardRef`` here, as it stayed text before.
+    """
+
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return inspect.signature(fn, annotation_format=annotationlib.Format.FORWARDREF)
+    return inspect.signature(fn)
+
+
+def either(value: T | None, alias: T | None, name: str, alias_name: str) -> T | None:
+    """The one value given for an argument that has two spellings, ``name`` and ``alias_name``.
+
+    Raises ``ValueError`` when both are given and differ: nothing says which was meant.
+    """
+
+    if value is not None and alias is not None and value != alias:
+        raise ValueError(f"pass {name}= or {alias_name}=, not both: they name the same thing")
+    return alias if value is None else value
 
 
 def as_dollars(value: object, *, zero_ok: bool = False) -> float | None:

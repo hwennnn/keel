@@ -39,7 +39,8 @@ from typing import Any, NoReturn, Protocol
 
 from keel.errors import StepMismatch
 from keel.llm.adapters import anthropic_completion
-from keel.llm.types import Completion, CompletionRequest, Message, Reply, ToolCall, ToolSpec
+from keel.llm.fake import messages_reply
+from keel.llm.types import Completion, CompletionRequest, Message, ToolCall, ToolSpec
 from keel.policy import Policy
 from keel.runtime.credentials import CredentialResolver
 from keel.runtime.loop_limits import loop_limits
@@ -49,18 +50,30 @@ from keel.store.db import Store
 from keel.wrappers.byo import (
     DurableStep,
     SdkValue,
+    call_hashes,
     call_kwargs_var,
+    cost_fields,
     hash_call,
     is_unset,
+    named_model,
     open_wrapped,
-    positive_int,
+    payload_tokens,
     refuse_stream,
     sdk_raw,
+    sent_request,
     without_sdk_retries,
 )
 from keel.wrappers.client_keys import remember_client_keys
 from keel.wrappers.middleware import WrappedModel
 from keel.wrappers.sends import count_requests, sending
+from keel.wrappers.surface import (
+    FREE,
+    MESSAGES_GUARDED,
+    CallOptions,
+    MessagesView,
+    absent,
+    needs_timeout,
+)
 
 __all__ = ["StepMismatch", "wrap_async_messages", "wrap_messages"]
 
@@ -121,16 +134,13 @@ class MessagesModel:
             remember_client_keys(self.client, error=exc)
             raise
         remember_client_keys(self.client)
-        mapped = anthropic_completion(response, rates=self._rates)
+        # The model really asked for: ``extra_body`` can name another than ``model=``.
+        named = named_model(sent_request(body), str(body["model"]))
+        mapped = anthropic_completion(response, rates=self._rates, model=named)
         completion = mapped.as_completion()
-        completion.input_tokens = mapped.usage.input_tokens
-        completion.output_tokens = mapped.usage.output_tokens
         stop = getattr(response, "stop_reason", None)
         if isinstance(stop, str) and stop.strip():
             completion.stop_reason = stop.strip()
-        if mapped.usage.cost_usd is not None:
-            completion.priced_usd = mapped.usage.cost_usd
-            completion.price_measured = True
         # The SDK's own ``Message``, so the wrapper hands one back now and on a replay.
         completion.raw = sdk_raw(response)
         return completion
@@ -170,7 +180,7 @@ class DurableMessages(ToolRunScope):
             model=model,
             after_turn=after_turn,
             request_from=_request_from_kwargs,
-            to_response=_to_response,
+            to_response=messages_reply,
             wrapper=wrapper,
             priced=priced,
         )
@@ -184,11 +194,16 @@ class DurableMessages(ToolRunScope):
     def create(self, **kwargs: SdkValue) -> Any:
         """Run one Messages turn; ``wrap_async_messages`` gives an awaitable ``create``.
 
-        Raises ``NotImplementedError`` (also a ``ValueError``) for ``stream=True``, before
-        anything is sent or reserved.
+        Raises ``StreamRefused`` (a ``NotImplementedError`` and a ``ValueError``) for
+        ``stream=True``, before anything is sent or reserved. A call the Anthropic SDK
+        refuses because it could run longer than 10 minutes raises ``TimeoutRequired``: pass
+        ``timeout=`` in seconds.
         """
 
-        return self._step.create(**kwargs)
+        try:
+            return self._step.create(**kwargs)
+        except ValueError as exc:
+            raise needs_timeout(exc, self._wrapper, kwargs) from exc.__cause__
 
     def stream(self, *args: object, **kwargs: object) -> NoReturn:
         """Refused: a streamed turn would be neither capped, billed nor replayed."""
@@ -201,6 +216,33 @@ class DurableMessages(ToolRunScope):
 
         return self._client.messages.count_tokens(*args, **kwargs)  # type: ignore[attr-defined]
 
+    def with_options(self, **options: Any) -> Any:
+        """A wrapped client of the same run whose calls carry ``options``, as
+        ``client.with_options(timeout=900).messages.create(...)`` does on the SDK's client.
+
+        ``timeout``, ``default_headers`` and ``default_query`` go on each call, and
+        ``max_retries`` sets the tries Keel makes (``max_retries + 1``). Any other option
+        raises ``WrapError``: make the SDK client with it and wrap that.
+        """
+
+        return MessagesView(self, CallOptions(self._wrapper, options, None))
+
+    def copy(self, **options: Any) -> Any:
+        """``with_options`` under the SDK's other name for it."""
+
+        return self.with_options(**options)
+
+    # Every other name of the SDK's client and of its ``messages``: ``parse``,
+    # ``with_raw_response``, ``beta``, ``batches`` and the rest (``keel.wrappers.surface``).
+    def __getattr__(self, name: str) -> Any:
+        held = self.__dict__
+        if name in FREE and "_client" in held:
+            return getattr(held["_client"], name)
+        # The wrapped client is its own ``messages``, so the name alone does not say which
+        # was asked: these two are on the SDK's ``messages`` only.
+        path = f"messages.{name}" if name in ("parse", "batches") else name
+        raise absent(held.get("_wrapper", "wrap_messages"), path, MESSAGES_GUARDED)
+
 
 class AsyncDurableMessages(DurableMessages):
     """``await messages.create(...)`` for a client whose ``create`` is async."""
@@ -210,7 +252,10 @@ class AsyncDurableMessages(DurableMessages):
     # The async client's ``create`` is a coroutine under the same name, as in the SDK, so the
     # override cannot match the sync signature.
     async def create(self, **kwargs: SdkValue) -> Any:
-        return await self._step.acreate(**kwargs)
+        try:
+            return await self._step.acreate(**kwargs)
+        except ValueError as exc:
+            raise needs_timeout(exc, self._wrapper, kwargs) from exc.__cause__
 
 
 def wrap_messages(
@@ -236,24 +281,43 @@ def wrap_messages(
 
     The same ``store`` and ``run_id`` replay a finished turn only when the request matches.
     ``wrapped.messages.create(...)`` returns the SDK's own ``Message``, live and on a replay.
-    ``stream=True`` and ``messages.stream(...)`` raise ``NotImplementedError`` (also a
-    ``ValueError``) before anything is sent; ``messages.count_tokens`` goes to the client.
     A model with no price in ``keel.spend.pricing`` raises ``UnknownPrice`` before the call
     unless ``rates`` is given.
 
+    The wrapped client has the calls Keel guards and no others:
+
+    - ``messages.create`` is capped, recorded and replayed.
+    - ``with_options(...)`` and ``copy(...)`` return a wrapped client of the same run:
+      ``timeout``, ``default_headers`` and ``default_query`` go on each call and
+      ``max_retries`` sets the tries Keel makes. Another option raises ``WrapError``.
+    - ``messages.count_tokens`` and ``models`` go to your client as they are: they cost
+      nothing, send no turn and are not recorded.
+    - ``stream=True`` and ``messages.stream(...)`` raise ``StreamRefused`` (a
+      ``NotImplementedError`` and a ``ValueError``) before anything is sent.
+    - Every other method (``parse``, ``with_raw_response``, ``with_streaming_response``,
+      ``beta``, ``batches``) raises ``NotGuarded``, which names it. To make that call
+      anyway, outside the cap and the record, make it on the client you passed in.
+
+    The ``anthropic`` SDK refuses a call that could run longer than 10 minutes (a large
+    ``max_tokens``) unless it is streamed. Such a call raises ``TimeoutRequired``: pass
+    ``timeout=`` in seconds to ``create``, or use ``with_options(timeout=...)``.
+
     Let Keel's stops leave the ``with`` block. Once a call inside it has raised
-    ``RunSuspended``, ``ApprovalDenied`` or ``LoopLimit``, or a model call has raised
-    ``BudgetExceeded``, the run has stopped: every later model call, ``durable_tool`` call
-    and wait in the block raises that same error, and nothing is sent or billed. A loop that
-    catches the stop (``except Exception`` around its tools) therefore cannot go on past a
-    pending approval, and the block stores the stop's outcome even if its code returns.
+    ``RunSuspended``, ``ApprovalDenied``, ``LoopLimit`` or ``BudgetExceeded`` (from a model
+    call or from a priced ``durable_tool``), the run has stopped: every later model call,
+    ``durable_tool`` call and wait in the block raises that same error, and nothing is sent
+    or billed. A loop that catches the stop (``except Exception`` around its tools) therefore
+    cannot go on past a pending approval or a spend cap, and the block stores the stop's
+    outcome even if its code returns.
 
     Args:
         spend_cap: The spend cap in dollars.
         rates: ``(input dollars per million, output dollars per million)``, replacing the
             price table for this client only.
         after_turn: Called with the count of real model calls after each one returns.
-        lease_seconds: How long a crashed reservation stays held; unset, the middleware default.
+        lease_seconds: How long the run stays held after its process dies: a model turn's
+            reservation, the block's ``running`` mark, and each ``durable_tool`` called in the
+            block that sets no ``lease_seconds`` of its own. Unset, 30 seconds.
         tenant_id: The tenant the run is for. The run is recorded under it, so
             ``list_runs(tenant_id=)`` finds it, and every turn and priced tool counts toward
             the tenant's cap. A run keeps its first tenant; another raises ``InputMismatch``.
@@ -392,24 +456,25 @@ def _wrap(
     made._tool_spend_cap = float(spend_cap)
     made._tool_scope = scope
     if lease_seconds is not None:
-        made._tool_lease_seconds = float(lease_seconds)
+        made._tool_lease_seconds = made._tool_lease_given = float(lease_seconds)
     return made
 
 
 def _request_from_kwargs(kwargs: Mapping[str, SdkValue], model: str) -> CompletionRequest:
-    raw_messages = kwargs.get("messages")
-    raw_tools = kwargs.get("tools")
-    messages = [] if is_unset(raw_messages) else [_message(item) for item in raw_messages or ()]
+    sent = sent_request(kwargs)
+    messages = _messages(sent)
+    raw_tools = sent.get("tools")
     tools = [] if is_unset(raw_tools) else [_tool(spec) for spec in raw_tools or ()]
-    step = str(sum(1 for message in messages if message.role == "assistant"))
-    named = kwargs.get("model")
+    step = str(sum(1 for message in _messages(kwargs) if message.role == "assistant"))
     return CompletionRequest(
         messages=messages,
         tools=tools,
-        model=str(named).strip() if isinstance(named, str) and named.strip() else model,
+        model=named_model(sent, model),
         step=step,
-        max_output_tokens=positive_int(kwargs.get("max_tokens")),
-        request_hash=_request_hash(kwargs, model),
+        **cost_fields(sent, "max_tokens"),
+        **call_hashes(kwargs, model, ignored=_HASH_IGNORED),
+        # ``system=``, tool schemas, documents and pictures are not in ``messages``.
+        input_estimate=payload_tokens(kwargs, ignored=_HASH_IGNORED),
     )
 
 
@@ -417,6 +482,11 @@ def _request_hash(kwargs: Mapping[str, SdkValue], model: str) -> str:
     """The Anthropic digest of a ``create`` call (``hash_call``)."""
 
     return hash_call(kwargs, model, ignored=_HASH_IGNORED)
+
+
+def _messages(kwargs: Mapping[str, SdkValue]) -> list[Message]:
+    raw = kwargs.get("messages")
+    return [] if is_unset(raw) else [_message(item) for item in raw or ()]
 
 
 def _message(item: SdkValue) -> Message:
@@ -493,33 +563,4 @@ def _tool(spec: object) -> ToolSpec:
         name=str(getattr(spec, "name", "") or ""),
         description=str(getattr(spec, "description", "") or ""),
         parameters=dict(getattr(spec, "input_schema", None) or {}),
-    )
-
-
-def _to_response(completion: Completion, model: str) -> Reply:
-    blocks: list[Reply] = []
-    if completion.content:
-        blocks.append(Reply(type="text", text=completion.content))
-    for call in completion.tool_calls:
-        try:
-            payload = json.loads(call.arguments or "{}")
-        except json.JSONDecodeError:
-            payload = {}
-        blocks.append(Reply(type="tool_use", id=call.call_id, name=call.name, input=payload))
-    if isinstance(completion.stop_reason, str) and completion.stop_reason.strip():
-        stop = completion.stop_reason.strip()
-    elif completion.tool_calls:
-        stop = "tool_use"
-    else:
-        stop = "end_turn"
-    return Reply(
-        type="message",
-        role="assistant",
-        stop_reason=stop,
-        content=blocks,
-        model=model,
-        usage=Reply(
-            input_tokens=completion.input_tokens,
-            output_tokens=completion.output_tokens,
-        ),
     )

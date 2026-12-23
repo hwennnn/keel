@@ -10,7 +10,6 @@ import socket
 import sqlite3
 import threading
 import time
-import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, closing, contextmanager
@@ -24,10 +23,10 @@ from typing import Any
 import httpx
 import psycopg
 import pytest
+from tests.left_by_0_1 import outcome_alone, store_reply
 from tests.race import (
     WAIT,
     Killed,
-    Pause,
     Worker,
     before,
     off_main,
@@ -72,10 +71,10 @@ from keel.llm.types import Completion, CompletionRequest, Message
 from keel.ops.cli import main as runs_main
 from keel.ops.holds import void_billed_charge
 from keel.policy import Policy
-from keel.runtime import model_step, steps, tool_hold, tool_step
+from keel.runtime import model_step, steps, tool_hold
 from keel.runtime.control import record_cap
 from keel.runtime.drain import Drained, clear_drain, grace_expired, request_drain
-from keel.runtime.model_step import current_model
+from keel.runtime.model_step import RunCrash, _crash_at, current_model
 from keel.runtime.run import RunConfig, Task
 from keel.runtime.tasks import Call
 from keel.runtime.tool_hold import settled
@@ -198,20 +197,14 @@ def _forget_owner(store: str, key: str) -> None:
         conn.execute("UPDATE idempotency SET result = ? WHERE key = ?", (json.dumps(body), key))
 
 
-def _fail_next_renewal(monkeypatch: pytest.MonkeyPatch, after: Callable[[], bool]) -> list[int]:
-    """Fail the first renewal once ``after()`` holds, as one on a dropped connection does;
-    returns the id of the row whose renewal failed, once it has."""
-    real = SpendLedger.renew_hold
-    failed: list[int] = []
-
-    def renew_hold(self: SpendLedger, row_id: int, token: str, lease_seconds: float) -> bool:
-        if not failed and after():
-            failed.append(row_id)
-            return False
-        return real(self, row_id, token, lease_seconds)
-
-    monkeypatch.setattr(SpendLedger, "renew_hold", renew_hold)
-    return failed
+def _lose_the_row(store: str, run_id: str) -> None:
+    """Another worker takes the run's held row over, fails, and lets it go."""
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        conn.execute(
+            "UPDATE spend SET status = 'released', cost_usd = 0, owner_token = ? "
+            "WHERE run_id = ? AND status = 'reserved'",
+            (TAKER, run_id),
+        )
 
 
 def _failed_mark(store: str, run_id: str, schema: str | None = None) -> bool:
@@ -492,10 +485,14 @@ def _failing(store: str, run_id: str, calls: list[int], **options: Any) -> Calla
     return partial(_call, store, run_id, bad, name="bad", **options)
 
 
+def _killed() -> None:
+    raise Killed
+
+
 def _killed_before_release(monkeypatch: pytest.MonkeyPatch, call: Callable[[], None]) -> None:
-    """The worker stores its failure and dies before it releases its row."""
+    """A worker of Keel 0.1 stores its failure and dies before it releases its row."""
     with monkeypatch.context() as patch:
-        raise_at(patch, tool_step, "release_tool")
+        outcome_alone(patch, _killed)
         with pytest.raises(Killed):
             call()
 
@@ -549,7 +546,7 @@ def test_a_failure_the_store_could_not_take_keeps_the_row_its_call_held(
 ) -> None:
     store, run_id = _capped(tmp_path, backend, "unsaved")
     call = _failing(store, run_id, [], asynchronous=asynchronous, cost=cost, retry=retry)
-    raise_at(monkeypatch, tool_step, "_save", _Dropped("connection dropped"))
+    raise_at(monkeypatch, SpendLedger, "_finish", _Dropped("connection dropped"))
     with pytest.raises(_Dropped):
         call()
     # Nothing is stored, so the row stays reserved until its lease runs out: a row released
@@ -559,12 +556,11 @@ def test_a_failure_the_store_could_not_take_keeps_the_row_its_call_held(
 
 @PRICED
 def test_replaying_a_failure_leaves_the_row_a_live_worker_took_over(
-    tmp_path: Path, backend: str, cost: float | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, cost: float | None
 ) -> None:
     store, run_id = _capped(tmp_path, backend, "taken")
     call = _taken_failure(store, run_id, cost)
-    with pytest.raises(ValueError):
-        call()
+    _killed_before_release(monkeypatch, call)
     # The slow worker's failure is stored; a later call replays it.
     with pytest.raises(ValueError, match="nope"):
         call()
@@ -609,14 +605,12 @@ def _drop(monkeypatch: pytest.MonkeyPatch, admin: str, when: str) -> list[str]:
 
 
 def _replay(call: Callable[[], None]) -> bool:
-    """Replay the failure; False when the dropped session raised instead."""
+    """True when the replay raised the stored failure."""
     try:
         call()
     except ValueError:
         return True
-    except psycopg.OperationalError:
-        return False
-    raise AssertionError("the replay neither raised the stored failure nor a lost session")
+    return False
 
 
 @_WHEN
@@ -631,12 +625,10 @@ def test_a_release_on_a_dropped_session_frees_the_dead_workers_row_once(
     with monkeypatch.context() as patch:
         ended = _drop(patch, store, when)
         replayed = _replay(call)
-    # A statement not yet sent is tried again on a new session. One that was sent raises, and
-    # the next replay frees the row. A hold is gone after the DELETE: no UPDATE follows.
+    # A session lost at any point is replaced, and the release is finished on the new one. A
+    # hold is gone after the DELETE: no UPDATE follows.
     assert ended == ([] if (when, cost) == ("between the two", None) else [when])
-    assert replayed == (when != "during the delete")
-    if not replayed:
-        assert _replay(call)
+    assert replayed
     assert calls == [1]
     assert [(status, amount) for status, amount, _owner in _spend(store, run_id)] == (
         [] if cost is None else [("released", 0.0)]
@@ -650,8 +642,7 @@ def test_a_release_on_a_dropped_session_leaves_a_live_workers_row(
 ) -> None:
     store, run_id = _capped(tmp_path, "postgres", "kept")
     call = _taken_failure(store, run_id, cost)
-    with pytest.raises(ValueError):
-        call()
+    _killed_before_release(monkeypatch, call)
     with monkeypatch.context() as patch:
         _drop(patch, store, when)
         if not _replay(call):
@@ -666,22 +657,28 @@ def test_a_release_on_a_dropped_session_leaves_a_live_workers_row(
 
 @SYNC_ASYNC
 def test_a_run_that_lost_its_hold_is_billed_late_and_the_rerun_is_billed_too(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, asynchronous: bool
+    tmp_path: Path, backend: str, asynchronous: bool
 ) -> None:
     store, run_id = store_case(tmp_path, backend, "lost")
     _open_cap(store, run_id)
     runs: list[int] = []
-    call = partial(_call, store, run_id, _charge_card(runs), asynchronous=asynchronous)
-    with monkeypatch.context() as patch:
-        _fail_next_renewal(patch, after=lambda: bool(runs))
-        with pytest.raises(HoldLost):
-            call()
+
+    def charge_card() -> dict:
+        runs.append(1)
+        if len(runs) == 1:
+            _lose_the_row(store, run_id)
+        return {"charged": COST}
+
+    call = partial(_call, store, run_id, charge_card, asynchronous=asynchronous)
+    with pytest.raises(HoldLost):
+        call()
     assert call() == call() == {"charged": COST}
     key = f"{run_id}:tool:charge:0"
     assert len(runs) == 2
     assert sorted(_rows(store, run_id, "step_key", "status", "late_billed")) == [
+        (key, "released", False),
         (key, "settled", False),
-        (key, "settled", True),
+        (f"{key}#late", "settled", True),
     ]
     assert _total(store, run_id) == pytest.approx(2 * COST)
 
@@ -721,34 +718,6 @@ def test_a_run_whose_row_another_caller_took_over_is_billed_on_a_late_row(
     assert _total(store, run_id) == pytest.approx(2 * COST)
 
 
-def test_a_result_stored_before_the_hold_was_lost_is_billed_once_and_replayed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
-) -> None:
-    store, run_id = store_case(tmp_path, backend, "stored")
-    _open_cap(store, run_id)
-    runs: list[int] = []
-    call = partial(_call, store, run_id, _charge_card(runs))
-
-    def taken_over() -> None:
-        expire_spend(store, run_id)
-        with SpendLedger(store) as ledger:
-            [row] = [row for row in ledger.rows(run_id) if row.status == "reserved"]
-            assert ledger.claim(row.id, row.step_key, "other-caller", 30)
-
-    with monkeypatch.context() as patch:
-        # After the result is stored and before its settle, another caller claims the row.
-        # The result is the step's, so it takes the row back as the call's late bill: the
-        # other caller can only replay that result, and its settle finds the row settled.
-        before(patch, tool_step, "_after_tool_checkpoint", taken_over)
-        assert call() == {"charged": COST}
-    billed = [(f"{run_id}:tool:charge:0", "settled", True)]
-    for _ in range(2):
-        assert _rows(store, run_id, "step_key", "status", "late_billed") == billed
-        assert _total(store, run_id) == pytest.approx(COST)
-        assert call() == {"charged": COST}
-    assert len(runs) == 1
-
-
 @PRICED
 def test_replaying_a_result_leaves_the_row_a_live_worker_took_over(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, cost: float | None
@@ -757,12 +726,16 @@ def test_replaying_a_result_leaves_the_row_a_live_worker_took_over(
     taken: list[int] = []
     call = partial(_call, store, run_id, lambda: "done", name="slow", cost=cost)
     key = f"{run_id}:tool:slow:0"
+
+    def claimed() -> None:
+        taken.append(_claim(store, run_id, key, cost))
+        raise Killed
+
     with monkeypatch.context() as patch:
-        # This worker stalls before it stores the result. Its lease runs out, and a second
-        # worker, which found no result, claims the row and starts the call; then the first
-        # worker's result is stored, and the first worker dies.
-        before(patch, tool_step, "_save", lambda: taken.append(_claim(store, run_id, key, cost)))
-        raise_at(patch, tool_step, "_after_tool_checkpoint")
+        # A worker of Keel 0.1 stalls before it stores the result. Its lease runs out, and a
+        # second worker, which found no result, claims the row and starts the call; the first
+        # worker's result is stored all the same, and the first worker dies.
+        outcome_alone(patch, claimed)
         with pytest.raises(Killed):
             call()
     assert call() == "done"
@@ -795,7 +768,7 @@ def test_replaying_a_result_settles_the_row_its_dead_worker_left(
 
     call = partial(_call, store, run_id, lookup, name="lookup", cost=cost)
     with monkeypatch.context() as patch:
-        raise_at(patch, tool_step, "_after_tool_checkpoint")
+        outcome_alone(patch, _killed)
         with pytest.raises(Killed):
             call()
     if stored != "with-its-token":
@@ -810,9 +783,10 @@ def test_replaying_a_result_settles_the_row_its_dead_worker_left(
 
 @SYNC_ASYNC
 @pytest.mark.parametrize("retry", [None, Retry(max_attempts=2)], ids=["plain", "retry"])
-# ``second calling``: the first worker settles while the second is still in its call.
-# ``second committed``: the second commits after the first stored its result, before it settles.
-@pytest.mark.parametrize("order", ["second calling", "second committed"])
+# ``second calling``: the first worker returns while the second is still in its call.
+# ``stored by 0.1``: the first is a worker of Keel 0.1, whose result is stored all the same; it
+# dies before it settles.
+@pytest.mark.parametrize("order", ["second calling", "stored by 0.1"])
 def test_both_calls_of_a_taken_over_tool_are_billed_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -848,14 +822,15 @@ def test_both_calls_of_a_taken_over_tool_are_billed_once(
     def let_the_second_commit() -> None:
         go.set()
         workers[0].join()
+        raise Killed
 
     def first_worker() -> bool:
         return threading.current_thread().name != "second"
 
-    hook = partial(before, monkeypatch, tool_step, when=first_worker)
-    hook("_save", take_over)
-    if order == "second committed":
-        hook("_after_tool_checkpoint", let_the_second_commit)
+    by_old = order == "stored by 0.1"
+    if by_old:
+        outcome_alone(monkeypatch, let_the_second_commit, when=first_worker)
+    before(monkeypatch, SpendLedger, "_finish", take_over, when=first_worker)
     try:
         first: object = call()
     except BaseException as exc:
@@ -865,22 +840,19 @@ def test_both_calls_of_a_taken_over_tool_are_billed_once(
     second = workers[0].join()
     assert sorted(calls) == ["first", "second"]
     key = f"{run_id}:tool:charge:0"
-    # The first worker's result is the stored one, so the step's row is its charge. Taken back
-    # from the second worker after its lease ran out, that row is billed late.
-    late = order == "second calling"
+    # The step's row is the charge of the call whose result is stored, and the other call is
+    # billed on a row of its own.
+    stored, other = (0.10, 0.20) if by_old else (0.20, 0.10)
     assert sorted(_rows(store, run_id, "step_key", "status", "late_billed", "cost_usd")) == [
-        (key, "settled", late, pytest.approx(0.10)),
-        (f"{key}#late", "settled", True, pytest.approx(0.20)),
+        (key, "settled", False, pytest.approx(stored)),
+        (f"{key}#late", "settled", True, pytest.approx(other)),
     ]
-    # Every worker that returned a value returns the stored result, as a replay does.
-    assert first == "first"
-    if late:
-        assert isinstance(second.raised, HoldLost)
-    else:
-        assert second.raised is None and second.returned == "first"
+    # A worker that returns a value returns the stored result, as a replay does.
+    assert isinstance(first, Killed if by_old else HoldLost)
+    assert second.raised is None and second.returned == ("first" if by_old else "second")
 
 
-def test_a_call_whose_hold_check_meets_a_busy_lock_is_billed(tmp_path: Path) -> None:
+def test_a_call_that_returns_behind_a_busy_lock_runs_and_is_billed_once(tmp_path: Path) -> None:
     store, run_id, lease = str(tmp_path / "busy.sqlite"), "busy", 0.6
     _open_cap(store, run_id, 10.0)
     runs: list[int] = []
@@ -891,7 +863,7 @@ def test_a_call_whose_hold_check_meets_a_busy_lock_is_billed(tmp_path: Path) -> 
         other = sqlite3.connect(store, isolation_level=None)
         other.execute("BEGIN IMMEDIATE")
         locked.set()
-        # Longer than the check's bound (the lease less the margin), shorter than the flat wait.
+        # Longer than the lease, shorter than any write waits.
         time.sleep(lease * 2)
         other.execute("ROLLBACK")
         other.close()
@@ -903,13 +875,12 @@ def test_a_call_whose_hold_check_meets_a_busy_lock_is_billed(tmp_path: Path) -> 
             assert locked.wait(5)
         return {"charged": COST}
 
-    with pytest.raises(HoldLost):
-        _call(store, run_id, charge_card, lease_seconds=lease)
-    holder[0].join(10)
     assert _call(store, run_id, charge_card, lease_seconds=lease) == {"charged": COST}
-    # Both runs of the tool are paid for: the first on a late bill.
-    assert len(runs) == 2
-    assert _total(store, run_id) == pytest.approx(2 * COST)
+    holder[0].join(10)
+    # Nobody took the row while its lease was out, so the next call replays the result.
+    assert _call(store, run_id, charge_card, lease_seconds=lease) == {"charged": COST}
+    assert len(runs) == 1
+    assert _total(store, run_id) == pytest.approx(COST)
 
 
 def _wrapped_loop(store: str, run_id: str) -> AbstractContextManager[Any]:
@@ -1374,12 +1345,14 @@ def _tools_lose_their_holds(monkeypatch: pytest.MonkeyPatch, store: str, run_id:
     """Make each priced tool lose its hold to another caller once it has run; returns the list
     each run of a tool is added to. The run's cap is stored first, as a priced tool reads it."""
     ran = _Ran()
-    real_renew = SpendLedger.renew_hold
+    real_finish = SpendLedger._finish
     real_reserve = SpendLedger.reserve_within
     real_late = SpendLedger.settle_late
 
-    def renew_hold(self: SpendLedger, row_id: int, token: str, lease_seconds: float) -> bool:
-        return False if row_id in ran.done else real_renew(self, row_id, token, lease_seconds)
+    def finish(self: SpendLedger, row_id: int, *args: Any) -> bool:
+        if row_id in ran.done:
+            raise HoldLost(row_id)
+        return real_finish(self, row_id, *args)
 
     def reserve_within(self: SpendLedger, **kwargs: object) -> int:
         row_id = real_reserve(self, **kwargs)
@@ -1391,7 +1364,7 @@ def _tools_lose_their_holds(monkeypatch: pytest.MonkeyPatch, store: str, run_id:
         # The other caller took the row, so the run is billed on a late row of its own.
         return False if kwargs.get("owner_token") else real_late(self, row_id, **kwargs)
 
-    monkeypatch.setattr(SpendLedger, "renew_hold", renew_hold)
+    monkeypatch.setattr(SpendLedger, "_finish", finish)
     monkeypatch.setattr(SpendLedger, "reserve_within", reserve_within)
     monkeypatch.setattr(SpendLedger, "settle_late", settle_late)
     _open_cap(store, run_id)
@@ -1532,7 +1505,7 @@ def test_a_late_bill_an_older_keel_left_unlisted_is_a_try_in_the_report(
 
 class _SlowFirstClient:
     """A model client whose first start's call waits until a second start's call starts, then
-    returns first, so the second start finds the first one's reply already stored."""
+    returns first, while the second start holds the step."""
 
     model = "claude-haiku-4-5"
 
@@ -1551,7 +1524,7 @@ class _SlowFirstClient:
         return Completion(content="from the second start", input_tokens=10, output_tokens=5)
 
 
-def test_a_takeover_that_bills_its_call_late_and_finishes_is_one_done_try(
+def test_a_takeover_that_finishes_after_the_first_call_returned_is_one_done_try(
     tmp_path: Path, backend: str
 ) -> None:
     store, run_id = store_case(tmp_path, backend, "late-then-done")
@@ -1559,21 +1532,20 @@ def test_a_takeover_that_bills_its_call_late_and_finishes_is_one_done_try(
     client.first = Worker(_start, store, run_id, client, name="first")
     assert client.inside.wait(WAIT)
     expire_spend(store, run_id)
-    # The first start's reply is stored first, so it takes its row back as its call's late
-    # bill. The second start bills its own call late and returns the first start's reply,
-    # which finishes the step.
+    # The second start holds the step, so the first stores nothing and is billed on a row of its
+    # own. The second start's reply finishes the step.
     assert _start(store, run_id, client) == "done"
     client.first.join()
     assert isinstance(client.first.raised, Fenced)
     late = _late_rows(store, run_id)
     assert len(late) == 1
-    [taken_back] = [row_id for row_id in _settled_by_id(store, run_id) if row_id not in late]
+    [own] = [row_id for row_id in _settled_by_id(store, run_id) if row_id not in late]
     first_try, second_try = _tries(store, run_id)
     assert (first_try["outcome"], first_try["error"]) == ("error", "Fenced")
-    assert first_try["spend_rows"] == [taken_back]
+    assert first_try["spend_rows"] == late
     assert second_try["outcome"] == "done"
     assert "error" not in second_try and "message" not in second_try
-    assert second_try["spend_rows"] == late
+    assert second_try["spend_rows"] == [own]
     _assert_each_row_on_one_try(store, run_id)
     tries = run_report(store, run_id)["steps"][0]["attempts"]
     assert [(t["outcome"], t.get("error")) for t in tries] == [("error", "Fenced"), ("done", None)]
@@ -1668,34 +1640,37 @@ def test_two_threads_that_bill_late_write_one_event_in_every_trial(tmp_path: Pat
             _two_threads_bill_late(store, run_id, _tools_lose_their_holds(patch, store, run_id))
 
 
-def test_a_late_billed_reply_replays_on_the_next_start(
-    tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+def test_a_reply_that_lost_its_row_is_billed_late_and_the_next_start_calls_again(
+    tmp_path: Path, backend: str
 ) -> None:
     store, run_id = store_case(tmp_path, backend, "late-reply")
     calls: list[str] = []
 
     def model(step: StepInput) -> str:
         calls.append(step.step)
+        if len(calls) == 1:
+            _lose_the_row(store, run_id)
         return f"{step.step} reply {len(calls)}"
 
     plan = partial(_run, store, run_id, model, Step("plan"), Step("after"), call_cost=0.01)
-    # The renewal after the first answer fails, as on a dropped connection.
-    _fail_next_renewal(monkeypatch, after=lambda: len(calls) == 1)
     with pytest.raises(Fenced):
         plan()
     result = plan()
     assert result.status == "done"
-    assert result.outputs["plan"] == {"text": "plan reply 1"}
-    assert calls == ["plan", "after"]
+    assert result.outputs["plan"] == {"text": "plan reply 2"}
+    assert calls == ["plan", "plan", "after"]
     rows = _rows(store, run_id, "step_key", "status", "late_billed")
-    assert [(status, late) for key, status, late in rows if key == f"{run_id}:plan"] == [
-        ("settled", True)
+    plan_key = f"{run_id}:plan"
+    assert sorted(row for row in rows if row[0].startswith(plan_key)) == [
+        (plan_key, "released", False),
+        (plan_key, "settled", False),
+        (f"{plan_key}#late", "settled", True),
     ]
 
 
 @pytest.mark.parametrize("first_settles", [False, True], ids=["replay-first", "owner-first"])
 def test_a_reply_a_second_start_is_replaying_is_billed_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, first_settles: bool
+    tmp_path: Path, backend: str, first_settles: bool
 ) -> None:
     store, run_id = store_case(tmp_path, backend, "replaying")
     calls: list[int] = []
@@ -1704,23 +1679,20 @@ def test_a_reply_a_second_start_is_replaying_is_billed_once(
         calls.append(1)
         return "Welcome, Sam!"
 
-    # The first start stops in its settle, after its checkpoint, until the test lets it go.
-    pause = pause_at(monkeypatch, SpendLedger, "settle")
-    first = Worker(_start, store, run_id, model)
-    try:
-        pause.wait()
-        # The first start's lease runs out before it settles.
-        expire_spend(store, run_id)
-        if first_settles:
-            pause.release()
-            first.join()
+    # The first start, of Keel 0.1, stores its reply, and its lease runs out before it settles.
+    with _crash_at("before_settle"), pytest.raises(RunCrash):
+        _start(store, run_id, model)
+    store_reply(store, f"{run_id}:welcome", "Welcome, Sam!")
+    [(_status, _cost, token)] = _spend(store, run_id)
+    expire_spend(store, run_id)
+    with SpendLedger(store) as ledger:
+        [row] = ledger.rows(run_id)
+        late = partial(ledger.settle_late, row.id, owner_token=token, cost_usd=_STEP_COST)
+        assert not first_settles or late()
         # The second start replays the stored reply and settles the row it finds left.
         assert _start(store, run_id, model) == "done"
-    finally:
-        pause.release()
-    first.join()
+        late()
     assert calls == [1]
-    assert isinstance(first.raised, Fenced)
     # One charge on the step's own row: the first start's late bill when it settled first,
     # else the replay's settle, which the first start then finds settled.
     assert _rows(store, run_id, "step_key", "status", "late_billed", "cost_usd") == [
@@ -2620,13 +2592,21 @@ def _creates(kind: str, client: SimpleNamespace) -> SimpleNamespace:
     return client if kind == "messages" else client.chat.completions
 
 
-def _turn(kind: str, client: SimpleNamespace, store: str, run_id: str, asked: str = "hi") -> Any:
+def _turn(
+    kind: str,
+    client: SimpleNamespace,
+    store: str,
+    run_id: str,
+    asked: str = "hi",
+    ledger: str | None = None,
+) -> Any:
     # Not a with block: leaving one would record a kill as the run's failure.
+    policy = None if ledger is None else Policy(spend_cap=1.0, ledger=ledger)
     if kind == "messages":
-        wrapped = wrap_messages(client, store=store, spend_cap=1.0, run_id=run_id)
+        wrapped = wrap_messages(client, store=store, spend_cap=1.0, run_id=run_id, policy=policy)
         send = partial(wrapped.messages.create, model=HAIKU)
     else:
-        wrapped = wrap_openai(client, store=store, spend_cap=1.0, run_id=run_id)
+        wrapped = wrap_openai(client, store=store, spend_cap=1.0, run_id=run_id, policy=policy)
         send = partial(wrapped.chat.completions.create, model="gpt-5-mini")
     try:
         return send(max_tokens=64, messages=[{"role": "user", "content": asked}])
@@ -2650,36 +2630,52 @@ def _step_key(store: str, run_id: str) -> str:
     return key
 
 
-def _pause_first_worker(monkeypatch: pytest.MonkeyPatch, at: str, calls: list) -> Pause:
-    """Stop the first worker off the main thread at its settle, or at the renewal that follows
-    its call: either way its checkpoint is committed and its row not settled."""
-    if at == "settle":
-        return pause_at(monkeypatch, SpendLedger, "settle", when=off_main())
-
-    def after_the_call() -> bool:
-        return threading.current_thread() is not threading.main_thread() and bool(calls)
-
-    return pause_at(monkeypatch, SpendLedger, "renew_hold", when=after_the_call)
-
-
 @KINDS
-@pytest.mark.parametrize("at", ["settle", "renew"], ids=["at-its-settle", "before-its-renew"])
 def test_the_live_worker_gets_its_reply_when_a_replay_settled_its_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, kind: str, at: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, kind: str
 ) -> None:
-    store, run_id = store_case(tmp_path, backend, f"live-{at}-{kind}")
+    """With spend in a second database the reply is stored before the row is settled."""
+    store, run_id = store_case(tmp_path, backend, f"live-{kind}")
     client, calls = _client(kind)
-    pause = _pause_first_worker(monkeypatch, at, calls)
-    first = Worker(_turn, kind, client, store, run_id)
+    spend = empty_store(tmp_path / "spend.sqlite")
+    turn = partial(_turn, kind, client, store, run_id, ledger=spend)
+    pause = pause_at(monkeypatch, SpendLedger, "_finish", when=off_main())
+    first = Worker(turn)
     pause.wait()
     # A second worker replays the checkpoint and settles the first worker's row.
-    replayed = _turn(kind, client, store, run_id)
+    replayed = turn()
     pause.release()
     first.join()
     assert first.raised is None
     assert _text(first.returned) == _text(replayed) == "done"
     assert calls == [1]
-    assert _rows(store, run_id, "status", "input_tokens", "output_tokens") == [("settled", IN, OUT)]
+    assert _rows(spend, run_id, "status", "input_tokens", "output_tokens") == [("settled", IN, OUT)]
+
+
+@KINDS
+def test_a_turn_taken_over_with_spend_in_a_second_database_stores_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, kind: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, f"second-{kind}")
+    client, calls = _client(kind)
+    spend = empty_store(tmp_path / "spend.sqlite")
+    turn = partial(_turn, kind, client, store, run_id, ledger=spend)
+    before(
+        monkeypatch,
+        SpendLedger,
+        "still_held",
+        lambda: _claim_the_row(spend, run_id),
+        when=lambda: bool(calls),
+    )
+    with pytest.raises(HoldLost):
+        turn()
+    with Store(store, policy=None) as db:
+        assert db.fetchall("SELECT key FROM idempotency WHERE key LIKE ?", (f"{run_id}:%:%",)) == []
+    key = _step_key(spend, run_id)
+    assert [row[:3] for row in _usage_rows(spend, run_id)] == [
+        (key, "reserved", False),
+        (f"{key}#late", "settled", True),
+    ]
 
 
 def _claim_the_row(store: str, run_id: str) -> Any:
@@ -2691,47 +2687,26 @@ def _claim_the_row(store: str, run_id: str) -> Any:
     return row
 
 
-def _claimed_while_paused(monkeypatch: pytest.MonkeyPatch, store: str, run_id: str, at: str):
-    """Pause the first worker at ``at``; another worker takes the row over before it goes on.
-    Returns the first worker, once done, and the row."""
-    calls: list[int] = []
-    pause = _pause_first_worker(monkeypatch, at, calls)
-    first = Worker(_turn, "messages", _messages_client(calls), store, run_id)
-    pause.wait()
-    row = _claim_the_row(store, run_id)
-    pause.release()
-    return first.join(), row
-
-
-def test_a_renew_that_lost_its_row_says_what_happened(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
-) -> None:
-    store, run_id = store_case(tmp_path, backend, "lost-renew")
-    first, row = _claimed_while_paused(monkeypatch, store, run_id, "renew")
-    assert isinstance(first.raised, HoldLost)
-    said = str(first.raised)
-    assert f"spend row {row.id} was lost during the model call" in said
-    assert "billed once" in said
-    # Its checkpoint is the step's, so it took its row back from the other worker as the
-    # call's late bill, at the usage the provider reported.
-    assert _rows(
-        store, run_id, "status", "late_billed", "claims", "input_tokens", "output_tokens"
-    ) == [("settled", True, 1, IN, OUT)]
-
-
-def test_a_settle_that_lost_its_row_bills_the_call_once(
+def test_a_turn_that_lost_its_row_says_what_happened_and_leaves_the_new_owners_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
     store, run_id = store_case(tmp_path, backend, "lost-row")
-    first, row = _claimed_while_paused(monkeypatch, store, run_id, "settle")
-    # Its checkpoint is the step's, so it takes the row back as the call's late bill and its
-    # reply stands. The other worker can only replay that checkpoint, and its settle finds
-    # the row settled.
-    assert first.raised is None and _text(first.returned) == "done"
-    assert _rows(store, run_id, "status", "late_billed", "input_tokens", "output_tokens") == [
-        ("settled", True, IN, OUT)
+    pause = pause_at(monkeypatch, SpendLedger, "_finish", when=off_main())
+    first = Worker(_turn, "messages", _messages_client([]), store, run_id)
+    pause.wait()
+    row = _claim_the_row(store, run_id)
+    pause.release()
+    first.join()
+    assert isinstance(first.raised, HoldLost)
+    said = str(first.raised)
+    assert f"spend row {row.id} for step {row.step_key!r} was lost during the model call" in said
+    assert "billed on a row of its own" in said
+    assert [(key, status, late) for key, status, late, *_used in _usage_rows(store, run_id)] == [
+        (row.step_key, "reserved", False),
+        (f"{row.step_key}#late", "settled", True),
     ]
-    with SpendLedger(store) as ledger, pytest.raises(HoldLost):
+    # The other worker's call settles its own row at its own usage.
+    with SpendLedger(store) as ledger:
         ledger.settle(
             row.id, input_tokens=IN, output_tokens=OUT, cost_usd=1.0, owner_token="other-worker"
         )
@@ -2758,9 +2733,10 @@ def test_keel_serve_puts_back_a_queued_turn_another_worker_holds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
     store, run_id = store_case(tmp_path, backend, "served-turn")
-    # On the shared Postgres database, queue rows in a schema of their own, so no other test's
-    # server claims this job.
-    schema = f"q{uuid.uuid4().hex[:8]}" if backend == "postgres" else None
+    # A wrapped loop stores its run only in the default schema, and a task started in a named
+    # one is refused before anything is sent, so the queue is the default schema's too. The
+    # session's database is this worker's own: no other test's server is there to claim the job.
+    schema = None
     calls: list[int] = []
     client = _messages_client(calls)
     # The first call is the holding worker's; it waits inside the provider call.
@@ -2807,9 +2783,9 @@ def test_keel_serve_puts_back_a_queued_turn_another_worker_holds(
 def _killed_at_settle(
     monkeypatch: pytest.MonkeyPatch, kind: str, client: Any, store: str, run_id: str
 ) -> None:
-    """The checkpoint is committed inside the cap layer; the process dies at the settle."""
+    """A process of Keel 0.1 stores the turn's checkpoint and dies before it settles it."""
     with monkeypatch.context() as patch:
-        raise_at(patch, SpendLedger, "settle")
+        outcome_alone(patch, _killed)
         with pytest.raises(Killed):
             _turn(kind, client, store, run_id)
 
@@ -2842,20 +2818,16 @@ def test_a_turn_killed_before_its_settle_is_billed_once_on_replay(
 
 
 @KINDS
-def test_a_turn_whose_renewal_failed_after_the_reply_is_billed_late_and_replayed_free(
+def test_a_turn_whose_lease_ran_out_while_nobody_took_it_is_kept_and_replayed_free(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, kind: str
 ) -> None:
-    store, run_id = store_case(tmp_path, backend, f"renew-failed-{kind}")
+    store, run_id = store_case(tmp_path, backend, f"ran-out-{kind}")
     client, calls = _client(kind)
-    with monkeypatch.context() as patch:
-        # The renewal after the reply fails; no other worker took the row.
-        failed = _fail_next_renewal(patch, after=lambda: bool(calls))
-        with pytest.raises(HoldLost):
-            _turn(kind, client, store, run_id)
-    assert _text(_turn(kind, client, store, run_id)) == "done"
+    before(monkeypatch, SpendLedger, "_finish", lambda: expire_spend(store, run_id))
+    for _ in range(2):
+        assert _text(_turn(kind, client, store, run_id)) == "done"
     assert calls == [1]
-    row = _the_one_charge(store, run_id)
-    assert (row.id, row.late_billed) == (failed[0], True)
+    assert not _the_one_charge(store, run_id).late_billed
 
 
 def _second_answer(reply: Any) -> Any:
@@ -2880,9 +2852,9 @@ def _taken_over_mid_call(
 ) -> tuple[Worker, list[int], SimpleNamespace]:
     """The first worker's lease runs out during its call and a second worker claims the row.
 
-    ``replay``: the second claims it after the first's checkpoint and replays it. Otherwise it
-    claims it before, so both call the provider, and the first's reply or the second's is
-    stored first. The first worker answers ``done`` and the second ``second``, which sends
+    Both call the provider, and the first's call returns before the second's or after it. In
+    ``first is 0.1`` the first is a worker of Keel 0.1: it stores its reply though it lost the
+    row, and dies. The first worker answers ``done`` and the second ``second``, which sends
     ``second_asks``. Returns the second worker, the provider calls and the client.
     """
     client, calls = _client(kind)
@@ -2904,64 +2876,50 @@ def _taken_over_mid_call(
 
     def taken_over_create(**kwargs: Any) -> Any:
         reply = create(**kwargs)
-        if on_main() and order != "replay":
-            take_over(wait=order == "first_reply_stored")
-        elif not on_main() and order == "first_reply_stored":
+        if on_main():
+            take_over(wait=order != "second returns first")
+        elif order != "second returns first":
             inside.set()
             assert go.wait(WAIT)
         return reply if on_main() else _second_answer(reply)
 
     creates.create = taken_over_create
-    if order == "replay":
-        # The renewal right after the first worker's call: its checkpoint is stored.
-        before(
-            monkeypatch,
-            SpendLedger,
-            "renew_hold",
-            lambda: take_over(wait=False),
-            when=lambda: on_main() and bool(calls),
-        )
+    by_old = order == "first is 0.1"
+    if by_old:
+        outcome_alone(monkeypatch, _killed, when=on_main)
     try:
-        if order == "first_reply_stored":
-            # Its reply is stored, so it bills the call on the step's row and raises.
-            with pytest.raises(HoldLost):
-                _turn(kind, client, store, run_id)
-        else:
-            # On a replay its reply is stored; else its call is billed on a row of its own and
-            # it gets the reply stored first.
-            stored = "done" if order == "replay" else "second"
-            assert _text(_turn(kind, client, store, run_id)) == stored
+        with pytest.raises(Killed if by_old else HoldLost):
+            _turn(kind, client, store, run_id)
     finally:
         go.set()
     return second[0].join(), calls, client
 
 
 @KINDS
-@pytest.mark.parametrize("order", ["replay", "first_reply_stored", "second_reply_stored"])
+@pytest.mark.parametrize("order", ["first returns first", "second returns first", "first is 0.1"])
 def test_a_turn_taken_over_mid_call_is_billed_once_per_provider_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, kind: str, order: str
 ) -> None:
-    store, run_id = store_case(tmp_path, backend, f"taken-{order}-{kind}")
+    store, run_id = store_case(tmp_path, backend, f"taken-{order.replace(' ', '-')}-{kind}")
     second, calls, client = _taken_over_mid_call(monkeypatch, store, run_id, kind, order)
-    made = len(calls)
     assert second.raised is None
-    assert made == (1 if order == "replay" else 2)
+    assert len(calls) == 2
     key = _step_key(store, run_id)
     first_used, second_used = (IN, OUT), (SECOND_IN, SECOND_OUT)
-    # The step's row is the stored call's charge; the other call's is the late row. A replay
-    # settles the stored call's row after its lease ran out, and the first worker takes its
-    # row back from the second once that worker claimed it: either is billed late.
-    second_stored = order == "second_reply_stored"
+    # The step's row is the stored call's charge; the other call's is the late row.
+    second_stored = order != "first is 0.1"
     stored, other = (second_used, first_used) if second_stored else (first_used, second_used)
-    late = [(f"{key}#late", "settled", True, *other)] if made == 2 else []
-    assert _usage_rows(store, run_id) == [(key, "settled", not second_stored, *stored), *late]
+    assert _usage_rows(store, run_id) == [
+        (key, "settled", False, *stored),
+        (f"{key}#late", "settled", True, *other),
+    ]
     model = _rows(store, run_id, "model")[0][0]
-    used = [first_used, second_used][:made]
+    used = [first_used, second_used]
     assert _total(store, run_id) == pytest.approx(sum(cost_usd(model, *u) for u in used))
     # The second worker returned the reply a replay returns, and the replay calls nothing.
     reply = "second" if second_stored else "done"
     assert (_text(second.returned), _text(_turn(kind, client, store, run_id))) == (reply, reply)
-    assert len(calls) == made
+    assert len(calls) == 2
 
 
 @KINDS
@@ -2976,16 +2934,16 @@ def test_a_turn_taken_over_mid_call_whose_stored_reply_cannot_be_read_raises(
 
     monkeypatch.setattr(middleware, "_stored_checkpoint", stored_checkpoint)
     second, calls, _client_used = _taken_over_mid_call(
-        monkeypatch, store, run_id, kind, "first_reply_stored"
+        monkeypatch, store, run_id, kind, "first is 0.1"
     )
     assert isinstance(second.raised, HoldLost)
     assert len(calls) == 2
-    # The first worker took its row back as its late bill; the second, with no stored usage
-    # to read, billed the usage it knows, its own, on a row of its own.
+    # With no stored usage to read, the second worker settled the step's row at the usage it
+    # knows, its own, and billed its own call beside it.
     assert sorted(
         (key.endswith("#late"), late, status)
         for key, status, late in _rows(store, run_id, "step_key", "status", "late_billed")
-    ) == [(False, True, "settled"), (True, True, "settled")]
+    ) == [(False, False, "settled"), (True, True, "settled")]
 
 
 @KINDS
@@ -2995,7 +2953,7 @@ def test_a_takeover_that_asked_something_else_raises_step_mismatch(
     store, run_id = store_case(tmp_path, backend, f"mismatch-{kind}")
     asked = "what is the refund policy for order B-77?"
     second, calls, client = _taken_over_mid_call(
-        monkeypatch, store, run_id, kind, "first_reply_stored", second_asks=asked
+        monkeypatch, store, run_id, kind, "first is 0.1", second_asks=asked
     )
     # Its turn is at the stored turn's position and asked something else: the stored reply
     # is not its answer, and a replay of its request says so too. Its call reached the model
@@ -3012,13 +2970,12 @@ def test_a_takeover_that_asked_something_else_raises_step_mismatch(
     assert _text(_turn(kind, client, store, run_id)) == "done"
     assert len(calls) == 2
     # Both calls were made, and each stays billed at its own usage: the first on the step's
-    # row, taken back late from the second worker, and the second on a row of its own.
+    # row, and the second on a row of its own.
     rows = _rows(store, run_id, "step_key", "late_billed", "input_tokens", "output_tokens", "model")
-    assert sorted((key.endswith("#late"), *used) for key, _late, *used, _model in rows) == [
-        (False, IN, OUT),
-        (True, SECOND_IN, SECOND_OUT),
+    assert sorted((key.endswith("#late"), late, *used) for key, late, *used, _model in rows) == [
+        (False, False, IN, OUT),
+        (True, True, SECOND_IN, SECOND_OUT),
     ]
-    assert all(late for _key, late, *_rest in rows)
     model = rows[0][-1]
     assert _total(store, run_id) == pytest.approx(
         cost_usd(model, IN, OUT) + cost_usd(model, SECOND_IN, SECOND_OUT)
@@ -3055,7 +3012,7 @@ class _Model:
         return Completion(content=f"from {name}", input_tokens=IN, output_tokens=OUT)
 
 
-def test_a_stored_turn_whose_row_a_failed_takeover_released_is_charged_on_its_own_key(
+def test_a_turn_whose_row_a_failed_takeover_released_is_billed_apart_and_made_again(
     tmp_path: Path, backend: str
 ) -> None:
     store, run_id = store_case(tmp_path, backend, "wrapped-released")
@@ -3069,17 +3026,19 @@ def test_a_stored_turn_whose_row_a_failed_takeover_released_is_charged_on_its_ow
     assert isinstance(first.join().raised, HoldLost)
     rows = [row for row in _usage_rows(store, run_id) if row[1] == "settled"]
     plan = f"{run_id}:plan"
-    assert [row for row in rows if row[0] == plan] == [(plan, "settled", True, IN, OUT)]
+    assert [row for row in rows if row[0] == f"{plan}#late"] == [
+        (f"{plan}#late", "settled", True, IN, OUT)
+    ]
     # Worker B's call failed in a way that does not prove it was never billed, so its
     # estimate is charged on a row of its own.
-    assert [key for key, *_rest in rows if key != plan] == [f"{plan}#est#billed"]
-    # The next turn replays the stored reply and pays nothing.
+    assert [key for key, *_rest in rows if key != f"{plan}#late"] == [f"{plan}#est#billed"]
+    # Nothing is stored, so the next turn calls again and is charged on the step's own key.
     third = Worker(_wrapped_plan_turn, model, store, run_id, name="C").join()
-    assert third.raised is None and third.returned.content == "from A"
-    assert model.calls == ["A", "B"]
+    assert third.raised is None and third.returned.content == "from C"
+    assert model.calls == ["A", "B", "C"]
     costs = _rows(store, run_id, "step_key", "cost_usd")
     failed_try = sum(cost for key, cost in costs if key.endswith("#billed"))
-    assert _total(store, run_id) == pytest.approx(cost_usd(HAIKU, IN, OUT) + failed_try)
+    assert _total(store, run_id) == pytest.approx(2 * cost_usd(HAIKU, IN, OUT) + failed_try)
 
 
 def test_a_replay_leaves_the_row_a_live_second_worker_claimed(
@@ -3102,11 +3061,11 @@ def test_a_replay_leaves_the_row_a_live_second_worker_claimed(
     client = SimpleNamespace(create=create)
     client.messages = client
 
-    # The first worker dies at the renewal after its call, once its checkpoint is stored.
+    # The first worker, of Keel 0.1, stores its checkpoint and dies before it settles.
     def a_called() -> bool:
         return threading.current_thread().name == "A" and "A" in calls
 
-    raise_at(monkeypatch, SpendLedger, "renew_hold", when=a_called)
+    outcome_alone(monkeypatch, _killed, when=a_called)
     first = Worker(_turn, "messages", client, store, run_id, name="A")
     assert inside["A"].wait(WAIT)
     # The first worker's lease runs out during its call, and a second worker claims the row
@@ -3173,25 +3132,76 @@ def test_a_turn_whose_row_a_live_replay_claimed_is_billed_once(
         return Completion(content="first", input_tokens=IN, output_tokens=OUT)
 
     model = SimpleNamespace(provider="anthropic", model=HAIKU, complete=complete)
-    # The first worker stalls after its checkpoint, before its settle; the second has claimed
-    # the row and read the checkpoint.
-    at_settle = pause_at(monkeypatch, SpendLedger, "settle", when=on_thread("A"))
-    at_replay = pause_at(monkeypatch, middleware, "_finish_replay", when=on_thread("B"))
-    first = Worker(_wrapped_plan_turn, model, store, run_id, name="A")
-    at_settle.wait()
+    # The first worker, of Keel 0.1, stalls after its checkpoint, before its settle; the second
+    # has claimed the row and read the checkpoint. The first then takes the row back as its
+    # call's late bill, as 0.1 does.
+    outcome_alone(monkeypatch, _killed, when=on_thread("A"))
+    assert isinstance(
+        Worker(_wrapped_plan_turn, model, store, run_id, name="A").join().raised, Killed
+    )
     expire_spend(store, run_id)
+    at_replay = pause_at(monkeypatch, middleware, "_finish_replay", when=on_thread("B"))
     second = Worker(_wrapped_plan_turn, model, store, run_id, name="B")
     at_replay.wait()
-    at_settle.release()
-    first.join()
+    with SpendLedger(store) as ledger:
+        [row] = ledger.rows(run_id)
+        price = cost_usd(HAIKU, IN, OUT)
+        used = {"cost_usd": price, "tokens": (IN, OUT)}
+        assert ledger.settle_stored(row.id, owner_token=None, any_owner=True, late=True, **used)
     at_replay.release()
     second.join()
     # The call is billed once, on the step's row, at its own usage.
     assert _usage_rows(store, run_id) == [(f"{run_id}:plan", "settled", True, IN, OUT)]
     assert _total(store, run_id) == pytest.approx(cost_usd(HAIKU, IN, OUT))
     assert calls == ["A"]
-    for worker in (first, second):
-        assert worker.raised is None and worker.returned.content == "first"
+    assert second.raised is None and second.returned.content == "first"
+
+
+def test_a_turn_0_1_stored_and_billed_first_is_not_taken_for_this_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """Both calls used the same tokens, so the row reads as if this call's reply were stored."""
+    store, run_id = store_case(tmp_path, backend, "same-usage")
+    calls: list[str] = []
+
+    async def complete(request: CompletionRequest) -> Completion:
+        me = threading.current_thread().name
+        calls.append(me)
+        if me == "A":
+            # The first worker, of Keel 0.1, is overtaken in its call.
+            expire_spend(store, run_id)
+            second = Worker(_wrapped_plan_turn, model, store, run_id, name="B")
+            seconds.append(second)
+            assert await asyncio.to_thread(inside.wait, WAIT)
+        elif me == "B":
+            inside.set()
+            assert await asyncio.to_thread(go.wait, WAIT)
+        return Completion(content=f"from {me}", input_tokens=IN, output_tokens=OUT)
+
+    seconds: list[Worker] = []
+    inside, go = threading.Event(), threading.Event()
+    model = SimpleNamespace(provider="anthropic", model=HAIKU, complete=complete)
+
+    def take_the_row_back() -> None:
+        with SpendLedger(store) as ledger:
+            [row] = ledger.rows(run_id)
+            used = {"cost_usd": cost_usd(HAIKU, IN, OUT), "tokens": (IN, OUT)}
+            assert ledger.settle_stored(row.id, owner_token=None, any_owner=True, late=True, **used)
+        raise Killed
+
+    outcome_alone(monkeypatch, take_the_row_back, when=on_thread("A"))
+    first = Worker(_wrapped_plan_turn, model, store, run_id, name="A").join()
+    assert isinstance(first.raised, Killed)
+    go.set()
+    assert isinstance(seconds[0].join().raised, HoldLost)
+    plan = f"{run_id}:plan"
+    assert _usage_rows(store, run_id) == [
+        (plan, "settled", True, IN, OUT),
+        (f"{plan}#late", "settled", True, IN, OUT),
+    ]
+    third = Worker(_wrapped_plan_turn, model, store, run_id, name="C").join()
+    assert third.raised is None and third.returned.content == "from A"
+    assert calls == ["A", "B"]
 
 
 # A wrapped call that failed: charged when the provider may have billed it, released when not.

@@ -42,21 +42,22 @@ The seeder writes 16 runs for three tenants. Every system the agent calls is a m
 
 ## Overview
 
-The first page, at `/` and at `/ui`. Read it from the top: when waiting runs were last checked, a tile for each status, then four cards. Start with **Needs a person**, top left: those runs wait for someone like you.
+The first page, at `/` and at `/ui`. Read it from the top: the number of runs with when waiting runs were last checked, one strip that counts the runs in each status, then four cards. Start with **Needs a person**, top left: those runs wait for someone like you. Under it is what stopped and why. On the right are the spend against each cap and the latest runs.
 
-<Img src="/img/dashboard/overview-light.png" alt="The overview page: runs by status, approvals waiting on a person, spend by tenant against its cap, and recent refusals" className="rounded-lg border dark:hidden" />
-<Img src="/img/dashboard/overview-dark.png" alt="The overview page: runs by status, approvals waiting on a person, spend by tenant against its cap, and recent refusals" className="hidden rounded-lg border dark:block" />
+<Img src="/img/dashboard/overview-light.png" alt="The overview page: a strip of run counts by status, three approvals waiting on a person with the email each would send, spend by tenant against its cap, the six runs that stopped with the reason for each, and the ten latest runs" className="rounded-lg border dark:hidden" />
+<Img src="/img/dashboard/overview-dark.png" alt="The overview page: a strip of run counts by status, three approvals waiting on a person with the email each would send, spend by tenant against its cap, the six runs that stopped with the reason for each, and the ten latest runs" className="hidden rounded-lg border dark:block" />
 
-The line under the title says when `keel runs tick` last read the store: "Last tick 3 min ago", or "No tick on record" when it never has. `tick` is the scheduled command that starts waiting runs again, so an old time means approved runs are sitting still: see [Know that tick runs](/docs/guides/production#know-that-tick-runs). Then the page answers four questions:
+Beside the title, a green `tick ok` mark says when `keel runs tick` last read the store: "Last tick 3 min ago", or "No tick on record" when it never has. Past the threshold it becomes a red banner. `tick` is the scheduled command that starts waiting runs again, so an old time means approved runs are sitting still: see [Know that tick runs](/docs/guides/production#know-that-tick-runs). Then the page answers five questions:
 
-- **How many runs are in each status.** Each tile opens the run list with that status, and says what the status means when you point at it. The tiles add up to the runs in the store: a paused run stays in its status's tile, which says how many of them are paused.
-- **What needs a person.** Every approval nobody has decided yet, with the tool and a short summary of its arguments, and its deadline. A step list's approval is named by its step, such as `review`; a tool's approval reads `review of send`, and its stored name, such as `review.send.0`, shows when you point at it. Once someone has decided, the run leaves the table and is listed under it as "Already decided, waiting to be started again" until its next start.
-- **What each tenant has spent.** Today's spend, and the total against the tenant's cap. The caps come from the policy file named by `KEEL_POLICY`, and from the policy of each served `App`. A cap per day or month reads "$0.10 of $0.60 a day (UTC) · $0.11 in all". A tenant with no cap in either place reads "no spend cap known to this page (one set only in the program's code is not shown)".
-- **What was refused or failed.** Runs stopped by a spend cap, by a loop limit, by the allow list (the list of systems the agent may touch), by a denial or by an error, newest first, with the reason. A run the allow list stopped and a run a person denied both have the status `denied`; this card and the run list say which it was.
+- **How many runs are in each status.** Each count in the strip opens the run list with that status, and says what the status means when you point at it. The counts add up to the runs in the store: a paused run stays in its status's count, which says how many are paused.
+- **What needs a person.** Every approval nobody has decided yet, with its deadline. A tool's approval reads `review of send`, then the tool's arguments, one per line by name, such as `to`, `subject` and `body`. Each value is cut to one line, at most four are listed, and the run page has the rest. A step list's approval is named by its step, such as `review`, and says which task it is a step of. The stored name, such as `review.send.0`, shows when you point at the name. Once someone has decided, the run leaves the table and is listed under it as "Already decided, waiting to be started again" until its next start.
+- **What each tenant has spent.** Today's spend, since midnight UTC, and what the tenant's cap counts: "$0.06 of $0.07 in all" for a cap on all spend. The caps come from the policy file named by `KEEL_POLICY`, and from the policy of each served `App`. A cap per day or month reads "$0.10 of $0.60 a day (UTC) · $0.11 in all". A tenant with no cap in either place reads "no spend cap known to this page (one set only in the program's code is not shown)".
+- **What stopped, and why.** The eight newest runs stopped by a spend cap, by a loop limit, by the allow list (the list of systems the agent may touch), by a denial or by an error, with the reason: "send failed: the mail server answered 503 (MailDown)." A long reason is cut at three lines and shows whole when you point at it. A run the allow list stopped and a run a person denied both have the status `denied`; this card and the run list say which it was.
+- **What ran lately.** The ten runs with the newest activity, each with its status and spend. This card does not repeat why a run stopped.
 
 Sometimes a fifth card appears, **Stuck holds**. Before each paid call Keel sets its cost aside under the cap; that is a hold. When a crash left a hold with no owner over an hour ago, the card lists it with its run, model and amount, and a **Release** button that does what `keel runs release-hold` does. Releasing frees the cap room the hold took. If the call answers after all, its charge is still recorded, marked late, and counts toward the caps again; nothing is lost from the bill. See [Know that tick runs](/docs/guides/production#know-that-tick-runs).
 
-The overview reads the newest 2000 runs and says so when the store holds more.
+The overview and the run list read every run in the store, so the counts, the approvals that wait and each tenant's spend are right at any size. The run list shows the newest activity first, 50 runs a page.
 
 ## Run list
 
@@ -101,7 +102,7 @@ What each status means:
 | Interrupted, queued, denied or cancelled | What happened, and who did it. |
 | Done or running | No banner. |
 
-Each banner also says who starts the run again. For a task `keel serve` knows, that is a worker or `keel runs tick`. A wrapped loop or an agent SDK run reads "run by its own program" beside its status: only that program starts it again.
+Each banner also says who starts the run again. For a task `keel serve` knows, that is `keel runs tick` or a `POST /runs` with the same run id. A wrapped loop or an agent SDK run reads "run by its own program" beside its status: only that program starts it again.
 
 ### The numbers
 
@@ -166,7 +167,7 @@ This is `email-mia`, which waits on the approval of its send. Look at the yellow
 <Img src="/img/dashboard/run-waiting-dark.png" alt="The email-mia run, waiting on the approval of its send, with Approve and Deny offered" className="hidden rounded-lg border dark:block" />
 
 - **What you see is what the tool will get,** so that you can check it. A long call is cut at 600 characters, with "Show all of it" under it. A step list's approval has no tool call of its own, so its banner says to read the steps before it in the trace.
-- **Few values are hidden from you.** Only the secrets your team registered and whole tokens of a known key format are hidden in the banner. A value under a name such as `password` or `card_token` is shown there, while the overview, the report and the rest of the page hide it. See [Masking](/docs/reference/masking).
+- **Few values are hidden from you, and the banner says when one is.** Only the secrets your team registered and whole tokens of a known key format are hidden in the banner. When any is, the banner says `Masked: NAME (1 value)` before the call. Deny if you expected no credential in that argument. A value under a name such as `password` or `card_token` is shown there, while the overview, the report and the rest of the page hide it. See [Masking](/docs/reference/masking).
 - **Your decision is for the request on your screen.** Approve and Deny send the id of the request the page shows. A request asked again since (a rerun, a changed default or output) is refused, and the page says to read it again.
 - **After a decision** the banner says who decided, what and when, and Approve and Deny are greyed out: "Approved by Dana on Dec 22, 11:46 UTC. Nothing is left to decide". When someone else decided while your page was open, your click is refused in words ("was already decided: approve by Dana") and the page is read again.
 - **Approving does not start the run.** It moves on at its next start: your team's worker, `keel runs tick`, or a `POST /runs` with the same run id. A wrapped loop or an agent SDK run has no task `keel serve` can start: only the program that owns it starts it again, and its banner says so.
@@ -203,7 +204,8 @@ Everything read from the store is escaped before it is put on the page. The page
 | --- | --- |
 | Took | From when the step's first try began to when its last try ended. For an approval: from when the run reached it to the decision. A try with no recorded start reads "about": from the run's previous recorded moment. |
 | Today | What the tenant's steps were charged since midnight UTC. |
-| Spend against cap | What the tenant's cap counts. For a cap on all spend, everything the tenant has ever spent in the store. For `Cap(5.00, per="day")` or `per="month"`, what it spent since midnight UTC or the first of the month, with the total beside it. |
+| `<$0.01` | In a list, an amount above zero and under a cent. Point at it for the amount, or open the run. |
+| Counted against its cap | What the tenant's cap counts. For a cap on all spend, everything the tenant has ever spent in the store. For `Cap(5.00, per="day")` or `per="month"`, what it spent since midnight UTC or the first of the month, with the total beside it. |
 
 ## Next
 

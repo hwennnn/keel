@@ -28,7 +28,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from typing import Any, Literal, TypedDict, TypeGuard, cast
 
-from keel._checks import json_or_raw, require_text
+from keel._checks import either, json_or_raw, require_text
 from keel.api import JSON, OperatorState, RunResult, Step, StepInput, Stored, Tool, ToolFn
 from keel.errors import ReplayMissing, UnknownRun, UnknownStep
 from keel.llm.fake import FakeLLM
@@ -179,8 +179,12 @@ def list_runs(
     label: Literal["hit", "miss"] | None = None,
     stopped_by_cap: bool | None = None,
     schema: str | None = None,
+    task: str | None = None,
 ) -> list[RunRow]:
     """Return every run in ``store`` that matches the filters, read only.
+
+    ``task=`` is another spelling of ``name=``: the task name, as the wrappers, ``start_run``
+    and ``keel runs list --task`` call it.
 
     Each row is ``{"run_id", "name", "tenant_id", "status", "labels", "stopped_by_cap"}``:
     the task name and tenant the run started with, its ``run_status`` word, its latest labels
@@ -195,6 +199,7 @@ def list_runs(
 
     if label is not None and label not in VERDICTS:
         raise ValueError(f"label must be hit or miss, not {label!r}")
+    name = either(name, task, "name", "task")
     with open_readonly(store, schema=schema) as reader:
         marked = latest_labels(reader)
         lines = run_lines(reader)

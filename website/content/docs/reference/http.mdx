@@ -40,6 +40,13 @@ Rules for every request:
 
 The responses on this page are the output of a tested script, `docs/snippets/http_api.py`, that sends each request to a real `keel serve`. Its tasks are in `docs/snippets/my_tasks.py`: `greet` has one model step at a flat $0.01, and `review` waits for an approval.
 
+To try the requests yourself, install the extra and serve those tasks from the folder that holds `my_tasks.py`:
+
+```bash
+pip install "keel-runtime[serve]"
+keel serve --store http.sqlite --app my_tasks:TASKS --port 8000
+```
+
 ## Health
 
 `GET /healthz` is the probe for a load balancer, or a liveness or readiness check. It fails only when the server or its store does not answer.
@@ -60,7 +67,8 @@ It needs no token and makes no `Host` check, and `HEAD` works too. Nothing about
 | Field | Meaning |
 | --- | --- |
 | `ok` | `false` when any of the conditions below holds; the answer is then `503`. |
-| `store` | `ok`, or `missing` when the SQLite file does not exist yet. A server started with a policy does not create it: run `keel migrate`. |
+| `store` | `ok`. `missing` when the store does not exist yet: healthy on a server whose first run creates it, and `503` under a policy (only `keel migrate` creates a store then) or once the server has read the store and it is gone. `no catalog` when it has no Keel tables and nothing here creates them, `503`. `read-only` when the SQLite file or its folder cannot be written: `503` on a server that runs tasks. |
+| `store_detail` | What to do about it, or `null`. |
 | `last_tick`, `tick_age_minutes` | When `keel runs tick` last read the store; `null` until it has. |
 | `tick_stale`, `stale_after_minutes`, `ready_runs` | `tick_stale` is true, and the answer `503`, when the last tick is older than the threshold, or tick never ran, while `ready_runs` is above 0. |
 | `capped_runs` | Runs a spend cap stopped that tick starts again once the cap has room (paused runs and runs a provider cap stopped are not counted). It never changes `ok` or the status code: a tenant at its cap is that tenant's state. |
@@ -106,7 +114,7 @@ Without `--queue`. For a status word (`done`, `waiting`, `denied`, `failed`, `ca
 | `422` | `PolicyError`: the policy rejected the run, or a cap is set under a variable Keel no longer reads. |
 | `429` | `LoopLimit`: a wrapped or SDK run reached `max_turns`, `max_tool_calls` or `max_repeats`. Nothing was sent. `keel runs tick` does not start it again. |
 | `500` | `InternalError`, with `run_id` and a `detail` that names `GET /runs/<id>`. A step that raised is also `500`, and `GET /runs/<id>` then reads `failed` with the step and the error. The traceback is on the server's stderr, with no timestamp or request id: see [Operating it](/docs/guides/production#operating-it). |
-| `503` | `interrupted`: the server began draining, or the run is paused. Also `Busy` (no free worker, a full queue, or `--max-requests` reached; `detail` says which) and `SchemaMismatch` (run `keel migrate`). `Retry-After: 1`. A paused run stays paused until someone resumes it, so back off instead of posting it every second. |
+| `503` | `interrupted`: the server began draining, or the run is paused. Also `Busy` (no free worker, a full queue, or `--max-requests` reached; `detail` says which) and `SchemaMismatch` (run `keel migrate`). `Retry-After: 1`. Also `StoreUnavailable`, with `Retry-After: 5`: the store is away, locked, read-only or refuses the server's database role, on any route. A SQLite fault is worded in `detail`; for Postgres the reason is in the server log. A paused run stays paused until someone resumes it, so back off instead of posting it every second. |
 
 ### Name the tenant
 
@@ -155,6 +163,7 @@ In `waiting_on`:
 
 - `request` is on an approval only: the id an approve or deny must name.
 - `call` is on an approval that has something to show. For a tool call's approval it is the tool and its arguments as the approver sees them, with registered secrets and known credential formats masked. For an approval step given `shows=` it is `{"shows": {...}}`.
+- `call.masked` is there when the approval view masked anything: how many values, by argument, such as `{"statement": 1}`. `call.cut` names each value too long to show whole. See [Masking](/docs/reference/masking#what-is-masked-is-counted).
 
 In `steps`:
 
@@ -277,7 +286,7 @@ The dashboard pages answer `200` with HTML. [The dashboard](/docs/guides/dashboa
 
 | Request | Page |
 | --- | --- |
-| `GET /`, `GET /ui` | The overview: runs by status, approvals waiting on a person, spend by tenant against its cap, recent refusals and failures, and stuck holds with a Release button. It reads the newest 2000 runs. |
+| `GET /`, `GET /ui` | The overview: runs by status, approvals waiting on a person, spend by tenant against its cap, recent refusals and failures, and stuck holds with a Release button. It counts every run in the store. |
 | `GET /ui/runs` | The run list, 50 at a time. |
 | `GET /ui/runs/<id>` | One run, with buttons that send the `POST` routes above. An unknown run gets the page with `404`. `?offset=N` moves the run list beside it. |
 
@@ -309,7 +318,7 @@ The dashboard pages answer `200` with HTML. [The dashboard](/docs/guides/dashboa
 | `--allowed-host` | none | A `Host` name or address the service answers besides the loopback names. Repeatable. No port. Any other `Host` is `403`. `KEEL_SERVE_ALLOWED_HOSTS` adds to it. |
 | `--schema` | `keel` | Postgres schema. A task function reads it as `call.schema`. |
 | `--spend-cap` | `1.0` | The spend cap each task gets. Negative, NaN and infinite values are refused at startup. |
-| `--account-cap` | none | A cap across every run in the store. |
+| `--account-cap` | none | A cap across every run in the store. With no account cap given here or anywhere else, $10 per UTC day holds. |
 | `--policy` | `KEEL_POLICY` | The policy file your runs use. The dashboard shows the tenant caps it sets; without it, a tenant a code cap stopped reads "cap set in code". |
 | `--workers` | `8` | Runs this process executes at once. |
 | `--lease-seconds` | `30` | Step lease. With `--queue`, how long a worker skips a queued run another server holds. |
@@ -321,7 +330,7 @@ The dashboard pages answer `200` with HTML. [The dashboard](/docs/guides/dashboa
 
 ## Queue and drain
 
-- With `--queue`, a full queue returns `503`; a full worker pool does not. The same id and body posted again is accepted with `202`, whether the run is still queued (`"status": "queued"`) or a worker has it (`"status": "running"`), so a client that posts again after a timeout is told the run was accepted. A different task, input or tenant for a run that is queued or running is `409` `Conflict`. A run posted again while a worker has it is started once more after that start; a start of a finished run replays it and bills nothing.
+- With `--queue`, a full queue returns `503`; a full worker pool does not. The same id and body posted again is accepted with `202`, whether the run is still queued (`"status": "queued"`) or a worker has it (`"status": "running"`), so a client that posts again after a timeout is told the run was accepted. A different task or tenant for a run that is queued or running is `409` `Conflict`. So is a different input while the run is queued; once the run has started, that is `409` `InputMismatch`. A run posted again while a worker has it is started once more after that start; a start of a finished run replays it and bills nothing.
 - An accepted run is in the store from the `202` on. `GET /runs/<id>`, `keel runs show` and `keel runs list` read it as `queued`, and `POST /runs/<id>/cancel` on any server takes it off the queue.
 - A queued run needs a `--queue` server to start it. While one is alive it stamps the store every 10 seconds. When none has for a minute, `GET /health` and `keel runs health` list the queued runs as `unserved_runs` and answer `503` and exit 1, and `keel runs tick` starts them with the task, input and tenant they were queued with. A `--queue` server started on the store later starts whatever is still queued.
 - A worker on any server that shares the store starts queued runs, oldest first. The run's own lease and fence let one start run it: a second start is refused and changes nothing. A job leaves the queue once its run stops where a new start would not move it on (`done`, `waiting`, `failed`, `denied`, `cancelled` or paused).

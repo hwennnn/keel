@@ -44,6 +44,7 @@ from keel.runtime.keys import RESERVED_RUN_HEAD, attempts_key, body, is_tool_cal
 from keel.spend.ledger import BILLED_TAIL, ESTIMATE_TAIL, HOLD_PROVIDER, SpendLedger, SpendRow
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, prefix_range
+from keel.store.patience import rerun
 from keel.store.types import Conn, Params, Row
 
 # Priced ``durable_tool`` calls bill under this provider; they are tool calls, not turns.
@@ -314,6 +315,7 @@ def _add(conn: Conn, run_id: str, name: str, digest: str, step: int, now: str) -
     _put(conn, repeat, {"tool": name, "hash": digest, "n": max(same + step, 0)}, now)
 
 
+@rerun
 def admit_tool(
     db: Store,
     run_id: str,
@@ -363,6 +365,7 @@ def admit_tool(
     return place is None
 
 
+@rerun
 def note_tool_run(db: Store, run_id: str, key: str) -> None:
     """Mark ``key``'s place as used by a run of its function that failed and stored nothing.
 
@@ -378,6 +381,7 @@ def note_tool_run(db: Store, run_id: str, key: str) -> None:
         _put(conn, place_key, {**place, "ran": True}, db.clock().isoformat())
 
 
+@rerun
 def release_tool_place(db: Store, run_id: str, key: str) -> None:
     """Give back the place ``admit_tool`` took for ``key`` when nothing is stored for the call.
 

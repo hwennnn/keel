@@ -1,8 +1,8 @@
 """Load the example policy file and show what it grants."""
 
+# region load
 from pathlib import Path
 
-# region load
 from keel import Policy
 
 policy = Policy.from_file(Path(__file__).with_name("policy.json"))

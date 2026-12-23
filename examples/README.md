@@ -1,8 +1,8 @@
 # Examples
 
 Run every command from the repository root, in a checkout with the package installed
-(`pip install -e ".[dev]"`). None of these files ship in the wheel or the sdist. Every example
-is offline unless it says otherwise: the model is a scripted fake, nothing opens a socket, and
+(`pip install .`). None of these files ship in the wheel or the sdist. Every example
+is offline unless it says otherwise: the model is a scripted fake, no provider is called, and
 no API key is read.
 
 ## Start here: an email agent's tool loop
@@ -29,7 +29,7 @@ python -m examples.email_agent          # add --dir PATH to keep the store
 ```
 
 `python -m examples.email_agent.demo --store demo.sqlite` fills a store with 16 runs in every
-state for [the dashboard](https://hwennnn.github.io/keel/docs/guides/dashboard), which shows
+state, and keeps its fake systems in `demo.sqlite.systems/` beside it, for [the dashboard](https://hwennnn.github.io/keel/docs/guides/dashboard), which shows
 how to serve it.
 
 ## A run that lasts days: onboard a new hire

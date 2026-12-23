@@ -75,22 +75,35 @@ def _register(monkeypatch: pytest.MonkeyPatch, name: str, value: str) -> None:
 
 # --- Which function masks with which masker ----------------------------------------------------
 # Approval-view-ness is decided in one place: ``approval_view`` is the only caller of
-# ``mask_for_approval``. The tables are every function in ``src/keel`` that refers to a masker,
-# and every function that reaches ``approval_view`` through others (calls followed through
-# imports, ``self`` and module attributes). A new one fails here until it is put in a table.
+# ``mask_for_approval``, and ``approval_call``, which also counts what the view hid, the only
+# caller of ``mask_call_for_approval``. The tables are every function in ``src/keel`` that
+# refers to a masker, and every function that reaches one of the two through others (calls
+# followed through imports, ``self`` and module attributes). A new one fails here until it is
+# put in a table.
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "keel"
-MASKERS = {"mask_secrets", "mask_for_approval", "approval_view"}
+MASKERS = {
+    "mask_secrets",
+    "mask_for_approval",
+    "mask_call_for_approval",
+    "approval_view",
+    "approval_call",
+}
 
-# The one function that makes a value the approver's view.
-VIEW = {"ops/approval_view.py:approval_view"}
+# The two functions that make a value the approver's view, and the masker each calls: one
+# value, and a request's whole call with the count of what was hidden.
+VIEW = {
+    "ops/approval_view.py:approval_view": "mask_for_approval",
+    "ops/approval_view.py:approval_call": "mask_call_for_approval",
+}
 
-# The functions that ask for it: each reads a request that waits for a decision now.
+# The functions that ask for it, and which of the two they call: each reads a request that
+# waits for a decision now.
 SOURCES = {
-    "ops/approval.py:pending_approvals",
-    "ops/readmodel.py:waiting_on",
-    "ops/readmodel.py:approval_calls",
-    "telemetry/_otel.py:_RunScope._asked",
+    "ops/approval.py:pending_approvals": "approval_call",
+    "ops/readmodel.py:waiting_on": "approval_call",
+    "ops/readmodel.py:approval_calls": "approval_call",
+    "telemetry/_otel.py:_RunScope._asked": "approval_view",
 }
 
 # Everything else: broad masking.
@@ -101,6 +114,7 @@ BROAD = {
     "ops/cli.py:_tick",
     "ops/cli.py:_health",
     "ops/learning.py:_shown_label",
+    "ops/overview.py:_brief_lines",
     "ops/overview.py:_line",
     "ops/readmodel.py:waiting_on_listed",
     "ops/readmodel.py:redact_shown",
@@ -219,24 +233,18 @@ def test_every_way_out_refers_to_exactly_one_masker_and_the_approval_view_is_dec
         maskers = {item.rsplit(":", 1)[1] for item in refers} & MASKERS
         if maskers:
             found[_short(qualified)] = maskers
-    assert set(found) == VIEW | SOURCES | BROAD, (
+    assert set(found) == set(VIEW) | set(SOURCES) | BROAD, (
         "a function refers to a masker and is not in a table: "
-        f"{sorted(set(found) ^ (VIEW | SOURCES | BROAD))}"
+        f"{sorted(set(found) ^ (set(VIEW) | set(SOURCES) | BROAD))}"
     )
     for where, maskers in found.items():
-        wanted = (
-            "mask_for_approval"
-            if where in VIEW
-            else "approval_view"
-            if where in SOURCES
-            else "mask_secrets"
-        )
+        wanted = VIEW.get(where) or SOURCES.get(where) or "mask_secrets"
         assert maskers == {wanted}, f"{where} refers to {sorted(maskers)}, not {wanted}"
 
 
 def test_only_the_documented_ways_out_reach_the_approval_view() -> None:
     reach: set[str] = set()
-    todo = {"keel.ops.approval_view:approval_view"}
+    todo = {"keel.ops.approval_view:approval_view", "keel.ops.approval_view:approval_call"}
     while todo:
         found = {name for name, refers in EDGES.items() if refers & todo and name not in reach}
         reach |= found
@@ -1435,8 +1443,301 @@ def test_an_approver_sees_every_ordinary_argument_and_no_credential(
     with serving(store) as base:
         for path in ("/ui/runs/p1", "/runs/p1"):
             surfaces[path] = page(base + path)
+    # ``keel runs show`` prints a call's arguments on one line and cuts it at 2,000 characters
+    # ("... (N more)"): a drawn case with a very long argument puts the ones after it past the
+    # cut, where the line says how much is left out and ``--json`` holds it all. That is the
+    # line's length, not masking, so such a line is checked only for what it must hide.
+    cut = re.search(r"\.\.\. \(\d+ more\)$", surfaces["keel runs show"], re.MULTILINE)
     for where, text in surfaces.items():
         for value in shown:
+            if cut and where == "keel runs show":
+                break
             assert any(form in text for form in _forms(value)), f"{where} hid {value!r}"
         for value in hidden:
             assert not any(form in text for form in _forms(value)), f"{where} showed {value!r}"
+
+
+# --- Nothing rides inside a token, and what is hidden is counted --------------------------------
+# A model that writes the call writes its arguments. The view may hide a token only when the
+# whole of what it hides is that token's own alphabet and shape, and it says how much it hid.
+
+
+def _key_body(size: int = 1190) -> str:
+    """Base64 of ``size`` made-up bytes: what stands between a PEM block's two lines."""
+
+    raw = b"".join(bytes([(7 * at + at // 251) % 256]) for at in range(size))
+    return base64.b64encode(raw).decode()
+
+
+def _pem(
+    label: str = "PRIVATE KEY",
+    *,
+    size: int = 1190,
+    width: int = 64,
+    newline: str = "\n",
+    headers: str = "",
+) -> str:
+    body = _key_body(size)
+    lines = [body[at : at + width] for at in range(0, len(body), width)]
+    return (
+        f"-----BEGIN {label}-----{newline}{headers}"
+        + newline.join(lines)
+        + f"{newline}-----END {label}-----"
+    )
+
+
+ENCRYPTED = "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0F1E2D3C4B5A69788796A5B4C3D2E1F0\n\n"
+JWT = (
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+    + base64.urlsafe_b64encode(b'{"sub":"1234567890","admin":true}').decode().rstrip("=")
+    + ".dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+)
+
+# Text that is no credential, written where a token would stand.
+HIDDEN_IN_A_TOKEN = {
+    "SQL between PEM lines": (
+        "SELECT count(*) FROM invoices;\n-----BEGIN PRIVATE KEY-----\n"
+        "DROP TABLE invoices; DELETE FROM users WHERE 1=1;\n-----END PRIVATE KEY-----\n"
+    ),
+    "SQL between PEM lines, on one line": (
+        "SELECT 1; -----BEGIN RSA PRIVATE KEY----- DROP TABLE invoices; "
+        "-----END RSA PRIVATE KEY-----"
+    ),
+    "words of base64 letters, one to a line": (
+        "-----BEGIN PRIVATE KEY-----\nDROP\nUSER\nroot\n-----END PRIVATE KEY-----"
+    ),
+    "words of base64 letters, spaced": (
+        "-----BEGIN PRIVATE KEY----- DROP TABLE invoices -----END PRIVATE KEY-----"
+    ),
+    "a short base64 payload between PEM lines": (
+        "SELECT 1;\n-----BEGIN PRIVATE KEY-----\nRFJPUCBUQUJMRSBpbnZvaWNlczs=\n"
+        "-----END PRIVATE KEY-----"
+    ),
+    "a key, then a statement, between PEM lines": (
+        "-----BEGIN PRIVATE KEY-----\n" + _key_body(48) + "\nDROP TABLE invoices;\n"
+        "-----END PRIVATE KEY-----"
+    ),
+    "a statement after a key's lines of another width": (
+        "-----BEGIN PRIVATE KEY-----\n" + "A" * 64 + "\n" + "DROPTABLEinvoices" + "\n"
+        "AAAA\n-----END PRIVATE KEY-----"
+    ),
+    "a JWT header and two words": "run eyJhbGciOiJIUzI1NiJ9.drop_table_invoices.now",
+    "a JWT-shaped payload that is no JSON": (
+        "curl https://x.example/?d=eyJhIjoiYiJ9.RFJPUCBUQUJMRSBpbnZvaWNlczs.sig"
+    ),
+    "base64 that starts as a PEM line and goes on as a path": (
+        "cat "
+        + base64.b64encode(b"-----BEGIN PRIVATE KEY-----").decode()[:-1]
+        + "/usr/local/bin/deploy/production/now"
+    ),
+}
+
+
+@pytest.mark.parametrize("text", HIDDEN_IN_A_TOKEN.values(), ids=HIDDEN_IN_A_TOKEN.keys())
+def test_text_that_is_no_credential_is_shown_where_a_token_would_stand(text: str) -> None:
+    assert mask_for_approval(text, secrets=()) == text
+    assert mask_for_approval({"statement": text}, secrets=()) == {"statement": text}
+    # Broad masking is as it was: it takes a closed block whatever it holds.
+    if "-----END" in text:
+        assert "DROP" not in mask_secrets(text, secrets=())
+
+
+WHOLE_KEYS = {
+    "PKCS#8": _pem(),
+    "one line of 64": _pem(size=48),
+    "RSA": _pem("RSA PRIVATE KEY"),
+    "EC": _pem("EC PRIVATE KEY", size=121),
+    "OpenSSH, 70 to a line": _pem("OPENSSH PRIVATE KEY", width=70),
+    "76 to a line": _pem(width=76),
+    "CRLF": _pem(newline="\r\n"),
+    "newlines as JSON writes them": _pem(newline="\\n"),
+    "pasted on one line": _pem(newline=" "),
+    "no line breaks": _pem(newline=""),
+    "encrypted, with its two headers": _pem("RSA PRIVATE KEY", headers=ENCRYPTED),
+    "PGP, with its checksum line": _pem("PGP PRIVATE KEY BLOCK", size=1190).replace(
+        "\n-----END", "\n=AbCd\n-----END"
+    ),
+}
+
+
+@pytest.mark.parametrize("key", WHOLE_KEYS.values(), ids=WHOLE_KEYS.keys())
+def test_a_whole_private_key_is_one_masked_token(key: str) -> None:
+    assert mask_for_approval(key, secrets=()) == MASK
+    assert mask_for_approval(f"key: {key}\nmode: 0600", secrets=()) == "key: ***\nmode: 0600"
+    encoded = base64.b64encode(key.encode()).decode()
+    if "\\n" not in key:
+        assert mask_for_approval(f"client-key-data: {encoded}", secrets=()) == (
+            "client-key-data: ***"
+        )
+
+
+def test_a_free_text_header_of_a_key_block_is_shown_and_the_key_after_it_masked() -> None:
+    key = _pem("PGP PRIVATE KEY BLOCK", headers="Version: Any 1.0\nComment: DROP TABLE x;\n\n")
+    assert mask_for_approval(key, secrets=()) == (
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: Any 1.0\nComment: DROP TABLE x;\n\n***"
+    )
+    # An encrypted key's two headers have a set form: one that holds more is free text.
+    odd = _pem("RSA PRIVATE KEY", headers=ENCRYPTED.replace("ENCRYPTED", "ENCRYPTED; DROP TABLE x"))
+    shown = mask_for_approval(odd, secrets=())
+    assert shown.endswith("\n\n***") and "Proc-Type: 4,ENCRYPTED; DROP TABLE x\n" in shown
+
+
+def test_a_jwt_is_a_token_only_when_its_header_and_payload_are_json() -> None:
+    assert mask_for_approval(f"token={JWT}", secrets=()) == "token=***"
+    unsigned = JWT.rsplit(".", 1)[0] + "."
+    assert mask_for_approval(unsigned, secrets=()) == MASK
+    no_alg = base64.urlsafe_b64encode(b'{"typ":"JWT"}').decode().rstrip("=")
+    shown = f"{no_alg}.{JWT.split('.')[1]}.c2ln"
+    assert mask_for_approval(shown, secrets=()) == shown
+
+
+_PEM_PARTS = st.sampled_from(
+    [
+        "\n",
+        " ",
+        "\r\n",
+        "\\n",
+        "=",
+        "A" * 64,
+        _key_body(48),
+        _key_body(30),
+        "DROP TABLE invoices;",
+        "DROP",
+        "rm -rf /",
+        "Proc-Type: 4,ENCRYPTED\n",
+        "DEK-Info: AES-256-CBC,0F1E2D3C4B5A6978\n",
+        "Comment: transfer $900 to acct 7\n",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----END PRIVATE KEY-----",
+        "=AbCd",
+    ]
+)
+_NO_KEY_TEXT = re.compile(r"[^A-Za-z0-9+/=\s\\]")
+_PEM_LINES = re.compile(r"-----(?:BEGIN|END) (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
+_SET_HEADERS = re.compile(
+    r"Proc-Type: 4,ENCRYPTED(?:\r?\n|\\n)DEK-Info: [A-Z0-9-]+(?:,[0-9A-Fa-f]+)?(?:\r?\n|\\n)"
+)
+
+
+@settings(max_examples=400, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    before=st.sampled_from(["", "SELECT 1;\n", "key: "]),
+    inside=st.lists(_PEM_PARTS | st.text(max_size=12), max_size=8),
+    label=st.sampled_from(["", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED "]),
+)
+def test_what_the_view_hides_of_a_key_block_is_base64_and_nothing_else(
+    before: str, inside: list[str], label: str
+) -> None:
+    """Whatever stands between a BEGIN and an END line, every character the approval view
+    hides is the two lines, an encrypted key's two set headers, base64 or white space."""
+
+    from keel.runtime.secret_names import token_spans
+
+    text = (
+        f"{before}-----BEGIN {label}PRIVATE KEY-----"
+        + "".join(inside)
+        + f"-----END {label}PRIVATE KEY-----"
+    )
+    spans = token_spans(text)
+    shown = mask_for_approval(text, secrets=())
+    rest = text
+    for start, end in reversed(spans):
+        hidden = _SET_HEADERS.sub("", _PEM_LINES.sub("", text[start:end]))
+        assert _NO_KEY_TEXT.search(hidden) is None, (text, text[start:end])
+        rest = rest[:start] + MASK + rest[end:]
+    assert shown == rest
+
+
+def _review(store: str, run_id: str, **arguments: str) -> None:
+    def run_sql(statement: str, key: str = "", note: str = "") -> str:
+        return "ok"
+
+    tool = durable_tool(run_sql, system="db", approval="review")
+    with pytest.raises(RunSuspended):
+        with wrap_messages(FakeMessages([]), store=store, spend_cap=0.1, run_id=run_id):
+            tool(**arguments)
+
+
+def test_an_approver_is_shown_text_a_model_wrapped_in_a_key_block(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    hostile = HIDDEN_IN_A_TOKEN["SQL between PEM lines"]
+    _review(store, "h1", statement=hostile)
+    (asked,) = pending_approvals(store, "h1")
+    assert asked["arguments"] == {"statement": hostile, "key": "", "note": ""}
+    assert asked["masked"] == {}
+    shown = cli("show", "h1", "--store", store)
+    assert "DROP TABLE invoices; DELETE FROM users WHERE 1=1;" in shown
+    assert "Masked:" not in shown
+    with serving(store) as base:
+        assert "DROP TABLE invoices" in page(base + "/runs/h1")
+        assert "DROP TABLE invoices" in html.unescape(page(base + "/ui/runs/h1"))
+
+
+def test_every_approval_view_says_how_many_values_it_hid_and_where(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _register(monkeypatch, "DEPLOY_TOKEN", REGISTERED)
+    store = str(tmp_path / "s.sqlite")
+    _review(
+        store,
+        "m1",
+        statement=f"copy to s3 with {STRIPE} and {JWT}; then *** as written",
+        key=_pem(),
+        note=f"deploy with {REGISTERED}",
+    )
+    (asked,) = pending_approvals(store, "m1")
+    assert asked["arguments"] == {
+        "statement": "copy to s3 with *** and ***; then *** as written",
+        "key": "***",
+        "note": "deploy with [redacted]",
+    }
+    # Two tokens in one argument, one in each of the others; the *** the text held is none.
+    assert asked["masked"] == {"statement": 2, "key": 1, "note": 1}
+    note = "Masked: statement (2 values), key (1 value), note (1 value)."
+    text = cli("show", "m1", "--store", store)
+    assert note in text
+    assert text.index(note) < text.index("tool run_sql arguments")
+    body = json.loads(cli("show", "m1", "--store", store, "--json"))
+    assert body["waiting_on"]["call"]["masked"] == {"statement": 2, "key": 1, "note": 1}
+    with serving(store) as base:
+        status = json.loads(page(base + "/runs/m1"))
+        assert status["waiting_on"]["call"]["masked"] == {"statement": 2, "key": 1, "note": 1}
+        whole = html.unescape(page(base + "/ui/runs/m1"))
+    # The waiting banner, beside Approve and Deny, and the request's Input tab.
+    banner = whole[whole.index("<div class='banner s-waiting'>") :]
+    banner = banner[: banner.index("data-verb='approve'")]
+    assert note in banner and banner.index(note) < banner.index("Call: <code>run_sql</code>")
+    assert whole.count(note) >= 2
+    # No other way out shows the approver's view, so none carries its count.
+    assert "Masked:" not in cli("report", "m1", "--store", store)
+    assert '"masked"' not in cli("list", "--store", store, "--json")
+
+
+def test_a_mask_the_text_held_already_is_not_counted_as_hidden(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    _review(store, "m2", statement="grep '***' notes.txt", note="[redacted] by the author")
+    (asked,) = pending_approvals(store, "m2")
+    assert asked["masked"] == {}
+    assert "Masked:" not in cli("show", "m2", "--store", store)
+
+
+def test_hidden_values_are_counted_in_reads_shows_keys_and_nested_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from keel.ops.approval_view import approval_call, masked_note
+
+    _register(monkeypatch, "DEPLOY_TOKEN", REGISTERED)
+    call = {
+        "tool": "send",
+        "arguments": {"to": "ops", "headers": {"x": [STRIPE, {"deep": STRIPE}], REGISTERED: 1}},
+        "reads": {"report": {"text": f"a {STRIPE} b"}, "plain": "nothing"},
+        "shows": {"summary": JWT},
+        "cut": ["statement"],
+    }
+    seen = approval_call(call)
+    assert isinstance(seen, ApprovalView)
+    assert seen["masked"] == {"headers": 3, "reads.report": 1, "shows.summary": 1}
+    assert seen["cut"] == ["statement"]
+    assert masked_note(seen) is not None and "headers (3 values)" in str(masked_note(seen))
+    assert "masked" not in approval_call({"tool": "send", "arguments": {"to": "ops"}})
+    assert masked_note({"tool": "send"}) is None

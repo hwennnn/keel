@@ -2,12 +2,18 @@
 {% import "parts.html" as p %}
 {% block body %}
 <main class='wrap'>
-<div class='head'><h1>Overview</h1><p class='sub'>{{ scan.total|plural("run") }} in this store{{ counted }}</p></div>
+{# The head: the runs in the store, and beside them whether keel runs tick is reading it. #}
+<div class='head over'><div><h1>Overview</h1><p class='sub'>{{ scan.total|plural("run") }} in this store{{ counted }}</p></div>
 {% if tick is none %}
-  <p class='small tick'>No tick on record: keel runs tick has not read this store.</p>
+  <p class='health' title='keel runs tick is the scheduled command that starts waiting runs again.'>{{ p.badge("pending", "no tick") }}<span class='small tick'>No tick on record: keel runs tick has not read this store.</span></p>
 {% elif not tick.stale %}
-  <p class='small tick'>{{ tick.said }}.</p>
-{% else %}
+  <p class='health' title='keel runs tick last read this store on {{ tick.at|stamp }}. It is the scheduled command that starts waiting runs again; past {{ "%g"|format(stale_after) }} minutes this is a warning.'>{{ p.badge("ok", "tick ok") }}<span class='small tick'>{{ tick.said }}.</span></p>
+{% endif %}
+</div>
+{% if store_notice %}
+  <p class='banner s-failed store-fault'><b>The store is not usable.</b> {{ store_notice }}</p>
+{% endif %}
+{% if tick is not none and tick.stale %}
   <p class='banner s-failed tick stale'><b>{{ tick.said }}.</b> That is over {{ "%g"|format(stale_after) }} minutes. Check the scheduled job that runs keel runs tick: waiting runs whose decision came in are not moving on.</p>
 {% endif %}
 {# The reservations a crash left with no lease, as keel runs health lists them, each with a
@@ -31,26 +37,36 @@ button that sends POST /holds/<id>/release with the name typed here, after the b
 {% if not runs %}
   <p class='empty'>No runs in this store.</p>
 {% else %}
-  <div class='tiles'>
+  {# One strip of counts, a link per status. They add up to the runs. #}
+  <nav class='tiles' aria-label='Runs by status'>
   {% for word, count, paused in tiles %}
     <a class='tile' href='{{ list_href({"status": word}) }}'{% if word in STATUS_HINTS %} title='{{ STATUS_HINTS[word] }}'{% endif %}><strong>{{ count }}</strong>{{ p.badge(word) }}
-    {% if paused %}<span class='small of'>{{ paused }} of them paused</span>{% endif %}</a>
+    {% if paused %}<span class='small of'>{{ paused }} paused</span>{% endif %}</a>
   {% endfor %}
-  </div>
-  <div class='cols'><section class='card'><h2>Needs a person</h2>
+  </nav>
+  {# Two rows of two cards. Left, what to act on: approvals owed, then what stopped and why.
+  Right, the context: spend against the caps, then the latest runs by status alone. #}
+  <div class='cols over'><section class='card'><h2>Needs a person</h2>
   {% if not waiting %}
     <p class='empty'>No run is waiting on a person.</p>
   {% else %}
-    <p class='small'>Each of these waits for someone to approve or deny it. Open the run to decide.</p>
-    <table><thead><tr><th>Run</th><th>Approval</th><th>Deadline</th></tr></thead><tbody>
-    {% for line, asked, call in waiting %}
+    <p class='small lead'>Each of these waits for someone to approve or deny it. Open the run to decide.</p>
+    <table class='asks'><thead><tr><th>Run</th><th>Approval</th><th>Deadline</th></tr></thead><tbody>
+    {% for line, (asked, of), call in waiting %}
       <tr><td class='keep'>{{ p.run_link(line.run_id) }}<div class='small'>{{ line.tenant or "no tenant" }}</div></td>
-      <td><span title='Stored as {{ line.waiting_step }}'>{{ asked }}</span>
-      {% if call %}<div class='small call'>{% for tool, text in call %}{% if not loop.first %} · {% endif %}{% if tool is not none %}<code>{{ tool }}</code>{% endif %}{{ text }}{% endfor %}</div>{% endif %}
-      {% if line.paused %}<div class='small'>paused</div>{% endif %}</td>
-      <td>
+      <td><div class='ask'><span title='Stored as {{ line.waiting_step }}'>{{ asked }}</span>
+      {% if call and call.tool is not none %} of <code>{{ call.tool }}</code>
+      {% elif of %} <span class='small'>{{ of }}</span>{% endif %}
+      {% if line.paused %} {{ p.badge("paused") }}{% endif %}</div>
+      {% if call %}
+        {% if call.args %}<dl class='args call'>{% for name, value in call.args %}<dt>{{ name }}</dt><dd title='{{ value }}'>{{ value }}</dd>{% endfor %}</dl>{% endif %}
+        {% if call.has_shows %}<div class='small shows'>shows {% if not call.shows %}values the run page lists{% endif %}</div>{% endif %}
+        {% if call.shows %}<dl class='args call'>{% for name, value in call.shows %}<dt>{{ name }}</dt><dd title='{{ value }}'>{{ value }}</dd>{% endfor %}</dl>{% endif %}
+        {% if call.more %}<div class='small'>and {{ call.more }} more on the run page</div>{% endif %}
+      {% endif %}</td>
+      <td class='keep'>
       {% if line.deadline is none %}<span class='small'>no deadline</span>
-      {% else %}{{ p.time(line.deadline, now) }}<div class='small'>{{ line.deadline|stamp }}</div>{% endif %}
+      {% else %}{{ line.deadline|relative(now) }}<div class='small'>{{ line.deadline|stamp }}</div>{% endif %}
       </td></tr>
     {% endfor %}
     </tbody></table>
@@ -65,39 +81,49 @@ button that sends POST /holds/<id>/release with the name typed here, after the b
   {% if not tenants %}
     <p class='empty'>No spend yet.</p>
   {% else %}
-    <table><thead><tr><th>Tenant</th><th class='num'>Today</th><th>Spend against cap</th></tr></thead><tbody>
+    <table><thead><tr><th>Tenant</th><th class='num' title='Charged since midnight UTC.'>Today</th><th title='What the tenant&#39;s cap counts: all its spend, or its spend this day or month for a cap with a window.'>Counted against its cap</th></tr></thead><tbody>
     {% for row in tenants %}
       <tr><td><a href='{{ list_href({"tenant": row.tenant or NO_TENANT}) }}'>{{ row.tenant or "(no tenant)" }}</a>
-      <div class='small'>{{ row.runs|plural("run") }}</div></td><td class='num'>{{ row.today_usd|usd }}</td><td>
+      <div class='small'>{{ row.runs|plural("run") }}</div></td><td class='num' title='{{ row.today_usd|usd }} since midnight UTC'>{{ row.today_usd|usd_cell }}</td><td>
       {% if row.cap is none %}
         <span class='small'>{{ CODE_CAP if row.capped_in_code else NO_CAP }}</span>
       {% else %}
-        {{ p.bar(row.counted_usd, row.cap) }}<div class='small'>{{ row.counted_usd|usd }} of {{ row.cap|usd }}{{ window_words(row.cap) }}
+        {{ p.bar(row.counted_usd, row.cap) }}<div class='small'>{{ row.counted_usd|usd }} of {{ row.cap|usd }}{{ window_words(row.cap) or " in all" }}
         {% if row.full %} · cap reached{% endif %}
         {% if row.window_usd is not none %} · {{ row.total_usd|usd }} in all{% endif %}</div>
       {% endif %}
       </td></tr>
     {% endfor %}
     </tbody></table>
+    <p class='small foot'>Today is since midnight UTC. A cap counts all of a tenant's spend, or its spend in the cap's day or month.</p>
   {% endif %}
-  </section></div>
-  <section class='card'><h2>Recent refusals and failures</h2>
+  </section>
+  <section class='card'><h2>Stopped, and why</h2>
   {% if not stopped %}
     <p class='empty'>Nothing was refused and nothing failed.</p>
   {% else %}
-    <table><thead><tr><th>Run</th><th>What</th><th>Why</th><th class='num'>When</th></tr></thead><tbody>
-    {% for line in stopped %}
+    <table class='stops'><thead><tr><th>Run</th><th>What</th><th>Why</th><th class='num'>When</th></tr></thead><tbody>
+    {% for line, said in stopped %}
       <tr><td class='keep'>{{ p.run_link(line.run_id) }}<div class='small'>{{ line.tenant or "no tenant" }}</div></td>
       <td class='keep'>{{ p.badge("cap" if line.problem_kind == "limit" else line.problem_kind, PROBLEM_WORDS.get(line.problem_kind, line.problem_kind)) }}</td>
-      <td class='why'>{{ line.problem|clip(220) }}</td>
+      <td class='why'><div class='clamp' title='{{ said|clip(600) }}'>{{ said|clip(220) }}</div></td>
       <td class='num'>{% if line.problem_at %}{{ p.time(line.problem_at, now) }}{% endif %}</td></tr>
     {% endfor %}
     </tbody></table>
+    {% if more_stopped %}<p class='small foot'>{{ more_stopped }} older not shown. The <a href='{{ RUNS_PAGE }}'>run list</a> filters by status.</p>{% endif %}
   {% endif %}
   </section>
+  {# What moved last, whatever became of it. Why a run stopped is in the card beside this. #}
   <section class='card'><h2>Latest runs</h2>
-  {% include "run_table.html" %}
-  <p class='small'><a href='{{ RUNS_PAGE }}'>All runs</a></p></section>
+  <table class='latest'><thead><tr><th>Run</th><th>Status</th><th class='num'>Spend</th><th class='num'>Last activity</th></tr></thead><tbody>
+  {% for line in latest %}
+    <tr><td class='keep'>{{ p.run_link(line.run_id) }} <span class='small'>{{ line.tenant }}</span></td>
+    <td>{{ p.badge(line.status) }}{% if line.paused %} {{ p.badge("paused") }}{% endif %}</td>
+    <td class='num' title='{{ line.charged_usd|usd }}{% if line.spend_cap is not none %} of its {{ line.spend_cap|usd }} cap{% endif %}'>{{ line.charged_usd|usd_cell(line.spend_cap) }}</td>
+    <td class='num'>{% if line.last %}{{ p.time(line.last, now) }}{% endif %}</td></tr>
+  {% endfor %}
+  </tbody></table>
+  <p class='small foot'><a href='{{ RUNS_PAGE }}'>All {{ scan.total|plural("run") }}</a></p></section></div>
 {% endif %}
 </main>
 {% endblock %}

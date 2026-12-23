@@ -4,9 +4,12 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.1.x | Yes |
+| 0.2.x | Yes |
+| 0.1.x | No. Upgrade to 0.2: the store carries over. |
 
-Fixes land on `main` and ship in the next 0.1.x release.
+Fixes land on `main` and ship in the next 0.2.x release. Only the newest minor gets
+fixes. What a release may change is on the
+[Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) page.
 
 ## Report a vulnerability
 
@@ -66,7 +69,10 @@ service, not a public API.
 - A client has `--request-seconds` (default 10) to send a whole
   request, or it gets `408` and the connection closes. At most
   `--max-requests` connections (default 32) are served at once; one
-  more gets `503`. After `SIGTERM`, a connection still sending its
+  more gets `503`. Connections that have not sent a whole request hold at
+  most half of them: one over that half has a second to finish, and is
+  answered `503` and closed when the cap is full and a new connection
+  arrives. After `SIGTERM`, a connection still sending its
   request when the drain grace ends is closed.
 - A request body over 65536 bytes gets `413`. A body without
   `Content-Length` gets `411`. `Transfer-Encoding` gets `501`.
@@ -221,6 +227,29 @@ The model, plainly:
   will run. Approvers are trusted operators. Register every secret you
   know with `KEEL_SECRET_ENV`, and pass your provider keys to Keel, so
   they are masked there too.
+- **Nothing but a credential is hidden from an approver, and what is
+  hidden is counted.** A model writes the arguments of the call it
+  asks for, so it can write text that looks like a credential. The
+  approval view masks a span only when all of it is the token's own
+  alphabet and shape: a vendor key's letters and digits; a PEM private
+  key block whose body between the BEGIN and END lines is base64 in
+  lines of one length (64 characters or more in all), with an
+  encrypted key's two headers or a PGP checksum line; a JWT whose
+  header and payload decode to JSON objects. Any other text between a
+  BEGIN and an END line is shown, all of it. Each request says how
+  many values the view masked, by argument: `masked` in
+  `pending_approvals` and in `waiting_on.call` (`keel runs show
+  --json`, `GET /runs/<id>`), and `Masked: NAME (1 value)` before the
+  call in `keel runs show` and on the run page. A `***` that is not
+  counted is the text itself. What remains: text made only of a
+  token's own characters, such as a made-up `ghp_` and 36 letters, is
+  masked as that token would be, and is counted. Deny a request that
+  says `Masked` where you expect no credential. In 0.1.1 and earlier,
+  any text between a BEGIN and an END line was masked and nothing said
+  so. This rule is the approval view's only: broad masking still masks
+  a closed PEM block whatever it holds, so the approval view shows a
+  key block cut short or with a comment inside, and a signed session
+  cookie that is no JWT, where broad masking hides them.
 - **A value too long to show is marked, never cut silently.** An
   approval request keeps the first 65,536 characters of a text. A
   longer one is shown as an object, `{"$cut": ..., "sha256": ...,
@@ -233,6 +262,19 @@ The model, plainly:
   was shown. Deny such a request unless you know what the rest holds,
   or have the tool take a reference (a file, an id) in place of the
   text. A request 0.1.0 stored carries no mark.
+- **Text a run stored is printed inside Keel's own lines.** A model's
+  reply, a tool's arguments and result, an error's message and a note
+  are not Keel's words. Every `keel` command that prints text,
+  `render_report` and `TraceLog.render` print each on the line Keel
+  put it on, with every control character written out: a newline as
+  `\n`, ESC as `\u001b`, and so on for every C0 and C1 control, DEL,
+  a line or paragraph separator and a bidirectional override,
+  embedding or isolate. So stored text cannot add a section to
+  `keel runs report`, erase or hide a line in a terminal, or reorder
+  what an approver reads. The run page writes out the same characters
+  in its panels. Letters of every script are printed as written. JSON
+  output (`--json`, the HTTP API) is JSON: it escapes control
+  characters as JSON does.
 - **Everything else is masked broadly, as a best-effort second
   layer.** Logs, telemetry, the report, list pages, traces, Temporal
   payloads, other CLI and HTTP output and stored errors also mask a
@@ -280,7 +322,9 @@ tables can read all of this, for every tenant. Treat the store as you
 treat the systems your runs touch:
 
 - restrict access to the database, its backups and its replicas to the
-  workers and the operators who need it;
+  workers and the operators who need it. Keel creates a new SQLite
+  store file with mode `0600` and leaves the mode of an existing file
+  alone;
 - encrypt it at rest: an encrypted volume for SQLite, the managed
   database's storage encryption for Postgres;
 - prune finished runs on a schedule (`keel runs prune --older-than

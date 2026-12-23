@@ -376,6 +376,42 @@ def test_unsent_requests_use_at_most_half_the_cap(tmp_path: Path) -> None:
                 sock.close()
 
 
+def test_sockets_that_never_finish_a_request_cannot_fill_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Six sockets that each send half a header, on a cap of six. Three are the unsent half.
+    The other three are over it and have a moment to finish; an attacker reopens them as
+    they time out, which kept every slot taken and answered the token holder ``503``."""
+
+    import keel.serve.handler as handler
+
+    # The moment is made long, so the sockets over the half stay and no reopening is needed.
+    monkeypatch.setattr(handler, "_OVER_SHARE_SECONDS", 120.0)
+    store = tmp_path / "serve.sqlite"
+    held: list[socket.socket] = []
+    with _served(store, workers=2, max_requests=6, request_seconds=120, token=_TOKEN) as (
+        service,
+        base,
+    ):
+        try:
+            held += [_connect(base, _HEAD) for _ in range(6)]
+            assert _count_is(service, 6)
+            # The operator gets in each time: a socket over the half gives up its place.
+            for _ in range(5):
+                assert _call(base + "/pool", headers=_bearer(), timeout=30)[0] == 200
+            # A socket that was dropped was told why. (How many were depends on timing: one
+            # that stalls for two seconds is answered 408 by its own thread first.)
+            for sock in held:
+                sock.settimeout(0.5)
+                try:
+                    assert sock.recv(64)[:12] in (b"HTTP/1.1 503", b"HTTP/1.1 408", b"")
+                except TimeoutError:
+                    pass
+        finally:
+            for sock in held:
+                sock.close()
+
+
 def test_healthz_is_answered_over_the_cap(tmp_path: Path) -> None:
     store = tmp_path / "serve.sqlite"
     held: list[socket.socket] = []

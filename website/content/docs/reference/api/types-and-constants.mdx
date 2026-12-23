@@ -64,7 +64,16 @@ from keel.spend.pricing import GPT5_MINI
 GPT5_MINI = 'gpt-5-mini'
 ```
 
-The model id `wrap_openai` prices a turn with by default.
+The default OpenAI model until 0.2.0. OpenAI shut it down on 2026-12-11: use `GPT6_LUNA`.
+
+### `GPT6_LUNA`
+
+```python
+from keel.llm.openai_models import GPT6_LUNA
+GPT6_LUNA = 'gpt-6-luna'
+```
+
+The OpenAI model Keel uses when you name none.
 
 ### `HAIKU`
 

@@ -19,7 +19,7 @@ import json
 import os
 from typing import Any
 
-from keel._checks import require_text
+from keel._checks import either, require_text
 from keel.errors import PauseRefused, UnknownStore
 from keel.ops.actions import _recorded_done, append_action, open_existing
 from keel.runtime.control import ConnReader, run_known, view_run
@@ -34,10 +34,12 @@ from keel.runtime.pause_marks import (
     tenant_pause_key,
 )
 from keel.store.events import Event, EventLog
+from keel.store.patience import rerun
 from keel.store.readonly import open_readonly
 from keel.store.types import Conn
 
 
+@rerun
 def pause_run(
     store: str | os.PathLike[str] | None = None,
     run_id: str | None = None,
@@ -46,8 +48,12 @@ def pause_run(
     note: str | None = None,
     tenant: str | None = None,
     schema: str | None = None,
+    tenant_id: str | None = None,
 ) -> Pause:
     """Pause one run, or with ``tenant=`` every run of that tenant; return the stored pause.
+
+    ``tenant_id=`` is another spelling of ``tenant=``, the one ``run``, ``list_runs`` and the
+    wrappers use.
 
     A running run stops at its next step boundary and reads ``interrupted``; a waiting run
     keeps its status. Either way ``paused`` is set in ``run_status``. A second pause keeps the
@@ -60,6 +66,7 @@ def pause_run(
     who = require_text(by, "by")
     if note is not None and not isinstance(note, str):
         raise ValueError("note must be text")
+    tenant = either(tenant, tenant_id, "tenant", "tenant_id")
     if (run_id is None) == (tenant is None):
         raise ValueError("pause one run or one tenant: pass run_id or tenant=, not both")
     if store is None:
@@ -84,6 +91,7 @@ def pause_run(
     return stored
 
 
+@rerun
 def resume_run(
     store: str | os.PathLike[str] | None = None,
     run_id: str | None = None,
@@ -92,8 +100,11 @@ def resume_run(
     note: str | None = None,
     tenant: str | None = None,
     schema: str | None = None,
+    tenant_id: str | None = None,
 ) -> Pause:
     """Lift a pause on one run, or with ``tenant=`` on a tenant; return the pause it lifted.
+
+    ``tenant_id=`` is another spelling of ``tenant=``.
 
     The run is not started here: the next ``tick``, queue pass or ``run()`` goes on from where
     it stopped. Resuming one run does not lift a pause on its tenant. Raises ``PauseRefused``
@@ -103,6 +114,7 @@ def resume_run(
     who = require_text(by, "by")
     if note is not None and not isinstance(note, str):
         raise ValueError("note must be text")
+    tenant = either(tenant, tenant_id, "tenant", "tenant_id")
     if (run_id is None) == (tenant is None):
         raise ValueError("resume one run or one tenant: pass run_id or tenant=, not both")
     if store is None:

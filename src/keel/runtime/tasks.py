@@ -24,6 +24,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from keel._checks import dollars
 from keel.api import RunResult, RunState, Waiting
 from keel.errors import ApprovalDenied, RunCancelled, RunSuspended
 from keel.runtime.control import (
@@ -31,13 +32,17 @@ from keel.runtime.control import (
     recorded_task,
     recorded_tenant,
     starting_input,
+    starting_schema,
     task_view,
     view_run,
 )
 from keel.runtime.credentials import known_secrets, scrub_result
+from keel.runtime.drain import Drained
 from keel.runtime.run import App
 from keel.runtime.secret_names import mask_secrets
+from keel.spend.caps import FROM_SERVER, holding_account_cap
 from keel.store.dialect import is_postgres
+from keel.store.names import resolve_schema
 from keel.store.readonly import open_readonly
 
 
@@ -68,7 +73,11 @@ class Call:
         self.store = store
         self.run_id = run_id
         self.input = input
-        self.spend_cap = spend_cap
+        # What ``keel runs start --spend-cap``, ``tick``, ``start_run`` and ``keel serve`` were
+        # given: ``nan``, ``inf`` or a negative amount is no cap a run can be held to.
+        self.spend_cap = dollars(
+            spend_cap, "spend_cap", zero_ok=True, hint="Use a value such as 1 or 0.50."
+        )
         self.account_cap = account_cap
         self.schema = schema
         self.lease_seconds = lease_seconds
@@ -179,12 +188,23 @@ def _tables_text(schema: str | None) -> str:
     return f" (schema {schema!r})" if schema else ""
 
 
+def _named_schema(call: Call) -> str | None:
+    """The Postgres schema the call names when it is not the default one, else None."""
+
+    if not is_postgres(os.fspath(call.store)) or call.schema is None:
+        return None
+    named = resolve_schema(call.schema)
+    return None if named == resolve_schema(None) else named
+
+
 def call_task(task: Task, call: Call) -> RunResult:
     """Start or continue ``call.run_id`` with ``task``.
 
     An ``App`` runs with the store and caps it was built with; ``call`` gives it the run id,
-    and the input. A function gets the whole ``call``, with the run's stored input
-    when the request has none, and its stored tenant when the request names none.
+    and the input. ``call.account_cap`` (``keel serve --account-cap``) holds either kind of
+    task, beside any account cap the task sets itself. A function gets the whole ``call``,
+    with the run's stored input when the request has none, and its stored tenant when the
+    request names none.
 
     A function that drives a wrapped loop or an agent SDK returns nothing or its own answer,
     or stops on the error that left the run waiting or refused it: ``RunSuspended``,
@@ -198,6 +218,11 @@ def call_task(task: Task, call: Call) -> RunResult:
     run's input, so a later start with no input gets it back in ``call.input``.
     """
 
+    with holding_account_cap(call.store, call.schema, call.account_cap, FROM_SERVER):
+        return _call_task(task, call)
+
+
+def _call_task(task: Task, call: Call) -> RunResult:
     if isinstance(task, App):
         return task.run(call.run_id, input=call.input)
     stored = _stored(call)
@@ -205,11 +230,24 @@ def call_task(task: Task, call: Call) -> RunResult:
         call.input = dict(stored["input"])
     call.tenant = call.tenant or stored["tenant"]
     token = starting_input.set((call.run_id, dict(call.input)))
+    named = _named_schema(call)
+    schema_token = starting_schema.set(named)
     try:
         result = task(call)
     except (RunSuspended, RunCancelled, ApprovalDenied) as stopped:
         return _stored_result(call, str(stopped))
+    except Drained:
+        # The process is draining and the wrapped loop gave the run back: ``interrupted``,
+        # as a step list's result says. With no stored run there is nothing to report.
+        try:
+            handed_on = _stored_result(call, "")
+        except TypeError:
+            handed_on = None
+        if handed_on is None or handed_on.status != "interrupted":
+            raise
+        return handed_on
     finally:
+        starting_schema.reset(schema_token)
         starting_input.reset(token)
     if inspect.iscoroutine(result):
         # Nothing ran: the function only made the coroutine. Closed, so Python does not warn

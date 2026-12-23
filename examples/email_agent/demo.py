@@ -9,7 +9,7 @@ gives each call a believable duration. The store holds what a busy day and a hal
 would leave: done runs, a run that died after the send and was started again, runs
 waiting on a review (one paused by an operator), a run killed mid-search, runs a
 spend cap or a loop limit stopped, a send the mail server failed, a send the allow
-list refused, and a cancelled run.
+list refused, a cancelled run, and an email reviewed and sent half an hour ago.
 
 Two runs are the same agent as a step list (``examples/email_agent/agent.py``), for
 what only a step list does: a denied review that stopped the run, and a review
@@ -318,9 +318,6 @@ def _story(s: _Seeder) -> None:
     s.clock.advance(_CRASH_LEASE + 90)
     s.loop("ana", "north")
 
-    s.at(26)
-    s.reviewed("nia", "south")
-
     # We have written to ben before, so the send needs no review.
     s.at(22)
     s.loop("ben", "north")
@@ -340,11 +337,19 @@ def _story(s: _Seeder) -> None:
     _crash(s, "search", "hal", "south")
 
     # The model keeps asking for the same news. The fifth search is over the cap.
-    s.at(11)
+    s.at(13)
     news = ToolCall("t1", "company_news", json.dumps({"company": "quietpine"}))
     try:
         s.loop("gus", "south", _again(news, 20))
     except BudgetExceeded:
+        pass
+
+    # The model kept reading the same contact, and the loop limit stopped it.
+    s.at(10)
+    same = ToolCall("t1", "read_contact", json.dumps({"contact": "quin"}))
+    try:
+        s.loop("quin", "south", _again(same, 10), max_repeats=3)
+    except LoopLimit:
         pass
 
     # Approved, but the mail server is down.
@@ -376,6 +381,7 @@ def _story(s: _Seeder) -> None:
     # A step list waiting on a person since five hours ago.
     s.at(5)
     s.steps("jon")
+
     s.at(0.8)
     s.steps("jon")
 
@@ -398,13 +404,12 @@ def _story(s: _Seeder) -> None:
         s.store, "email-lou", by="ops-oncall", note="The contact unsubscribed"
     )
 
-    # The model kept reading the same contact, and the loop limit stopped it.
-    s.at(0.4)
-    same = ToolCall("t1", "read_contact", json.dumps({"contact": "quin"}))
-    try:
-        s.loop("quin", "south", _again(same, 10), max_repeats=3)
-    except LoopLimit:
-        pass
+    # Reviewed within minutes, and sent.
+    s.at(0.55)
+    s.waits("nia", "south")
+    s.clock.advance(minutes=6)
+    s.decide(approve, "nia", "lee", "Looks good")
+    s.loop("nia", "south")
 
     # Drafted a few minutes ago and waiting for its review.
     s.at(0.2)

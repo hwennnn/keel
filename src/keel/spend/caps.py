@@ -1,7 +1,9 @@
 """The caps a reservation is checked against, and the names a refusal gives them.
 
-The account and spend caps come from the policy or the environment; a tenant's cap is bound on the
-context for one run. ``naming_caps`` picks the names a ``BudgetExceeded`` message uses, so a
+The spend cap comes from the policy or the environment; a tenant's cap is bound on the
+context for one run. An account cap carries where it was given (``CapSource``), so a refusal
+names it and says how to change it; ``keel.spend.guard.account_cap_for`` is the one rule that
+picks it. ``naming_caps`` picks the names a ``BudgetExceeded`` message uses, so a
 refusal inside ``run()`` says ``spend_cap`` and one from the environment says
 ``KEEL_SPEND_CAP``.
 """
@@ -11,14 +13,46 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from keel._clock import utcnow
 from keel._money import usd as usd
+from keel._units import MOST, PER_USD, Spent, cap_units, units
 from keel.errors import BudgetExceeded
+from keel.store.identity import StoreName
 
 Window = Literal["lifetime", "day", "month"]
 WINDOWS: tuple[Window, ...] = ("lifetime", "day", "month")
+
+
+class CapSource(NamedTuple):
+    """Where an account cap was given: what a refusal calls it, and how to change it."""
+
+    kind: Literal["default", "environment", "policy", "argument"]
+    name: str
+    change: str
+
+
+FROM_DEFAULT = CapSource(
+    "default",
+    "the built-in account cap",
+    "To set your own, set KEEL_ACCOUNT_CAP, account_cap in the policy or account_cap= to the "
+    "dollars all the runs in this store may ever spend, or pass Cap(dollars, per='day') for a "
+    "cap per day",
+)
+FROM_ENV = CapSource(
+    "environment", "KEEL_ACCOUNT_CAP", "set in the environment: change KEEL_ACCOUNT_CAP there"
+)
+FROM_POLICY_FILE = CapSource(
+    "policy", "account_cap", "from the KEEL_POLICY file: change account_cap there"
+)
+FROM_POLICY = CapSource("policy", "account_cap", "from the policy: change its account_cap")
+FROM_ARGUMENT = CapSource("argument", "account_cap", "passed as account_cap=: change it there")
+FROM_SERVER = CapSource(
+    "argument",
+    "account_cap",
+    "given to the command or server that started the run: change its --account-cap",
+)
 
 
 class Cap(float):
@@ -41,6 +75,9 @@ class Cap(float):
     """
 
     per: Window
+    # Where an account cap was given, None for a cap that has not been through
+    # ``account_cap_for``.
+    source: CapSource | None = None
 
     def __new__(cls, usd: float, per: str = "lifetime") -> "Cap":
         if per not in WINDOWS:
@@ -52,19 +89,28 @@ class Cap(float):
         made.per = per
         return made
 
+    @property
+    def usd(self) -> float:
+        """The cap in dollars: ``float(cap)``, under the name the constructor takes it by."""
+
+        return float(self)
+
     def __repr__(self) -> str:
         return f"Cap({float(self)!r}, per={self.per!r})"
 
     __str__ = float.__repr__
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (_rebuilt, (float(self), self.per, tuple(getattr(self, "also", ()))))
+        return (_rebuilt, (float(self), self.per, tuple(getattr(self, "also", ())), self.source))
 
 
-def _rebuilt(usd: float, per: str, also: tuple[float, ...] = ()) -> Cap:
+def _rebuilt(
+    usd: float, per: str, also: tuple[float, ...] = (), source: CapSource | None = None
+) -> Cap:
     """A ``Cap`` as ``__reduce__`` stored it, with the caps ``tightest`` joined to it."""
 
     made = Cap(usd, per)
+    made.source = source
     if also:
         made.also = tuple(also)  # type: ignore[attr-defined]
     return made
@@ -87,6 +133,17 @@ def window_start(per: str, now: datetime | None = None) -> datetime | None:
     return start.replace(day=1) if per == "month" else start
 
 
+def window_end(per: str, now: datetime | None = None) -> datetime | None:
+    """When the current ``per`` window ends and the next begins, in UTC, or None for
+    ``"lifetime"``."""
+
+    start = window_start(per, now)
+    if start is None:
+        return None
+    # The longest day and month, then back to the start of the one that is in.
+    return window_start(per, start + timedelta(days=31 if per == "month" else 1))
+
+
 def window_since(cap: object, now: datetime | None = None) -> str | None:
     """The ``at`` a spend row must be at or after to count against ``cap``, or None."""
 
@@ -104,9 +161,11 @@ UNLEASED_HOLD = timedelta(hours=1)
 
 def window_params(since: str, now: datetime | None = None) -> tuple[str, str]:
     """The parameters of ``counted_since`` for a window from ``since``: when a reservation
-    with no lease must have been made to count as in flight, then ``since``."""
+    with no lease must have been made to count as in flight, then ``since``. Both are whole
+    seconds, as ``utc_time`` compares."""
 
-    return ((now or utcnow()).astimezone(UTC) - UNLEASED_HOLD).isoformat(), since
+    held = (now or utcnow()).astimezone(UTC) - UNLEASED_HOLD
+    return held.replace(microsecond=0).isoformat(), since
 
 
 def stuck_since(now: datetime | None = None) -> str:
@@ -155,7 +214,7 @@ def tightest(caps: Iterable[float]) -> float | None:
         joined = bool(getattr(given, "also", ()))
         for cap in cap_parts(given):
             if joined:
-                cap = Cap(float(cap), cap_window(cap))
+                cap = _rebuilt(float(cap), cap_window(cap), (), cap_source(cap))
             per = cap_window(cap)
             if per not in best or float(cap) < float(best[per]):
                 best[per] = cap
@@ -165,17 +224,29 @@ def tightest(caps: Iterable[float]) -> float | None:
     if len(ordered) == 1:
         return ordered[0]
     first = ordered[0]
-    return _rebuilt(float(first), cap_window(first), tuple(ordered[1:]))
+    return _rebuilt(float(first), cap_window(first), tuple(ordered[1:]), cap_source(first))
+
+
+def cap_source(cap: object) -> CapSource | None:
+    """Where ``cap`` was given, or None when it does not say."""
+
+    return getattr(cap, "source", None)
+
+
+def given_by(cap: float, source: CapSource) -> tuple[float, ...]:
+    """Each part of ``cap`` marked with ``source``; a part that already says where it was
+    given keeps that."""
+
+    return tuple(
+        _rebuilt(float(part), cap_window(part), (), cap_source(part) or source)
+        for part in cap_parts(cap)
+    )
 
 
 def cap_parts(cap: float) -> tuple[float, ...]:
     """Every cap ``tightest`` joined into ``cap``, ``cap`` first."""
 
     return (cap, *getattr(cap, "also", ()))
-
-
-# Float dust, not overage: ``0.1 + 0.07 + 0.04378`` must not exceed ``0.21378``.
-_DUST = 1e-9
 
 
 def provider_cap_name(provider: str) -> str:
@@ -185,18 +256,26 @@ def provider_cap_name(provider: str) -> str:
 
 
 def exceeds_cap(spent: float, added: float, cap: float) -> bool:
-    """``+inf`` is unlimited; ``NaN``, ``-inf`` and unparsable values are over the cap."""
+    """True when ``added`` does not fit under ``cap``, in whole units (``keel._units``): an
+    exact fit passes, and nothing over it does.
+
+    ``+inf`` is unlimited; ``NaN``, ``-inf`` and unparsable values are over the cap, and so is
+    an amount too large to count. A cap too large to count raises ``ValueError``.
+    """
 
     try:
-        cap_value = float(cap)
-        total = float(spent) + float(added)
+        limit, before, amount = float(cap), float(spent), float(added)
     except (TypeError, ValueError):
         return True
-    if math.isnan(cap_value) or math.isnan(total) or cap_value == float("-inf"):
+    if math.isnan(limit) or math.isnan(before) or math.isnan(amount) or limit == -math.inf:
         return True
-    if cap_value == float("inf"):
+    if limit == math.inf:
         return False
-    return (total - cap_value) > _DUST
+    most = cap_units(limit)
+    if amount * PER_USD > MOST:
+        return True
+    counted = spent.units if isinstance(spent, Spent) else units(before)
+    return counted + units(amount) > most
 
 
 # (tenant id, cap; a ``Cap`` keeps its window): when set, ``reserve_within`` and claims of
@@ -236,10 +315,49 @@ def reset_tenant_cap(token: Token[tuple[str, float] | None]) -> None:
     _TENANT_CAP.reset(token)
 
 
-# Where the account and spend caps came from, as a BudgetExceeded message names them.
+# The account caps of the run or command around this context, each with the store it is for: a
+# ``run(account_cap=)`` holds the wrapped loops and priced tools inside its steps, and
+# ``keel serve --account-cap`` every task it starts.
+_ACCOUNT_CAPS: ContextVar[tuple[tuple[StoreName, float], ...]] = ContextVar(
+    "keel_account_caps", default=()
+)
+
+
+@contextmanager
+def holding_account_cap(
+    store: object, schema: str | None, cap: float | None, source: CapSource
+) -> Iterator[None]:
+    """Hold every spender on ``store`` in the block to ``cap`` too; None adds nothing.
+
+    The cap is on the database, not on how it is named (``StoreName``).
+
+    A cap that is only the built-in default adds nothing: whoever spends in the block falls
+    back to it alone, unless a cap was given there.
+    """
+
+    parts = () if cap is None else given_by(cap, source)
+    where = StoreName.of(store, schema)
+    kept = tuple((where, part) for part in parts if cap_source(part) != FROM_DEFAULT)
+    token = _ACCOUNT_CAPS.set((*_ACCOUNT_CAPS.get(), *kept))
+    try:
+        yield
+    finally:
+        _ACCOUNT_CAPS.reset(token)
+
+
+def held_account_caps(store: object, schema: str | None) -> tuple[float, ...]:
+    """The caps ``holding_account_cap`` holds ``store`` to on this context."""
+
+    bound = _ACCOUNT_CAPS.get()
+    if not bound:
+        return ()
+    where = StoreName.of(store, schema)
+    return tuple(cap for held, cap in bound if held.same(where))
+
+
+# What a BudgetExceeded message calls the account and spend caps. An account cap that says
+# where it was given (``CapSource``) goes by that name instead.
 ENV_CAP_NAMES = ("KEEL_ACCOUNT_CAP", "KEEL_SPEND_CAP")
-
-
 APP_CAP_NAMES = ("account_cap", "spend_cap")
 
 
@@ -267,6 +385,23 @@ def naming_caps(names: tuple[str, str], *, outer_wins: bool = False) -> Iterator
 def cap_name(index: int) -> str:
     names = _CAP_NAMES.get() or ("the account cap", "the spend cap")
     return names[index]
+
+
+def account_cap_said(cap: float) -> tuple[str, str]:
+    """What a refusal calls the account cap ``cap``, and what it adds: where the cap was given
+    and how to change it."""
+
+    source = cap_source(cap)
+    if source is None:
+        return cap_name(0), ""
+    if source != FROM_DEFAULT:
+        return source.name, f" ({source.change})"
+    per = cap_window(cap)
+    ends = window_end(per)
+    each = "" if ends is None else f" per {per}"
+    resets = "" if ends is None else f"It resets at {ends:%Y-%m-%d %H:%M} UTC. "
+    said = f"no account cap is set, so the built-in one holds. {resets}{source.change}"
+    return source.name, f"{each} ({said})"
 
 
 def billed_past_cap(

@@ -299,6 +299,30 @@ class UnknownStore(KeelError, FileNotFoundError):
         )
 
 
+class StoreUnavailable(KeelError):
+    """The store could not be read or written for as long as Keel waits for it.
+
+    A SQLite file stayed locked by another connection (a ``sqlite3`` shell, a database
+    browser, a backup or a slow read), or the Postgres server could not be reached. Keel
+    tries such a call again for ``KEEL_STORE_WAIT_SECONDS`` (30 unset) before it raises this,
+    so a lock or a restart of a few seconds costs a run nothing.
+
+    What was stored before stays stored. A step whose tool had run and whose result could not
+    be stored has no outcome on record, as after a crash at that point: the next start asks
+    the tool's ``reconcile`` first, and calls the function again only when there is none or
+    it finds nothing. ``Retry`` does not run the step again in the same start, and inside a
+    wrapped block every later call raises this same error, so a loop that hands errors to
+    the model cannot make the call again under a new step. The error is
+    also the driver's own (``sqlite3.OperationalError`` or ``psycopg.OperationalError``), so
+    code that caught that still does. ``store`` is the store with any password hidden and
+    ``waited`` the seconds Keel waited.
+    """
+
+    retryable = True
+    store: str = ""
+    waited: float = 0.0
+
+
 class StepMismatch(KeelError, RuntimeError):
     """This step was saved for a different request, so its stored reply is not returned.
 
@@ -537,6 +561,15 @@ class NetworkDisabled(NotSent, RuntimeError):
     retryable = False
 
 
+class ToolsRefused(NotSent, ValueError):
+    """The request has tools, and OpenAI takes them for that model on the Responses API only.
+
+    Nothing was sent and nothing is charged. The message names a model that works.
+    """
+
+    retryable = False
+
+
 class HoldLost(KeelError, RuntimeError):
     """This worker no longer owns the spend row it tried to renew, settle, release or replace.
 
@@ -617,6 +650,17 @@ REPLAYED_TEXT = "_keel_replayed_text"
 REPLAYED_REPR = "_keel_replayed_repr"
 
 
+class AsyncFunctionError(KeelError, TypeError):
+    """A step list was given an ``async def`` model, tool, ``reconcile`` or ``when``
+    function where nothing can await it.
+
+    ``run()`` calls each function and stores what it returns, so a coroutine would be stored
+    in place of the reply. ``run()`` and ``App.run`` refuse the function before the run
+    starts. ``async_run()`` and ``App.async_run`` await it on the event loop they were awaited
+    on. Make the function a plain ``def``, or start the run with ``await async_run(...)``.
+    """
+
+
 class CheckVerdictError(KeelError, TypeError):
     """A check returned a non-verdict; it is not retried (it would return the same) and the
     run reads ``failed``."""
@@ -635,3 +679,83 @@ class CredentialInError(KeelError, RuntimeError):
             f"tool step {step} raised {error_type} with a credential in it; "
             "the error was replaced so the credential does not leave the step"
         )
+
+
+class UnknownPrice(KeelError, RuntimeError):
+    """A model has no price here: its id is not in the table and no rate was given for it.
+
+    Also raised when only one of the two override prices is set.
+    """
+
+
+class SchemaMismatch(KeelError, RuntimeError):
+    """The database is not at the catalog version, or predates it.
+
+    ``verify`` raises this and does not create or alter anything.
+    """
+
+
+class NoCatalog(SchemaMismatch):
+    """``verify`` found no catalog at all: a store nothing has created yet."""
+
+
+class StreamRefused(KeelError, NotImplementedError, ValueError):
+    """A streamed call was asked of a wrapped client. Nothing was sent or reserved."""
+
+
+class ScriptExhausted(KeelError, RuntimeError):
+    """The transcript asked for a turn the script does not contain."""
+
+
+class MissingProviderConfig(KeelError, RuntimeError):
+    """One or more of the provider environment variables is unset."""
+
+    def __init__(self, missing: list[str]) -> None:
+        self.missing = missing
+        super().__init__("Missing provider settings: " + ", ".join(missing))
+
+
+class ApprovedForOtherArguments(StepMismatch):
+    """A tool call reached an approval that was asked for the same call with other arguments.
+
+    The approval stands for the arguments the approver was shown, which the run report keeps,
+    so this call was not run and nothing was reserved. The arguments the caller passed changed
+    between starts: they were read fresh (the time, a database, a list fetched again) instead
+    of from a stored step, or new code was deployed while the run waited. A call that differs
+    only in a default, or in the earlier steps' outputs a tool step reads, is asked again
+    instead (``check_asked_arguments``).
+    """
+
+    def __init__(self, run_id: str, name: str) -> None:
+        self.run_id = run_id
+        self.step = name
+        self.billed = False
+        KeelError.__init__(
+            self,
+            f"run {run_id} approval {name} was asked for this call with other arguments, and "
+            "the decision stands for those. The call was not run. The arguments the approver "
+            "saw are in the run report. Keep a call's arguments the same from one start to the "
+            "next, or start a new run.",
+        )
+
+
+class NotGuarded(KeelError, AttributeError):
+    """A wrapped client was asked for a method Keel does not guard, such as ``parse``,
+    ``with_raw_response``, ``beta``, ``batches`` or ``embeddings``. Nothing was sent.
+
+    A call through it would be neither capped, recorded nor replayed, so the wrapped client
+    does not have it. To make the call anyway, outside the run's cap and record, make it on
+    the client you passed to the wrapper. It is an ``AttributeError`` too, so ``hasattr`` and
+    ``getattr(client, name, default)`` read the method as absent.
+    """
+
+
+class TimeoutRequired(KeelError, ValueError):
+    """The Anthropic SDK refused a call that could run longer than 10 minutes, because it
+    was neither streamed nor given a ``timeout``. The SDK raises before it sends, so nothing
+    was sent, and the call is not charged.
+
+    Keel does not stream, so pass ``timeout=`` in seconds to ``create`` (or
+    ``client.with_options(timeout=...)``), or lower ``max_tokens``. It is a ``ValueError``,
+    as the SDK's own error is.
+    """

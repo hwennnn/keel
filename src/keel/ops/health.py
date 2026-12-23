@@ -37,6 +37,7 @@ from keel.runtime.control import RunView, stopped_by_cap, view_run
 from keel.runtime.queue import UNSERVED_SECONDS, queued_in, unserved
 from keel.store.db import Store
 from keel.store.dialect import missing_relation
+from keel.store.patience import rerun
 from keel.store.readonly import ReadStore
 
 # One row in ``idempotency``. It has no ``:``, so no view reads it as a run.
@@ -60,9 +61,10 @@ class Health:
     started again. ``stuck_holds`` lists the reservations with no lease made over an hour ago
     (``keel.ops.holds``). ``queued`` counts the runs ``keel serve --queue`` accepted that no
     worker has finished with, and ``unserved`` names those that no queue server is serving
-    (``keel.runtime.queue.unserved``). ``store`` is ``ok``, or ``missing`` from a server whose
-    SQLite file does not exist yet. ``ok`` is True when ``tick_stale`` is False and ``stuck``,
-    ``stuck_holds`` and ``unserved`` are empty.
+    (``keel.runtime.queue.unserved``). ``store`` is ``ok``, or from a server ``missing``, ``no
+    catalog`` or ``read-only``, with ``store_detail`` saying what to do. ``ok`` is True when
+    ``tick_stale`` is False and ``stuck``, ``stuck_holds`` and ``unserved`` are empty, and the
+    server found no fault with its store.
     """
 
     ok: bool
@@ -77,6 +79,7 @@ class Health:
     queued: int = 0
     unserved: tuple[str, ...] = field(default_factory=tuple)
     store: str = "ok"
+    store_detail: str | None = None
 
     def body(self) -> dict[str, object]:
         """The JSON object ``GET /health`` and ``keel runs health --json`` print."""
@@ -84,6 +87,7 @@ class Health:
         return {
             "ok": self.ok,
             "store": self.store,
+            "store_detail": self.store_detail,
             "last_tick": None if self.last_tick is None else self.last_tick.isoformat(),
             "tick_age_minutes": None
             if self.tick_age_minutes is None
@@ -164,6 +168,7 @@ def check_minutes(raw: object, name: str) -> float:
     return value
 
 
+@rerun
 def record_tick(store: str, *, schema: str | None = None, started: int = 0) -> None:
     """Stamp ``store`` with the time ``tick`` read it and how many runs it started."""
 

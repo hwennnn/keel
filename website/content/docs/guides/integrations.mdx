@@ -16,7 +16,7 @@ A **run** is one execution of your agent, named by a **run id** you choose. Keel
 
 ## Set it up for your SDK
 
-Pick your SDK and read only its tab. Each has the same four steps. The samples show the Keel lines; `read_contact`, `send` and `find_sent` are your own plain functions.
+Pick your SDK and read only its tab. Each has the same four steps. The samples show the Keel lines; `read_contact`, `send` and `find_sent` are your own plain functions. The model sees each tool's name, its arguments and its docstring, so give each a docstring that says what it does.
 
 <Tabs>
 <Tab title="Pydantic AI">
@@ -25,8 +25,10 @@ Pick your SDK and read only its tab. Each has the same four steps. The samples s
 <Step title="Install">
 
 ```bash
-pip install "keel-runtime[pydantic-ai]"
+pip install "keel-runtime[pydantic-ai]" "pydantic-ai-slim[openai]"
 ```
+
+The extra installs Pydantic AI without a model provider. The second package adds the one this page uses, OpenAI; for Claude it is `"pydantic-ai-slim[anthropic]"`.
 
 </Step>
 <Step title="Make the tools">
@@ -53,14 +55,14 @@ A `guarded_tool` function takes no `RunContext`. Pass a tool's dependencies anot
 from pydantic_ai import Agent
 
 with guarded_model(
-    "openai:gpt-5-mini", store="agent.sqlite", run_id="email-ana", spend_cap=0.50
+    "openai:gpt-6-luna", store="agent.sqlite", run_id="email-ana", spend_cap=0.50
 ) as model:
     agent = Agent(model, tools=tools)
     result = agent.run_sync("Follow up with Ana.")
 print(result.output)
 ```
 
-The model is a name such as `"openai:gpt-5-mini"` or a model object such as `AnthropicModel(...)`.
+The model is a name such as `"openai:gpt-6-luna"` or a model object such as `AnthropicModel(...)`. It needs `OPENAI_API_KEY` set.
 
 </Step>
 <Step title="Test it offline">
@@ -76,7 +78,7 @@ Use Pydantic AI's `FunctionModel` with a function that counts the `ModelResponse
 | A tool is | A Pydantic AI tool |
 | A model turn's step in the report | `turn-0`, `turn-1`, and so on |
 | A tool call's step in the report | `tool:{name}:id-{call id}` |
-| Output tokens a turn reserves | `ModelSettings(max_tokens=)` on the agent or the run |
+| Output tokens a turn reserves | `ModelSettings(max_tokens=)` on the agent, the run or the model, else 1024. Set it: with none, Pydantic AI asks Claude for the model's largest output |
 | `lease_seconds` on `guarded_model` | Yes, 30 by default |
 | Not supported | History compaction and batch requests raise `NotImplementedError`. |
 
@@ -87,10 +89,10 @@ Use Pydantic AI's `FunctionModel` with a function that counts the `ModelResponse
 <Step title="Install">
 
 ```bash
-pip install "keel-runtime[langgraph]"
+pip install "keel-runtime[langgraph]" langchain-openai
 ```
 
-The extra installs `langchain` too, for `create_agent`.
+The extra installs `langchain` too, for `create_agent`, and no model provider. `langchain-openai` adds the one this page uses, `ChatOpenAI`; for Claude it is `langchain-anthropic`.
 
 </Step>
 <Step title="Make the tools">
@@ -116,7 +118,7 @@ from langchain.agents import create_agent
 from langchain_openai import ChatOpenAI
 
 with guarded_model(
-    ChatOpenAI(model="gpt-5-mini"),
+    ChatOpenAI(model="gpt-6-luna", reasoning_effort="none"),
     store="agent.sqlite",
     run_id="email-ana",
     spend_cap=0.50,
@@ -126,7 +128,9 @@ with guarded_model(
 print(state["messages"][-1].content)
 ```
 
-Build the agent with `create_agent(model, [...])` from `langchain.agents`: LangGraph 1.x deprecates `create_react_agent`. Any LangChain chat model works, such as `ChatAnthropic(...)`.
+Build the agent with `create_agent(model, [...])` from `langchain.agents`: LangGraph 1.x deprecates `create_react_agent`. Any LangChain chat model works, such as `ChatAnthropic(...)`. `ChatOpenAI` needs `OPENAI_API_KEY` set. It uses Chat Completions, where `gpt-6-luna` takes tools only with `reasoning_effort="none"`.
+
+Keel makes the retries: `guarded_model` calls a copy of your chat model with its own retries off, so each request sent is charged. A long Claude reply (a large `max_tokens`) needs a timeout on the model, `ChatAnthropic(..., timeout=900)`.
 
 A run can be started again from the top, or resumed from a LangGraph checkpointer. Both work.
 
@@ -135,7 +139,7 @@ A run can be started again from the top, or resumed from a LangGraph checkpointe
 
 Write a small `BaseChatModel` that [answers from the transcript](#test-offline-with-a-fake-model). LangChain's own fakes do not fit: they have no `bind_tools`, which `create_agent` calls, and they reply from a list that starts again at its first reply in a new process. This is the model the full program and its crash tests use:
 
-<include cwd lang="python" meta='title="examples/integrations/langgraph_email.py"'>../examples/integrations/langgraph_email.py#fake</include>
+<include cwd lang="python" meta='title="examples/integrations/langgraph_email.py (the fake model)"'>../examples/integrations/langgraph_email.py#fake</include>
 
 Give each scripted `AIMessage` a unique tool-call `id` and `usage_metadata` token counts, as `_script()` in the full program does. Keel names each tool call by its id and bills the turn from the counts; a reply with no `usage_metadata` is billed the whole reservation. Wrap the fake with `guarded_model(..., priced_as=...)`, since it has no model name to price.
 
@@ -148,7 +152,7 @@ Give each scripted `AIMessage` a unique tool-call `id` and `usage_metadata` toke
 | A tool is | A `KeelTool`, a LangChain `StructuredTool` |
 | A model turn's step in the report | `turn-0`, `turn-1`, and so on |
 | A tool call's step in the report | `tool:{name}:id-{call id}` |
-| Output tokens a turn reserves | `max_output_tokens=` on `guarded_model`, else the model's `max_tokens`, else 1024 |
+| Output tokens a turn reserves | The larger of `max_output_tokens=` on `guarded_model` and the model's `max_tokens`, else 1024 |
 | `lease_seconds` on `guarded_model` | Yes, 30 by default |
 | Streaming | A LangChain `stream` yields the whole reply as one chunk. |
 | With a checkpointer | Use `guarded_tool`, not a bare `durable_tool`. A bare one is named by its place in the run, and a checkpoint resume changes the count. |
@@ -163,6 +167,8 @@ Give each scripted `AIMessage` a unique tool-call `id` and `usage_metadata` toke
 ```bash
 pip install "keel-runtime[openai-agents]"
 ```
+
+The Agents SDK brings the `openai` package with it, so this is the whole install.
 
 </Step>
 <Step title="Make the tools">
@@ -189,7 +195,7 @@ from openai import AsyncOpenAI
 
 
 async def start() -> str:
-    inner = OpenAIResponsesModel(model="gpt-5-mini", openai_client=AsyncOpenAI())
+    inner = OpenAIResponsesModel(model="gpt-6-luna", openai_client=AsyncOpenAI())
     with guarded_model(
         inner, store="agent.sqlite", run_id="email-ana", spend_cap=0.50
     ) as model:
@@ -197,6 +203,8 @@ async def start() -> str:
         result = await run_agent(agent, "Follow up with Ana.")
     return str(result.final_output)
 ```
+
+Run it with `asyncio.run(start())`. It needs `OPENAI_API_KEY` set. The Agents SDK also uploads its own traces to OpenAI unless you call `agents.set_tracing_disabled(True)`.
 
 **Use `run_agent`, not `Runner.run`.** The SDK wraps a tool's error in its own `UserError`, so `except RunSuspended` would not match. `run_agent` raises the error as itself. There is no sync version: `Runner.run_sync` raises the `UserError`, so from sync code call `asyncio.run(run_agent(agent, prompt))`.
 
@@ -228,7 +236,7 @@ No SDK is installed with Keel. Importing an adapter without its SDK raises `Miss
 
 This part is the same for all three. The first start raises `RunSuspended` at `send`, because the tool was made with `approval="review"`. Approve the request, then start again with the same `store` and `run_id`. This is the OpenAI Agents SDK example, where `start()` runs the agent once:
 
-<include cwd lang="python" meta='title="docs/snippets/sdk_email.py"'>../docs/snippets/sdk_email.py#start</include>
+<include cwd lang="python" meta='title="docs/snippets/sdk_email.py (start twice)"'>../docs/snippets/sdk_email.py#start</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/sdk_email.out</include>
 

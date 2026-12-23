@@ -33,6 +33,7 @@ from keel.spend.caps import stuck_since
 from keel.spend.ledger import ABANDONED, BILLED_TAIL, ESTIMATE_TAIL, HOLD_PROVIDER
 from keel.store.dialect import is_postgres, missing_relation
 from keel.store.events import Event, EventLog
+from keel.store.patience import rerun
 from keel.store.types import Params, Row
 
 
@@ -101,6 +102,7 @@ def stuck_holds(reader: _Reader, *, now: datetime | None = None) -> list[StuckHo
     ]
 
 
+@rerun
 def release_stuck_hold(
     store: str | os.PathLike[str],
     hold_id: int,
@@ -197,6 +199,7 @@ class VoidedCharge:
         }
 
 
+@rerun
 def void_billed_charge(
     store: str | os.PathLike[str],
     row_id: int,

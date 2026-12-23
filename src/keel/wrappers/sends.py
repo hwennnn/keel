@@ -46,15 +46,17 @@ class RequestHook:
 
 
 class Sends:
-    """What the tries of one wrapped call did. ``marked``: the model marks its sends.
+    """What the tries of one wrapped call did. ``entered``: the last try called the model, and
+    may owe for it. ``marked``: the model marks its sends.
     ``billed``: a try was sent and may have been billed. ``in_flight``: a try is out now.
     ``requests``: the HTTP requests the current try sent, counted by the request hook.
     ``counted``: the current try's requests are counted. ``unsent``: the last try that ended
     sent no request."""
 
-    __slots__ = ("billed", "counted", "in_flight", "marked", "requests", "unsent")
+    __slots__ = ("billed", "counted", "entered", "in_flight", "marked", "requests", "unsent")
 
     def __init__(self) -> None:
+        self.entered = False
         self.marked = False
         self.billed = False
         self.in_flight = False
@@ -68,7 +70,7 @@ class Sends:
 
         if self.marked:
             return not self.billed and not self.in_flight
-        return charge_known(exc)
+        return not self.entered or charge_known(exc)
 
 
 _sends: ContextVar[Sends | None] = ContextVar("keel_wrap_sends", default=None)
@@ -91,15 +93,33 @@ def charged() -> None:
 
     sends = _sends.get()
     if sends is not None:
-        sends.billed = False
+        sends.billed = sends.entered = False
 
 
 def last_try_unsent() -> bool:
-    """True when the try that just failed sent no request (its client's requests are
-    counted, and none reached the transport), so it owes nothing."""
+    """True when the try that just failed sent no request (it ended before the model was
+    called, or its client's requests are counted and none reached the transport), so it owes
+    nothing."""
 
     sends = _sends.get()
-    return sends is not None and sends.unsent
+    return sends is not None and (sends.unsent or not sends.entered)
+
+
+@contextmanager
+def entering() -> Iterator[None]:
+    """Wrap one try's call of the model. A try that ends before it, such as one whose row was
+    lost or whose store was away, called nothing and owes nothing."""
+
+    sends = _sends.get()
+    if sends is None:
+        yield
+        return
+    sends.entered = True
+    try:
+        yield
+    except BaseException as exc:
+        sends.entered = not charge_known(exc)
+        raise
 
 
 @contextmanager

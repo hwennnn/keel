@@ -1,6 +1,6 @@
 [project]
 name = "keel-runtime"
-version = "0.1.1"
+version = "0.2.0"
 description = "Guardrails for AI agents: spend caps, writes that happen once, permissions, approvals and a record of every run."
 readme = "PACKAGE.md"
 requires-python = ">=3.11"
@@ -23,7 +23,7 @@ keywords = [
 # The licence is the SPDX expression above (License-Expression in the metadata). PEP 639
 # forbids a "License ::" classifier beside it, so there is none.
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Framework :: AsyncIO",
@@ -51,7 +51,7 @@ temporal = [
     "temporalio>=1.36,<2",
 ]
 postgres = [
-    "psycopg[binary]>=3.2,<4",
+    "psycopg[binary]>=3.2.4,<4",
 ]
 anthropic = [
     "anthropic>=0.40,<3",
@@ -81,7 +81,7 @@ otel = [
 ]
 dev = [
     "pytest>=8.3",
-    "pytest-asyncio>=0.24",
+    "pytest-asyncio>=1.1",
     "pytest-timeout>=2.3",
     "pytest-xdist>=3.6",
     # The masking invariant is a property test (tests/masking/test_approval_view.py).
@@ -126,6 +126,7 @@ timeout_method = "thread"
 faulthandler_timeout = 240
 markers = [
     "packaging: offline wheel install (PIP_NO_INDEX=1, --no-deps); set KEEL_TEST_PACKAGING=1",
+    "upgrade: continues stores written by released versions, from PyPI; set KEEL_TEST_UPGRADE=1",
     "soak: the long chaos soak on real worker processes; set KEEL_TEST_SOAK=1",
 ]
 # A store, ledger or connection left open fails the test that leaked it. A store warns from

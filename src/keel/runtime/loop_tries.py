@@ -13,9 +13,11 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime
 from typing import Any
 
 from keel.runtime.keys import attempts_key, is_tool_call
+from keel.spend.ledger import BILLED_TAIL, ESTIMATE_TAIL
 from keel.store.types import Row
 
 # A turn ``wrap_openai`` stored: ``chat:{n}``, or ``responses:{the reply it continues}``. A
@@ -52,7 +54,12 @@ def loop_tries(
     a model turn and ``error`` and ``message`` for a failed try. The try that stored the
     outcome has ``started_at`` when the store kept when it began. A model turn lists each
     failed try the wrap kept (``{turn}:tries``), then the call that stored its reply; a turn
-    whose every try failed lists only its failures. A tool call has as many tries as its
+    whose every try failed lists only its failures. A failed try that was charged (Keel's
+    estimate for a call that may have been billed, or a bill the provider reported) carries
+    that charge, and ``estimate_rows`` lists the ids of its estimate rows, which
+    ``keel runs void-charge`` takes. A turn that settled at its estimate because the
+    provider's token counts were not usable has ``usage_problem``, the reason. A tool call
+    has as many tries as its
     count says, each failed one with its own error where the count kept it (an older count
     kept only the last, which those tries then carry). A call whose ``reconcile`` found the
     write already made has the outcome ``reconciled``. A call whose function ran again after
@@ -79,7 +86,11 @@ def loop_tries(
         body = _json(row["result"])
         at = str(row["lease_expires_at"] or "") or None
         charged = spent.get(tail, [])
-        cost = round(sum(float(item["cost_usd"] or 0.0) for item in charged), 8)
+        # A failed try's charge has a row of its own, apart from the turn's or the call's.
+        failures = [item for item in charged if _failed_call_row(item)]
+        cost = round(
+            sum(float(item["cost_usd"] or 0.0) for item in charged if item not in failures), 8
+        )
         if is_tool_call(tail) and tail.startswith("tool:"):
             if isinstance(body, dict) and "ok" in body:
                 count = (
@@ -87,7 +98,8 @@ def loop_tries(
                     if (attempts_key(tail) in stored)
                     else None
                 )
-                found[tail] = _tool_tries(body, count, at, cost)
+                extra = sum(float(item["cost_usd"] or 0.0) for item in failures)
+                found[tail] = _tool_tries(body, count, at, round(cost + extra, 8))
         elif is_model_turn(tail) and isinstance(body, dict) and "tool_calls" in body:
             one: dict[str, Any] = {
                 "at": at,
@@ -101,9 +113,14 @@ def loop_tries(
             if isinstance(body.get("started_at"), str):
                 # When the call that stored the reply began (newer stores only).
                 one["started_at"] = body["started_at"]
+            if isinstance(body.get("usage_problem"), str):
+                # The provider's token counts were not usable, so the estimate was charged.
+                one["usage_problem"] = body["usage_problem"]
             failed = _failed_turn_tries(stored.get(tail + _TRIES))
             if failed:
                 one["cause"] = "retry"
+            # A failed try's charge with no try kept for it stays on the turn's total.
+            one["charge_usd"] = round(cost + _charge_failed(failed, failures), 8)
             found[tail] = [*failed, one]
     # A turn every try of which failed stored no reply, only its failed tries.
     for tail, row in stored.items():
@@ -112,8 +129,48 @@ def loop_tries(
             continue
         failed = _failed_turn_tries(row)
         if failed:
+            _charge_failed(failed, spent.get(base, []))
             found[base] = failed
     return found
+
+
+def _failed_call_row(row: Row) -> bool:
+    """True for the charge of a failed try: a key ending ``#billed`` (``#est#billed`` for
+    Keel's estimate)."""
+
+    return str(row["step_key"] or "").endswith(BILLED_TAIL)
+
+
+def _charge_failed(tries: list[dict[str, Any]], rows: Iterable[Row]) -> float:
+    """Put each failed try's charge in ``rows`` on the try it was made for.
+
+    A row is written after its try failed and before the next one, so it is charged to the
+    last of ``tries`` that failed at or before the row's time, the first when none did. An
+    estimate row's id goes in that try's ``estimate_rows``. Returns the dollars no try took,
+    which is all of them when ``tries`` is empty.
+    """
+
+    left = 0.0
+    for row in rows:
+        cost = float(row["cost_usd"] or 0.0)
+        if not tries:
+            left += cost
+            continue
+        at = _moment(row["at"] if _has(row, "at") else None)
+        before = [one for one in tries if at is not None and (_moment(one.get("at")) or at) <= at]
+        mine = before[-1] if before else tries[0]
+        mine["charge_usd"] = round(float(mine.get("charge_usd") or 0.0) + cost, 8)
+        if str(row["step_key"] or "").endswith(ESTIMATE_TAIL) and _has(row, "id"):
+            mine.setdefault("estimate_rows", []).append(int(row["id"]))
+    return left
+
+
+def _moment(raw: object) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return None
+    return at if at.tzinfo is not None else at.replace(tzinfo=UTC)
 
 
 _TRIES = ":tries"

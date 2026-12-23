@@ -56,19 +56,21 @@ The three roles:
 | `writer` | Run tasks: charge each call and store each step. | Create or change tables. |
 | `reader` | Read runs and reports. | Write anything. |
 
-Set the role with `--role`, `KEEL_ROLE` or the policy file. Run `keel grants --apply` again after a Keel release that adds a table.
+On Postgres the role is the database user in the store URL: each `keel` command and each worker may do what its user was granted, and one that may not gets a one-line refusal that names the three roles. `keel migrate --role` and `keel grants --role`, `KEEL_ROLE` and the policy file's `role` say which role a process is meant to be, so Keel refuses early what that role may not do. Run `keel grants --apply` again after a Keel release that adds a table.
 
 What to know before you size it:
 
 - **A pooler in front of Postgres must keep sessions** (PgBouncer `pool_mode = session`). The timeouts are in [Configuration](/docs/reference/configuration).
-- **Writes to one store take turns.** Each write takes one lock for the whole schema, for one short transaction: a claim, a reservation or a stored step, not the model call or the tool call between them. A writer that waits longer than `KEEL_PG_LOCK_WAIT_SECONDS` (20) gets `LockNotAvailable`. Two schemas in one database do not wait for each other.
+- **Writes to one store take turns.** Each write takes one lock for the whole schema, for one short transaction: a claim, a reservation or a stored step, not the model call or the tool call between them. A writer that waits longer than `KEEL_PG_LOCK_WAIT_SECONDS` (20) gets `StoreUnavailable`, which is also the driver's `LockNotAvailable`. Two schemas in one database do not wait for each other.
+- **A restart or a failover of a few seconds costs a run nothing.** A write whose connection is lost, before, during or after its `COMMIT`, opens a new one and asks the server whether the transaction landed. One that did is done. One that did not is made again from its start, so it decides on what is in the store by then. If a standby answers instead, or the server had crashed, it cannot say what became of the last commit: the write raises `StoreUnavailable`, which says that the outcome is not known, and the next start goes on from what that server holds. With several hosts in the URL, add `target_session_attrs=read-write`, so that Keel connects to the server that takes writes. Keel keeps asking for up to `KEEL_STORE_WAIT_SECONDS` (30), so a tool that finished during the outage still has its result stored, and the tool is not called twice. Past that the step fails with [`StoreUnavailable`](/docs/reference/troubleshooting#the-store) and the next start asks the tool's `reconcile` first, as after a crash.
+- **Your own SQL in a Keel transaction is not made again.** When the connection is lost inside a `Store.transaction()` block or an `Idempotency.once` callback, `StoreUnavailable` is raised, every later statement in the block raises it too, and nothing of the block is stored, unless the error says that the outcome is not known. Run the block again yourself. A lone statement outside a transaction may be sent twice, so do not put a `SELECT` with effects, such as one that calls a function that writes, there. `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` raise `ValueError` on Postgres: a failed statement is already undone on its own.
 - **Keel has no connection pool.** A run opens its connections when it starts and closes them when that start ends, so the connections in use follow the runs executing at once: on Temporal, up to the worker's `max_concurrent_activities`, 100 by default. Keel publishes no connection count per run and no throughput figure. Watch `pg_stat_activity` under your own load before you set `max_connections` and the worker's limit.
 
 ## A task table
 
 A task table maps a task name to a function that takes the request and calls `run()`. Workers, `keel runs tick` and `keel serve` all start runs through it. This one is the email agent:
 
-<include cwd lang="python" meta='title="docs/snippets/production_tasks.py"'>../docs/snippets/production_tasks.py#tasks</include>
+<include cwd lang="python" meta='title="docs/snippets/production_tasks.py (the task table)"'>../docs/snippets/production_tasks.py#tasks</include>
 
 The function gets a `Call` with four fields you use:
 
@@ -202,7 +204,7 @@ A waiting or crashed run continues on the step list its next start passes. Steps
 
 Here a run wrote a purchase order in its step `create_po` and now waits for a signal. A new release renames that step `raise_po`:
 
-<include cwd lang="python" meta='title="renamed.py"'>../docs/snippets/renamed.py</include>
+<include cwd lang="python" meta='title="docs/snippets/renamed.py"'>../docs/snippets/renamed.py</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/renamed.out</include>
 
@@ -225,8 +227,9 @@ Every way out masks secrets on display, but anyone who reads the database reads 
 So:
 
 - Give only the workers and the operators who need it access to the database, its backups and its replicas. The `reader` role still reads every value.
+- A new SQLite store file is created for its owner only (mode `0600`), so another user on the host cannot read it. Keel does not change a file that exists: check an older store with `ls -l`, and `chmod 600` it unless a group shares it on purpose.
 - Encrypt it at rest: an encrypted volume for a SQLite file, your provider's storage encryption for Postgres.
-- Prune finished runs on a schedule, so old secrets do not stay: `keel runs prune --older-than 30d` from the same cron as `tick`.
+- Prune finished runs on a schedule, so old secrets do not stay: `keel runs prune --older-than 30d` from cron. On Postgres run it with the migrator's URL: the writer may not delete from most tables.
 
 What is masked, and by which rule, is in [SECURITY.md](https://github.com/hwennnn/keel/blob/main/SECURITY.md#masking-on-display).
 
@@ -234,7 +237,7 @@ What is masked, and by which rule, is in [SECURITY.md](https://github.com/hwennn
 
 Keel has no backup or restore command. The store is one SQLite file or one Postgres schema, so your own tools back it up.
 
-- **SQLite:** use SQLite's online backup, which is safe while workers write: `sqlite3 agent.sqlite ".backup 'backup.sqlite'"`. Do not copy the file with `cp` while a worker has it open.
+- **SQLite:** copy the store with SQLite itself, which is safe while workers write: `sqlite3 -cmd ".timeout 10000" agent.sqlite "VACUUM INTO 'backup.sqlite'"`. The timeout makes it wait for a worker's write instead of stopping with `database is locked`, and `backup.sqlite` must not exist yet. Check the exit code: on an error there is no usable copy. Do not copy the file with `cp` while a worker has it open.
 - **Postgres:** `pg_dump --schema keel`, or your base backups.
 - **A restored store is the store as it was at the backup.** A step that finished after it has no checkpoint there and runs again when the run is started, so every tool that writes needs [`reconcile`](/docs/add-keel/retries). Spend charged after the backup is not in it.
 
@@ -242,8 +245,11 @@ Keel has no backup or restore command. The store is one SQLite file or one Postg
 
 A store records the catalog version (the version of its table layout) that created it, and a Keel release opens only its own version.
 
-- **0.1.0 to 0.1.1:** both use catalog 19, so the upgrade needs no migration. Upgrade the package, and run `keel grants --apply` again only when a release adds a table.
-- **A release that changes the catalog** will say so in its changelog. It refuses the old store with `SchemaMismatch`, changing nothing in it. Keel does not convert a store from one catalog version to another. Until it ships a converter, such an upgrade means a new store, at the cost of the move below: parked runs finish on the old version first, and cap windows start again. Plan for that before you put long waits and monthly caps in one store.
+- **Every release so far uses catalog 19.** Upgrade the package on every worker, and restart them.
+- **0.2.0 adds the table `spend_total` to it,** and on SQLite a helper table, `spend_total_replaced`. SQLite adds both on open. On Postgres run `keel migrate` as the owner, then `keel grants --apply`. Until then caps are right but slower.
+- **From 0.1.x, read [Upgrade from 0.1](/docs/guides/upgrade) first.** The account cap now holds model calls, and a few kinds of unfinished run need care before you upgrade.
+- **A release that changes the catalog must convert the older store,** and its changelog will say what to run. No release has needed to, so there is no converter today. [Compatibility](/docs/reference/compatibility#your-store) has the whole rule and its exceptions.
+- **An older Keel refuses a newer catalog** with `SchemaMismatch` and changes nothing.
 
 ### Move from SQLite to Postgres
 
@@ -268,7 +274,7 @@ What `keel serve`, the CLI and the store give an operator today, and what they d
 | Abuse | A wrong token is `401` before the body is read, compared in constant time. `--max-requests` and `--request-seconds` bound slow clients. | A rate limit on wrong tokens, or a lockout. |
 | Record of who did what | Every approve, deny, retry, pause, resume, cancel and label is stored with `by`, the time and the note, and shown in the report. `by` is the name the caller gave, not a checked identity. | A record of who read a run. |
 | Backups | Your own tools: see [Back up and restore](#back-up-and-restore). | A `keel` backup or restore command. |
-| Upgrades | A store records its catalog version and a release refuses another version, changing nothing. | A converter between catalog versions: see [Upgrade Keel](#upgrade-keel). |
+| Upgrades | A store records its catalog version and a release refuses another version, changing nothing. | A converter between catalog versions. None has been needed: see [Upgrade Keel](#upgrade-keel). |
 
 **Put a reverse proxy in front of `keel serve`.** It gives you TLS, the access log, request ids and a rate limit, none of which Keel has. Timestamp stderr with your process supervisor (systemd, Docker and Kubernetes all do). A `500` body says the error is in the server log; match it by the run id in the body and the time your supervisor stamped.
 

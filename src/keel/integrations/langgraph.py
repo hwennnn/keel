@@ -31,7 +31,7 @@ from collections.abc import Callable, Mapping
 from types import TracebackType
 from typing import Any, Literal
 
-from keel.integrations._guard import guard, missing, sdk_call, unnamed, wait
+from keel.integrations._guard import as_sent, guard, missing, sdk_call, unnamed, wait
 
 try:
     from langchain_core.language_models.chat_models import BaseChatModel
@@ -43,10 +43,13 @@ try:
 except ModuleNotFoundError as error:
     missing(error, "langchain_core", "langgraph", "keel.integrations.langgraph")
 
-from keel.llm.types import Completion, CompletionRequest, Message, ToolCall
+from keel.llm.adapters import anthropic_cache_reads, checked_counts
+from keel.llm.counts import attr_count
+from keel.llm.retry_policy import RetryPolicy
+from keel.llm.types import Completion, CompletionRequest, Message, ToolCall, ToolSpec
 from keel.policy import Policy
 from keel.spend.pricing import PRICED_AS_HINT, require_price
-from keel.wrappers.byo import request_digest
+from keel.wrappers.byo import quiet_copy, request_digest, retry_count
 from keel.wrappers.middleware import wrap
 
 __all__ = ["KeelModel", "KeelTool", "guarded_model", "guarded_tool"]
@@ -79,7 +82,7 @@ class _Turn:
         if inspect.isawaitable(reply):
             reply = await reply
         usage = reply.usage_metadata or {}
-        return Completion(
+        completion = Completion(
             content=reply.content if isinstance(reply.content, str) else str(reply.text),
             tool_calls=[
                 ToolCall(str(item["id"]), item["name"], json.dumps(item["args"], sort_keys=True))
@@ -88,6 +91,21 @@ class _Turn:
             input_tokens=usage.get("input_tokens"),
             output_tokens=usage.get("output_tokens"),
             response_id=reply.id,
+        )
+        # Tokens written to the cache: the 5-minute ones, and the 1-hour ones with any the
+        # reply does not split (``cache_creation``), which are billed the 1-hour rate.
+        details = usage.get("input_token_details") or {}
+        short = attr_count(details, "ephemeral_5m_input_tokens") or 0
+        long = attr_count(details, "ephemeral_1h_input_tokens") or 0
+        return checked_counts(
+            completion,
+            request.model or self.model,
+            replied=bool(completion.content or completion.tool_calls),
+            cache_writes=(short, long + (attr_count(details, "cache_creation") or 0)),
+            # Tokens read from the cache, at Anthropic's read rate when the model is Claude.
+            cache_reads=anthropic_cache_reads(
+                self.provider, request.model or self.model, attr_count(details, "cache_read")
+            ),
         )
 
 
@@ -149,15 +167,20 @@ class KeelModel(BaseChatModel):
         bound = self.inner.bind_tools(tools, **kwargs)
         return self.model_copy(update={"inner": bound, "tool_specs": specs})
 
-    def _request(self, messages: list[BaseMessage], stop: list[str] | None) -> CompletionRequest:
+    def _request(
+        self, messages: list[BaseMessage], stop: list[str] | None, options: Mapping[str, Any]
+    ) -> CompletionRequest:
         turn = sum(isinstance(message, AIMessage) for message in messages)
-        return CompletionRequest(
+        request = CompletionRequest(
             messages=[_keel_message(message) for message in messages],
+            # The bound tools go out with every turn, so the estimate counts their schemas.
+            tools=[_tool_spec(spec) for spec in self.tool_specs],
             model=self.wrapped.model,
             step=f"turn-{turn}",
             max_output_tokens=self.max_output_tokens,
             request_hash=_request_hash(messages, self.tool_specs, stop),
         )
+        return as_sent(request, _settings(self.inner, options))
 
     def _generate(
         self,
@@ -168,7 +191,7 @@ class KeelModel(BaseChatModel):
     ) -> ChatResult:
         token = _live.set(lambda: self.inner.invoke(messages, stop=stop, **kwargs))
         try:
-            completion = wait(self.wrapped.complete(self._request(messages, stop)))
+            completion = wait(self.wrapped.complete(self._request(messages, stop, kwargs)))
         finally:
             _live.reset(token)
         return ChatResult(generations=[ChatGeneration(message=_ai_message(completion))])
@@ -182,7 +205,7 @@ class KeelModel(BaseChatModel):
     ) -> ChatResult:
         token = _live.set(lambda: self.inner.ainvoke(messages, stop=stop, **kwargs))
         try:
-            completion = await self.wrapped.complete(self._request(messages, stop))
+            completion = await self.wrapped.complete(self._request(messages, stop, kwargs))
         finally:
             _live.reset(token)
         return ChatResult(generations=[ChatGeneration(message=_ai_message(completion))])
@@ -230,8 +253,16 @@ def guarded_model(
     checked against. ``priced_as`` is the model id the token counts are priced as; it is
     needed when the model has no ``model_name`` or ``model`` of its own.
     ``max_output_tokens`` is the output each turn reserves before the call: the model's own
-    ``max_tokens`` when it has one, else 1024. ``lease_seconds`` is how long a turn stays
-    held after its process dies.
+    ``max_tokens`` when it has one, else 1024. A larger limit the request itself carries (a
+    model field, ``bind``, ``extra_body``) is reserved instead, and ``n`` replies reserve
+    ``n`` times as much. ``lease_seconds`` is how long a turn stays held after its process dies.
+
+    Keel makes the retries, and charges each try that sent a request. A model with a
+    ``max_retries`` of its own, or one that holds an ``anthropic`` or ``openai`` client
+    (``ChatOpenAI``, ``ChatAnthropic``), is called through a copy whose retries are off, and
+    Keel makes as many tries as the model would have (``max_retries + 1``). Your model object
+    is not changed. A model with neither is called as it is, with Keel's three tries: turn
+    off any retries of its own, or each of Keel's tries may send several requests.
 
     ``task`` is the name the run is found under in a task table: the key of a function that
     runs this agent, so ``keel runs tick`` and ``keel serve`` can start the run again after an
@@ -253,8 +284,10 @@ def guarded_model(
     reserve = max_output_tokens or _own(model, "max_tokens") or _DEFAULT_OUTPUT_TOKENS
     if isinstance(reserve, bool) or not isinstance(reserve, int) or reserve <= 0:
         raise ValueError(f"max_output_tokens must be a positive whole number, not {reserve!r}")
+    model, retries = _quiet(model)
     wrapped = wrap(
         _Turn(str(_own(model, "_llm_type") or "langchain"), name),
+        retry_policy=retries,
         spend_cap=spend_cap,
         store=os.fspath(store),
         run_id=run_id,
@@ -280,7 +313,8 @@ def guarded_tool(
     """Make a LangChain tool whose calls are ``durable_tool`` steps.
 
     ``fn`` is a plain function, sync or async: the model sees its name, docstring (or
-    ``description``) and arguments. ``options`` are ``durable_tool``'s: ``name``, ``system``,
+    ``description``) and arguments. With neither a docstring nor a ``description``, the
+    description is the tool's name. ``options`` are ``durable_tool``'s: ``name``, ``system``,
     ``access``, ``cost``, ``reconcile``, ``retry`` and the rest. Each call is keyed by the
     model's own tool-call id, ``tool:{name}:id-{id}``, so a run resumed from a LangGraph
     checkpoint, which skips the nodes that finished, still finds each call's step.
@@ -292,11 +326,106 @@ def guarded_tool(
 
     call = guard(fn, approval, options)
     name = str(options.get("name") or getattr(fn, "__name__", "") or "tool")
+    if description is None and not inspect.getdoc(fn):
+        # LangChain refuses a tool with no description. The other two SDKs take a function
+        # with no docstring, so the same plain function works under all three: the model is
+        # shown the tool's name.
+        description = name
     if inspect.iscoroutinefunction(call):
         made = KeelTool.from_function(coroutine=call, name=name, description=description)
     else:
         made = KeelTool.from_function(func=call, name=name, description=description)
     return made  # type: ignore[return-value]
+
+
+# Where LangChain's chat models keep the SDK client they send through, besides their fields:
+# ``ChatAnthropic`` builds these two on first use.
+_LAZY_CLIENTS = ("_client", "_async_client")
+
+
+def _retrying(value: object) -> bool:
+    """Whether ``value`` is an SDK client that retries by itself: it has a ``max_retries``
+    count and ``with_options``, as the ``anthropic`` and ``openai`` clients do."""
+
+    if retry_count(getattr(value, "max_retries", None)) is None:
+        return False
+    return callable(getattr(value, "with_options", None))
+
+
+def _quiet(model: BaseChatModel) -> tuple[BaseChatModel, RetryPolicy | None]:
+    """``model`` as Keel calls it, and the retry policy Keel follows for it.
+
+    A LangChain chat model retries a failed request itself: through its SDK client
+    (``ChatOpenAI``, ``ChatAnthropic``; 2 retries by default) or its own ``max_retries``. Keel
+    would see one turn while the provider got up to three requests, each of which may have
+    been billed. So Keel makes the retries instead: the model is copied with ``max_retries``
+    0 and with each SDK client it holds replaced by ``client.with_options(max_retries=0)``,
+    and Keel makes the tries the model would have made. The caller's model is left as it
+    was. A model with no ``max_retries`` and no SDK client is called as it is, with Keel's
+    default policy, and so is one that cannot be copied.
+    """
+
+    held = dict(vars(model))
+    clients = {name: value for name, value in held.items() if _retrying(value)}
+    declared = retry_count(getattr(model, "max_retries", None))
+    counts = [declared] if declared is not None else []
+    if declared is None:
+        # ``ChatOpenAI(max_retries=None)`` leaves the count to its client. A client the
+        # model has not built yet is built with the model's own count, read above.
+        for name in _LAZY_CLIENTS:
+            try:
+                value = getattr(model, name, None)
+            except Exception:
+                continue
+            if _retrying(value):
+                clients[name] = value
+        counts = [retry_count(client.max_retries) or 0 for client in clients.values()]
+    if not counts:
+        return model, None
+    retries = max(counts)
+    if retries == 0 and not any(retry_count(c.max_retries) for c in clients.values()):
+        return model, RetryPolicy(max_attempts=1)
+    update: dict[str, Any] = {}
+    if "max_retries" in type(model).model_fields:
+        update["max_retries"] = 0
+    try:
+        quiet = model.model_copy(update=update)
+        swapped: dict[int, Any] = {}
+        for name, client in clients.items():
+            made = quiet_copy(client)
+            if made is None:
+                return model, None
+            swapped[id(client)] = made
+            quiet.__dict__[name] = made
+        # A resource the model keeps (``ChatOpenAI.client`` is ``chat.completions``) sends
+        # through the client it was made from: make it again from the quiet one.
+        for name, value in held.items():
+            parent = swapped.get(id(getattr(value, "_client", None)))
+            if parent is not None and name not in clients:
+                quiet.__dict__[name] = type(value)(parent)
+        # A client built on first use is built again by the copy, with ``max_retries`` 0.
+        for name in _LAZY_CLIENTS:
+            if name not in clients:
+                quiet.__dict__.pop(name, None)
+    except Exception:
+        return model, None
+    return quiet, RetryPolicy(max_attempts=retries + 1)
+
+
+# The settings of a LangChain chat model that change what a turn costs, by its field's name.
+_COST_FIELDS = ("max_tokens", "max_output_tokens", "n", "service_tier", "speed", "extra_body")
+
+
+def _settings(model: Any, options: Mapping[str, Any]) -> dict[str, Any]:
+    """What the chat model sends beside the messages, as far as it changes the cost: its own
+    fields and ``model_kwargs``, then what ``bind`` added, then the call's own ``options``."""
+
+    bound: dict[str, Any] = {}
+    while not isinstance(model, BaseChatModel) and hasattr(model, "bound"):
+        bound = {**(getattr(model, "kwargs", None) or {}), **bound}
+        model = model.bound
+    own = {name: getattr(model, name, None) for name in _COST_FIELDS}
+    return {**own, **(getattr(model, "model_kwargs", None) or {}), **bound, **options}
 
 
 def _own(model: object, name: str) -> Any:
@@ -324,6 +453,19 @@ def _request_hash(messages: list[BaseMessage], tools: list[dict[str, Any]], stop
 
 
 _ROLES = {"human": "user", "ai": "assistant", "system": "system", "tool": "tool"}
+
+
+def _tool_spec(spec: Any) -> ToolSpec:
+    """A bound tool, in the OpenAI shape ``bind_tools`` keeps, as the estimate reads it."""
+
+    function = spec.get("function") if isinstance(spec, dict) else None
+    body = function if isinstance(function, dict) else {}
+    parameters = body.get("parameters")
+    return ToolSpec(
+        str(body.get("name") or ""),
+        str(body.get("description") or ""),
+        parameters if isinstance(parameters, dict) else {"spec": spec},
+    )
 
 
 def _keel_message(message: BaseMessage) -> Message:

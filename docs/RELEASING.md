@@ -5,15 +5,14 @@ is one pull request that anyone can prepare. The second part needs the owner's
 accounts. The upload itself is done by `.github/workflows/release.yml` when a
 version tag is pushed, after a person approves it.
 
-Where the project stands (0.1.0 and 0.1.1 are released): the repository is public, GitHub Pages is on, and the
-trusted publisher is registered on PyPI. Those steps are marked "done for
-0.1.0" below; they stay here for a later move or a new package. The install
-lines already say `pip install keel-runtime` (step 1). What is left is to check
-the rest of step 11, then tag and approve (step 12).
+The one-time setup is done: the repository is public, GitHub Pages is on, the
+name `keel-runtime` is ours on PyPI and its trusted publisher is registered.
+Those steps are marked "one time"; they stay here for a move or a new package.
+A normal release is steps 1 to 7 and step 12. `X.Y.Z` below is the version
+being released.
 
 The distribution name is `keel-runtime` (`keel` is taken on PyPI); the import
-package and the command are `keel`. Nothing holds the name until the first
-upload; step 11 says how to take it.
+package and the command are `keel`.
 
 **The release workflow publishes only when asked.** Its `publish` job is
 skipped unless the repository variable `PYPI_PUBLISH` is `true`, and it waits
@@ -27,13 +26,14 @@ is done, then mark it ready once.
 
 ### 1. Check the version, the date and the install lines
 
-Done for 0.1.0, apart from the date if the tag is pushed on another day. For
-every release, check each row:
+Check each row:
 
 | File | What it must say |
 | --- | --- |
 | `CHANGELOG.md`, the first heading | `## X.Y.Z - YYYY-MM-DD`, the tag date |
-| `pyproject.toml` and `src/keel/__init__.py` | the version; the packaging test compares the two |
+| `pyproject.toml` and `src/keel/__init__.py` | the version; the packaging test compares the two, and holds the version itself too |
+| `README.md` and `PACKAGE.md`, the intro and "Status and limits"; `website/content/docs/index.mdx`, `getting-started/quickstart.mdx`, `why-keel.mdx` and `project/index.mdx` | the version and how mature Keel is |
+| `SECURITY.md`, "Supported versions" | the newest minor |
 | `PACKAGE.md` and `README.md`, "Install" | `pip install keel-runtime`, and `pip install "keel-runtime[serve]"` for an extra |
 | `README.md`, the badges | CI, `img.shields.io/pypi/v/keel-runtime`, `/pypi/pyversions/keel-runtime` and `/github/license/hwennnn/keel` |
 | `website/app/(home)/page.tsx`, `installCommand` | `pip install keel-runtime` |
@@ -72,6 +72,17 @@ Public means a name on the Python API page. Regenerate the page and read the
 diff. A name that appears or disappears there is an API change, and belongs in
 the CHANGELOG.
 
+Then check the diff against
+[Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility),
+which is what users were promised:
+
+- a patch release breaks nothing public;
+- every breaking change is under "Changed", with what to do;
+- a public Python name that is gone raised `DeprecationWarning` in a minor
+  release before this one;
+- the page's table of dependency versions matches `pyproject.toml` (a test
+  checks it).
+
 ```bash
 python -m scripts.gen_api_mdx
 git diff --stat website/content/docs/reference/python-api.mdx website/content/docs/reference/api
@@ -92,6 +103,10 @@ KEEL_TEST_PACKAGING=1 \
 
 For a release, also check that:
 
+- stores written by every released version still go on, on SQLite and Postgres.
+  The test installs those versions from PyPI, so the gate skips it:
+  `KEEL_TEST_UPGRADE=1 KEEL_TEST_POSTGRES=... pytest -m upgrade tests/upgrade`.
+  A release that changes the catalog has to convert the older stores first;
 - the pytest header prints `stores: sqlite, postgres`. With only `sqlite`, the
   Postgres tests were skipped and the run does not count;
 - `tests/loop/test_integrations.py` runs with the three SDK extras installed
@@ -99,6 +114,21 @@ For a release, also check that:
 - the long soak passed on both stores after any change to leases, the queue or
   how spend settles since the last release:
   `KEEL_TEST_SOAK=1 KEEL_TEST_POSTGRES=... pytest -m soak`.
+  On a Mac, run the Postgres half in a container on the database's own Docker network.
+  Docker Desktop drops connections on a published port, and the soak then measures that:
+
+  ```bash
+  docker network create keel-soak
+  docker run -d --name keel-soak-pg --network keel-soak \
+    -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16-alpine
+  docker run -d --name keel-soak-client --network keel-soak python:3.12-slim sleep 7200
+  git archive HEAD | docker exec -i keel-soak-client sh -c 'mkdir /work && tar x -C /work'
+  docker exec -w /work keel-soak-client pip install -q -e '.[postgres,serve,dev]'
+  docker exec -w /work -e KEEL_TEST_SOAK=1 \
+    -e KEEL_TEST_POSTGRES=postgresql://postgres@keel-soak-pg:5432/postgres \
+    keel-soak-client python -m pytest -m soak tests/soak
+  docker rm -f -v keel-soak-client keel-soak-pg && docker network rm keel-soak
+  ```
 
 ### 4. Build the files and check them
 
@@ -166,8 +196,7 @@ rebase runs everything again.
 
 ### 8. Remove private names from GitHub
 
-Done for 0.1.0: the repository is public. This step is for a repository that
-is still private. Do it before the repository is made public. A public
+One time, done. This step is for a repository that is still private. Do it before the repository is made public. A public
 repository shows its whole history, its issues and its pull requests.
 
 1. Issues. Search the issue titles, bodies and comments, open and closed,
@@ -190,7 +219,7 @@ repository shows its whole history, its issues and its pull requests.
 
 ### 9. Tidy the repository
 
-Done for 0.1.0.
+One time, done.
 
 A new public repository started from one squashed commit has nothing to tidy: keep
 the old one private and skip this step. Otherwise close the open pull requests that
@@ -198,7 +227,7 @@ are not Keel work, and delete merged and stale branches.
 
 ### 10. Make the repository public and turn on the docs site
 
-Done for 0.1.0: the repository is public and Pages is on (items 1 to 4). After
+One time, done (items 1 to 4). After
 each push that changes the site, do items 5 and 6.
 
 1. Check that the account name in `pyproject.toml` `[project.urls]`, `PACKAGE.md`,
@@ -224,8 +253,8 @@ The release workflow publishes with PyPI trusted publishing: PyPI trusts one
 repository, one workflow file and one environment, and GitHub gives the job
 a short-lived token. No PyPI token is stored in GitHub.
 
-For 0.1.0 the trusted publisher is registered (item 3). Check items 4 and 5
-before the tag.
+One time, done: the name is taken and the publisher is registered (items 1 to
+3). Before a tag, check that items 4 and 5 still hold.
 
 1. Before the first upload, check the name is still free:
    `https://pypi.org/pypi/keel-runtime/json` must answer `404`.
@@ -272,8 +301,8 @@ Step 5 comes last: an environment GitHub creates by itself has no reviewer.
    in `pyproject.toml`, or the workflow stops:
 
    ```bash
-   git tag -a v0.1.0 -m "keel-runtime 0.1.0" <commit>
-   git push origin v0.1.0
+   git tag -a vX.Y.Z -m "keel-runtime X.Y.Z" <commit>
+   git push origin vX.Y.Z
    ```
 
 3. The `release` workflow builds the sdist and the wheel, runs
@@ -286,7 +315,7 @@ Step 5 comes last: an environment GitHub creates by itself has no reviewer.
    upload by hand instead:
 
    ```bash
-   git switch --detach v0.1.0
+   git switch --detach vX.Y.Z
    rm -rf dist && python -m build && twine check --strict dist/*
    twine upload dist/*
    ```
@@ -296,15 +325,18 @@ Step 5 comes last: an environment GitHub creates by itself has no reviewer.
    ```bash
    python -m venv /tmp/keel-check
    /tmp/keel-check/bin/pip install keel-runtime
-   /tmp/keel-check/bin/keel --version          # prints: keel 0.1.0
+   /tmp/keel-check/bin/keel --version          # prints: keel X.Y.Z
    /tmp/keel-check/bin/python program.py       # the program in PACKAGE.md
    /tmp/keel-check/bin/pip install "keel-runtime[postgres,temporal]"
    ```
 
    The program must print what PACKAGE.md shows.
 
-5. Create the GitHub release for `v0.1.0`. Paste the CHANGELOG entry as
+5. Create the GitHub release for `vX.Y.Z`. Paste the CHANGELOG entry as
    its notes.
 
-A version on PyPI cannot be uploaded again. If step 4 finds a fault, fix it
-and release 0.1.1.
+6. Add `X.Y.Z` to `RELEASED` in `tests/upgrade/test_store_upgrade.py`, in the
+   next pull request, so every later version is tested on the stores it wrote.
+
+A version on PyPI cannot be uploaded again. If item 4 finds a fault, fix it
+and release the next patch.

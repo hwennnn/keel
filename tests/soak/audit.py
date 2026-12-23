@@ -59,7 +59,8 @@ _PRICED_TOOLS = tuple(f"tool:{name}:" for name in PAID_OPS if name != "turn")
 class Action:
     """One thing the driver did, in wall-clock seconds: an operator action on ``run_id``; a
     ``stall`` of ``pid`` (``ok``: longer than the lease); a ``kill`` or ``term`` sent to
-    ``pid``; the ``exit`` of a drained ``pid``; or a ``drop_connections``."""
+    ``pid``; the ``exit`` of a drained ``pid``; a ``drop_connections``; or a ``lock_held``, a
+    time one Postgres session (``detail``) was seen to hold the store's write lock."""
 
     kind: str
     run_id: str
@@ -307,10 +308,12 @@ def _maybe_unbilled(
 ) -> set[int]:
     """The answered calls of ``ops`` whose process may have died, or lost its connections,
     from the call's start to ``_BILL_SECONDS`` after its end, a stall in that time moving the
-    end. A SIGTERM alone excuses nothing: a drained process bills what returns until it exits.
+    end, and so does a session seen to hold the write lock then: the bill waits for it. A
+    SIGTERM alone excuses nothing: a drained process bills what returns until it exits.
     """
 
     stalls = _stalls(evidence)
+    held = sorted((a.began, a.ended) for a in evidence.actions if a.kind == "lock_held")
     ends = _deaths(evidence, calls, ("kill", "exit", "drop_connections"))
     found = set()
     for call in calls:
@@ -320,6 +323,9 @@ def _maybe_unbilled(
         for stall in stalls:
             if stall.pid == call["pid"] and call["at"] < stall.began < until:
                 until = max(until, stall.ended + _BILL_SECONDS)
+        for began, ended in held:
+            if began < until and ended > call["ended"]:
+                until = max(until, ended + _BILL_SECONDS)
         if any(call["at"] <= at <= until for at in ends[call["pid"]] + ends[None]):
             found.add(call["id"])
     return found

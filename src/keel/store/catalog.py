@@ -16,13 +16,14 @@ import hashlib
 import re
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
-from keel.errors import KeelError
-from keel.store.dialect import missing_relation
+from keel.errors import NoCatalog as NoCatalog
+from keel.errors import SchemaMismatch as SchemaMismatch
+from keel.store.dialect import missing_relation, units_sql, utc_day
 from keel.store.names import check_ident, quote_ident
 from keel.store.types import Conn, Cursor, Params, RawConn
 
@@ -30,6 +31,9 @@ from keel.store.types import Conn, Cursor, Params, RawConn
 _SCHEMA_LOCK_NS = 841394003
 # Held by the one migrator that builds a store's indexes before its upgrade transaction.
 _INDEX_BUILD_NS = 841394005
+# The write lock's first key (``pgconn``); its second is ``schema_lock_key``. The totals triggers
+# take the same lock, so neither number can change while a store has triggers that name it.
+WRITE_LOCK_NS = 841394007
 
 
 @runtime_checkable
@@ -147,6 +151,270 @@ DDL = (
 # "C" and this index answers it.
 POSTGRES_DDL = ('CREATE INDEX IF NOT EXISTS idempotency_key_c ON idempotency(key COLLATE "C")',)
 
+# What the settled rows of ``spend`` add up to, one row for each provider and UTC day, kept by
+# triggers on ``spend``: a cap over the whole store reads these few rows and the live
+# reservations (``spend_reserved``), not the ledger. The database keeps them, so they are right
+# whichever Keel version or person writes a spend row, in the transaction that writes it.
+#
+# They count whole units (``units_sql``) by the UTC day (``utc_day``), as a read of every row
+# does, so the two never differ.
+#
+# They are not part of what the catalog version promises: a store without them still opens, and
+# its caps read the whole ledger until they are built. ``create`` builds them, and so does
+# ``init`` for whoever owns the store.
+TOTALS_TABLE = "spend_total"
+TOTALS_FUNCTION = "spend_total_count"
+# The version of the triggers, the function and the table, written in each trigger's name:
+# ``spend_total_v1_insert``. Raise it with any change to them, and a store with older ones has
+# them rebuilt. One with newer ones is left as it is, and its rows are read instead.
+TOTALS_VERSION = 1
+_TOTALS_PREFIX = "spend_total"
+_TOTALS_NAME = re.compile(r"spend_total_v(\d+)_")
+_UNSETTLED = "('reserved', 'released', 'abandoned')"
+_BUCKET = "PRIMARY KEY (provider, day)"
+# ``schema_lock_key`` of the table's schema, inside the trigger function.
+_LOCK_KEY_SQL = (
+    "('x' || encode(substr(sha256(convert_to(TG_TABLE_SCHEMA::text, 'UTF8')), 1, 4), 'hex'))"
+    "::bit(32)::int & 2147483647"
+)
+
+
+def _count(rows: str) -> str:
+    """Add ``rows`` (provider, day, units), which may be negative, to the totals."""
+
+    return (
+        f"INSERT INTO spend_total(provider, day, units) {rows} "
+        "ON CONFLICT(provider, day) DO UPDATE SET units = spend_total.units + excluded.units;"
+    )
+
+
+def _amount(row: str, sign: str, postgres: bool) -> str:
+    """What a trigger's ``OLD`` or ``NEW`` row counts: its provider, day and units."""
+
+    cost, day = units_sql(f"{row}.cost_usd", postgres), utc_day(f"{row}.at", postgres)
+    return f"{row}.provider, {day}, {sign}{cost}"
+
+
+def _sqlite_triggers() -> dict[str, str]:
+    """The body of each SQLite trigger, by the last part of its name.
+
+    ``INSERT OR REPLACE`` deletes the row it replaces, and no delete trigger runs for it unless
+    the connection set ``recursive_triggers``, which another program need not have. So before
+    a row takes an id, what the row with that id counted is noted in ``spend_total_replaced``,
+    and taken out once the new row is there. A delete trigger that did run clears the note.
+    The note is made afresh before each row, so one left by an insert that was ignored is never
+    read. The store's other unique index covers reserved rows, which are not in the totals.
+    """
+
+    note = (
+        "DELETE FROM spend_total_replaced; "
+        "INSERT INTO spend_total_replaced(id, provider, day, units) "
+        f"SELECT id, provider, {utc_day('at', False)}, {units_sql('cost_usd', False)} "
+        f"FROM spend WHERE id = NEW.id AND status NOT IN {_UNSETTLED};"
+    )
+    take_noted = _count("SELECT provider, day, -units FROM spend_total_replaced WHERE id = NEW.id")
+    add = _count(f"SELECT {_amount('NEW', '', False)} WHERE NEW.status NOT IN {_UNSETTLED}")
+    take = _count(f"SELECT {_amount('OLD', '-', False)} WHERE OLD.status NOT IN {_UNSETTLED}")
+    counted = f"(OLD.status NOT IN {_UNSETTLED} OR NEW.status NOT IN {_UNSETTLED})"
+    return {
+        "before_insert": f"BEFORE INSERT ON spend BEGIN {note} END",
+        "insert": f"AFTER INSERT ON spend BEGIN {take_noted} "
+        f"DELETE FROM spend_total_replaced; {add} END",
+        "before_move": f"BEFORE UPDATE ON spend WHEN NEW.id <> OLD.id BEGIN {note} END",
+        "move": f"AFTER UPDATE ON spend WHEN NEW.id <> OLD.id BEGIN {take_noted} "
+        "DELETE FROM spend_total_replaced; END",
+        "update": "AFTER UPDATE OF status, cost_usd, provider, at ON spend "
+        f"WHEN {counted} BEGIN {take} {add} END",
+        "delete": f"AFTER DELETE ON spend BEGIN {take} "
+        "DELETE FROM spend_total_replaced WHERE id = OLD.id; END",
+    }
+
+
+_WRITES = "INSERT OR DELETE OR UPDATE OF status, cost_usd, provider, at ON spend"
+_POSTGRES_TRIGGERS = {
+    "lock": f"BEFORE {_WRITES} FOR EACH STATEMENT",
+    "row": f"AFTER {_WRITES} FOR EACH ROW",
+    "truncate": "AFTER TRUNCATE ON spend FOR EACH STATEMENT",
+}
+
+
+def _postgres_function() -> str:
+    """The function behind the Postgres triggers.
+
+    It runs as its owner, so a role that may write ``spend`` needs no right to write the totals,
+    and a store whose grants are older than the table keeps working. So it is nobody else's to
+    use (``REVOKE`` in ``totals_ddl``), and it refuses every table but the ``spend`` beside it.
+
+    Before a statement that moves money locks any row, it takes the store's write lock, the one
+    every Keel write holds. Two transactions of another program that touch the same totals in
+    opposite order then wait for each other in turn, where they would deadlock on the totals.
+    """
+
+    return f"""
+    CREATE OR REPLACE FUNCTION {TOTALS_FUNCTION}() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $keel$
+    DECLARE
+        kept text := 'INSERT INTO ' || quote_ident(TG_TABLE_SCHEMA) || '.spend_total AS kept '
+            '(provider, day, units) VALUES ($1, $2, $3) ON CONFLICT (provider, day) '
+            'DO UPDATE SET units = kept.units + excluded.units';
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_trigger AS t JOIN pg_proc AS p ON p.oid = t.tgfoid
+            JOIN pg_class AS c ON c.oid = t.tgrelid
+            WHERE t.tgrelid = TG_RELID AND t.tgname = TG_NAME
+            AND c.relname = 'spend' AND c.relnamespace = p.pronamespace
+        ) THEN
+            RAISE EXCEPTION 'this function only counts the spend table of its own Keel store';
+        END IF;
+        IF TG_OP = 'TRUNCATE' THEN
+            EXECUTE 'DELETE FROM ' || quote_ident(TG_TABLE_SCHEMA) || '.spend_total';
+            RETURN NULL;
+        END IF;
+        IF TG_LEVEL = 'STATEMENT' THEN
+            PERFORM pg_advisory_xact_lock({WRITE_LOCK_NS}, {_LOCK_KEY_SQL});
+            RETURN NULL;
+        END IF;
+        IF TG_OP <> 'INSERT' THEN
+            IF OLD.status NOT IN {_UNSETTLED} THEN
+                EXECUTE kept USING {_amount("OLD", "-", True)};
+            END IF;
+        END IF;
+        IF TG_OP <> 'DELETE' THEN
+            IF NEW.status NOT IN {_UNSETTLED} THEN
+                EXECUTE kept USING {_amount("NEW", "", True)};
+            END IF;
+        END IF;
+        RETURN NULL;
+    END
+    $keel$
+    """
+
+
+def totals_ddl(*, postgres: bool, drop: Iterable[str] = ()) -> tuple[str, ...]:
+    """The statements that build the spend totals for one dialect, from the rows there are.
+
+    Run them in one transaction that holds the store's write lock. ``drop`` names the triggers
+    that are there now. The new triggers come before the sum, so on Postgres, where creating
+    one also locks ``spend``, no row is missed.
+    """
+
+    body = "provider TEXT NOT NULL, day TEXT NOT NULL, units"
+    name = f"{_TOTALS_PREFIX}_v{TOTALS_VERSION}_"
+    if postgres:
+        # NUMERIC, so that no sum is too large to store. A table that is there is kept, with
+        # what was granted on it, unless it is from before the triggers had a version.
+        old = any(_TOTALS_NAME.match(found) is None for found in drop)
+        tables = [
+            *(["DROP TABLE IF EXISTS spend_total"] if old else []),
+            f"CREATE TABLE IF NOT EXISTS spend_total ({body} NUMERIC NOT NULL, {_BUCKET})",
+        ]
+        made = [
+            _postgres_function(),
+            f"REVOKE ALL ON FUNCTION {TOTALS_FUNCTION}() FROM PUBLIC",
+            *(
+                f"CREATE TRIGGER {name}{part} {when} EXECUTE FUNCTION {TOTALS_FUNCTION}()"
+                for part, when in _POSTGRES_TRIGGERS.items()
+            ),
+        ]
+    else:
+        tables = [
+            "DROP TABLE IF EXISTS spend_total",
+            "DROP TABLE IF EXISTS spend_total_replaced",
+            f"CREATE TABLE spend_total ({body} INTEGER NOT NULL, {_BUCKET})",
+            f"CREATE TABLE spend_total_replaced (id INTEGER PRIMARY KEY, {body} INTEGER NOT NULL)",
+        ]
+        made = [f"CREATE TRIGGER {name}{part} {what}" for part, what in _sqlite_triggers().items()]
+    on = " ON spend" if postgres else ""
+    return (
+        *(f"DROP TRIGGER IF EXISTS {found}{on}" for found in drop),
+        *tables,
+        "CREATE INDEX IF NOT EXISTS spend_reserved ON spend(id) WHERE status = 'reserved'",
+        *(statement.strip() for statement in made),
+        "DELETE FROM spend_total",
+        "INSERT INTO spend_total(provider, day, units) "
+        f"SELECT provider, {utc_day('at', postgres)}, SUM({units_sql('cost_usd', postgres)}) "
+        f"FROM spend WHERE status NOT IN {_UNSETTLED} GROUP BY 1, 2",
+    )
+
+
+def _totals_triggers(conn: Conn, *, postgres: bool, schema: str) -> dict[str, bool]:
+    """The totals triggers a store has, of any version, by name: True when it runs."""
+
+    if postgres:
+        rows = conn.execute(
+            "SELECT t.tgname AS name, t.tgenabled IN ('O', 'A') AS runs FROM pg_trigger AS t "
+            "JOIN pg_class AS c ON c.oid = t.tgrelid JOIN pg_namespace AS n "
+            "ON n.oid = c.relnamespace WHERE n.nspname = ? AND c.relname = 'spend' "
+            "AND NOT t.tgisinternal",
+            (schema,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT name, 1 AS runs FROM sqlite_master WHERE type = 'trigger' "
+            "AND tbl_name = 'spend'"
+        ).fetchall()
+    return {
+        str(row["name"]): bool(row["runs"])
+        for row in rows
+        if str(row["name"]).startswith(_TOTALS_PREFIX)
+    }
+
+
+def totals_state(
+    conn: Conn, *, postgres: bool, schema: str = "keel"
+) -> Literal["kept", "missing", "unreadable", "newer"]:
+    """What this release can do with the store's spend totals.
+
+    ``kept``: they are there with the triggers of this version, and this role may read them.
+    ``unreadable``: only the right to read them is missing. ``newer``: a later release built
+    them, and they are its to change. ``missing``: none, older ones, or a trigger is gone or
+    turned off, so they are to be built.
+    """
+
+    found = _totals_triggers(conn, postgres=postgres, schema=schema)
+    versions = [int(name[1]) for name in map(_TOTALS_NAME.match, found) if name]
+    if any(version > TOTALS_VERSION for version in versions):
+        return "newer"
+    parts = _POSTGRES_TRIGGERS if postgres else _sqlite_triggers()
+    expected = {f"{_TOTALS_PREFIX}_v{TOTALS_VERSION}_{part}" for part in parts}
+    if set(found) != expected or not all(found.values()):
+        return "missing"
+    if not postgres:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' "
+            "AND name IN ('spend_total', 'spend_total_replaced')"
+        ).fetchone()
+        return "kept" if row is not None and int(row["n"]) == 2 else "missing"
+    row = conn.execute(
+        "SELECT has_table_privilege(c.oid, 'SELECT') AS readable FROM pg_class AS c "
+        "JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = ? AND c.relname = ?",
+        (schema, TOTALS_TABLE),
+    ).fetchone()
+    if row is None:
+        return "missing"
+    return "kept" if row["readable"] else "unreadable"
+
+
+def _may_build_totals(conn: Conn, *, postgres: bool, schema: str) -> bool:
+    """True when this role may add the totals to a store it opened: on Postgres, when it owns
+    ``spend`` and any totals and function there are, and may create in the schema."""
+
+    if not postgres:
+        return True
+    row = conn.execute(
+        "SELECT bool_and(pg_has_role(c.relowner, 'MEMBER')) "
+        "AND bool_and(has_schema_privilege(n.oid, 'CREATE')) "
+        "AND NOT EXISTS (SELECT 1 FROM pg_proc AS p JOIN pg_namespace AS s "
+        "ON s.oid = p.pronamespace WHERE s.nspname = ? AND p.proname = ? "
+        "AND NOT pg_has_role(p.proowner, 'MEMBER')) AS ok "
+        "FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = ? AND c.relname IN ('spend', ?)",
+        (schema, TOTALS_FUNCTION, schema, TOTALS_TABLE),
+    ).fetchone()
+    return row is not None and bool(row["ok"])
+
+
 # Created first, so it can record the version.
 MIGRATIONS_DDL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -210,17 +478,6 @@ def _has_catalog(conn: Conn, postgres: bool, schema: str, tables: set[str]) -> b
 SQLITE_MIGRATE = threading.Lock()
 
 
-class SchemaMismatch(KeelError, RuntimeError):
-    """The database is not at the catalog version, or predates it.
-
-    ``verify`` raises this and does not create or alter anything.
-    """
-
-
-class NoCatalog(SchemaMismatch):
-    """``verify`` found no catalog at all: a store nothing has created yet."""
-
-
 def ddl(*, postgres: bool) -> tuple[str, ...]:
     """The catalog's statements for one dialect."""
 
@@ -262,12 +519,14 @@ class Changes:
 
     ``versions`` is ``[LATEST]`` when it created the catalog and ``tables`` the tables it
     created, by name. ``indexes`` are indexes the store should have had and that were
-    missing or invalid, so it built them again.
+    missing or invalid, so it built them again. ``totals`` is True when it added the spend
+    totals to a store that had none, or built them again.
     """
 
     versions: list[int] = field(default_factory=list)
     tables: list[str] = field(default_factory=list)
     indexes: list[str] = field(default_factory=list)
+    totals: bool = False
 
 
 def migrate_conn(
@@ -283,8 +542,9 @@ def migrate_conn(
     ``verify`` checks the recorded version and then the store's shape: every table, column
     and index the catalog has. ``create`` builds a missing index again and refuses a store
     that lost a table or a column. ``init`` checks the version only, as every worker's open
-    does. ``create`` and ``init`` create the catalog in a store that has none. ``clock`` is
-    accepted for callers that pass the store clock; nothing reads it.
+    does. ``create`` and ``init`` create the catalog in a store that has none, and add the
+    spend totals (``totals_ddl``) to one without them, ``init`` only as the store's
+    owner. ``clock`` is accepted for callers that pass the store clock; nothing reads it.
 
     Raises:
         SchemaMismatch: The store records a catalog version other than this one; in
@@ -384,6 +644,13 @@ def _apply(conn: Conn, *, changes: Changes, postgres: bool, schema: str, repair:
             (LATEST, datetime.now(UTC).isoformat()),
         )
         changes.versions.append(LATEST)
+    if totals_state(conn, postgres=postgres, schema=schema) == "missing" and (
+        not applied or repair or _may_build_totals(conn, postgres=postgres, schema=schema)
+    ):
+        there = _totals_triggers(conn, postgres=postgres, schema=schema)
+        for statement in totals_ddl(postgres=postgres, drop=there):
+            conn.execute(statement)
+        changes.totals = bool(applied)
     expected = ("schema_migrations", *TABLES)
     changes.tables += [name for name in expected if name not in tables]
 

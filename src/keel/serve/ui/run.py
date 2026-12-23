@@ -17,8 +17,10 @@ from urllib.parse import quote
 
 from keel._clock import utcnow
 from keel._money import usd
+from keel._printed import one_line
 from keel.api import SpendMeasure
 from keel.ops.approval import cut_note
+from keel.ops.approval_view import masked_note
 from keel.ops.overview import RunLine
 from keel.ops.readmodel import RunGraph, redact_shown
 from keel.ops.report import RunReport, render_report, was_words
@@ -262,7 +264,12 @@ def _next_start(report: RunReport, step_list: bool) -> str:
     loop or an agent SDK run is started only by the program that owns it."""
 
     if report["task"] or step_list:
-        return "A worker of this server, or the scheduled job that runs keel runs tick, starts it."
+        # Only these two start it: a queue server's workers take new requests, not a run
+        # that waits.
+        return (
+            "The scheduled job that runs keel runs tick starts it, or a POST /runs with "
+            "this run id."
+        )
     return (
         "Only the program that owns this run starts it: no button here does, and "
         "keel runs tick skips it. If it does not move, tell the developer who runs it."
@@ -453,6 +460,9 @@ def call_line(asked: Mapping[str, Any], limit: int | None = None) -> dict[str, s
         # Text as it was written: a name or a letter in another script is not a ``\u`` code.
         said = json.dumps(value, sort_keys=True, default=str, ensure_ascii=False)
         said = said if view else _redact(said)
+        # A control character JSON leaves as it is (a right-to-left override, ``0x9b``) is
+        # written out, so it cannot reorder what the approver reads.
+        said = one_line(said)
         return said if limit is None else _clip(said, limit)
 
     tool = None if asked.get("tool") is None else str(asked.get("tool"))
@@ -465,6 +475,8 @@ def call_line(asked: Mapping[str, Any], limit: int | None = None) -> dict[str, s
         "shows": shows,
         # A value too long to show whole is named before anything clipped (``cut_note``).
         "cut": cut_note(asked),
+        # And how many values the approval view hid, by argument (``masked_note``).
+        "masked": masked_note(asked),
     }
 
 
@@ -545,23 +557,7 @@ def _banners(
         }
     failed = report["failed"]
     if status == "failed" and failed is not None:
-        error, message, where = failed.get("error"), failed["message"], failed.get("step")
-        if not message:
-            # A wrapped run keeps the text of an error its own code raised on the failed
-            # step's try, not on the run: the last failed try with that error has it.
-            for step in report["steps"]:
-                for item in step.get("attempts") or []:
-                    if item.get("outcome") == "error" and item.get("error") == error:
-                        where = where or str(step["name"])
-                        message = str(item.get("message") or "")
-        if where:
-            where = step_title(
-                str(where), "tool" if str(where).startswith("tool:") else "model", loop=loop
-            )[0]
-        # The words first, then the error's name for whoever looks it up.
-        said = ": ".join(part for part in (f"{where} failed" if where else "", message) if part)
-        said = f"{said.rstrip('.')} ({error})." if said and error else (said or str(error or ""))
-        said = _redact(said)
+        said = failed_words(report, step_list=step_list)
         headline = "Failed."
         if report["stopped_by_cap"]:
             said = said.rstrip(".") + ". Nothing more is charged while the cap is full."
@@ -576,6 +572,32 @@ def _banners(
         said = str(refusal["message"]).rstrip(".")
         out["refusal"] = _redact(f"{said} ({refusal['error']}).")
     return out
+
+
+def failed_words(report: RunReport, *, step_list: bool = True) -> str:
+    """Why a failed run failed, as its banner and the overview say it: the step and the
+    words, then the error's name for whoever looks it up, as ``send failed: the mail server
+    answered 503 (MailDown).`` ``""`` for a run that has not failed."""
+
+    failed = report["failed"]
+    if failed is None:
+        return ""
+    error, message, where = failed.get("error"), failed["message"], failed.get("step")
+    if not message:
+        # A wrapped run keeps the text of an error its own code raised on the failed
+        # step's try, not on the run: the last failed try with that error has it.
+        for step in report["steps"]:
+            for item in step.get("attempts") or []:
+                if item.get("outcome") == "error" and item.get("error") == error:
+                    where = where or str(step["name"])
+                    message = str(item.get("message") or "")
+    if where:
+        where = step_title(
+            str(where), "tool" if str(where).startswith("tool:") else "model", loop=not step_list
+        )[0]
+    said = ": ".join(part for part in (f"{where} failed" if where else "", message) if part)
+    said = f"{said.rstrip('.')} ({error})." if said and error else (said or str(error or ""))
+    return str(_redact(said))
 
 
 def _state(report: RunReport, start: str) -> dict[str, str] | None:

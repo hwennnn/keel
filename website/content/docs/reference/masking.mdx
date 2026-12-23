@@ -13,7 +13,7 @@ Keel shows a run in two ways:
 
 | View | Who reads it | What it masks |
 | --- | --- | --- |
-| **The approval view** | A person deciding a request that waits now. | Registered secrets, and whole tokens of a known key format. Nothing else, so the approver sees what will run. |
+| **The approval view** | A person deciding a request that waits now. | Registered secrets, and whole tokens of a known key format. Nothing else, so the approver sees what will run. It says next to the call how many values it masked. |
 | **Broad masking** | Everyone and everything else: logs, the report, the dashboard, traces, telemetry. | The same, plus values under a secret name such as `password`, and three shapes in text. |
 
 A **registered secret** is a value Keel was told is secret: a tenant's credential, a provider key Keel holds, or the value of an env var that `KEEL_SECRET_ENV` names. It is masked in both views, wherever it appears.
@@ -63,6 +63,7 @@ The approval view masks two things and changes no other character.
 
 - A token counts only as a whole. On each side it needs the start or end of the text, whitespace, a quote, a bracket, `,`, `;`, `=`, `&`, `:` or a JSON escape (`\n`, `\"`, `\u000a`).
 - It is replaced where it stands, and the mask never runs past it.
+- All of a token is the token's own alphabet and shape, so no other text can be hidden inside one. See [What counts as a whole token](#what-counts-as-a-whole-token).
 
 The approval view does no text parsing: no URL password, no percent or `+` decoding, no form body and no header. So these are shown verbatim, under any name:
 
@@ -71,6 +72,36 @@ The approval view does no text parsing: no URL password, no percent or `+` decod
 - a known key glued to other text (`/repos/ghp_…`, `%0Aghp_…`).
 
 Approvers are trusted operators: they see what will run.
+
+### What counts as a whole token
+
+A model writes the arguments of the call it asks for, so it can write text that looks like a credential. The approval view masks a span only when the whole span is what that credential is made of:
+
+| Format | Masked as a token only when |
+| --- | --- |
+| A vendor key from the [table](#known-credential-formats) | It has the vendor's prefix, then only the letters, digits and marks that vendor writes, at the documented length. |
+| A PEM private key block | Everything between the `-----BEGIN … PRIVATE KEY-----` line and its END line is a key body: base64 (`A-Z a-z 0-9 + /`), 64 characters or more, on one line or in lines that are all as long as the first (64 to 76 characters) but the last. An encrypted key's `Proc-Type: 4,ENCRYPTED` and `DEK-Info:` headers and a PGP block's `=XXXX` checksum line may stand with it. |
+| A JWT | Its first part decodes to a JSON object that names an `alg`, and its second part decodes to a JSON object. |
+| A PEM key in base64 | The whole value decodes to one PEM private key block as above. |
+
+Anything else is shown, all of it:
+
+- **Other text between a BEGIN and an END line.** `-----BEGIN PRIVATE KEY-----`, then `DROP TABLE invoices;`, then the END line is shown as written. So is a block that holds a key and another line.
+- **A header line with free text** (a PGP block's `Version:` or `Comment:`). The BEGIN line and the headers are shown, and the key body after them is masked.
+- **Three dotted parts that only start like a JWT**, such as `eyJhIjoiYiJ9.drop_table.now`.
+
+Broad masking does not use this rule. It masks a closed PEM block whatever it holds, and any `eyJ…` in three parts.
+
+### What is masked is counted
+
+The approval view never hides part of a call without saying so. Each request says how many values the view masked, by argument:
+
+- `pending_approvals` gives `masked`, such as `{"statement": 1, "reads.report": 2}`. It is empty when nothing was masked. `waiting_on.call` carries the same `masked` in `keel runs show --json` and `GET /runs/<id>`, when it is not empty.
+- `keel runs show` and the run page, in the waiting banner and on the request's Input tab, say `Masked: statement (1 value)` before the call.
+- A place is an argument's name, or `reads.NAME` and `shows.NAME`. The number counts each masked token, each run of a registered secret, and each dict key that was one, in everything under that name.
+- A `***` in an argument that is not counted is the text itself: the call holds those three characters.
+
+The decision applies to the whole value, the masked part included. Deny a request that says `Masked` where you expect no credential.
 
 ### A text too long to show
 
@@ -189,9 +220,9 @@ Both views read these formats, by shape.
 | `pinecone` | Pinecone `pcsk_` |
 | `e2b` | E2B `e2b_` |
 | `age` | age `AGE-SECRET-KEY-1` |
-| `jwt` | A JWT (`eyJ…` in three parts) |
-| `pem` | A PEM private key block (RSA, EC, OpenSSH, PKCS#8, PGP) |
-| `pem-base64` | A PEM private key in base64 (a kubeconfig's `client-key-data`) |
+| `jwt` | A JWT (`eyJ…` in three parts). The approval view also needs a JSON header with an `alg` and a JSON payload. |
+| `pem` | A PEM private key block (RSA, EC, OpenSSH, PKCS#8, PGP). The approval view also needs a base64 key body between its two lines. |
+| `pem-base64` | A PEM private key in base64 (a kubeconfig's `client-key-data`). The approval view also needs the whole value to decode to one key block. |
 | `url-password` | The password in `scheme://user:password@host`, broad masking only |
 {/* known-formats:end */}
 
@@ -234,6 +265,13 @@ Keel masks by the rules above and no others. **The fix for every gap is to regis
 
 It does no text parsing. It shows a URL password, a password in a form body, a header or a command, a known key glued to other text, and every other secret inside text that is neither an exact registered value nor a whole known token.
 
+It also shows these, which broad masking hides, because they are not [whole tokens](#what-counts-as-a-whole-token):
+
+- **A private key that is not a whole key block**: a block cut short (`-----BEGIN PRIVATE KEY-----`, `MIIEv…`, END line), one whose lines differ in length, one with a comment or other text between its lines, and base64 of a key file that stops before the END line.
+- **A signed value that is not a JWT**: a Flask or `itsdangerous` session cookie (`eyJ…`, a timestamp, a signature), and a JWS whose payload is not JSON.
+
+Text that is only letters and digits can still stand where a token of that alphabet would, such as a made-up `ghp_` and 36 letters. The view cannot tell it from a real key. It counts it: the request says `Masked` for that argument.
+
 ### What broad masking shows
 
 Broad masking reads only the names, shapes and formats above. It shows:
@@ -269,12 +307,14 @@ The approval view shows all of these:
 | The formats table, the corpus and the detectors agree, and each row has a corpus case. | `tests/masking/test_masking_corpus.py`, `tests/data/masking_corpus.json` |
 | Every known format is masked broadly alone, in prose, after a JSON escape, in a percent-escaped query, in a Python repr, in quotes and brackets, and after a terminal colour code. The approval view masks it where it stands as a whole token, and shows it glued to a percent-escape or a colour code. | `tests/masking/test_masking_corpus.py` |
 | The approval view changes nothing but registered secrets and whole tokens. Generated payloads of every shape come back unchanged, and ordinary text with whole tokens in it comes back equal but for each token's span. | `tests/masking/test_approval_view.py`, two property tests |
+| Text that is no credential is shown where a token would stand: SQL between PEM lines, words of base64 letters, three dotted parts that are no JWT. Whatever stands between a BEGIN and an END line, the view hides only the two lines, an encrypted key's two headers, base64 and white space. | `tests/masking/test_approval_view.py`, one property test |
+| Every approval view says how many values it masked and where, and a `***` the text held is not counted. | `tests/masking/test_approval_view.py` |
 | Broad masking hides the credential and nothing after it. | `tests/masking/test_approval_view.py`, 3,000 generated payloads |
 | Every function that masks uses exactly one of the two views, and none reaches the approval view that is not on the list above. | `tests/masking/test_approval_view.py` |
 | A password under `{"password": ...}` shows on the approval view and nowhere else, across every `keel` and `keel runs` command and every HTTP route. | `tests/masking/test_approval_view.py` |
 | Every Temporal payload is masked. The test parses `keel/temporal` and fails on a new payload that is not. | `tests/masking/test_ways_out.py` |
 
-The maskers are `mask_for_approval` and `mask_secrets` in `src/keel/runtime/secret_names.py`. Which view a way out gets is decided in one place, `src/keel/ops/approval_view.py`. `tests/data/masking_corpus.json` lists what each masker hides and shows, row by row.
+The maskers are `mask_for_approval`, `mask_call_for_approval` (the same view, with its count) and `mask_secrets` in `src/keel/runtime/secret_names.py`. Which view a way out gets is decided in one place, `src/keel/ops/approval_view.py`. `tests/data/masking_corpus.json` lists what each masker hides and shows, row by row.
 
 ## Next
 

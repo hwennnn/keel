@@ -1,0 +1,63 @@
+name: upgrade
+
+# Continues stores written by the released versions of Keel, installed from PyPI, with this
+# checkout's code: one job, a few minutes, on SQLite and Postgres. It runs only when the store,
+# the test or the dependencies change, so it has a workflow of its own: ci.yml's jobs share
+# one path list. The manual trigger is for the release checklist, docs/RELEASING.md.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/keel/store/**"
+      - "tests/upgrade/**"
+      - "pyproject.toml"
+      - ".github/workflows/upgrade.yml"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "src/keel/store/**"
+      - "tests/upgrade/**"
+      - "pyproject.toml"
+      - ".github/workflows/upgrade.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Drafts get their own group, as in ci.yml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event.pull_request.draft || false }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  upgrade:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      # openai: one test carries a run with ``provider_client()`` over to this checkout.
+      - name: Install
+        run: pip install -e ".[dev,postgres,openai]"
+      - name: Test
+        run: pytest -m upgrade tests/upgrade
+        env:
+          KEEL_TEST_UPGRADE: "1"
+          KEEL_TEST_POSTGRES: postgresql://postgres@localhost:5432/postgres

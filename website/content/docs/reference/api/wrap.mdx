@@ -59,6 +59,7 @@ class DurableOpenAI(
     awaitable: bool,
     store: str,
     run_id: str,
+    client: object = None,
 )
 ```
 
@@ -123,9 +124,10 @@ def wrap_async_openai(
     store: str | PathLike[str],
     spend_cap: float,
     run_id: str,
-    model: str = 'gpt-5-mini',
+    model: str | None = None,
     rates: tuple[float, float] | None = None,
     after_turn: Callable[[int], None] | None = None,
+    lease_seconds: float | None = None,
     tenant_id: str | None = None,
     policy: Policy | None = None,
     credentials: CredentialResolver | None = None,
@@ -168,24 +170,43 @@ Wrap `client` so each Messages turn is a durable, capped step.
 
 The same `store` and `run_id` replay a finished turn only when the request matches.
 `wrapped.messages.create(...)` returns the SDK's own `Message`, live and on a replay.
-`stream=True` and `messages.stream(...)` raise `NotImplementedError` (also a
-`ValueError`) before anything is sent; `messages.count_tokens` goes to the client.
 A model with no price in `keel.spend.pricing` raises `UnknownPrice` before the call
 unless `rates` is given.
 
+The wrapped client has the calls Keel guards and no others:
+
+- `messages.create` is capped, recorded and replayed.
+- `with_options(...)` and `copy(...)` return a wrapped client of the same run:
+  `timeout`, `default_headers` and `default_query` go on each call and
+  `max_retries` sets the tries Keel makes. Another option raises `WrapError`.
+- `messages.count_tokens` and `models` go to your client as they are: they cost
+  nothing, send no turn and are not recorded.
+- `stream=True` and `messages.stream(...)` raise `StreamRefused` (a
+  `NotImplementedError` and a `ValueError`) before anything is sent.
+- Every other method (`parse`, `with_raw_response`, `with_streaming_response`,
+  `beta`, `batches`) raises `NotGuarded`, which names it. To make that call
+  anyway, outside the cap and the record, make it on the client you passed in.
+
+The `anthropic` SDK refuses a call that could run longer than 10 minutes (a large
+`max_tokens`) unless it is streamed. Such a call raises `TimeoutRequired`: pass
+`timeout=` in seconds to `create`, or use `with_options(timeout=...)`.
+
 Let Keel's stops leave the `with` block. Once a call inside it has raised
-`RunSuspended`, `ApprovalDenied` or `LoopLimit`, or a model call has raised
-`BudgetExceeded`, the run has stopped: every later model call, `durable_tool` call
-and wait in the block raises that same error, and nothing is sent or billed. A loop that
-catches the stop (`except Exception` around its tools) therefore cannot go on past a
-pending approval, and the block stores the stop's outcome even if its code returns.
+`RunSuspended`, `ApprovalDenied`, `LoopLimit` or `BudgetExceeded` (from a model
+call or from a priced `durable_tool`), the run has stopped: every later model call,
+`durable_tool` call and wait in the block raises that same error, and nothing is sent
+or billed. A loop that catches the stop (`except Exception` around its tools) therefore
+cannot go on past a pending approval or a spend cap, and the block stores the stop's
+outcome even if its code returns.
 
 Args:
     spend_cap: The spend cap in dollars.
     rates: `(input dollars per million, output dollars per million)`, replacing the
         price table for this client only.
     after_turn: Called with the count of real model calls after each one returns.
-    lease_seconds: How long a crashed reservation stays held; unset, the middleware default.
+    lease_seconds: How long the run stays held after its process dies: a model turn's
+        reservation, the block's `running` mark, and each `durable_tool` called in the
+        block that sets no `lease_seconds` of its own. Unset, 30 seconds.
     tenant_id: The tenant the run is for. The run is recorded under it, so
         `list_runs(tenant_id=)` finds it, and every turn and priced tool counts toward
         the tenant's cap. A run keeps its first tenant; another raises `InputMismatch`.
@@ -218,9 +239,10 @@ def wrap_openai(
     store: str | PathLike[str],
     spend_cap: float,
     run_id: str,
-    model: str = 'gpt-5-mini',
+    model: str | None = None,
     rates: tuple[float, float] | None = None,
     after_turn: Callable[[int], None] | None = None,
+    lease_seconds: float | None = None,
     tenant_id: str | None = None,
     policy: Policy | None = None,
     credentials: CredentialResolver | None = None,
@@ -234,15 +256,36 @@ def wrap_openai(
 
 Wrap `client` so each Chat or Responses turn is a durable, capped step.
 
-`spend_cap`, `rates`, `after_turn`, `tenant_id`, `policy`, `credentials`,
-`task`, `input`, `max_turns`, `max_tool_calls` and `max_repeats` mean what they
-do in `wrap_messages`. `create` returns the SDK's own
+`spend_cap`, `rates`, `after_turn`, `lease_seconds`, `tenant_id`, `policy`,
+`credentials`, `task`, `input`, `max_turns`, `max_tool_calls` and `max_repeats`
+mean what they do in `wrap_messages`. `create` returns the SDK's own
 `ChatCompletion` or `Response`, live and on a replay; from a client that is not the
 SDK's, such as `FakeOpenAI`, a `keel.llm.types.Reply` with the same fields a loop
-reads and `model_dump()`. `stream=True` and `.stream()`
-raise `NotImplementedError` (also a `ValueError`) before anything is sent, and a model
-with no price raises `UnknownPrice` unless `rates` is given. `FakeOpenAI` is a
-scripted client for offline use.
+reads and `model_dump()`. A model with no price raises `UnknownPrice` unless
+`rates` is given. `FakeOpenAI` is a scripted client for offline use.
+
+`model` is the model of a call that names none; None is `gpt-6-luna`. It was
+`gpt-5-mini` in 0.1, and a turn stored then is replayed as it was. A Chat Completions
+call with `tools` on `gpt-6-luna` or `gpt-6-sol` is sent with
+`reasoning_effort="none"` unless you set one, since OpenAI takes tools there no other
+way. On `gpt-6.1-terra` and `gpt-6.1-sol` it raises `ToolsRefused`: use
+`responses.create`. Both rules are for a client on OpenAI's own host. With another
+`base_url` the call is sent as you made it.
+
+The wrapped client has the calls Keel guards and no others:
+
+- `chat.completions.create` and `responses.create` are capped, recorded and replayed.
+- `with_options(...)` and `copy(...)` return a wrapped client of the same run:
+  `timeout`, `default_headers` and `default_query` go on each call and
+  `max_retries` sets the tries Keel makes. Another option raises `WrapError`.
+- `responses.input_tokens` and `models` go to your client as they are: they cost
+  nothing, send no turn and are not recorded.
+- `stream=True` and `.stream()` raise `StreamRefused` (a `NotImplementedError`
+  and a `ValueError`) before anything is sent.
+- Every other method (`parse`, `with_raw_response`, `with_streaming_response`,
+  `responses.retrieve`, `embeddings`, `beta`, `batches`, `images`, `audio`,
+  `files`, `moderations`) raises `NotGuarded`, which names it. To make that call
+  anyway, outside the cap and the record, make it on the client you passed in.
 
 ## Next
 

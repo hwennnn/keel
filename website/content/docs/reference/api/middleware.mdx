@@ -157,6 +157,11 @@ and the reports, the smallest cap any wrapper charging the run was checked again
 wrappers with different caps store the same one in either order. A run `run()` started
 keeps its own cap.
 
+A client whose `model` is an id with no price raises `UnknownPrice` before the call:
+set `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK` for it. A function, or a
+client with no `model`, is held at a guess, $15 and $75 per million tokens, which can be
+lower than the real price. It settles at the price of the model its reply names.
+
 `tenant_id` records the run under that tenant, so `list_runs(tenant_id=)` finds it, and
 holds every call to the tenant's cap: the smaller of `policy.tenant_caps` and the
 operator's policy file, across all the tenant's runs. A run keeps its first tenant;

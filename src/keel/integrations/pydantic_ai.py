@@ -29,7 +29,7 @@ from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Any, Literal
 
-from keel.integrations._guard import guard, missing, refuse_stream, sdk_call
+from keel.integrations._guard import as_sent, guard, missing, refuse_stream, sdk_call
 
 try:
     from pydantic_ai import RunContext, Tool
@@ -48,6 +48,8 @@ try:
 except ModuleNotFoundError as error:
     missing(error, "pydantic_ai", "pydantic-ai", "keel.integrations.pydantic_ai")
 
+from keel.llm.adapters import anthropic_cache_reads, checked_counts
+from keel.llm.counts import attr_count
 from keel.llm.retry import RetryPolicy
 from keel.llm.types import Completion, CompletionRequest, Message, ToolCall, ToolSpec
 from keel.policy import Policy
@@ -155,15 +157,15 @@ class KeelModel(WrapperModel):
             for tool in model_request_parameters.function_tools
         ]
         turn = sum(isinstance(message, ModelResponse) for message in messages)
-        max_tokens = (model_settings or {}).get("max_tokens")
+        settings = {**(self.wrapped.settings or {}), **(model_settings or {})}
         request = CompletionRequest(
             messages=transcript,
             tools=tools,
             model=self.keel.model,
             step=f"turn-{turn}",
-            max_output_tokens=max_tokens if isinstance(max_tokens, int) else None,
             request_hash=_digest(transcript, tools),
         )
+        request = as_sent(request, _as_named_by_the_api(settings, self.wrapped.system))
         token = _live.set((messages, model_settings, model_request_parameters))
         # A run's or an agent's own ``max_retries`` sets how many tries Keel makes for this
         # request, as it would have set the SDK client's (Keel turned those off).
@@ -238,7 +240,11 @@ class _Inner:
         counted = self._counted if not _over_websocket(merged) else None
         with sending(counted=counted):
             response = await self._model.request(messages, settings, parameters)
-        return Completion(
+        usage = response.usage
+        # Of the tokens written to the cache, the 1-hour ones and the rest (5 minutes).
+        written = attr_count(usage, "cache_write_tokens") or 0
+        long = min(written, attr_count(usage, "cache_write_1h_tokens") or 0)
+        completion = Completion(
             content=ModelMessagesTypeAdapter.dump_json([response]).decode(),
             tool_calls=[
                 ToolCall(part.tool_call_id, part.tool_name, part.args_as_json_str())
@@ -246,10 +252,37 @@ class _Inner:
                 if isinstance(part, ToolCallPart)
             ],
             # Keel prices these counts from its own table for the model's name.
-            input_tokens=response.usage.input_tokens,
-            output_tokens=response.usage.output_tokens,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
             stop_reason=response.finish_reason,
         )
+        return checked_counts(
+            completion,
+            request.model or self.model,
+            replied=any(isinstance(part, (TextPart, ToolCallPart)) for part in response.parts),
+            cache_writes=(written - long, long),
+            # Tokens read from the cache, at Anthropic's read rate when the model is Claude.
+            cache_reads=anthropic_cache_reads(
+                str(self.provider),
+                request.model or self.model,
+                attr_count(usage, "cache_read_tokens"),
+            ),
+        )
+
+
+def _as_named_by_the_api(settings: Mapping[str, Any], system: str) -> dict[str, Any]:
+    """``settings`` under the provider's own names: ``openai_service_tier`` is sent as
+    ``service_tier`` and wins over the general one. To Anthropic the general one never asks
+    for a faster mode: Pydantic AI sends ``"priority"`` there as ``"auto"``."""
+
+    sent = dict(settings)
+    if system == "anthropic":
+        sent.pop("service_tier", None)
+    for name, value in settings.items():
+        for prefix in ("openai_", "anthropic_"):
+            if name.startswith(prefix):
+                sent[name.removeprefix(prefix)] = value
+    return sent
 
 
 def _over_websocket(settings: Mapping[str, Any]) -> bool:

@@ -259,6 +259,55 @@ def test_two_tools_with_one_approval_name_and_one_call_id_ask_separately(tmp_pat
     assert did == ["lookup:weather"]
 
 
+def test_a_call_with_the_id_0_and_a_call_with_no_id_are_each_asked(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    paid: list[str] = []
+    given: list[str | None] = [None]
+    # A provider that numbers its tool calls and sometimes sends no id: the first call has
+    # none, so it is the tool's call 0, and the next has the id "0".
+    pay = durable_tool(
+        lambda to, amount: paid.append(to), name="pay", approval="review", call_id=lambda: given[0]
+    )
+
+    def loop() -> None:
+        for call_id in (None, "0", "1"):
+            given[0] = call_id
+            pay("acme", 10)
+
+    asked = []
+    for _ in range(3):
+        with pytest.raises(RunSuspended) as waiting:
+            _in_run(store, loop)
+        asked.append(waiting.value.name)
+        _approve(store, asked[-1])
+    _in_run(store, loop)
+    # Three payments took three approvals: one decision never answers two calls.
+    assert asked == ["review.pay.0", "review.pay.id-0", "review.pay.id-1"]
+    assert paid == ["acme", "acme", "acme"]
+
+
+def test_two_tool_steps_named_a_and_id_a_are_each_asked(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    sent: list[str] = []
+    task = {
+        "name": "t",
+        "goal": "g",
+        "steps": (
+            Step("a", tool="send", system="mail"),
+            Step("id-a", tool="send", system="mail"),
+        ),
+        "tool_allow": {"mail"},
+        "tools": (Tool("send", lambda prior: sent.append("x") or "sent", approval="review"),),
+        "store": store,
+        "run_id": "r",
+        "model": lambda step: "ok",
+    }
+    assert run(**task).waiting_on.step == "review.send.a"
+    _approve(store, "review.send.a")
+    assert run(**task).waiting_on.step == "review.send.id-a"
+    assert sent == ["x"]
+
+
 def test_an_object_argument_is_shown_and_bound_field_by_field(tmp_path: Path) -> None:
     store, paid = str(tmp_path / "s.sqlite"), []
     pay = durable_tool(
@@ -1446,6 +1495,8 @@ def test_the_request_shows_the_tool_and_its_arguments_with_known_credentials_mas
     assert on["call"] == {
         "tool": "send",
         "arguments": {"to": "a@example.com", "body": "hello", "api_key": "***"},
+        # The view says what it hid: one value, in api_key.
+        "masked": {"api_key": 1},
     }
     # The store keeps the arguments the call is approved for; the report masks.
     assert "sk_live_123456789" not in json.dumps(run_report(store, "r"), default=str)

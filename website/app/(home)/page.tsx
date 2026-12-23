@@ -21,8 +21,8 @@ const installCommand = 'pip install keel-runtime';
 
 // The dashboard `keel serve` serves, on the store examples/email_agent/demo.py seeds.
 const dashboardImage = {
-  light: `${basePath}/img/dashboard/overview-light.png`,
-  dark: `${basePath}/img/dashboard/overview-dark.png`,
+  light: `${basePath}/img/dashboard/hero-light.png`,
+  dark: `${basePath}/img/dashboard/hero-dark.png`,
 };
 
 // Only what a test proves, offline with fake models: the two clients, and the adapters in
@@ -85,7 +85,7 @@ export default function HomePage() {
         <div className="relative mx-auto flex w-full max-w-4xl flex-col items-center px-6 pb-10 pt-16 text-center md:pt-24">
           <p className="mb-6 inline-flex items-center gap-2 rounded-full border bg-fd-card px-3 py-1 text-xs text-fd-muted-foreground">
             <span className="size-1.5 rounded-full bg-fd-primary" />
-            Open source · Python · alpha
+            Open source · Python · beta
           </p>
           <h1 className="text-4xl font-semibold tracking-tight md:text-6xl">Guardrails for AI agents</h1>
           <p className="mt-6 max-w-2xl text-lg text-fd-muted-foreground md:text-xl">
@@ -225,13 +225,17 @@ export default function HomePage() {
           {/* eslint-disable @next/next/no-img-element */}
           <img
             src={dashboardImage.light}
-            alt="The Keel dashboard: runs by status, approvals waiting on a person, spend by tenant against its cap, and recent refusals"
-            className="mt-10 w-full rounded-xl border dark:hidden"
+            alt="The Keel dashboard's overview: three emails waiting on a person's approval, one with a deadline, each tenant's spend against its cap, a send the allow list refused, a run a spend cap stopped, and the latest runs"
+            width={2560}
+            height={1996}
+            className="mt-10 h-auto w-full rounded-xl border shadow-lg dark:hidden"
           />
           <img
             src={dashboardImage.dark}
-            alt="The Keel dashboard: runs by status, approvals waiting on a person, spend by tenant against its cap, and recent refusals"
-            className="mt-10 hidden w-full rounded-xl border dark:block"
+            alt="The Keel dashboard's overview: three emails waiting on a person's approval, one with a deadline, each tenant's spend against its cap, a send the allow list refused, a run a spend cap stopped, and the latest runs"
+            width={2560}
+            height={1996}
+            className="mt-10 hidden h-auto w-full rounded-xl border shadow-lg dark:block"
           />
           {/* eslint-enable @next/next/no-img-element */}
           <p className="mt-6 text-sm">

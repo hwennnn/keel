@@ -12,12 +12,13 @@ import email.utils
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Protocol
 
 import httpx
 
 from keel._checks import as_dollars
 from keel.errors import BudgetExceeded, KeelError, NotSent
+from keel.llm.retry_policy import Clock as Clock
+from keel.llm.retry_policy import RetryPolicy as RetryPolicy
 
 _RETRYABLE = frozenset({"rate_limit", "server", "connection", "timeout"})
 _QUOTA_CLASSES = frozenset(
@@ -30,36 +31,6 @@ _QUOTA_CLASSES = frozenset(
     }
 )
 _QUOTA_TEXT = ("insufficient_quota", "spend_limit", "ramp_limit")
-
-
-class Clock(Protocol):
-    """Monotonic seconds. ``sleep`` advances the same clock."""
-
-    def time(self) -> float: ...
-
-    def sleep(self, seconds: float) -> None: ...
-
-
-@dataclass(frozen=True)
-class RetryPolicy:
-    """How many times to try, and how long the waits may last.
-
-    ``max_attempts`` counts the first call. The wait doubles from ``base_delay``, never
-    undercuts a numeric ``Retry-After``, and a wait that would pass ``total_seconds`` is not
-    taken.
-    """
-
-    max_attempts: int = 3
-    base_delay: float = 0.5
-    total_seconds: float = 30.0
-
-    def __post_init__(self) -> None:
-        if self.max_attempts < 1:
-            raise ValueError("max_attempts must be at least 1")
-        if self.base_delay < 0:
-            raise ValueError("base_delay must be at least 0")
-        if self.total_seconds < 0:
-            raise ValueError("total_seconds must be at least 0")
 
 
 @dataclass(frozen=True)

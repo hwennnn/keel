@@ -302,6 +302,60 @@ def test_a_token_in_any_part_of_a_tool_error_is_redacted(tmp_path: Path, raiser)
     assert token.encode() not in (tmp_path / "err.sqlite").read_bytes()
 
 
+def _exit(token: str):
+    raise SystemExit(f"exit with Bearer {token}")
+
+
+class _Response:
+    """An SDK's response object: the header is on an attribute nothing can redact in place."""
+
+    def __init__(self, token: str) -> None:
+        self._sent = "Bearer " + token
+
+    def __repr__(self) -> str:
+        return f"<Response 401 auth={self._sent}>"
+
+
+def _opaque(token: str):
+    error = RuntimeError("401 unauthorized")
+    error.response = _Response(token)
+    raise error
+
+
+@pytest.mark.parametrize("raiser", [_chained, _context, _os_error, _custom, _exit, _opaque])
+def test_a_token_in_any_part_of_a_durable_tool_error_is_redacted(tmp_path: Path, raiser) -> None:
+    import traceback
+
+    from keel import FakeMessages, durable_tool, wrap_messages
+
+    token = _TOKENS[("tenant-a", "hr")]
+
+    def read_hire() -> dict:
+        raiser(current_credential())
+        return {}
+
+    tool = durable_tool(read_hire, system="hr", access="read")
+    with pytest.raises(BaseException) as failed:  # noqa: PT011
+        with wrap_messages(
+            FakeMessages([]),
+            store=str(tmp_path / "err.sqlite"),
+            spend_cap=1.0,
+            run_id="onboard-a",
+            tenant_id="tenant-a",
+            policy=Policy(spend_cap=1.0, tools=frozenset({"hr"})),
+            credentials=_vault,
+        ):
+            tool()
+    text = "".join(traceback.format_exception(failed.value))
+    assert token not in text
+    # An error reporter walks the whole chain, the suppressed context too.
+    for exc in _every_exception(failed.value):
+        assert token not in repr(exc)
+        assert token not in str(exc)
+        assert token not in repr(vars(exc))
+    assert token.encode() not in (tmp_path / "err.sqlite").read_bytes()
+
+
 def test_a_secret_inside_another_secret_is_redacted_whole() -> None:
     from keel.runtime.credentials import scrub
 

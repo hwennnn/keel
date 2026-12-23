@@ -40,6 +40,21 @@ Await `run` with the same arguments without blocking the event loop.
 
 See `App.async_run` for what cancelling the await does.
 
+### `AsyncFunctionError`
+
+```python
+from keel import AsyncFunctionError
+class AsyncFunctionError(KeelError, TypeError)
+```
+
+A step list was given an `async def` model, tool, `reconcile` or `when`
+function where nothing can await it.
+
+`run()` calls each function and stores what it returns, so a coroutine would be stored
+in place of the reply. `run()` and `App.run` refuse the function before the run
+starts. `async_run()` and `App.async_run` await it on the event loop they were awaited
+on. Make the function a plain `def`, or start the run with `await async_run(...)`.
+
 ### `run`
 
 ```python
@@ -84,11 +99,14 @@ dollars each model call reserves before it is sent. `spend_cap` caps this run, a
 `None` gives it no cap of its own, with a function or a client as the model: every call
 still reserves and settles against the account cap and the tenant's cap. `account_cap`
 caps the operator's spend across runs. With a `policy`, every model call is held to the
-smaller of `spend_cap` and `policy.spend_cap`, and of `account_cap` and
-`policy.account_cap`; None means no cap from that source. `connection` (a DB-API
-connection or factory) is not closed. `policy` goes to the store and ledger: a
-migrator cannot reserve, so it cannot finish a run, and omitting `policy` creates and
-writes in one call.
+smaller of `spend_cap` and `policy.spend_cap`; None means no cap from that source.
+Every account cap given here, in the policy or in the environment holds, so the smallest
+refuses, and the built-in $10 per UTC day holds only when none was given. A client given
+as the model needs a price for the id its `model` attribute names, or `UnknownPrice`
+is raised before the call: set `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK`
+for an id the table lacks. `connection` (a DB-API connection or factory) is not closed.
+`policy` goes to the store and ledger: a migrator cannot reserve, so it cannot finish a
+run, and omitting `policy` creates and writes in one call.
 
 `tool_allow` narrows the allowed systems further. The operator list
 (`KEEL_TOOL_ALLOW` or the policy file) always applies, narrowed by `policy`;

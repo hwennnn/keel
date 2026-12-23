@@ -1251,7 +1251,7 @@ def test_unset_openai_arguments_match_an_omitted_field(tmp_path: Path) -> None:
         assert client.chat.completions.calls == [1]
 
 
-def test_missing_usage_is_not_billed_as_zero(tmp_path: Path) -> None:
+def test_missing_usage_and_zeros_are_not_billed_as_zero(tmp_path: Path) -> None:
     store = tmp_path / "usage.sqlite"
     kwargs = {"model": GPT5_MINI, "max_tokens": 16, "messages": _HI}
     with _openai(_chat_client("length", "partial", None), store, "usage") as wrapped:
@@ -1262,7 +1262,8 @@ def test_missing_usage_is_not_billed_as_zero(tmp_path: Path) -> None:
     zero = SimpleNamespace(prompt_tokens=0, completion_tokens=0)
     with _openai(_chat_client("stop", "free", usage=zero), store, "zero") as wrapped:
         wrapped.chat.completions.create(**kwargs)
-    assert _settled(store, "zero")[0].cost_usd == pytest.approx(0.0)
+    # A reply with text cannot have used no tokens: zeros settle at the estimate too.
+    assert _settled(store, "zero")[0].cost_usd == pytest.approx(row.cost_usd)
 
 
 def test_a_responses_chain_calls_twice_and_replays(tmp_path: Path) -> None:

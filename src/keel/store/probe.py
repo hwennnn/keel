@@ -16,7 +16,9 @@ from keel.errors import UnknownStore
 from keel.policy import Policy
 from keel.store.db import Store, open_store
 from keel.store.dialect import is_postgres, missing_relation
+from keel.store.patience import rerun
 from keel.store.readonly import open_readonly
+from keel.store.types import Params
 
 # Every row of a run is keyed ``{run}:...`` and ``check_run_id`` strips every run id, so a key
 # with a leading space and no ``:`` is never read as a run's row: not by ``list_runs``, the
@@ -51,12 +53,12 @@ def shares_tables(written: Tables, read: Tables, *, policy: Policy | None = None
             policy=policy,
         ) as db:
             try:
-                with db.transaction() as conn:
-                    conn.execute(
-                        "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
-                        "VALUES (?, 'probe', 'completed', NULL, ?)",
-                        (key, db.clock().isoformat()),
-                    )
+                _write(
+                    db,
+                    "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
+                    "VALUES (?, 'probe', 'completed', NULL, ?)",
+                    (key, db.clock().isoformat()),
+                )
             except Exception as err:
                 if not missing_relation(err):
                     raise
@@ -64,10 +66,15 @@ def shares_tables(written: Tables, read: Tables, *, policy: Policy | None = None
                 try:
                     return _sees(read, key)
                 finally:
-                    with db.transaction() as conn:
-                        conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
+                    _write(db, "DELETE FROM idempotency WHERE key = ?", (key,))
     open_store(written.store, policy=policy, schema=written.schema).close()
     return False
+
+
+@rerun
+def _write(db: Store, sql: str, params: Params) -> None:
+    with db.transaction() as conn:
+        conn.execute(sql, params)
 
 
 def _sees(read: Tables, key: str) -> bool:

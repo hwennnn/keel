@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shlex
 import sys
@@ -24,9 +25,12 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from keel._checks import as_dollars
 from keel._cli import STORE_ENV, add_store, need_store
 from keel._money import usd
-from keel.errors import KeelError, MissingExtra, UnknownRun, UnknownStore
+from keel._printed import one_line, printable
+from keel.api import RunStatus
+from keel.errors import KeelError, MissingExtra, StoreUnavailable, UnknownRun, UnknownStore
 from keel.ops.actions import cancel_run, retry_from
 from keel.ops.approval import (
     PendingApproval,
@@ -36,6 +40,7 @@ from keel.ops.approval import (
     pending_approvals,
     waiting_requests_masked,
 )
+from keel.ops.approval_view import masked_note
 from keel.ops.health import check_health
 from keel.ops.holds import release_stuck_hold, void_billed_charge
 from keel.ops.learning import label, latest_labels
@@ -44,16 +49,29 @@ from keel.ops.pause import pause_run, resume_run
 from keel.ops.prune import PRUNABLE, parse_duration, prune_runs
 from keel.ops.report import RunView, render_report, run_report, run_view
 from keel.ops.tick import start_run, tick
-from keel.runtime.control import OPERATOR_STATUSES, recorded_tenant, run_known, stored_task
-from keel.runtime.credentials import public_message
+from keel.runtime.control import (
+    HOST_TEMPORAL,
+    OPERATOR_STATUSES,
+    recorded_tenant,
+    run_known,
+    stored_task,
+)
+from keel.runtime.credentials import known_secrets, public_message, scrub_result
 from keel.runtime.held import moment
 from keel.runtime.keys import check_run_id
 from keel.runtime.pause_marks import pause_words
 from keel.runtime.secret_names import mask_secrets
 from keel.runtime.status import child_runs_words, run_status
-from keel.runtime.tasks import load_tasks, result_body
+from keel.runtime.tasks import check_app_stores, check_tasks, load_tasks, result_body
 from keel.runtime.waits import due_waits, signal
-from keel.store.dialect import KEY_STARTS, prefix_range, redact_dsn, store_failure
+from keel.store.dialect import (
+    KEY_STARTS,
+    is_postgres,
+    missing_relation,
+    prefix_range,
+    shown_store,
+    store_failure,
+)
 from keel.store.readonly import open_readonly
 
 
@@ -69,12 +87,32 @@ class Reply:
 
 
 class _Fail(Exception):
-    """A refusal a command words itself: ``message`` on stderr, exit ``code``."""
+    """A refusal a command words itself: ``message`` on stderr, exit ``code``. ``error`` is
+    the error's name for ``--json``, ``Refused`` when the refusal has no class of its own."""
 
-    def __init__(self, message: str, code: int = 1) -> None:
+    def __init__(
+        self, message: str, code: int = 1, error: str = "Refused", detail: str | None = None
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
+        self.error = error
+        # The words for ``--json``, when ``message`` starts with the error's name.
+        self.detail = message if detail is None else detail
+
+
+def _failed(
+    args: argparse.Namespace, error: str, message: str, code: int = 1, detail: str | None = None
+) -> int:
+    """Say why a command did nothing: ``message`` on stderr, and under ``--json`` one object
+    ``{"error", "detail"}`` on stdout, so a script reads the reason where it reads a result."""
+
+    # The message can hold text a run stored (a run id, a refusal that quotes one): it is
+    # printed with its control characters written out. ``json.dumps`` escapes them itself.
+    print(printable(message), file=sys.stderr)
+    if getattr(args, "json", False):
+        print(json.dumps({"error": error, "detail": message if detail is None else detail}))
+    return code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -86,27 +124,65 @@ def main(argv: list[str] | None = None) -> int:
         # ``start`` checks its run id itself, so a refusal there is scrubbed as its others are.
         if args.cmd != "start" and getattr(args, "run_id", None) is not None:
             args.run_id = check_run_id(args.run_id)
+        if args.cmd in _NEED_CATALOG and args.cmd != "tick":
+            _need_catalog(args)
         reply: Reply = args.handler(args)
     except _Fail as exc:
-        print(exc.message, file=sys.stderr)
-        return exc.code
+        return _failed(args, exc.error, exc.message, exc.code, exc.detail)
     except FileNotFoundError:
-        print(f"no such store: {args.store}", file=sys.stderr)
-        return 1
+        # A keyword DSN given as the store is no SQLite file: its password is not printed.
+        return _failed(args, "UnknownStore", f"no such store: {shown_store(str(args.store))}")
     except MissingExtra:
         raise  # ``keel`` prints the install line
+    except StoreUnavailable:
+        raise  # ``keel`` prints the store's line, as for any failure of the store
     except (KeelError, ValueError) as exc:
         # A refusal (``ApprovalRefused``, ``CancelRefused``, ``SchemaMismatch`` ...) or a bad
         # value: its message, which says what was not done.
-        print(str(exc), file=sys.stderr)
-        return 1
+        return _failed(args, type(exc).__name__, str(exc))
     if getattr(args, "json", False):
         bodies = reply.body if isinstance(reply.body, list) and reply.each else [reply.body]
         for body in bodies:
             print(json.dumps(body, default=str))
     else:
-        sys.stdout.write("".join(f"{line}\n" for line in reply.lines))
+        # Each item is one line. Text a run stored (a model's reply, a tool's arguments, an
+        # error's message, a note) is printed with its control characters written out, so it
+        # cannot start a line of its own or drive the terminal (``keel._printed``).
+        sys.stdout.write("".join(f"{one_line(line)}\n" for line in reply.lines))
     return reply.code
+
+
+# The commands that would otherwise say "nothing here" about a store nobody made: a
+# mistyped --schema or path then reads as an empty, healthy store, from cron for ever.
+_NEED_CATALOG = ("list", "due", "health", "tick")
+
+
+def _need_catalog(args: argparse.Namespace) -> None:
+    """Refuse a store that is named and has no Keel tables. Only ``keel migrate`` and a
+    run's first start create them."""
+
+    store = args.store
+    if store is None:
+        return
+    store = os.fspath(store)
+    made = "Check the name, or create the store first: keel migrate --store"
+    if not is_postgres(store):
+        if not os.path.isfile(store):
+            return  # ``open_readonly`` says "no such store"
+    with open_readonly(store, schema=args.schema) as reader:
+        try:
+            reader.fetchone("SELECT 1 FROM schema_migrations LIMIT 1")
+            return
+        except Exception as err:
+            if not missing_relation(err):
+                raise
+    where = (
+        f"schema {args.schema or 'keel'} of {shown_store(store)}" if is_postgres(store) else store
+    )
+    raise _Fail(
+        f"no Keel tables in {where}: nothing was read or changed. {made} (and --schema).",
+        error="UnknownStore",
+    )
 
 
 Handler = Callable[[argparse.Namespace], Reply]
@@ -393,6 +469,30 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _cap_arg(text: str) -> float:
+    """``--spend-cap`` as ``keel serve`` reads it: a finite number of dollars, 0 or more."""
+
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if as_dollars(value, zero_ok=True) is None:
+        raise argparse.ArgumentTypeError(f"cap must be a finite number >= 0, not {text!r}")
+    return value
+
+
+def _lease_arg(text: str) -> float:
+    """``--lease-seconds``: a finite number of seconds above 0."""
+
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"lease must be a finite number > 0, not {text!r}")
+    return value
+
+
 def _app_arguments(command: argparse.ArgumentParser) -> None:
     command.add_argument(
         "--app",
@@ -402,14 +502,14 @@ def _app_arguments(command: argparse.ArgumentParser) -> None:
     )
     command.add_argument(
         "--spend-cap",
-        type=float,
+        type=_cap_arg,
         default=1.0,
         metavar="USD",
         help="The spend cap a task function gets in its Call. An App keeps its own. Default 1.",
     )
     command.add_argument(
         "--lease-seconds",
-        type=float,
+        type=_lease_arg,
         default=30.0,
         metavar="N",
         help="The step lease a task function gets in its Call. Default 30.",
@@ -625,9 +725,23 @@ def _signal(args: argparse.Namespace) -> Reply:
         schema=args.schema,
     )
     out = [f"signaled {args.run_id} {args.name}"]
-    if run_status(args.store, args.run_id, schema=args.schema).ready:
+    status = run_status(args.store, args.run_id, schema=args.schema)
+    if status.ready:
         out.append(_ready_hint(args))
+    elif status.wait_name != args.name:
+        out.append(_early_signal(status, args.name))
     return Reply(out)
+
+
+def _early_signal(status: RunStatus, name: str) -> str:
+    """What to know of a signal nothing waits for now: it may be early, or a mistyped name."""
+
+    if status.status == "done":
+        return "The run is done, so no wait will read this signal."
+    if status.status is None:
+        return f"The store has no run {status.run_id} yet. The signal is kept for it."
+    waits = f"waits for {status.wait_name}, not" if status.wait_name else "is not waiting for"
+    return f"The run {waits} {name}. The signal is kept for a later wait of that name."
 
 
 def _report(args: argparse.Namespace) -> Reply:
@@ -687,8 +801,18 @@ _DENIED_HINT_OWN_CODE = (
 )
 
 
+# A run whose attempts a Temporal worker starts (``TaskView.host``): only the workflow's
+# ``resume`` signal continues it, and ``tick`` skips it.
+_TEMPORAL_HINT = (
+    "A Temporal workflow runs this run. Send the workflow its `resume` signal and its worker "
+    "{does}: `temporal workflow signal --workflow-id {run} --name resume`. `keel runs tick` "
+    "does not start it."
+)
+
+
 def _ready_hint(args: argparse.Namespace, *, denied: bool = False) -> str:
-    """How to continue the run: ``tick`` when it has a task name, else its own code.
+    """How to continue the run: its workflow's ``resume`` signal when Temporal runs it, else
+    ``tick`` when it has a task name, else its own code.
 
     ``denied`` is for ``keel runs deny``: the next start stops the run instead.
     """
@@ -696,10 +820,27 @@ def _ready_hint(args: argparse.Namespace, *, denied: bool = False) -> str:
     hints = (_DENIED_HINT, _DENIED_HINT_OWN_CODE) if denied else (_READY_HINT, _READY_HINT_OWN_CODE)
     try:
         with open_readonly(args.store, schema=args.schema) as reader:
-            named = stored_task(reader, args.run_id)["name"]
+            task = stored_task(reader, args.run_id)
     except Exception:
         return hints[0]
-    return hints[0] if named else hints[1]
+    if task.get("host") == HOST_TEMPORAL:
+        does = "stops the run as denied" if denied else "continues the run"
+        return _TEMPORAL_HINT.format(does=does, run=args.run_id)
+    return hints[0] if task["name"] else hints[1]
+
+
+def _temporal_hint(args: argparse.Namespace, does: str) -> list[str]:
+    """The ``resume`` line for a run a Temporal workflow drives, after an action stored
+    outside Temporal; no line for any other run, or when the store cannot be read."""
+
+    try:
+        with open_readonly(args.store, schema=args.schema) as reader:
+            host = stored_task(reader, args.run_id).get("host")
+    except Exception:
+        return []
+    if host != HOST_TEMPORAL:
+        return []
+    return [_TEMPORAL_HINT.format(does=does, run=args.run_id)]
 
 
 def _retry(args: argparse.Namespace) -> Reply:
@@ -712,7 +853,12 @@ def _retry(args: argparse.Namespace) -> Reply:
         only=args.only,
         schema=args.schema,
     )
-    return Reply([f"queued {args.run_id} from {args.step} by {args.by.strip()}"])
+    return Reply(
+        [
+            f"queued {args.run_id} from {args.step} by {args.by.strip()}",
+            *_temporal_hint(args, "runs the run again from that step"),
+        ]
+    )
 
 
 def _label(args: argparse.Namespace) -> Reply:
@@ -738,7 +884,8 @@ def _cancel(args: argparse.Namespace) -> Reply:
         allow_unknown=args.allow_unknown,
         schema=args.schema,
     )
-    return Reply([f"cancelled {args.run_id}"])
+    hint = _temporal_hint(args, "ends the workflow as cancelled")
+    return Reply([f"cancelled {args.run_id}", *hint])
 
 
 def _pause(args: argparse.Namespace) -> Reply:
@@ -751,7 +898,8 @@ def _pause(args: argparse.Namespace) -> Reply:
     what = f"tenant {args.tenant}" if args.tenant is not None else args.run_id
     if args.cmd == "pause":
         return Reply([f"{what}: {pause_words(stored)}"])
-    return Reply([f"{what}: resumed by {args.by}"])
+    hint = _temporal_hint(args, "continues the run") if args.run_id is not None else []
+    return Reply([f"{what}: resumed by {args.by}", *hint])
 
 
 def _prune(args: argparse.Namespace) -> Reply:
@@ -767,7 +915,7 @@ def _prune(args: argparse.Namespace) -> Reply:
         )
     except ValueError as exc:
         raise _Fail(str(exc), 2) from None
-    return Reply(["\n".join(result.lines())])
+    return Reply(list(result.lines()))
 
 
 def _start(args: argparse.Namespace) -> Reply:
@@ -794,8 +942,9 @@ def _start(args: argparse.Namespace) -> Reply:
         )
     except (ValueError, KeelError) as exc:
         tenant = recorded_tenant(args.store, args.run_id.strip(), schema=args.schema)
-        said = public_message(f"{type(exc).__name__}: {exc}", tenant, echoed=(args.run_id,))
-        raise _Fail(said.splitlines()[0]) from None
+        name = type(exc).__name__
+        said = public_message(f"{name}: {exc}", tenant, echoed=(args.run_id,)).splitlines()[0]
+        raise _Fail(said, error=name, detail=said.removeprefix(f"{name}: ")) from None
     except Exception as exc:
         if store_failure(args.store, exc) is not None:
             raise  # ``keel``'s own handler prints one line for a store that fails
@@ -806,7 +955,15 @@ def _start(args: argparse.Namespace) -> Reply:
         tenant = recorded_tenant(args.store, args.run_id.strip(), schema=args.schema)
         headline = f"keel runs start: {type(exc).__name__}: {exc}"
         log_store_error(exc, args.store or "", headline, tenant)
-        return Reply(code=1)
+        # Under --json a script still gets an object: the error's name, and where its words
+        # are. The words are the task's own and are printed scrubbed above, on stderr.
+        failed = {
+            "error": scrub_result(type(exc).__name__, known_secrets(tenant) if tenant else []),
+            "run_id": args.run_id.strip(),
+            "detail": "The task raised this error; its message and traceback are on stderr. "
+            "keel runs show prints what the run stored.",
+        }
+        return Reply(body=failed, code=1)
     code = 0 if result.status in ("done", "waiting") else 1
     waiting = result.waiting_on
     on = f" on {waiting.step}" if waiting is not None else ""
@@ -821,8 +978,21 @@ def _start(args: argparse.Namespace) -> Reply:
 
 
 def _tick(args: argparse.Namespace) -> Reply:
+    tasks = load_tasks(args.app)
+    if args.store is not None:
+        # A table that does not fit the store is said first; then a store nobody made.
+        check_app_stores(check_tasks(tasks, "the task table"), args.store, args.schema)
+        store = os.fspath(args.store)
+        if not is_postgres(store) and store != ":memory:" and not os.path.isfile(store):
+            # A cron that starts before the first run: no store file yet is nothing to do,
+            # not a failure. The file is not created; a run's first start does that.
+            there = f"no store at {shown_store(store)} yet"
+            return Reply(
+                [f"{there}: nothing to tick. A run's first start creates it."], [], each=True
+            )
+        _need_catalog(args)
     ticked = tick(
-        load_tasks(args.app),
+        tasks,
         args.store,
         spend_cap=args.spend_cap,
         lease_seconds=args.lease_seconds,
@@ -842,7 +1012,8 @@ def _health(args: argparse.Namespace) -> Reply:
             found = check_health(reader, stale_after=args.stale_minutes)
     except ValueError as exc:
         raise _Fail(str(exc), 2) from None
-    return Reply([mask_secrets(found.words())], mask_secrets(found.body()), 0 if found.ok else 1)
+    words = str(mask_secrets(found.words())).split("\n")
+    return Reply(words, mask_secrets(found.body()), 0 if found.ok else 1)
 
 
 def _release_hold(args: argparse.Namespace) -> Reply:
@@ -940,7 +1111,7 @@ def _given_store(flag: object, store: object) -> tuple[str, str]:
     text = str(store)
     if flag is not None and text == os.environ.get(STORE_ENV):
         return f'"${STORE_ENV}"', ""
-    hidden = redact_dsn(text)
+    hidden = shown_store(text)
     if hidden == text:
         return shlex.quote(text), ""
     if flag is not None and "***" not in text and hidden.count("***") == 1 and ":***@" in hidden:
@@ -1006,9 +1177,9 @@ def _approval_lines(
     for one in asked:
         if len(asked) > 1:
             lines.append(f"approval {one['step']} request {one['request']}")
-        note = cut_note(one)
-        if note is not None:
-            lines.append(f"  {note}")
+        for note in (cut_note(one), masked_note(one)):
+            if note is not None:
+                lines.append(f"  {note}")
         if one["tool"] is not None:
             shown = _as_written(one["arguments"] or {}, sort_keys=True)
             lines.append(f"  tool {one['tool']} arguments {_clipped(shown)}")

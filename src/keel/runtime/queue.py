@@ -46,6 +46,7 @@ from keel.runtime.keys import QUEUED_HEAD
 from keel.store.catalog import NoCatalog
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, is_postgres, missing_relation, prefix_range
+from keel.store.patience import rerun
 from keel.store.readonly import ReadStore, open_readonly
 from keel.store.types import Conn
 
@@ -81,6 +82,7 @@ def job_key(run_id: str) -> str:
     return QUEUED_HEAD + run_id.strip()
 
 
+@rerun
 def enqueue(
     store: str,
     *,
@@ -167,6 +169,7 @@ def queued_in(reader: ReadStore) -> list[Job]:
         raise
 
 
+@rerun
 def stamp_served(store: str, *, schema: str | None = None) -> bool:
     """Stamp ``store`` with the time a queue server last took jobs from it.
 
@@ -271,6 +274,7 @@ def job_view(store: str, run_id: str, *, schema: str | None = None) -> Job | Non
     return next((job for job in queued(store, schema=schema) if job.run_id == run_id), None)
 
 
+@rerun
 def drop(store: str, job: Job, *, schema: str | None = None) -> None:
     """Take ``job`` off the queue; a job queued again since, with another time, stays."""
 

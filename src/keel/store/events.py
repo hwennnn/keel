@@ -16,7 +16,8 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from keel.store.db import Store
-from keel.store.types import Conn
+from keel.store.patience import rerun
+from keel.store.types import Conn, Params
 from keel.telemetry import hooks as telemetry
 
 
@@ -61,8 +62,13 @@ class EventLog:
         if conn is not None:
             stored = conn.execute(sql, params).rowcount == 1
         else:
-            with self.store.transaction() as own:
-                stored = own.execute(sql, params).rowcount == 1
+            stored = _insert(self.store, sql, params)
         if stored:
             telemetry.event("audit", event=event)
         return stored
+
+
+@rerun
+def _insert(store: Store, sql: str, params: Params) -> bool:
+    with store.transaction() as conn:
+        return conn.execute(sql, params).rowcount == 1

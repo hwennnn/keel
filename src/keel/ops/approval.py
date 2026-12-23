@@ -26,14 +26,8 @@ from typing import Any, Literal, TypedDict, TypeGuard
 
 from keel._checks import require_text
 from keel.api import JSON, Stored, ToolArgs
-from keel.errors import (
-    ApprovalDenied,
-    ApprovalRefused,
-    KeelError,
-    SignalConflict,
-    StaleApproval,
-    StepMismatch,
-)
+from keel.errors import ApprovalDenied, ApprovalRefused, SignalConflict, StaleApproval
+from keel.errors import ApprovedForOtherArguments as ApprovedForOtherArguments
 from keel.ops.actions import append_action
 from keel.runtime.arguments import (
     Bound,
@@ -70,6 +64,7 @@ from keel.runtime.waits import (
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, existing_store, prefix_range
 from keel.store.events import Event, EventLog
+from keel.store.patience import rerun
 from keel.store.readonly import ReadStore
 from keel.store.types import Conn
 
@@ -83,30 +78,6 @@ class DecisionRecord(TypedDict):
     by: str
     at: str
     note: str | None
-
-
-class ApprovedForOtherArguments(StepMismatch):
-    """A tool call reached an approval that was asked for the same call with other arguments.
-
-    The approval stands for the arguments the approver was shown, which the run report keeps,
-    so this call was not run and nothing was reserved. The arguments the caller passed changed
-    between starts: they were read fresh (the time, a database, a list fetched again) instead
-    of from a stored step, or new code was deployed while the run waited. A call that differs
-    only in a default, or in the earlier steps' outputs a tool step reads, is asked again
-    instead (``check_asked_arguments``).
-    """
-
-    def __init__(self, run_id: str, name: str) -> None:
-        self.run_id = run_id
-        self.step = name
-        self.billed = False
-        KeelError.__init__(
-            self,
-            f"run {run_id} approval {name} was asked for this call with other arguments, and "
-            "the decision stands for those. The call was not run. The arguments the approver "
-            "saw are in the run report. Keep a call's arguments the same from one start to the "
-            "next, or start a new run.",
-        )
 
 
 def shown_value(
@@ -375,6 +346,7 @@ def check_asked_arguments(
     ask_again(db, run_id, name, stored, "the call changed since it was asked")
 
 
+@rerun
 def ask_again(db: Store, run_id: str, name: str, old_hash: str | None, reason: str) -> None:
     """Void approval ``name``'s request and any decision on it, so the next start asks again.
 
@@ -542,7 +514,8 @@ def wait_for_approval(
 
     Inside a ``durable_tool`` function the approval is one for each call of the tool, as
     ``durable_tool(approval=)`` asks: it is named ``{name}.{tool}.{n}`` (or
-    ``{name}.{tool}.{call id}``), stores the call's arguments for the approver, and holds only
+    ``{name}.{tool}.{call id}``, with ``id-`` before a call id made only of digits), stores
+    the call's arguments for the approver, and holds only
     for those arguments, so a later call needs its own decision, a call whose arguments
     changed since raises ``ApprovedForOtherArguments`` (a ``StepMismatch``), and a call that
     differs only in a default is asked again.
@@ -606,6 +579,7 @@ async def wait_for_approval_async(
     return wait_for_approval(name, timeout=timeout, store=store, run_id=run_id, shows=shows)
 
 
+@rerun
 def record_decision(store: Store, run_id: str, step: str, payload: object) -> Stored:
     """Record the decision once; return an approval as the output, raise on a denial.
 
@@ -875,6 +849,10 @@ class PendingApproval(TypedDict):
     a text longer than 65,536 characters, shown as ``{"$cut": ..., "sha256": ..., "text":
     ...}`` with its first characters, its full length and the digest of all of it. Empty when
     everything is shown whole. A decision applies to the whole value either way.
+
+    ``masked`` says how many values the approval view hid, by where: ``{"statement": 1}`` when
+    one registered secret or known credential token in ``statement`` reads ``***``. Empty when
+    nothing was hidden, so a ``***`` in the arguments is then the text itself.
     """
 
     run_id: str
@@ -886,6 +864,7 @@ class PendingApproval(TypedDict):
     shows: dict[str, Any] | None
     deadline: str | None
     cut: list[str]
+    masked: dict[str, int]
 
 
 def pending_approvals(
@@ -909,9 +888,9 @@ def pending_approvals(
     path with no file.
     """
 
-    from keel.ops.approval_view import approval_view
+    from keel.ops.approval_view import approval_call
 
-    return _waiting_requests(store, run_id, approval_view, schema)
+    return _waiting_requests(store, run_id, approval_call, schema)
 
 
 def waiting_requests_masked(
@@ -935,7 +914,8 @@ def _waiting_requests(
     masked: Callable[[Any], Any],
     schema: str | None,
 ) -> list[PendingApproval]:
-    """Every request ``run_id`` waits on, its arguments and reads passed through ``masked``."""
+    """Every request ``run_id`` waits on, its call (``arguments``, ``reads``, ``shows``) passed
+    through ``masked``, which may add how many values it hid (``masked``)."""
 
     from keel.store.dialect import missing_relation
     from keel.store.readonly import open_readonly
@@ -960,9 +940,14 @@ def _waiting_requests(
             continue
         call = wait.get("call")
         call = call if isinstance(call, dict) else {}
-        arguments = call.get("arguments")
-        reads = call.get("reads")
-        shows = call.get("shows")
+        shown = masked(
+            {
+                part: call[part]
+                for part in ("arguments", "reads", "shows")
+                if isinstance(call.get(part), dict)
+            }
+        )
+        hidden = shown.get("masked")
         deadline = wait.get("deadline")
         cut = call.get("cut")
         listed.append(
@@ -971,11 +956,12 @@ def _waiting_requests(
                 "step": full,
                 "request": asked,
                 "tool": str(call["tool"]) if isinstance(call.get("tool"), str) else None,
-                "arguments": masked(arguments) if isinstance(arguments, dict) else None,
-                "reads": masked(reads) if isinstance(reads, dict) else None,
-                "shows": masked(shows) if isinstance(shows, dict) else None,
+                "arguments": shown.get("arguments"),
+                "reads": shown.get("reads"),
+                "shows": shown.get("shows"),
                 "deadline": deadline if isinstance(deadline, str) else None,
                 "cut": [str(where) for where in cut] if isinstance(cut, list) else [],
+                "masked": dict(hidden) if isinstance(hidden, dict) else {},
             }
         )
     return listed

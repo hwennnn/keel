@@ -16,6 +16,7 @@
     "configuration",
     "spend-accounting",
     "masking",
+    "compatibility",
     "---Internals---",
     "crash-cases",
     "schema"

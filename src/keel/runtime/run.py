@@ -8,7 +8,7 @@ Temporal workflow.
 from __future__ import annotations
 
 import asyncio
-import inspect
+import copy
 import json
 import math
 import os
@@ -20,11 +20,11 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias, cast
 
-from keel._aio import run_sync
-from keel._checks import as_dollars, dollars
+from keel._aio import caller_loop, is_async, not_awaited, run_sync
+from keel._checks import as_dollars, dollars, signature_of
 from keel._money import usd
 from keel.api import JSON, ReplyFn, RunResult, Step, StepInput, Stored, Tool
-from keel.errors import BudgetExceeded, Fenced, LeaseHeld
+from keel.errors import AsyncFunctionError, BudgetExceeded, Fenced, LeaseHeld
 from keel.llm.step_bind import CLIENT_REPLY, LiveStep, current
 from keel.llm.types import CompletionRequest, Message, ModelClient
 from keel.ops.actions import consume_retry
@@ -32,6 +32,7 @@ from keel.policy import ACCESS, Policy, unsafe_tenant_id
 from keel.runtime.cap_gate import check_cap_moved
 from keel.runtime.control import (
     ConnReader,
+    TaskView,
     bind_fence,
     clear_open,
     control_kwargs,
@@ -43,6 +44,7 @@ from keel.runtime.control import (
     outcome_stands,
     reads_done,
     reset_fence,
+    run_host,
     stored_task,
     unstamp_done,
     untouched,
@@ -63,17 +65,21 @@ from keel.runtime.tool_step import Retry
 from keel.runtime.waits import check_wait_step
 from keel.spend.caps import (
     APP_CAP_NAMES,
+    FROM_ARGUMENT,
     bind_tenant_cap,
+    holding_account_cap,
     naming_caps,
     no_window,
     reset_tenant_cap,
     tightest,
 )
+from keel.spend.guard import account_cap_for
 from keel.spend.ledger import HoldLost, SpendLedger
 from keel.store.db import Store, open_mode
-from keel.store.dialect import is_postgres
+from keel.store.dialect import is_postgres, refuse_keyword_dsn
 from keel.store.forks import working
 from keel.store.names import resolve_schema
+from keel.store.patience import rerun
 from keel.store.traces import TraceLog
 from keel.telemetry import hooks as telemetry
 from keel.wrappers.middleware import wrap_step
@@ -106,6 +112,8 @@ class Task:
             seen.add(step.name)
         # A run's cap counts everything the run ever charged; it has no day of its own.
         no_window(self.spend_cap, "spend_cap")
+        if self.spend_cap is not None:
+            dollars(self.spend_cap, "spend_cap", zero_ok=True, hint="Pass None for no run cap.")
 
 
 # What ``model=`` and each value of ``models=`` take: a function of the step, or a client.
@@ -151,8 +159,9 @@ class RunConfig:
     sync client each ``current_model().complete`` reserves for, and ``provider`` the label
     written on spend rows. ``task.spend_cap`` caps this run and ``account_cap`` is the
     operator's cap across runs. ``run_cap`` and ``operator_cap`` are what every model call
-    is held to: each the smaller of that argument and the policy's ``spend_cap`` or
-    ``account_cap``, where None means no cap from that source.
+    is held to. ``run_cap`` is the smaller of ``task.spend_cap`` and the policy's, where None
+    means no cap from that source. ``operator_cap`` is ``account_cap_for``'s, read when an
+    attempt starts: the environment and the server that starts a run can each give one.
     """
 
     task: Task
@@ -256,9 +265,7 @@ class RunConfig:
         )
         object.__setattr__(self, "tenant_cap", resolve_tenant_cap(self.policy, self.task))
         policy_run = self.policy.spend_cap if self.policy is not None else None
-        policy_account = self.policy.account_cap if self.policy is not None else None
         object.__setattr__(self, "run_cap", _smaller(self.task.spend_cap, policy_run))
-        object.__setattr__(self, "operator_cap", _smaller(self.account_cap, policy_account))
         object.__setattr__(self, "store", check_store(self.store))
         named = _named_models(self.models)
         object.__setattr__(
@@ -328,6 +335,7 @@ def check_store(store: object) -> str:
             raise ValueError("store URI is empty")
     if is_postgres(store):
         return store
+    refuse_keyword_dsn(store)
     path = Path(store)
     if path.exists() and not path.is_file():
         raise ValueError(f"store path is not a file: {store}")
@@ -407,9 +415,9 @@ def _capped_client(model: ModelClient, inp: StepInput) -> str:
         db=step.db,
         run_id=step.run_id,
         lease_seconds=step.lease_seconds,
-        policy=_client_policy(step),
+        policy=step.policy,
         schema=step.schema,
-        account_cap=None if step.policy is not None else as_dollars(step.account_cap),
+        account_cap=as_dollars(step.account_cap),
     )
 
     async def _text() -> str:
@@ -452,25 +460,6 @@ def _charged(step: LiveStep) -> float:
     return status.charged_usd
 
 
-def _client_policy(step: LiveStep) -> Policy | None:
-    """Merge ``account_cap`` into the policy the client wrapper charges, keeping the smaller cap.
-
-    A ``Cap`` with a window keeps it, so a daily account cap on a client model has room again
-    the next day, as it does on a function model. With no policy there is nothing to merge:
-    the wrapper takes the account cap itself (``wrap_step(account_cap=)``), so a run with no
-    cap of its own (``spend_cap=None``) gets no run cap from it either.
-    """
-
-    cap = as_dollars(step.account_cap)
-    if step.policy is None or cap is None or not isinstance(step.policy, Policy):
-        return step.policy
-    current = step.policy.account_cap
-    tightened = cap if current is None else tightest((current, cap))
-    if current is not None and tightened is current:
-        return step.policy
-    return replace(step.policy, account_cap=tightened)
-
-
 def _smaller(cap: float | None, other: float | None) -> float | None:
     """The tighter of two caps, where None is no cap."""
 
@@ -478,6 +467,15 @@ def _smaller(cap: float | None, other: float | None) -> float | None:
         return other if cap is None else cap
     # A ``Cap`` keeps its window, and caps of different windows both hold.
     return tightest((cap, other))
+
+
+def _with_account_cap(app: RunConfig) -> RunConfig:
+    """``app`` for one attempt, with the account cap it is held to now."""
+
+    held = copy.copy(app)
+    cap = account_cap_for(app.store, app.schema, policy=app.policy, argument=app.account_cap)
+    object.__setattr__(held, "operator_cap", cap)
+    return held
 
 
 def _check_account_cap(account_cap: object) -> None:
@@ -638,8 +636,12 @@ class App:
         given = _check_input(input)
         abandoned = threading.Event()
 
+        loop = asyncio.get_running_loop()
+
         def work() -> RunResult:
             abandoned_run.set(abandoned)
+            # An ``async def`` model or tool function of the step list is awaited there.
+            caller_loop.set(loop)
             return _execute(self._config, run, given)
 
         try:
@@ -688,11 +690,14 @@ def run(
     ``None`` gives it no cap of its own, with a function or a client as the model: every call
     still reserves and settles against the account cap and the tenant's cap. ``account_cap``
     caps the operator's spend across runs. With a ``policy``, every model call is held to the
-    smaller of ``spend_cap`` and ``policy.spend_cap``, and of ``account_cap`` and
-    ``policy.account_cap``; None means no cap from that source. ``connection`` (a DB-API
-    connection or factory) is not closed. ``policy`` goes to the store and ledger: a
-    migrator cannot reserve, so it cannot finish a run, and omitting ``policy`` creates and
-    writes in one call.
+    smaller of ``spend_cap`` and ``policy.spend_cap``; None means no cap from that source.
+    Every account cap given here, in the policy or in the environment holds, so the smallest
+    refuses, and the built-in $10 per UTC day holds only when none was given. A client given
+    as the model needs a price for the id its ``model`` attribute names, or ``UnknownPrice``
+    is raised before the call: set ``KEEL_PRICE_IN_PER_MTOK`` and ``KEEL_PRICE_OUT_PER_MTOK``
+    for an id the table lacks. ``connection`` (a DB-API connection or factory) is not closed.
+    ``policy`` goes to the store and ledger: a migrator cannot reserve, so it cannot finish a
+    run, and omitting ``policy`` creates and writes in one call.
 
     ``tool_allow`` narrows the allowed systems further. The operator list
     (``KEEL_TOOL_ALLOW`` or the policy file) always applies, narrowed by ``policy``;
@@ -782,6 +787,7 @@ def _is_model_step(step: Step) -> bool:
     return step.tool is None and not step.wait and not step.approval
 
 
+@rerun
 def _mark_tenant(store: Store, tenant: str, run_id: str) -> None:
     """Record once that this run's spend counts toward ``tenant``."""
 
@@ -791,9 +797,32 @@ def _mark_tenant(store: Store, tenant: str, run_id: str) -> None:
 
 # A child forked during the attempt gets no store of the parent's back (``keel.store.forks``).
 @working()
+def _refuse_async(app: RunConfig) -> None:
+    """Raise ``AsyncFunctionError`` for the first ``async def`` function ``run()`` would call
+    and not await: a model function, a tool's function or ``reconcile``, or a step's ``when``.
+    """
+
+    found: list[tuple[object, str]] = [(app.reply, "the model function")]
+    for name, model in app.step_models.items():
+        found.append((model.reply, f"the model function of step {name!r}"))
+    for tool in app.tools:
+        found.append((tool.fn, f"the function of tool {tool.name!r}"))
+        found.append((tool.reconcile, f"the reconcile of tool {tool.name!r}"))
+        found.append((tool.approval_when, f"the approval_when of tool {tool.name!r}"))
+    for step in app.task.steps:
+        found.append((step.when, f"the when of step {step.name!r}"))
+    for fn, what in found:
+        if fn is not None and is_async(fn):
+            raise AsyncFunctionError(not_awaited(what))
+
+
 def _execute(app: RunConfig, run_id: str, given: Stored) -> RunResult:
     """Run ``app`` once in process; a second call with the same id replays checkpoints."""
 
+    if caller_loop.get() is None:
+        # Before anything is stored or charged: a coroutine nobody awaits is not a reply.
+        _refuse_async(app)
+    app = _with_account_cap(app)
     # A one-shot stop from an earlier run must not suppress this one; a drain stays set.
     clear_stop()
     if draining():
@@ -813,18 +842,22 @@ def _execute(app: RunConfig, run_id: str, given: Stored) -> RunResult:
     # The input is checked inside this transaction, before the attempt opens: a start with
     # a different input must not clear the failed mark or move the fence of the run it names.
     was_done = reads_done(app.store, run_id, **control_kwargs(app))
+    starting: TaskView = {
+        "name": app.task.name,
+        "tenant": app.task.tenant_id.strip(),
+        "input": given,
+        "steps": [step.name for step in app.task.steps],
+        "waits": [step.name for step in app.task.steps if step.wait],
+    }
+    if run_host.get():
+        # Set by a Temporal worker around its attempt, and stored with the run.
+        starting["host"] = run_host.get()
     owner, fence = open_attempt(
         app.store,
         run_id,
         app.run_cap,
         app.lease_seconds,
-        task={
-            "name": app.task.name,
-            "tenant": app.task.tenant_id.strip(),
-            "input": given,
-            "steps": [step.name for step in app.task.steps],
-            "waits": [step.name for step in app.task.steps if step.wait],
-        },
+        task=starting,
         **control_kwargs(app),
     )
     fence_token = None
@@ -861,6 +894,8 @@ def _execute(app: RunConfig, run_id: str, given: Stored) -> RunResult:
         tenant_token = _bind_tenant(app, store, run_id)
         with (
             naming_caps(APP_CAP_NAMES),
+            # A wrapped loop or a priced tool inside a step is held to this run's cap too.
+            holding_account_cap(app.store, app.schema, app.operator_cap, FROM_ARGUMENT),
             telemetry.start(
                 "run", run_id=run_id, task=app.task.name, tenant=app.task.tenant_id, store=store
             ) as seen,
@@ -922,9 +957,8 @@ def _attempt(app: RunConfig, store: Store, ledger: SpendLedger, start: Start) ->
             # missing writes nothing through any tool.
             require_grants(app, store, run_id)
             if untouched(store, run_id):
-                with store.transaction() as conn:
-                    # Past the grants: from here a start with another input is refused.
-                    mark_touched(conn, run_id)
+                # Past the grants: from here a start with another input is refused.
+                _touch(store, run_id)
         result = run_steps(app, store, ledger, start)
     except (Fenced, HoldLost, LeaseHeld) as busy:
         # Another worker holds the run or took it over. Its run span is the run's outcome, and
@@ -934,24 +968,36 @@ def _attempt(app: RunConfig, store: Store, ledger: SpendLedger, start: Start) ->
         raise
     except Exception as exc:
         if not start.replay.done and not store.forked():
-            with store.transaction() as conn:
-                # A later start overtook this one while the step ran and finished the run:
-                # this error must not make the done run read failed.
-                fence_done_run(conn, run_id)
-                # The error came after a done outcome was stored, by this start or another,
-                # such as a connection lost once the outcome committed. The outcome stands.
-                if not outcome_stands(ConnReader(conn), run_id):
-                    unstamp_done(conn, run_id)
-                    run_span(
-                        TraceLog(store),
-                        run_id,
-                        app.task.goal,
-                        "error",
-                        str(scrub_result(type(exc).__name__, known_secrets(app.task.tenant_id))),
-                        conn=conn,
-                    )
+            _record_error(app, store, run_id, exc)
         raise
     return replace(result, charged_usd=ledger.total(run_id))
+
+
+@rerun
+def _touch(store: Store, run_id: str) -> None:
+    with store.transaction() as conn:
+        mark_touched(conn, run_id)
+
+
+@rerun
+def _record_error(app: RunConfig, store: Store, run_id: str, exc: Exception) -> None:
+    with store.transaction() as conn:
+        # A later start overtook this one while the step ran and finished the run: this error
+        # must not make the done run read failed.
+        fence_done_run(conn, run_id)
+        # The error came after a done outcome was stored, by this start or another, such as a
+        # connection lost once the outcome committed. The outcome stands.
+        if outcome_stands(ConnReader(conn), run_id):
+            return
+        unstamp_done(conn, run_id)
+        run_span(
+            TraceLog(store),
+            run_id,
+            app.task.goal,
+            "error",
+            str(scrub_result(type(exc).__name__, known_secrets(app.task.tenant_id))),
+            conn=conn,
+        )
 
 
 def _check_input(given: object) -> Stored:
@@ -975,7 +1021,7 @@ def _check_takes_prior_and_input(step: Step, fn: object, what: str) -> None:
         return
     if not callable(fn):
         raise TypeError(f"step {step.name} {what} must be a function, not {fn!r}")
-    for name, param in inspect.signature(fn).parameters.items():
+    for name, param in signature_of(fn).parameters.items():
         if name in ("prior", "input") and param.kind is not param.POSITIONAL_ONLY:
             continue
         if param.default is param.empty and param.kind not in (

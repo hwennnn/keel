@@ -326,6 +326,14 @@ def test_a_tenant_pause_stops_its_runs_and_new_starts_until_resumed(tmp_path: Pa
     assert acme.run("a-2").status == "waiting"
     assert run_status(store, "a-1").paused is False
 
+    # ``tenant_id=`` is the spelling ``run`` and ``list_runs`` use, and means the same.
+    assert pause_run(store, tenant_id="t-1", by="ops") == pause_run(store, tenant="t-1", by="ops")
+    assert acme.run("a-3").status == "interrupted"
+    with pytest.raises(ValueError, match="tenant= or tenant_id=, not both"):
+        resume_run(store, tenant="t-1", tenant_id="t-2", by="ops")
+    resume_run(store, tenant="t-1", tenant_id="t-1", by="ops")
+    assert acme.run("a-3").status == "waiting"
+
 
 def test_pause_is_refused_for_a_finished_run_and_resume_for_one_not_paused(
     tmp_path: Path,

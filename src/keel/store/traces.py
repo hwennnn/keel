@@ -19,12 +19,14 @@ from typing import Any
 
 from keel._cli import add_store, need_store
 from keel._money import usd
+from keel._printed import one_line, printable
 from keel.policy import Policy
 from keel.runtime.keys import CONTROL_SUFFIXES
 from keel.runtime.secret_names import mask_secrets
 from keel.store.catalog import SchemaMismatch, refuse_unreadable
 from keel.store.db import Store
-from keel.store.dialect import existing_store
+from keel.store.dialect import existing_store, shown_store
+from keel.store.patience import rerun
 from keel.store.types import Conn, Row
 
 
@@ -51,6 +53,7 @@ class TraceLog:
     def __init__(self, store: Store) -> None:
         self.store = store
 
+    @rerun
     def record(
         self,
         *,
@@ -120,6 +123,7 @@ class TraceLog:
             ended,
         )
 
+    @rerun
     def open(
         self,
         *,
@@ -211,6 +215,7 @@ class TraceLog:
             ),
         )
 
+    @rerun
     def close(
         self,
         *,
@@ -490,7 +495,7 @@ class TraceLog:
         if task_view(json.loads(task["result"]) if task is not None else None)["steps"]:
             return {}
         paid = self.store.fetchall(
-            "SELECT step_key, cost_usd, at, model FROM spend "
+            "SELECT id, step_key, cost_usd, at, model FROM spend "
             "WHERE run_id = ? AND status = 'settled' ORDER BY id",
             (trace_id,),
         )
@@ -565,7 +570,8 @@ class TraceLog:
             lines.append(f"step {step}" + (f" (model {model})" if model else ""))
             for number, body in enumerate(bodies, start=1):
                 lines.append(f"  {_try_line(number, body)}")
-        return "\n".join(lines)
+        # A try's message and a span's detail are text the run stored: each stays on its line.
+        return "\n".join(one_line(line) for line in lines)
 
 
 # What a span's key suffix says about it, shown after its status.
@@ -589,6 +595,9 @@ def _try_line(number: int, body: dict[str, Any]) -> str:
         line += f" [{reason}]"
     if body.get("charge_usd"):
         line += f" {usd(body['charge_usd'])}"
+        # Keel's estimate for a failed call, by the id ``keel runs void-charge`` takes.
+        for row_id in body.get("estimate_rows") or ():
+            line += f" spend:{row_id}"
     return line
 
 
@@ -628,17 +637,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         existing_store(store, "keel traces")
     except FileNotFoundError:
-        print(f"no such store: {store}", file=sys.stderr)
+        print(printable(f"no such store: {shown_store(store)}"), file=sys.stderr)
         return 1
     try:
         with Store(store, migrate="off", policy=Policy.dashboard()) as db:
             refuse_unreadable(db)
             rendered = TraceLog(db).render(args.run_id)
     except SchemaMismatch as err:
-        print(str(err), file=sys.stderr)
+        print(printable(err), file=sys.stderr)
         return 1
     if not rendered:
-        print(f"no spans for {args.run_id}", file=sys.stderr)
+        print(printable(f"no spans for {args.run_id}"), file=sys.stderr)
         return 1
     # As every surface shows a value: a try's message is free text.
     print(mask_secrets(rendered))

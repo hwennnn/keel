@@ -16,10 +16,17 @@ def anthropic_completion(
     *,
     rates: tuple[float, float] | None = None,
     env: Mapping[str, str] | None = None,
+    model: str | None = None,
 ) -> ProviderCompletion
 ```
 
 Read an Anthropic message, counting cache tokens as input tokens.
+
+Cache writes cost more than input: the 5-minute and 1-hour counts in
+`usage.cache_creation` are priced at `CACHE_WRITE_5M` and `CACHE_WRITE_1H` times the
+input price, and written tokens the reply does not split are priced at the 1-hour rate.
+Cache reads (`cache_read_input_tokens`) cost the model's cached price in the table, or
+`CACHE_READ` times the input price for a model it does not list.
 
 ### `CallError`
 
@@ -54,6 +61,7 @@ class Completion(
     stop_reason: str | None = None,
     price_measured: bool = False,
     response_id: str | None = None,
+    usage_problem: str | None = None,
     raw: dict[str, Any] | None = None,
 )
 ```
@@ -74,6 +82,10 @@ class CompletionRequest(
     step: str | None = None,
     max_output_tokens: int | None = None,
     request_hash: str | None = None,
+    earlier_hashes: tuple[str, ...] = (),
+    input_estimate: int | None = None,
+    choices: int = 1,
+    premium: str = '',
 )
 ```
 
@@ -123,6 +135,15 @@ Roles used here: system, user, assistant, tool. An assistant message
 keeps its tool calls even when `content` is empty. A tool message
 sets `tool_call_id` to the call it answers.
 
+### `MissingProviderConfig`
+
+```python
+from keel import MissingProviderConfig
+class MissingProviderConfig(missing: list[str])
+```
+
+One or more of the provider environment variables is unset.
+
 ### `NetworkDisabled`
 
 ```python
@@ -154,10 +175,14 @@ def openai_completion(
     *,
     rates: tuple[float, float] | None = None,
     env: Mapping[str, str] | None = None,
+    model: str | None = None,
 ) -> ProviderCompletion
 ```
 
 Read an OpenAI chat completion, with `prompt_tokens` as the input count.
+
+Tokens read from and written to the cache (`prompt_tokens_details`) are in that count,
+and are priced at the model's own cache rates.
 
 Raises:
     ValueError: The response has no choices.
@@ -201,6 +226,17 @@ One tool as the model sees it: a name, a description, a JSON schema.
 The schema tells the model which arguments exist. Keel still
 checks them. A description is a hint, not a permission.
 
+### `ToolsRefused`
+
+```python
+from keel import ToolsRefused
+class ToolsRefused(NotSent, ValueError)
+```
+
+The request has tools, and OpenAI takes them for that model on the Responses API only.
+
+Nothing was sent and nothing is charged. The message names a model that works.
+
 ### `Usage`
 
 ```python
@@ -210,6 +246,7 @@ class Usage(
     input_tokens: int | None,
     output_tokens: int | None,
     cost_usd: float | None,
+    problem: str | None = None,
 )
 ```
 

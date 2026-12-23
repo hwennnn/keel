@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 
 from keel.api import OperatorState, SpendMeasure
 from keel.ops.approval import decision_stored
-from keel.ops.approval_view import approval_view
+from keel.ops.approval_view import approval_call
 from keel.runtime.control import (
     OPERATOR_STATUSES,
     START_REFUSED,
@@ -242,8 +242,9 @@ def waiting_on(store: Reader, run_id: str) -> dict[str, object] | None:
     outcome yet, the first in task order when there are more, ``kind`` ``approval`` or
     ``wait``, ``deadline`` an ISO time or None, and for an approval its ``request`` id. The
     tool call an approval decides on is ``call``, as the approver sees it
-    (``keel.ops.approval_view``). Once a decision is stored and waits for the next start, no
-    one decides the request: ``call`` is masked broadly, as ``waiting_on_listed`` masks it.
+    (``keel.ops.approval_view``), with ``masked`` when that view hid part of an argument. Once
+    a decision is stored and waits for the next start, no one decides the request: ``call`` is
+    masked broadly, as ``waiting_on_listed`` masks it.
     None for a run in any other state.
     """
 
@@ -256,7 +257,7 @@ def waiting_on(store: Reader, run_id: str) -> dict[str, object] | None:
     asked = on.get("step")
     if on["kind"] == "approval" and decision_stored(store, signal_key(run_id, str(asked), 0)):
         return waiting_on_listed(store, run_id)
-    on["call"] = approval_view(call)
+    on["call"] = approval_call(call)
     return on
 
 
@@ -300,7 +301,7 @@ def approval_calls(store: Reader, run_id: str) -> dict[str, Any]:
     report does, masked broadly. Empty for a run that does not wait."""
 
     return {
-        name: approval_view(body["call"])
+        name: approval_call(body["call"])
         for name, body in _undecided(store, run_id)
         if isinstance(body.get("call"), dict)
     }

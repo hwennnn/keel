@@ -28,7 +28,7 @@ Pick one:
 | In code | Call `instrument()` once, where your app starts. |
 | No code change | Set `KEEL_TELEMETRY=1`. It takes effect when the first run starts, so `instrumented()` is `False` until then. |
 
-<include cwd lang="python" meta='title="docs/snippets/telemetry_start.py"'>../docs/snippets/telemetry_start.py#start</include>
+<include cwd lang="python" meta='title="docs/snippets/telemetry_start.py (start)"'>../docs/snippets/telemetry_start.py#start</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/telemetry_start.out</include>
 
@@ -40,10 +40,13 @@ Pick one:
 Keel builds no exporter and never sets the global provider. It writes to the tracer and meter providers you pass to `instrument()`, or else to the process's global ones, so its spans nest under yours. Your process needs an OpenTelemetry SDK with an exporter:
 
 - **You already have one:** nothing to do. Keel's spans go where your app's spans go.
-- **You have none:** set one up in code, or run under `opentelemetry-instrument` from `opentelemetry-distro`, which the `otel` extra does not install. It reads `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` and the other standard variables:
+- **You have none:** set one up in code, or run under `opentelemetry-instrument` from `opentelemetry-distro`, which the `otel` extra does not install. It reads `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` and the other standard variables. Set the protocol too: the extra installs the HTTP exporter, and `opentelemetry-instrument` asks for the gRPC one unless told:
 
 ```bash
-KEEL_TELEMETRY=1 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+pip install opentelemetry-distro
+KEEL_TELEMETRY=1 \
+  OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf \
+  OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
   opentelemetry-instrument python app.py
 ```
 
@@ -133,7 +136,7 @@ Beside the `gen_ai.*` names above and `error.type`:
 
 - A collector that is down or slow does not fail or hold up a run: spans are queued and sent from a background thread, and a failure in telemetry is logged, not raised. A full queue drops spans.
 - Keel knows the tenant, not the end user, and not the model the provider answered with.
-- A step-list model that is a function has no token counts: its `chat` span has no token attribute, and the token histograms get no data point for it. It is reported as provider `fake`, model `scripted`, also when the function calls a real model. To name the model, pass it by name: `models={"gpt-5-mini": fn}, model="gpt-5-mini"`. The provider stays `fake`.
+- A step-list model that is a function has no token counts: its `chat` span has no token attribute, and the token histograms get no data point for it. It is reported as provider `fake`, model `scripted`, also when the function calls a real model. To name the model, pass it by name: `models={"gpt-6-luna": fn}, model="gpt-6-luna"`. The provider stays `fake`.
 - `keel.run.status` is `denied` both for a person's denial and for a tool the allow list refused. Tell them apart by the span's events: `keel.approval.denied` or `keel.permission.refused`.
 
 ## Next

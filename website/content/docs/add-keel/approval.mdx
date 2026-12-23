@@ -50,7 +50,7 @@ A person decides in two moves: read what waits, then approve or deny it by its r
 
 Each request gets a random id when it is asked. Every decision must name the id of the request its approver read, so a decision is never applied to a call nobody saw. `pending_approvals` lists what waits, with each request's id, tool and arguments as the call will run them:
 
-<include cwd lang="python" meta='title="docs/snippets/pending.py"'>../docs/snippets/pending.py#pending</include>
+<include cwd lang="python" meta='title="docs/snippets/pending.py (read the requests)"'>../docs/snippets/pending.py#pending</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/pending.out</include>
 
@@ -101,6 +101,7 @@ There is one request for each call, named for the approval, the tool and the cal
 | --- | --- |
 | `durable_tool(send, approval="review")`, the first call | `review.send.0`, then `review.send.1` for the next |
 | A tool keyed by an id, such as an agent SDK's tool-call id | `review.send.<id>` |
+| A tool keyed by an id made only of digits, such as `0` | `review.send.id-0`, so it is never the name of a call keyed by its place |
 | A step-list `Tool("send", send, approval="review")` | `review.send.<step>` |
 
 Each one shows the call's arguments to the approver, in `pending_approvals`, the report, `keel runs show` and the dashboard. `approval_when` works the same on all three, and on `guarded_tool` in the [agent SDK adapters](/docs/guides/integrations).
@@ -109,12 +110,14 @@ Not every value is shown as it is:
 
 | The value | Reads |
 | --- | --- |
-| A registered secret, or a key of a known format | `***` or `[redacted]`. See [What counts as a secret](/docs/add-keel/permissions#what-counts-as-a-secret). |
+| A registered secret, or a key of a known format | `***` or `[redacted]`. The request counts these by argument in `masked`, and `keel runs show` and the dashboard say `Masked: NAME (1 value)`. See [What counts as a secret](/docs/add-keel/permissions#what-counts-as-a-secret). |
 | A default that is not a number, a bool or empty | `[default]` |
 | Bytes | Their text, or `[N bytes]` |
 | A text longer than 65,536 characters | Its first 65,536 characters, its full length, and the SHA-256 of all of it. The request names the value in `cut`, and `keel runs show` and the dashboard say `Not shown whole: NAME`. |
 
 The decision is still bound to the whole of a cut value, and the approved call runs with all of it. Deny a request with a `cut` unless you know what the rest holds, or have the tool take a file or an id in place of the text.
+
+The same holds for a masked value: the call runs with what the mask stands for. Only a whole credential is masked, never other text that stands where one would, and a `***` that `masked` does not count is the text itself. Deny a request that says `Masked` for an argument where you expect no credential. [Masking](/docs/reference/masking#what-counts-as-a-whole-token) has the exact rule.
 
 A step-list tool that takes `prior` or `input` also shows them under `reads`, since it runs on them too.
 

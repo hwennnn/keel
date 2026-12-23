@@ -38,7 +38,7 @@ flowchart LR
   E --> F[Settle at the real cost]
 ```
 
-1. **Reserve.** Keel writes the call's estimated cost to the store: the prompt, plus the most output the call may write (its `max_tokens`).
+1. **Reserve.** Keel writes the call's estimated cost to the store: everything the request sends (messages, the system prompt, tool schemas, documents), plus the most output the call may write (its `max_tokens`).
 2. **Call.** The model runs only if the estimate fits every cap.
 3. **Settle.** The reservation becomes a charge at what the reply really used.
 
@@ -50,10 +50,10 @@ Processes that share a store share the caps, because each one reserves in the sa
 | --- | --- | --- |
 | Per run | `spend_cap=` | One run's calls |
 | Per tenant (a customer) | `Policy(tenant_caps=)`, with `tenant_id=` | Every run of that tenant |
-| Per account | `Policy(account_cap=)`, or `KEEL_ACCOUNT_CAP` | Every run in the store |
+| Per account | `Policy(account_cap=)`, or `KEEL_ACCOUNT_CAP` in the environment | Every run in the store |
 | Per provider | `Policy(provider_caps=)` | Every call to that provider |
 
-A call must fit every cap that applies to it. A `Policy` holds the rules for every run: caps here, and the allow list in [Permissions](/docs/add-keel/permissions). The policy file keys are in [Configuration](/docs/reference/configuration#the-policy-file).
+A call must fit every cap that applies to it. Every account cap you give holds, so the smallest refuses. When you give none, the account is held to $10 per UTC day, model calls and paid tools alike, so a new store cannot spend much by accident. A refusal names the cap, where it was given and how to change it: [Which account cap holds](/docs/reference/spend-accounting#which-account-cap-holds). A cap must be a finite number of dollars: `nan`, `inf` and a negative amount are refused wherever a cap is given, in code, on the command line, in the environment and in the policy file. A `Policy` holds the rules for every run: caps here, and the allow list in [Permissions](/docs/add-keel/permissions). The policy file keys are in [Configuration](/docs/reference/configuration#the-policy-file).
 
 | Your loop uses | Wrap the client with |
 | --- | --- |
@@ -106,7 +106,7 @@ Keel reserves the cost before the tool runs, and a call that does not fit raises
 
 ## A model with no price
 
-Keel does not guess what a call costs. A model id its price table does not know raises `UnknownPrice` before the call; give the price with `rates=`:
+Keel does not guess what a call costs. A model id has a price when the price table lists it, or lists it without its snapshot date: `claude-sonnet-4-5-20250929` is priced as `claude-sonnet-4-5`. Nothing is matched by the start of a name, so `gpt-6.2-sol-fast` is not priced as `gpt-6.2-sol`. An id with no price raises `UnknownPrice` before the call; give the price with `rates=`, in dollars per million input and output tokens:
 
 <include cwd lang="python" meta='title="docs/snippets/wrapped_runs.py (price)"'>../docs/snippets/wrapped_runs.py#price</include>
 
@@ -114,7 +114,17 @@ The first call is refused and the second is charged at your rates:
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/wrapped_runs.price.out</include>
 
-Prices can also come from the `KEEL_PRICE_*` variables in [Configuration](/docs/reference/configuration).
+There are three ways to price a model the table does not list:
+
+| Your code uses | Give the price with |
+| --- | --- |
+| `wrap_messages`, `wrap_openai` and their async forms | `rates=(2.00, 10.00)` |
+| An agent SDK's `guarded_model` | `priced_as="claude-haiku-5-5"`, a listed id that costs the same or more |
+| Anything, for every call of the process | `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK`, in [Configuration](/docs/reference/configuration) |
+
+`keel.spend.pricing.priced_models()` lists the ids the table has: the Claude models and OpenAI's text models, copied on 2026-12-23 from [Anthropic's](https://platform.claude.com/docs/en/about-claude/pricing) and [OpenAI's](https://developers.openai.com/api/docs/pricing) pricing pages, at standard rates. Batch and flex calls are charged at the standard rates, which are higher. When a provider changes a price, `rates=` or the variables override the table until you upgrade Keel.
+
+The table has no price for the faster modes, which cost 1.7 to 6 times the standard rates: `speed="fast"` on Claude, and `service_tier="priority"`, `"fast"` or `"ultrafast"` on OpenAI. A call that asks for one raises `UnknownPrice` before it is sent. To use one, give its price with `rates=` or the variables.
 
 ## How far a cap can be passed
 
@@ -122,11 +132,27 @@ A cap is checked against the estimate, before the call. The bill comes after. So
 
 | Case | By how much |
 | --- | --- |
-| The reply cost more than the estimate | That difference, once. The next call is refused. |
+| The reply cost more than the estimate: a long reply with no `max_tokens`, or one of the exceptions below | That difference, once. The next call is refused. |
 | Several calls were in flight at once | One difference for each of them. |
 | The process died during a call, and the run was never started again | That call's bill. Keel never saw it. |
 
-Two habits keep this small. Set `max_tokens` on every call, so the estimate is the most the call can cost. And set a spend limit at your provider as the hard stop.
+Two habits keep this small. Set `max_tokens` on every call. And set a spend limit at your provider as the hard stop.
+
+Keel makes the estimate from the request that is sent: `extra_body` is laid over your arguments as the SDK does it, and `n` replies count `n` times. With `max_tokens` set, the estimate is the most the call can cost, with these exceptions:
+
+| Not in the estimate | What to do |
+| --- | --- |
+| **The provider's own tools:** web search, web fetch, file search, code execution, image generation, remote MCP servers. What they read is billed as input when the reply comes. | Set the tool's `max_uses`, or `max_tool_calls` on the Responses API. |
+| **What is not in the request:** a file or picture sent by URL or id, a stored prompt, the turns behind `previous_response_id` or `conversation`. | Send the content itself, or leave room under the cap. |
+| **Cache writes,** which cost 1.25 to 2.5 times the input price. | Leave room for the first call that writes a large cache. |
+| **Text with more than one token for every two characters,** such as Chinese or Japanese, and the text a provider adds for tools. | Leave room under the cap. |
+
+**Some fees are never charged to a run, so no cap counts them.** They are on the provider's invoice only:
+
+- **Fees for the provider's own tools.** A web search costs $0.01 on Claude and $0.01 to $0.025 on OpenAI, on top of its tokens. File search calls, code containers and generated images have fees too. To hold them to the cap, run the search yourself as a [paid tool](#charge-a-paid-tool) with `cost=`. Otherwise limit the uses, and set a spend limit at the provider.
+- **Regional processing,** 10% more: `inference_geo="us"` on Claude, a regional host on OpenAI. Give the higher price with `rates=`.
+- **A faster mode set in your OpenAI project** and not in the request. Send `service_tier="default"`, or give the price with `rates=`.
+- **Work Claude reports apart from the reply:** context compaction and the advisor tool.
 
 [Spend accounting](/docs/reference/spend-accounting) has every case with its numbers: late bills, what a failed try is charged, and the holds a crash leaves.
 

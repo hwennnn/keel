@@ -17,6 +17,7 @@ browser shows no tooltip for some disabled controls. #}
 {# An approval request's call: ``Call: tool {arguments}`` and ``Shows: {...}`` (``run.call_line``). #}
 {% macro call(c) %}
   {% if c.cut %}<b>{{ c.cut }}</b> {% endif %}
+  {% if c.masked %}<b>{{ c.masked }}</b> {% endif %}
   {% if c.tool is not none %}Call: <code>{{ c.tool }}</code> {{ c.arguments }}{% endif %}
   {% if c.tool is not none and c.shows is not none %} · {% endif %}
   {% if c.shows is not none %}Shows: {{ c.shows }}{% endif %}
@@ -59,7 +60,7 @@ browser shows no tooltip for some disabled controls. #}
 {% endif %}
 {% for run in runs.lines %}
   <button class='run' data-run='{{ run.run_id }}'{% if run.run_id == run_id %} aria-current='true'{% endif %} title='{{ run.title or run.run_id }}'>
-  <strong>{{ run.run_id }}</strong><em>{{ run.status ~ " (paused)" if run.paused else run.status }} · {{ run.settled_usd|usd }}</em></button>
+  <strong>{{ run.run_id }}</strong><em>{{ run.status ~ " (paused)" if run.paused else run.status }} · <span title='{{ run.settled_usd|usd }}'>{{ run.settled_usd|usd_cell(run.spend_cap) }}</span></em></button>
 {% endfor %}
 </aside><main class='wrap run-page' id='run-main'>
 {% if missing %}
@@ -108,7 +109,7 @@ browser shows no tooltip for some disabled controls. #}
           {% if b.clipped %}<p class='small note'>Clipped at {{ "{:,}".format(b.limit) }} characters. The JSON tab has all of it.</p>{% endif %}
           {% endfor %}</details>
         {% endif %}
-        {% if waiting.person %}<p class='small'>The values are shown as the tool will get them, so that you can check them. Only what Keel knows to be a key or token is hidden.</p>{% endif %}
+        {% if waiting.person %}<p class='small'>The values are shown as the tool will get them, so that you can check them. Only what Keel knows to be a key or token is hidden, and the call says so when anything is.</p>{% endif %}
       {% elif waiting.person %}
         <p class='small'>This approval has no tool call of its own to show. Open the steps before it in the trace below to read what it approves.</p>
       {% endif %}

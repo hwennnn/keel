@@ -63,10 +63,14 @@ def pause_run(
     note: str | None = None,
     tenant: str | None = None,
     schema: str | None = None,
+    tenant_id: str | None = None,
 ) -> Pause
 ```
 
 Pause one run, or with `tenant=` every run of that tenant; return the stored pause.
+
+`tenant_id=` is another spelling of `tenant=`, the one `run`, `list_runs` and the
+wrappers use.
 
 A running run stops at its next step boundary and reads `interrupted`; a waiting run
 keeps its status. Either way `paused` is set in `run_status`. A second pause keeps the
@@ -87,10 +91,13 @@ def resume_run(
     note: str | None = None,
     tenant: str | None = None,
     schema: str | None = None,
+    tenant_id: str | None = None,
 ) -> Pause
 ```
 
 Lift a pause on one run, or with `tenant=` on a tenant; return the pause it lifted.
+
+`tenant_id=` is another spelling of `tenant=`.
 
 The run is not started here: the next `tick`, queue pass or `run()` goes on from where
 it stopped. Resuming one run does not lift a pause on its tenant. Raises `PauseRefused`

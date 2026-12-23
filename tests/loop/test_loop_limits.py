@@ -100,7 +100,11 @@ def test_a_retry_tool_whose_nested_call_hit_the_cap_keeps_its_place(
         receipt("warm")  # $0.90 of the $1 cap
         with pytest.raises(BudgetExceeded):
             charge("4242")  # charged the card, then the receipt was refused
-        with pytest.raises(LoopLimit, match="max_repeats"):
+        # The call that ran keeps its place in the count, beside the receipt's.
+        with open_readonly(store) as reader:
+            assert len(tool_calls(reader, run_id)) == 2
+        # The cap's refusal stopped the run: the same call again is not made.
+        with pytest.raises(BudgetExceeded):
             charge("4242")
     assert charged == ["4242"]
 
@@ -117,8 +121,11 @@ def test_a_cap_refusal_before_the_function_ran_gives_the_place_back(
             fetch("b")  # another $0.60 passes the $1 cap: it never ran
         with open_readonly(store) as reader:
             assert len(tool_calls(reader, run_id)) == 1
-        cheap = durable_tool(lambda q: q, name="lookup")
-        assert cheap("c") == "c"  # the refused call's place is free again
+    # The refusal stopped the run. The next start has the refused call's place to give.
+    cheap = durable_tool(lambda q: q, name="lookup")
+    with _block(store, run_id, max_tool_calls=2):
+        fetch("a")
+        assert cheap("c") == "c"
         with pytest.raises(LoopLimit):
             cheap("d")
     assert ran == ["a"]

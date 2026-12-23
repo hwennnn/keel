@@ -6,15 +6,21 @@ from __future__ import annotations
 
 import math
 import re
+import sqlite3
 import sys
 import traceback
 from collections.abc import Iterable
 from pathlib import Path
-from urllib.parse import quote, unquote
 
 from keel.runtime.credentials import all_known_secrets, known_secrets, scrub, scrub_message
 from keel.runtime.run import check_store
-from keel.store.dialect import is_postgres, redact_dsn
+from keel.store.dialect import (
+    is_postgres,
+    keyword_dsn,
+    password_literals,
+    redact_dsn,
+    store_failure,
+)
 
 _LOOPBACK = frozenset({"127.0.0.1", "::1"})
 
@@ -312,19 +318,10 @@ def queue_size_value(value: object) -> int:
     raise ValueError(message)
 
 
-_KEYWORD_DSN = re.compile(r"(?i)(?:^|\s)(?:host|hostaddr|port|dbname|user|password|sslmode)\s*=")
-
-
-def _keyword_dsn(store: str) -> bool:
-    """True for a libpq keyword string, which is not a SQLite path."""
-
-    return "://" not in store and _KEYWORD_DSN.search(store) is not None
-
-
 def accept_store(store: str) -> str:
     """Fold and check ``store``. Does not open a connection."""
 
-    if _keyword_dsn(store):
+    if keyword_dsn(store):
         raise ServeError(1, "store looks like a keyword DSN; use a postgresql:// URL")
     try:
         return check_store(store)
@@ -342,7 +339,25 @@ def prepare_store(store: str) -> str:
     checked = accept_store(store)
     if is_postgres(checked):
         probe_postgres(checked)
+    else:
+        probe_sqlite(checked)
     return checked
+
+
+def probe_sqlite(path: str) -> None:
+    """Refuse a file that is there and is not a SQLite database. A path with no file yet is
+    fine: the first run creates the store."""
+
+    if not Path(path).is_file():
+        return
+    try:
+        conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as err:
+        raise _store_error(store_failure(path, err) or f"store {path}: {err}") from None
 
 
 def probe_postgres(url: str) -> None:
@@ -393,52 +408,6 @@ def _scrub(text: str, store: str | None) -> str:
 
     cleaned = text
     if store:
-        for literal in _password_literals(store):
+        for literal in password_literals(store):
             cleaned = cleaned.replace(literal, "***")
     return redact_dsn(cleaned)
-
-
-def _password_literals(store: str) -> list[str]:
-    """Password spellings in ``store``, raw and percent-coded, longest first.
-
-    Pieces split by ``@`` are included so a host parse that swallowed part of the password
-    cannot quote that piece.
-    """
-
-    found: list[str] = []
-
-    def add(value: str) -> None:
-        value = value.strip().strip("'\"")
-        if len(value) < 3 or value in found:
-            return
-        found.append(value)
-        decoded = unquote(value)
-        if decoded != value and len(decoded) >= 3 and decoded not in found:
-            found.append(decoded)
-        encoded = quote(value, safe="")
-        if encoded != value and len(encoded) >= 3 and encoded not in found:
-            found.append(encoded)
-
-    if "://" in store:
-        rest = store.split("://", 1)[1]
-        query = ""
-        if "?" in rest:
-            rest, query = rest.split("?", 1)
-            for value in _query_passwords(query):
-                add(value)
-        if "@" in rest:
-            userinfo, _host = rest.rsplit("@", 1)
-            if ":" in userinfo:
-                add(userinfo.split(":", 1)[1])
-            for piece in userinfo.split("@")[1:]:
-                add(piece)
-    for value in _query_passwords(store):
-        add(value)
-    found.sort(key=len, reverse=True)
-    return found
-
-
-def _query_passwords(text: str) -> list[str]:
-    """Every ``password=`` query value, through the next ``&``."""
-
-    return re.findall(r"(?i)(?:^|[?&\s])password=([^&]*)", text)

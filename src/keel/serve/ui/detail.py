@@ -15,7 +15,9 @@ from typing import Any, NamedTuple
 from markupsafe import Markup
 
 from keel._money import usd
+from keel._printed import printable
 from keel.ops.approval import ASKED_AGAIN, cut_note
+from keel.ops.approval_view import masked_note
 from keel.ops.readmodel import redact_shown
 from keel.ops.report import RunReport
 from keel.runtime.secret_names import ApprovalView
@@ -133,6 +135,9 @@ def _pre(value: object, *, limit: int = BODY_LIMIT) -> Body:
     else:
         # By name first, through the value's structure, then by pattern over the text.
         text = _redact(_text(redact_shown(value)))
+    # A control character other than a newline or a tab is written out (``keel._printed``):
+    # a right-to-left override cannot reorder what the page shows.
+    text = printable(text)
     scrubbed = "[redacted]" in text or "***" in text
     return Body(_clip(text, limit), limit, len(text) > limit, scrubbed)
 
@@ -370,6 +375,7 @@ def _input(
         return {
             "type": "asked",
             "cut": cut_note(asked),
+            "masked": masked_note(asked),
             "tool": None if asked.get("tool") is None else str(asked.get("tool")),
             "arguments": _pre(asked.get("arguments"), limit=3000),
             "shows": _pre(shows, limit=3000) if isinstance(shows, dict) else None,

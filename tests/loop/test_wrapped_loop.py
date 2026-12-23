@@ -1677,6 +1677,19 @@ with wrap_messages(FakeMessages([]), store=sys.argv[1], run_id="k1", spend_cap=1
 """
 
 
+def test_wrap_openai_takes_lease_seconds_as_wrap_messages_does(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    messages = wrap_messages(FakeMessages([]), store=store, run_id="m", spend_cap=1.0)
+    assert messages._tool_lease_seconds == 30.0
+    messages.close()
+    for wrapper, run_id in ((wrap_messages, "m5"), (wrap_openai, "o5")):
+        fake = FakeMessages([]) if wrapper is wrap_messages else FakeOpenAI()
+        with wrapper(fake, store=store, run_id=run_id, spend_cap=1.0, lease_seconds=5) as held:
+            assert held._tool_lease_seconds == 5.0
+    with wrap_openai(FakeOpenAI(), store=store, run_id="o", spend_cap=1.0) as plain:
+        assert plain._tool_lease_seconds == 30.0
+
+
 def test_a_killed_wrapped_run_reads_interrupted_once_its_lease_is_out(tmp_path: Path) -> None:
     store = str(tmp_path / "s.sqlite")
     root = str(Path(__file__).resolve().parents[2])
@@ -2000,6 +2013,79 @@ def _chat_loop(client: Any) -> list[Any]:
         messages.append({"role": "tool", "tool_call_id": "call_1", "content": "ok"})
 
 
+def _as_an_older_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dump SDK objects as a release did before it added optional fields to its blocks."""
+
+    import keel.wrappers.byo as byo
+
+    added = {"citations", "caller", "toolset_name"}
+    real = byo._json_of
+
+    def older(body: Any) -> Any:
+        if isinstance(body, dict):
+            return {
+                key: older(item)
+                for key, item in body.items()
+                if not (key in added and item is None)
+            }
+        return [older(item) for item in body] if isinstance(body, list) else body
+
+    monkeypatch.setattr(byo, "_json_of", lambda dump: older(real(dump)))
+
+
+def test_a_run_stored_under_one_sdk_version_replays_under_one_that_added_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    anthropic = pytest.importorskip("anthropic")
+    block = anthropic.types.TextBlock.construct(type="text", text="hi")
+    if "citations" not in block.model_dump(mode="json"):
+        pytest.skip("this anthropic SDK has no optional field to leave out")
+    store, seen = tmp_path / "s.sqlite", []
+    with monkeypatch.context() as patched:
+        _as_an_older_sdk(patched)
+        with wrap_messages(_anthropic_client(seen), store=store, spend_cap=1, run_id="r1") as c:
+            live = _anthropic_loop(c)
+    assert len(seen) == 2
+    # The SDK was upgraded: the same blocks now dump three more fields, all None.
+    for _ in range(2):
+        with wrap_messages(_anthropic_client(seen), store=store, spend_cap=1, run_id="r1") as c:
+            replayed = _anthropic_loop(c)
+        assert len(seen) == 2
+        assert [reply.content[0].text for reply in replayed] == ["looking", "done"]
+        assert replayed[1] == live[1]
+
+
+def test_a_run_keel_0_1_stored_with_sdk_objects_in_its_transcript_still_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("anthropic")
+    import keel.wrappers.byo as byo
+    import keel.wrappers.messages as messages_module
+
+    def as_0_1(kwargs: Any, model: str, *, ignored: Any) -> dict[str, Any]:
+        # Keel 0.1 hashed each SDK object's JSON with its None fields in it.
+        return {"request_hash": byo.hash_call(kwargs, model, ignored=ignored, nulls=True)}
+
+    store, seen = tmp_path / "s.sqlite", []
+    with monkeypatch.context() as patched:
+        patched.setattr(messages_module, "call_hashes", as_0_1)
+        with wrap_messages(_anthropic_client(seen), store=store, spend_cap=1, run_id="r1") as c:
+            live = _anthropic_loop(c)
+    assert len(seen) == 2
+    with wrap_messages(_anthropic_client(seen), store=store, spend_cap=1, run_id="r1") as c:
+        assert _anthropic_loop(c) == live
+    assert len(seen) == 2
+    # Another request at a stored turn is still refused, and nothing is sent.
+    with wrap_messages(_anthropic_client(seen), store=store, spend_cap=1, run_id="r1") as c:
+        with pytest.raises(StepMismatch):
+            c.messages.create(
+                model="claude-opus-5-5",
+                max_tokens=100,
+                messages=[{"role": "user", "content": "bye"}],
+            )
+    assert len(seen) == 2
+
+
 def test_openai_chat_loop_gets_the_sdk_objects_live_and_on_replay(tmp_path: Path) -> None:
     pytest.importorskip("openai")
     from openai.types.chat import ChatCompletion
@@ -2119,6 +2205,101 @@ def test_a_fake_answers_a_request_that_does_not_extend_the_last_in_call_order() 
         assert (first.content[0].text, second.content[0].text) == ("t0", "t1")
 
 
+@pytest.mark.parametrize("kind", ["messages", "openai"])
+def test_a_new_fake_with_the_same_script_goes_on_after_the_replayed_turns(
+    tmp_path: Path, kind: str
+) -> None:
+    """A loop that trims its history is started again in a new process: a new fake, the same
+    script. The stored turns are replayed, and the first live request, which holds only the
+    last two replies, gets the turn after them, not the turn its two replies count to."""
+
+    store = tmp_path / "s.sqlite"
+    script = [
+        ScriptedTurn(tool_calls=(ToolCall(f"c{n}", "search", json.dumps({"q": f"q{n}"})),))
+        for n in range(6)
+    ] + [ScriptedTurn(content="done")]
+    ran: list[str] = []
+
+    def search(q: str) -> str:
+        ran.append(q)
+        return "found"
+
+    tool = durable_tool(search, system="search", access="read")
+
+    def ask(client: Any, messages: list[Any]) -> tuple[Any, str | None, str | None]:
+        """The reply to keep in the history, the query it asks for, and its text."""
+
+        if kind == "openai":
+            message = client.chat.completions.create(model="gpt-5-mini", messages=messages)
+            message = message.choices[0].message
+            calls = message.tool_calls or []
+            query = json.loads(calls[0].function.arguments)["q"] if calls else None
+            return message.model_dump(exclude_none=True), query, message.content
+        reply = client.messages.create(model="claude-haiku-5-5", max_tokens=64, messages=messages)
+        uses = [block for block in reply.content if block.type == "tool_use"]
+        text = "".join(block.text for block in reply.content if block.type == "text")
+        kept = {"role": "assistant", "content": [block.model_dump() for block in reply.content]}
+        return kept, (uses[0].input["q"] if uses else None), text
+
+    def start(die_at: int | None = None) -> tuple[str | None, int]:
+        fake: Any = PlainFakeOpenAI(script) if kind == "openai" else FakeMessages(script)
+        wrapper = wrap_openai if kind == "openai" else wrap_messages
+        with wrapper(fake, store=store, spend_cap=1.0, run_id="trim") as client:
+            first = {"role": "user", "content": "go"}
+            history: list[Any] = []
+            for turn in range(8):
+                if turn == die_at:
+                    raise _Died
+                kept, query, text = ask(client, [first, *history[-4:]])
+                if query is None:
+                    return text, len(fake.calls)
+                history += [kept, {"role": "user", "content": f"result: {tool(q=query)}"}]
+        return None, len(fake.calls)
+
+    with pytest.raises(_Died):
+        start(die_at=4)
+    assert ran == ["q0", "q1", "q2", "q3"]
+    # Three live turns: the two searches the first start never made, and the answer.
+    assert start() == ("done", 3)
+    assert ran == ["q0", "q1", "q2", "q3", "q4", "q5"]
+    assert start() == ("done", 0)
+    assert run_status(store, "trim").status == "done"
+
+
+@pytest.mark.parametrize("kind", ["messages", "openai"])
+def test_a_new_fake_answers_a_second_conversation_after_a_replayed_first_one(
+    tmp_path: Path, kind: str
+) -> None:
+    """Triage, then a summary with a conversation of its own. The process dies between the
+    two; the next one replays the triage and asks a new fake for the summary only."""
+
+    store = tmp_path / "s.sqlite"
+    script = [ScriptedTurn(content="TRIAGE"), ScriptedTurn(content="SUMMARY")]
+
+    def text(client: Any, prompt: str) -> str:
+        messages = [{"role": "user", "content": prompt}]
+        if kind == "openai":
+            reply = client.chat.completions.create(model="gpt-5-mini", messages=messages)
+            return str(reply.choices[0].message.content)
+        reply = client.messages.create(model="claude-haiku-5-5", max_tokens=64, messages=messages)
+        return str(reply.content[0].text)
+
+    def start(died: bool = False) -> tuple[list[str], int]:
+        fake: Any = PlainFakeOpenAI(script) if kind == "openai" else FakeMessages(script)
+        wrapper = wrap_openai if kind == "openai" else wrap_messages
+        with wrapper(fake, store=store, spend_cap=1.0, run_id="two") as client:
+            said = [text(client, "triage the page")]
+            if died:
+                raise _Died
+            said.append(text(client, "summarise it"))
+        return said, len(fake.calls)
+
+    with pytest.raises(_Died):
+        start(died=True)
+    assert start() == (["TRIAGE", "SUMMARY"], 1)
+    assert start() == (["TRIAGE", "SUMMARY"], 0)
+
+
 def test_a_fakes_reply_dumps_as_the_sdk_objects_do_live_and_replayed(tmp_path: Path) -> None:
     """``messages.append(message.model_dump(exclude_none=True))`` is a common OpenAI loop line.
     It reads the same against the fake as against the real client."""
@@ -2160,6 +2341,98 @@ def test_a_fakes_reply_dumps_as_the_sdk_objects_do_live_and_replayed(tmp_path: P
     assert bare.choices[0].message.model_dump(exclude_none=True)["tool_calls"] == [call]
     said = FakeMessages(TOOL_TURNS).messages.create(messages=asked)
     assert said.to_dict()["stop_reason"] == "tool_use"
+
+
+def test_a_fakes_reply_has_the_fields_a_tool_loop_reads_on_the_sdk_s(tmp_path: Path) -> None:
+    """Field by field against ``openai.types.chat.ChatCompletion``, ``openai.types.responses
+    .Response`` and ``anthropic.types.Message``: what a loop reads on one is on the fake's
+    reply, bare and wrapped, and reads the same on a replay."""
+
+    asked = [{"role": "user", "content": "find x"}]
+    store = tmp_path / "s.sqlite"
+
+    def chat(reply: Any) -> list[Any]:
+        choice = reply.choices[0]
+        message = choice.message
+        assert reply.id.startswith("chatcmpl") and reply.object == "chat.completion"
+        assert isinstance(reply.created, int) and reply.model == "gpt-5-mini"
+        assert (choice.index, choice.finish_reason, choice.logprobs) == (0, "tool_calls", None)
+        assert (message.role, message.refusal, message.function_call) == ("assistant", None, None)
+        assert message.audio is None and message.annotations is None
+        assert message.tool_calls[0].id == "tu_1" and message.tool_calls[0].type == "function"
+        usage = reply.usage
+        assert usage.total_tokens == usage.prompt_tokens + usage.completion_tokens
+        assert usage.prompt_tokens_details.cached_tokens == 0
+        assert usage.completion_tokens_details.reasoning_tokens == 0
+        assert reply.system_fingerprint is None and reply.service_tier is None
+        # What goes back into the next request is unchanged by the fields read as ``None``.
+        assert "refusal" not in message.model_dump() and "refusal" not in repr(message)
+        return [reply.id, reply.model_dump()]
+
+    def responses(reply: Any) -> list[Any]:
+        assert reply.id.startswith("resp_") and reply.object == "response"
+        assert reply.status == "completed" and reply.error is None
+        assert reply.incomplete_details is None and reply.output_text == "looking"
+        assert reply.output[0].type == "function_call" and reply.output[0].call_id == "tu_1"
+        usage = reply.usage
+        assert usage.total_tokens == usage.input_tokens + usage.output_tokens
+        assert usage.input_tokens_details.cached_tokens == 0
+        assert usage.output_tokens_details.reasoning_tokens == 0
+        return [reply.id, reply.model_dump()]
+
+    def message(reply: Any) -> list[Any]:
+        assert reply.id.startswith("msg_") and reply.type == "message"
+        assert (reply.role, reply.stop_reason, reply.stop_sequence) == (
+            "assistant",
+            "tool_use",
+            None,
+        )
+        text, use = reply.content
+        assert (text.type, text.text, text.citations) == ("text", "looking", None)
+        assert (use.type, use.id, use.name, use.input) == ("tool_use", "tu_1", "look", {"q": "x"})
+        usage = reply.usage
+        assert usage.input_tokens > 0 and usage.output_tokens > 0
+        assert (usage.cache_creation_input_tokens, usage.cache_read_input_tokens) == (0, 0)
+        assert "citations" not in text.model_dump() and "citations" not in repr(text)
+        return [reply.id, reply.model_dump()]
+
+    # The bare fakes.
+    chat(PlainFakeOpenAI(TOOL_TURNS).chat.completions.create(model="gpt-5-mini", messages=asked))
+    responses(PlainFakeOpenAI(TOOL_TURNS).responses.create(model="gpt-5-mini", input="find x"))
+    message(FakeMessages(TOOL_TURNS).messages.create(model="claude-haiku-5-5", messages=asked))
+    # Wrapped: the live reply, then the replayed one, which is the same reply with the same id.
+    seen: list[list[Any]] = []
+    for _ in range(2):
+        with wrap_openai(
+            PlainFakeOpenAI(TOOL_TURNS), store=store, spend_cap=1.0, run_id="o"
+        ) as client:
+            made = [chat(client.chat.completions.create(model="gpt-5-mini", messages=asked))]
+            made += [responses(client.responses.create(model="gpt-5-mini", input="find x"))]
+        with wrap_messages(
+            FakeMessages(TOOL_TURNS), store=store, spend_cap=1.0, run_id="a"
+        ) as client:
+            made += [
+                message(
+                    client.messages.create(model="claude-haiku-5-5", max_tokens=10, messages=asked)
+                )
+            ]
+        seen.append(made)
+    assert seen[0] == seen[1]
+    # A name no SDK reply has is still an error, not a silent ``None``.
+    with pytest.raises(AttributeError, match="no attribute 'refusals'"):
+        _ = FakeMessages(TOOL_TURNS).messages.create(messages=asked).refusals
+
+
+def test_the_fakes_import_from_keel_testing_and_a_used_up_script_says_what_to_do() -> None:
+    import keel.testing as testing
+
+    for name in ("FakeLLM", "FakeMessages", "FakeOpenAI", "ScriptedTurn", "ToolCall"):
+        assert getattr(testing, name) is getattr(keel, name)
+    assert testing.ScriptExhausted is keel.ScriptExhausted
+    assert {"FakeClock", "fake_clock"} <= set(testing.__all__)
+    for fake in (FakeMessages([]).messages, PlainFakeOpenAI([]).chat.completions):
+        with pytest.raises(keel.ScriptExhausted, match=r"script has 0 turns.*add a ScriptedTurn"):
+            fake.create(messages=[{"role": "user", "content": "x"}])
 
 
 @pytest.mark.parametrize("stream", [True, 1])
@@ -2209,6 +2482,245 @@ def test_openai_stream_is_refused_before_anything_is_sent(tmp_path: Path) -> Non
     finally:
         client.close()
     assert awaitable.calls == []
+
+
+# --- the rest of the SDK client's surface: guarded, passed on, or refused by name -----------------
+
+_UNGUARDED_MESSAGES = [
+    "messages.parse",
+    "messages.batches",
+    "messages.with_raw_response",
+    "messages.with_streaming_response",
+    "with_raw_response",
+    "beta",
+    "completions",
+]
+_UNGUARDED_OPENAI = [
+    "chat.completions.parse",
+    "chat.completions.with_raw_response",
+    "chat.completions.with_streaming_response",
+    "responses.parse",
+    "responses.retrieve",
+    "responses.with_raw_response",
+    "with_raw_response",
+    "with_streaming_response",
+    "embeddings",
+    "beta",
+    "batches",
+    "images",
+    "audio",
+    "files",
+    "moderations",
+    "conversations",
+]
+
+
+def _reach(client: Any, path: str) -> Any:
+    for part in path.split("."):
+        client = getattr(client, part)
+    return client
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "path"),
+    [("wrap_messages", path) for path in _UNGUARDED_MESSAGES]
+    + [("wrap_openai", path) for path in _UNGUARDED_OPENAI],
+)
+@pytest.mark.parametrize("through", ["client", "with_options"])
+def test_a_method_keel_does_not_guard_is_refused_by_name_and_sends_nothing(
+    tmp_path: Path, wrapper: str, path: str, through: str
+) -> None:
+    fake: Any = (
+        FakeMessages(TOOL_TURNS) if wrapper == "wrap_messages" else PlainFakeOpenAI(TOOL_TURNS)
+    )
+    name = path.rpartition(".")[2]
+    with getattr(keel, wrapper)(fake, store=tmp_path / "s.sqlite", spend_cap=1.0, run_id="r") as c:
+        client = c if through == "client" else c.with_options(timeout=5)
+        with pytest.raises(keel.NotGuarded) as refused:
+            _reach(client, path)
+        said = str(refused.value)
+        # One line: the wrapper, the method, that it is not guarded, and how to call it.
+        assert "\n" not in said
+        assert f"{wrapper} does not guard client." in said and name in said
+        assert "would not be capped, recorded or replayed" in said
+        assert f"call it on the client you passed to {wrapper}" in said
+        assert isinstance(refused.value, keel.KeelError)
+        # An ``AttributeError`` too, so a library that probes for the method reads it as absent.
+        owner = _reach(client, path.rpartition(".")[0]) if "." in path else client
+        assert not hasattr(owner, name)
+        assert getattr(owner, name, "absent") == "absent"
+    assert fake.calls == []
+    assert run_status(tmp_path / "s.sqlite", "r").charged_usd == 0
+
+
+def test_a_private_name_on_a_wrapped_client_is_a_plain_attribute_error(tmp_path: Path) -> None:
+    import copy
+
+    with wrap_messages(
+        FakeMessages(TOOL_TURNS), store=tmp_path / "a.sqlite", spend_cap=1.0, run_id="r"
+    ) as messages:
+        with wrap_openai(
+            PlainFakeOpenAI(TOOL_TURNS), store=tmp_path / "o.sqlite", spend_cap=1.0, run_id="r"
+        ) as chat:
+            for client in (messages, chat, chat.chat, chat.chat.completions, chat.responses):
+                for name in ("_missing", "__deepcopy__", "_repr_html_"):
+                    with pytest.raises(AttributeError) as plain:
+                        getattr(client, name)
+                    assert not isinstance(plain.value, keel.KeelError)
+            # ``copy.copy`` probes dunder names; it must not trip over a refusal.
+            assert copy.copy(chat.chat.completions) is not None
+
+
+class _Free:
+    """What the SDK clients answer free of charge, on a fake."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, dict[str, Any]]] = []
+        self.models = SimpleNamespace(list=lambda: ["model-a"])
+        self.input_tokens = SimpleNamespace(count=lambda **kwargs: self._count("input", kwargs))
+
+    def _count(self, kind: str, kwargs: dict[str, Any]) -> int:
+        self.asked.append((kind, kwargs))
+        return 7
+
+    def count_tokens(self, **kwargs: Any) -> int:
+        return self._count("count", kwargs)
+
+
+def test_the_free_calls_go_to_the_client_as_they_are(tmp_path: Path) -> None:
+    free = _Free()
+    anthropic = FakeMessages(TOOL_TURNS)
+    anthropic.count_tokens = free.count_tokens  # type: ignore[attr-defined]
+    anthropic.models = free.models  # type: ignore[attr-defined]
+    openai = PlainFakeOpenAI(TOOL_TURNS)
+    openai.models = free.models  # type: ignore[attr-defined]
+    openai.responses.input_tokens = free.input_tokens
+    with wrap_messages(anthropic, store=tmp_path / "a.sqlite", spend_cap=1.0, run_id="r") as a:
+        for client in (a, a.with_options(timeout=5)):
+            assert client.messages.count_tokens(model="m", messages=[]) == 7
+            assert client.models.list() == ["model-a"]
+    with wrap_openai(openai, store=tmp_path / "o.sqlite", spend_cap=1.0, run_id="r") as o:
+        for client in (o, o.with_options(timeout=5)):
+            assert client.responses.input_tokens.count(model="m", input="x") == 7
+            assert client.models.list() == ["model-a"]
+    assert [kind for kind, _ in free.asked] == ["count", "count", "input", "input"]
+    # Nothing was a model turn: no call, no charge.
+    assert anthropic.calls == [] and openai.calls == []
+    assert run_status(tmp_path / "a.sqlite", "r").charged_usd == 0
+
+
+@pytest.mark.parametrize("method", ["with_options", "copy"])
+def test_with_options_returns_a_wrapped_client_of_the_same_run(tmp_path: Path, method: str) -> None:
+    asked = [{"role": "user", "content": "find x"}]
+    store = tmp_path / "s.sqlite"
+    anthropic = FakeMessages(TOOL_TURNS)
+    with wrap_messages(anthropic, store=store, spend_cap=1.0, run_id="a") as client:
+        view = getattr(client, method)(timeout=900, default_headers={"x-team": "ops"})
+        again = view.with_options(default_headers={"x-trace": "1"}, default_query={"v": "2"})
+        reply = again.messages.create(
+            model="claude-haiku-5-5",
+            max_tokens=10,
+            messages=asked,
+            extra_headers={"x-trace": "mine"},
+        )
+        assert reply.stop_reason == "tool_use"
+        # The same turn through the block's own client is the stored one: no second call.
+        client.messages.create(model="claude-haiku-5-5", max_tokens=10, messages=asked)
+        with pytest.raises(NotImplementedError, match="does not stream"):
+            view.messages.create(
+                model="claude-haiku-5-5", max_tokens=10, messages=asked, stream=True
+            )
+        with pytest.raises(NotImplementedError, match=r"messages\.stream\(\)"):
+            view.messages.stream()
+    (sent,) = anthropic.calls
+    assert sent["timeout"] == 900
+    # The view's headers go under the call's own.
+    assert sent["extra_headers"] == {"x-team": "ops", "x-trace": "mine"}
+    assert sent["extra_query"] == {"v": "2"}
+    status = run_status(store, "a")
+    assert status.settled == 1 and status.charged_usd > 0
+
+    openai = PlainFakeOpenAI(TOOL_TURNS)
+    opened = getattr(wrap_openai(openai, store=store, spend_cap=1.0, run_id="o"), method)(timeout=3)
+    # The view is the run's ``with`` block too.
+    with opened as view:
+        view.chat.completions.create(model="gpt-5-mini", messages=asked)
+        view.responses.create(model="gpt-5-mini", input="find x", timeout=1)
+        with pytest.raises(NotImplementedError, match="does not stream"):
+            view.responses.create(model="gpt-5-mini", input="find x", stream=True)
+        with pytest.raises(NotImplementedError, match=r"chat\.completions\.stream\(\)"):
+            view.chat.completions.stream()
+    assert [call["timeout"] for call in openai.calls] == [3, 1]
+    assert run_status(store, "o").status == "done"
+    assert run_status(store, "o").settled == 2
+
+    async def go() -> None:
+        awaitable = PlainFakeOpenAI(TOOL_TURNS, awaitable=True)
+        async with wrap_async_openai(awaitable, store=store, spend_cap=1.0, run_id="ao") as c:
+            await getattr(c, method)(timeout=4).chat.completions.create(
+                model="gpt-5-mini", messages=asked
+            )
+        assert awaitable.calls[0]["timeout"] == 4
+        async with wrap_async_messages(anthropic, store=store, spend_cap=1.0, run_id="aa") as c:
+            await getattr(c, method)(timeout=6).messages.create(
+                model="claude-haiku-5-5", max_tokens=10, messages=asked
+            )
+        assert anthropic.calls[-1]["timeout"] == 6
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("option", ["api_key", "base_url", "http_client", "set_default_headers"])
+def test_with_options_refuses_an_option_that_needs_another_client(
+    tmp_path: Path, option: str
+) -> None:
+    for wrapper, fake in (
+        (wrap_messages, FakeMessages(TOOL_TURNS)),
+        (wrap_openai, PlainFakeOpenAI(TOOL_TURNS)),
+    ):
+        with wrapper(fake, store=tmp_path / "s.sqlite", spend_cap=1.0, run_id="r") as client:
+            with pytest.raises(WrapError, match=rf"with_options\({option}=\).*Make the SDK client"):
+                client.with_options(**{option: "x"})
+            with pytest.raises(WrapError, match="max_retries must be"):
+                client.with_options(max_retries=-1)
+            # Left at its default, an option asks for nothing.
+            assert client.with_options(**{option: None}) is not None
+
+
+def test_a_fake_that_raises_the_sdk_s_long_call_error_gets_the_timeout_hint(
+    tmp_path: Path,
+) -> None:
+    class Long:
+        def __init__(self) -> None:
+            self.messages = self
+            self.calls: list[dict[str, Any]] = []
+
+        def create(self, **kwargs: Any) -> Any:
+            if "timeout" not in kwargs:
+                raise ValueError(
+                    "Streaming is required for operations that may take longer than 10 minutes. "
+                    "See https://example.invalid for more details"
+                )
+            self.calls.append(kwargs)
+            return FakeMessages(TOOL_TURNS).messages.create(**kwargs)
+
+    asked: dict[str, Any] = {"model": "claude-haiku-5-5", "max_tokens": 128_000}
+    asked["messages"] = [{"role": "user", "content": "x"}]
+    store = tmp_path / "s.sqlite"
+    with wrap_messages(Long(), store=store, spend_cap=50.0, run_id="r") as client:
+        with pytest.raises(keel.TimeoutRequired, match=r"create\(\.\.\., timeout=900\)"):
+            client.messages.create(**asked)
+        assert client.with_options(timeout=900).messages.create(**asked).role == "assistant"
+
+    async def go() -> None:
+        async with wrap_async_messages(Long(), store=store, spend_cap=50.0, run_id="a") as c:
+            with pytest.raises(keel.TimeoutRequired, match="The SDK sent nothing"):
+                await c.messages.create(**asked)
+
+    asyncio.run(go())
+    # Another ``ValueError`` is not rewritten.
+    with pytest.raises(ValueError, match="needs a run_id"):
+        wrap_messages(Long(), store=store, spend_cap=1.0, run_id=" ")
 
 
 # --- a stop ends the block: a loop that catches it cannot go on -----------------------------------
@@ -2431,18 +2943,24 @@ def test_a_loop_limit_the_loop_caught_stops_the_block_and_the_run_reads_failed(s
     assert (ran, client.calls) == (["a"], [])
 
 
-def test_a_cap_refusal_stops_the_block_only_when_a_model_call_was_refused(store: str) -> None:
+def test_a_cap_refusal_stops_the_block_whichever_call_was_refused(store: str) -> None:
     ran: list[str] = []
     free = durable_tool(lambda: ran.append("free"), name="free")
     dear = durable_tool(lambda: ran.append("dear"), name="dear", cost=5.0)
-    # A priced tool that does not fit is the tool's refusal: the loop may tell the model.
+    # A priced tool that does not fit stops the run, as the docs say every stop does: a loop
+    # that swallowed the refusal sends no further model call and runs no further tool.
     client = FakeMessages([ScriptedTurn(content="hi")])
     with wrap_messages(client, store=store, run_id="tool", spend_cap=1.0) as guarded:
-        with pytest.raises(BudgetExceeded):
+        with pytest.raises(BudgetExceeded) as capped:
             dear()
-        guarded.messages.create(model=HAIKU, max_tokens=8, messages=_HI)
-        free()
-    assert (run_status(store, "tool").status, len(client.calls), ran) == ("done", 1, ["free"])
+        with pytest.raises(BudgetExceeded) as again:
+            guarded.messages.create(model=HAIKU, max_tokens=8, messages=_HI)
+        assert again.value is capped.value
+        with pytest.raises(BudgetExceeded):
+            free()
+    status = run_status(store, "tool")
+    assert (status.status, status.stopped_by_cap) == ("failed", True)
+    assert (client.calls, ran) == ([], [])
     # A model call that does not fit stops the run: nothing after it runs.
     client = FakeMessages([ScriptedTurn(content="hi")])
     with wrap_messages(client, store=store, run_id="model", spend_cap=0.0000001) as guarded:
@@ -2453,7 +2971,7 @@ def test_a_cap_refusal_stops_the_block_only_when_a_model_call_was_refused(store:
         assert again.value is capped.value
     status = run_status(store, "model")
     assert (status.status, status.stopped_by_cap) == ("failed", True)
-    assert (client.calls, ran) == ([], ["free"])
+    assert (client.calls, ran) == ([], [])
 
 
 def test_a_stop_in_an_as_run_block_refuses_the_next_complete(store: str) -> None:
@@ -2717,3 +3235,162 @@ def test_the_report_says_a_tool_ran_again_after_a_call_that_did_not_finish(
     assert tool()("A100") == "paid" and len(paid) == 2
     (step,) = run_report(store, "r")["steps"]
     assert len(step["attempts"]) == 2
+
+
+# --- an operator and a wrapped run after a failure or a crash -----------------------------------
+
+
+def _follow_up_task(sent: list[str], down: list[bool]):
+    """A task function: one model turn, then a ``send`` tool that fails while ``down``."""
+
+    @durable_tool(system="mail")
+    def send(to: str) -> str:
+        if down:
+            raise ConnectionError("mail server is down")
+        sent.append(to)
+        return "sent"
+
+    def follow_up(call) -> str:
+        with wrap_messages(
+            FakeMessages([ScriptedTurn(content="Hi")]),
+            store=call.store,
+            run_id=call.run_id,
+            spend_cap=0.10,
+            task="follow_up",
+        ) as client:
+            said = [{"role": "user", "content": "x"}]
+            client.messages.create(model="claude-haiku-5-5", max_tokens=100, messages=said)
+            return send("ana")
+
+    return {"follow_up": follow_up}
+
+
+def test_a_retried_wrapped_run_reads_done_once_a_start_carried_the_retry_out(store: str) -> None:
+    sent: list[str] = []
+    down = [True]
+    tasks = _follow_up_task(sent, down)
+    with pytest.raises(ConnectionError):
+        start_run(tasks, "follow_up", "e1", store=store)
+    down.clear()
+    # The stored error replays, so the retry is the way on.
+    with pytest.raises(ConnectionError):
+        start_run(tasks, "follow_up", "e1", store=store)
+    keel.retry_from(store, "e1", "tool:send:0", by="sam")
+    assert run_status(store, "e1").status == "queued"
+    assert [(t.run_id, t.outcome) for t in tick(tasks, store)] == [("e1", "done")]
+    assert sent == ["ana"]
+    status = run_status(store, "e1")
+    assert (status.status, status.ready) == ("done", False)
+    # Nothing is left for the next tick to start.
+    assert tick(tasks, store) == []
+    assert sent == ["ana"]
+
+
+def test_a_retried_wait_with_no_block_reads_waiting_once_it_is_asked_again(
+    store: str, clock
+) -> None:
+    with pytest.raises(RunSuspended):
+        wait_for("go", store=store, run_id="solo", timeout=5)
+    clock.advance(6)
+    with pytest.raises(keel.WaitTimedOut):
+        wait_for("go", store=store, run_id="solo", timeout=5)
+    assert run_status(store, "solo").status == "failed"
+    keel.retry_from(store, "solo", "go", by="sam")
+    assert run_status(store, "solo").status == "queued"
+    # No block opens this run: the call itself is the run starting again.
+    with pytest.raises(RunSuspended):
+        wait_for("go", store=store, run_id="solo", timeout=5)
+    assert run_status(store, "solo").status == "waiting"
+
+
+def test_a_tool_call_that_died_after_its_write_is_in_show_and_the_report(
+    store: str, clock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world: list[str] = []
+
+    def write(to: str) -> str:
+        world.append(to)
+        raise SystemExit(9)  # the process dies after the write, before the checkpoint
+
+    def loop(tool: Any) -> None:
+        with wrap_messages(
+            FakeMessages([ScriptedTurn(content="Hi")]), store=store, run_id="r", spend_cap=0.5
+        ) as client:
+            said = [{"role": "user", "content": "x"}]
+            client.messages.create(model="claude-haiku-5-5", max_tokens=100, messages=said)
+            tool("ana")
+
+    for case, more in (("held", {}), ("reserved", {"reconcile": lambda to: None})):
+        world.clear()
+        run_id = "r"
+        tool = durable_tool(write, name=f"write_{case}", system="mail", lease_seconds=5, **more)
+        with pytest.raises(SystemExit):
+            loop(tool)
+        clock.advance(6)  # the lease has run out: nothing holds the step any more
+        assert world == ["ana"]
+        steps = {step["name"]: step for step in run_report(store, run_id)["steps"]}
+        call = steps[f"tool:write_{case}:0"]
+        assert (call["kind"], call["tool"], call["status"]) == ("tool", f"write_{case}", "started")
+        assert f"**tool:write_{case}:0** (tool write_{case}): started, not finished." in (
+            render_report(run_report(store, run_id))
+        )
+        _body, text = _show(store, run_id, capsys)
+        assert f"  tool tool:write_{case}:0 started" in text.splitlines()
+    # A cancel does not hide it either.
+    keel.cancel_run(store, "r", by="sam")
+    names = [step["name"] for step in run_report(store, "r")["steps"]]
+    assert "tool:write_held:0" in names and "tool:write_reserved:0" in names
+
+
+def test_a_block_that_dies_as_it_opens_leaves_no_run_that_reads_done(
+    store: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import keel.runtime.control as control
+
+    def die(*args: object, **kwargs: object) -> None:
+        raise SystemExit(9)  # the process dies between the cap and the open mark
+
+    with monkeypatch.context() as patched:
+        patched.setattr(control, "_write_lease", die)
+        with pytest.raises(SystemExit):
+            with _opened("messages", store, "r1"):
+                raise AssertionError("the block never opened")
+    # One transaction holds the cap and the open mark, so neither is stored.
+    assert run_status(store, "r1").status is None
+    with pytest.raises(keel.UnknownRun):
+        run_report(store, "r1")
+    with _opened("openai", store, "r1"):
+        assert run_status(store, "r1").status == "running"
+    assert run_status(store, "r1").status == "done"
+
+
+@pytest.mark.parametrize("kind", ["messages", "openai"])
+def test_the_blocks_lease_seconds_is_the_lease_of_the_tools_called_in_it(
+    store: str, clock, kind: str
+) -> None:
+    def pay() -> str:
+        if not paid:
+            paid.append("died")
+            raise SystemExit(9)
+        return "paid"
+
+    paid: list[str] = []
+    tool = durable_tool(pay, name="pay", cost=0.01)
+    own = durable_tool(pay, name="pay_own", cost=0.01, lease_seconds=60)
+    with pytest.raises(SystemExit):
+        with _opened(kind, store, "r", lease_seconds=2):
+            tool()
+    clock.advance(1)
+    with pytest.raises(LeaseHeld), _opened(kind, store, "r", lease_seconds=2):
+        tool()
+    clock.advance(2)  # past the block's 2 seconds, far inside the default 30
+    with _opened(kind, store, "r", lease_seconds=2):
+        assert tool() == "paid"
+    # A tool's own lease_seconds still wins over the block's.
+    paid.clear()
+    with pytest.raises(SystemExit):
+        with _opened(kind, store, "own", lease_seconds=2):
+            own()
+    clock.advance(3)
+    with pytest.raises(LeaseHeld), _opened(kind, store, "own", lease_seconds=2):
+        own()

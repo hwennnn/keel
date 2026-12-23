@@ -26,7 +26,8 @@ if TYPE_CHECKING:
     from keel.runtime.tool_step import Retry
     from keel.wrappers.middleware import RetryLayer
 
-    _Retrying = TypeVar("_Retrying", Retry, RetryLayer)
+
+_Retrying = TypeVar("_Retrying", "Retry", "RetryLayer")
 
 TOOL_LEASE_SECONDS = 30.0
 
@@ -37,7 +38,11 @@ _tool_lease = TOOL_LEASE_SECONDS
 def utcnow() -> datetime:
     """The time a lease is stamped and compared with: UTC wall time, or the test's clock."""
 
-    return datetime.now(UTC) if _now is None else _now()
+    if _now is None:
+        return datetime.now(UTC)
+    now = _now()
+    # A test's clock may be in another zone. Stored times are UTC, whoever wrote them.
+    return now if now.tzinfo is None else now.astimezone(UTC)
 
 
 def epoch() -> float | None:

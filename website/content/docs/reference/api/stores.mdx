@@ -37,6 +37,15 @@ def grants_sql(
 
 The same statements as :func:`grant_statements`, one per line.
 
+### `NoCatalog`
+
+```python
+from keel import NoCatalog
+class NoCatalog(SchemaMismatch)
+```
+
+`verify` found no catalog at all: a store nothing has created yet.
+
 ### `prune_runs`
 
 ```python
@@ -104,6 +113,28 @@ What a prune removed, or with `dry_run` what it would remove.
 `rolled_up_usd` is the spend moved into the kept totals. `skipped` counts the runs
 left alone, by reason.
 
+### `RunPruned`
+
+```python
+from keel import RunPruned
+class RunPruned(KeelError, ValueError)
+```
+
+`keel runs prune` removed this run id, so it cannot be started again.
+
+Its tombstone keeps late bills counted toward its tenant. Start a new run id.
+
+### `SchemaMismatch`
+
+```python
+from keel import SchemaMismatch
+class SchemaMismatch(KeelError, RuntimeError)
+```
+
+The database is not at the catalog version, or predates it.
+
+`verify` raises this and does not create or alter anything.
+
 ### `Store`
 
 ```python
@@ -134,7 +165,31 @@ Args:
     schema: Postgres schema, `keel` when omitted. Ignored on SQLite.
     policy: A `Policy` whose role must allow `migrate`.
 
-Only the methods shown are public. Every other method and attribute is internal and can change in a 0.x release.
+Only the methods shown are public. Every other method and attribute is internal and can change in any release.
+
+### `StoreUnavailable`
+
+```python
+from keel import StoreUnavailable
+class StoreUnavailable(KeelError)
+```
+
+The store could not be read or written for as long as Keel waits for it.
+
+A SQLite file stayed locked by another connection (a `sqlite3` shell, a database
+browser, a backup or a slow read), or the Postgres server could not be reached. Keel
+tries such a call again for `KEEL_STORE_WAIT_SECONDS` (30 unset) before it raises this,
+so a lock or a restart of a few seconds costs a run nothing.
+
+What was stored before stays stored. A step whose tool had run and whose result could not
+be stored has no outcome on record, as after a crash at that point: the next start asks
+the tool's `reconcile` first, and calls the function again only when there is none or
+it finds nothing. `Retry` does not run the step again in the same start, and inside a
+wrapped block every later call raises this same error, so a loop that hands errors to
+the model cannot make the call again under a new step. The error is
+also the driver's own (`sqlite3.OperationalError` or `psycopg.OperationalError`), so
+code that caught that still does. `store` is the store with any password hidden and
+`waited` the seconds Keel waited.
 
 ### `TraceLog`
 
@@ -147,7 +202,7 @@ class TraceLog(store: Store)
 
 Spans for every run in one store. The id is chosen by the caller.
 
-Only the methods shown are public. Every other method and attribute is internal and can change in a 0.x release.
+Only the methods shown are public. Every other method and attribute is internal and can change in any release.
 
 ### `UnknownStore`
 

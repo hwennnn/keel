@@ -38,7 +38,7 @@ from keel.errors import (
 from keel.ops.actions import cancel_run
 from keel.ops.approval import approve, deny, missing_request
 from keel.ops.pause import is_paused
-from keel.runtime.control import view_run
+from keel.runtime.control import HOST_TEMPORAL, run_host, view_run
 from keel.runtime.credentials import (
     SCRUB_HEAD,
     known_secrets,
@@ -472,7 +472,12 @@ def _attempt(
             public_message(str(invalid), tenant), type=INVALID_RUN_ID, non_retryable=True
         ) from None
     try:
-        result = _run_when_free(app, run_id, given, stop)
+        # Stored with the run: Temporal starts its attempts, so ``tick`` leaves it alone.
+        hosted = run_host.set(HOST_TEMPORAL)
+        try:
+            result = _run_when_free(app, run_id, given, stop)
+        finally:
+            run_host.reset(hosted)
     except ApplicationError as exc:
         if os.getpid() != started:
             raise

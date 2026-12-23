@@ -107,14 +107,29 @@ def approval_label(approval: str, tool: str, index: int | str) -> str:
     """The name of one tool call's approval (``durable_tool(approval=)``).
 
     ``{approval}.{tool}.{call id}`` for a call keyed by an id, else ``{approval}.{tool}.{n}``
-    for the tool's n-th call in the run. The tool's name is in both, so two tools that share
+    for the tool's n-th call in the run. An id that is all digits is written ``id-{call id}``,
+    so it is never read as a place. The tool's name is in both, so two tools that share
     an approval name and a call id never share a decision. ``approve`` and ``deny`` take this
     name, or the bare ``approval`` with the id of the call's request (``pending_approvals``).
     """
 
     if isinstance(index, str):
-        return f"{approval}.{tool}.{index.removeprefix('id-')}"
+        call_id = index.removeprefix("id-")
+        if index != call_id and call_id.isascii() and call_id.isdigit():
+            # An id that is all digits would read as a place: ``review.pay.0`` is the tool's
+            # first call with no id. The call with the id ``0`` keeps its ``id-``, so the two
+            # never share one decision.
+            return f"{approval}.{tool}.{index}"
+        return f"{approval}.{tool}.{call_id}"
     return f"{approval}.{tool}.{index}"
+
+
+def step_approval_label(approval: str, tool: str, step: str) -> str:
+    """The name of a ``run()`` tool step's own approval (``Tool(approval=)``):
+    ``{approval}.{tool}.{step}``, with the step's name as it is written, so the steps ``id-a``
+    and ``a`` never share one decision."""
+
+    return f"{approval}.{tool}.{step}"
 
 
 def wait_key(run: str, name: str, index: int) -> str:

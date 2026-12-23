@@ -30,12 +30,20 @@ from keel.errors import (
     SignalConflict,
     WaitTimedOut,
 )
-from keel.runtime.control import ConnReader, fence_done_run, stored_task, view_run, wait_due
+from keel.runtime.control import (
+    ConnReader,
+    fence_done_run,
+    refuse_other_schema,
+    stored_task,
+    view_run,
+    wait_due,
+)
 from keel.runtime.keys import check_name, check_run_id, packed, signal_key, wait_key
 from keel.runtime.tool_run import ToolRun, stopping, tool_run
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, prefix_range, store_path
 from keel.store.idempotency import put_completed
+from keel.store.patience import rerun
 from keel.store.readonly import open_readonly
 from keel.store.types import Conn, Row
 
@@ -223,11 +231,28 @@ def store_signal(
         encode,
         f"{label} is not JSON. Pass encode to signal and decode to wait_for, or pass a JSON value.",
     )
+    path = store_path(store, "signal")
+    _keep_signal(path, schema, run, label, slot, ident, stored, decision, call_hash, request, also)
+
+
+@rerun
+def _keep_signal(
+    path: str,
+    schema: str | None,
+    run: str,
+    label: str,
+    slot: int | None,
+    ident: str | None,
+    stored: Any,
+    decision: bool,
+    call_hash: str | None,
+    request: str | None,
+    also: Callable[[Conn, Store], None] | None,
+) -> None:
+    """``store_signal``'s one transaction. ``also`` is Keel's own and only writes on ``conn``."""
+
     canonical = _canonical(stored)
-    with (
-        Store(store_path(store, "signal"), schema=schema, policy=None) as db,
-        db.transaction() as conn,
-    ):
+    with Store(path, schema=schema, policy=None) as db, db.transaction() as conn:
         if _cancel_row(conn, run):
             what = "signal"
             if decision:
@@ -329,6 +354,7 @@ def _wait(
         raise RunSuspended(state.run_id, key, label)
 
 
+@rerun
 def _decide(
     db: Store,
     key: str,
@@ -552,6 +578,7 @@ def resolve_run(
         return current
     # Not remembered: the next call starts at the index a new process would, so a resume finds
     # the stored row.
+    refuse_other_schema("a wait outside run()")
     return ToolRun(path, run)
 
 

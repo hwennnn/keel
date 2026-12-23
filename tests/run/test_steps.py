@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from tests.fake_systems import FakeAccounts, FakeChat, FakeHR
+from tests.left_by_0_1 import store_reply
 from tests.race import Worker
 from tests.serve_support import _bearer, _call, _post, _start
 from tests.support import asked_request, expire_spend, request_of, store_case, wait_until
@@ -42,13 +43,12 @@ from keel import (
     wrap,
 )
 from keel._clock import override_clock, with_retry_clock
-from keel.errors import Fenced, LeaseHeld
+from keel.errors import Fenced, LeaseHeld, StoreUnavailable
 from keel.llm.retry import CallError, RetryPolicy
 from keel.llm.types import Completion, CompletionRequest, Message
 from keel.ops.approval import ApprovedForOtherArguments
 from keel.ops.cli import main as runs_main
 from keel.ops.tick import start_run
-from keel.runtime import model_step
 from keel.runtime import run as run_module
 from keel.runtime import steps as steps_module
 from keel.runtime.control import record_cap
@@ -373,16 +373,12 @@ def test_a_try_whose_reservation_is_later_released_charged_nothing(
     """The store fails after the model replied; the next start settles a reservation of its own."""
 
     store = str(tmp_path / "run.sqlite")
-    renew, calls = SpendLedger.renew_hold, []
 
-    def renew_once_broken(self, *args, **kwargs):
-        calls.append(args)
-        if len(calls) == 2:
-            raise ConnectionError("the store went away")
-        return renew(self, *args, **kwargs)
+    def away(self, *args, **kwargs):
+        raise StoreUnavailable("the store went away")
 
-    monkeypatch.setattr(SpendLedger, "renew_hold", renew_once_broken)
-    with pytest.raises(ConnectionError):
+    with monkeypatch.context() as patch, pytest.raises(StoreUnavailable):
+        patch.setattr(SpendLedger, "finish", away)
         _welcome(store, lambda step: "Welcome, Sam!")
     expire_spend(store, "onboard-1")
     assert _welcome(store, lambda step: "Welcome, Sam!").status == "done"
@@ -398,7 +394,7 @@ def test_a_charge_settled_by_a_worker_that_died_is_reported_by_the_try_that_fini
         pass
 
     store = str(tmp_path / "run.sqlite")
-    finish, calls = model_step._settle, []
+    finish, calls = SpendLedger.finish, []
 
     def die_after_settle(*args, **kwargs):
         finish(*args, **kwargs)
@@ -408,10 +404,10 @@ def test_a_charge_settled_by_a_worker_that_died_is_reported_by_the_try_that_fini
         calls.append(step)
         return "Welcome, Sam!"
 
-    monkeypatch.setattr(model_step, "_settle", die_after_settle)
+    monkeypatch.setattr(SpendLedger, "finish", die_after_settle)
     with pytest.raises(Killed):
         _welcome(store, model)
-    monkeypatch.setattr(model_step, "_settle", finish)
+    monkeypatch.setattr(SpendLedger, "finish", finish)
     assert _welcome(store, model).status == "done"
 
     assert len(calls) == 1
@@ -834,7 +830,9 @@ class _Counted:
         return f"{self.name} wrote {step.step}"
 
 
-@pytest.mark.parametrize("point", ["before_reply", "before_settle", "after_settle"])
+@pytest.mark.parametrize(
+    "point", ["before_reply", "before_settle", "stored by 0.1", "after_settle"]
+)
 def test_after_a_crash_a_rebuilt_task_changes_only_the_steps_not_yet_paid_for(
     tmp_path: Path, backend: str, point: str
 ) -> None:
@@ -843,25 +841,28 @@ def test_after_a_crash_a_rebuilt_task_changes_only_the_steps_not_yet_paid_for(
     A reply stored before the crash is kept, charged once and named for the old model.
     """
 
-    store, run_id = store_case(tmp_path, backend, f"crash-{point}")
+    store, run_id = store_case(tmp_path, backend, f"crash-{point.replace(' ', '-')}")
     old = {name: _Counted(f"old-{name}") for name in ("a", "b", "c")}
     new = {name: _Counted(f"new-{name}") for name in ("a", "b2", "c")}
     steps = (Step("classify", model="a"), Step("write", model="b"), Step("sign", model="c"))
     rebuilt = (Step("classify", model="a"), Step("write", model="b2"), Step("sign", model="c"))
 
-    with pytest.raises(RunCrash), _crash_at(point, "write"):
+    by_old = point == "stored by 0.1"
+    with pytest.raises(RunCrash), _crash_at("before_settle" if by_old else point, "write"):
         _triage(store, run_id, old, steps=steps, model=None)
+    if by_old:
+        store_reply(store, f"{run_id}:write", "old-b wrote write")
     expire_spend(store, run_id)
     result = _triage(store, run_id, new, steps=rebuilt, model=None)
 
     assert result.status == "done"
-    kept = point != "before_reply"
+    kept = point in ("stored by 0.1", "after_settle")
     assert result.outputs == {
         "classify": {"text": "old-a wrote classify"},
         "write": {"text": ("old-b" if kept else "new-b2") + " wrote write"},
         "sign": {"text": "new-c wrote sign"},
     }
-    assert [model.calls for model in old.values()] == [1, 1 if kept else 0, 0]
+    assert [model.calls for model in old.values()] == [1, 0 if point == "before_reply" else 1, 0]
     assert [model.calls for model in new.values()] == [0, 0 if kept else 1, 1]
     status = run_status(store, run_id)
     assert (status.settled_usd, status.reserved) == (pytest.approx(0.03), 0)
@@ -966,7 +967,11 @@ def test_two_workers_call_each_steps_model_once(tmp_path: Path, backend: str) ->
     assert settled == pytest.approx(_price(CHEAP) + _price(STRONG))
 
 
-def test_a_credential_in_a_model_name_is_not_stored(tmp_path: Path) -> None:
+def test_a_credential_in_a_model_name_is_not_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KEEL_PRICE_IN_PER_MTOK", "1")
+    monkeypatch.setenv("KEEL_PRICE_OUT_PER_MTOK", "1")
     token = "tok-HR-9f8e7d"
     store = str(tmp_path / "secret.sqlite")
     leaky = _Client(f"gateway/{token}", "hello")

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import contextvars
 import json
+import os
 import signal
 import socket
 import sqlite3
@@ -1062,10 +1063,17 @@ def test_a_run_a_peer_is_running_is_not_started_again(tmp_path: Path) -> None:
     # time; the run's own step lease keeps the second from starting it.
     queue = {"workers": 1, "queue": True, "lease_seconds": 6}
     with _child(store, **queue) as left, _child(store, **queue) as right:
+
+        def busy() -> int:
+            return sum(int(_pool(one.base)[1].get("busy") or 0) for one in (left, right))
+
         assert _post(left.base, {"task": "slow", "run_id": "live", "input": {"sleep": 4}})[0] == 202
-        assert _until(lambda: _pool(left.base)[1].get("busy") == 1, 8)
+        assert _until(lambda: busy() >= 1, 8)
         time.sleep(7.0)
-        assert _pool(right.base)[1].get("busy") == 0
+        # The queue is the store's, so either server may be the one that took the job. Past
+        # the first lease one of them is running it and the other is not: a server that asks
+        # for the job is busy only for the moment it takes to be refused.
+        assert _until(lambda: busy() == 1, 2)
         assert _until(lambda: run_status(str(store), "live", spend_cap=1.0).settled >= 2, 20)
         assert _settled_steps(str(store), "live", None) == ["answer", "next"]
 
@@ -1567,6 +1575,53 @@ def test_an_accepted_run_with_no_server_is_shown_flagged_and_started_by_tick(
         assert job_view(store, "q1") is None
         done = run_view(store, "q1")
         assert (done["status"], done["tenant"]) == ("done", "acme")
+        found = _health_of(store)
+        assert (found.ok, found.queued, found.unserved) == (True, 0, ())
+        assert tick(tasks, store) == []
+
+
+def test_a_run_tick_finishes_after_its_queue_server_died_in_it_reads_done(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = str(tmp_path / "queue.sqlite")
+    dying = [False]
+
+    def model(step) -> str:
+        if step.step == "second" and dying[0]:
+            os._exit(9)  # kill -9 of the queue server, inside the run
+        return "ok"
+
+    def slow(call: Call) -> RunResult:
+        steps = (Step("first"), Step("second"))
+        return run(
+            name="slow", goal="g", steps=steps, store=call.store, model=model, run_id=call.run_id
+        )
+
+    tasks = {"slow": slow}
+    with fake_clock() as clock:
+        assert enqueue(store, limit=8, task="slow", run_id="z1", data={}) == "accepted"
+        assert stamp_served(store)
+        # The server's worker took the job, started the run and died in its second step.
+        child = os.fork()
+        if child == 0:
+            dying[0] = True
+            try:
+                slow(Call(store=store, run_id="z1", input={}, spend_cap=1.0, account_cap=None))
+            finally:
+                os._exit(1)
+        assert os.waitpid(child, 0)[1] >> 8 == 9
+        assert run_view(store, "z1")["status"] == "running"
+        clock.advance(seconds=40)  # past the lease, and still under the minute of ``unserved``
+        (ticked,) = tick(tasks, store)
+        assert (ticked.run_id, ticked.outcome) == ("z1", "done")
+        # The start that finished the run was the job's: the run reads done everywhere.
+        assert job_view(store, "z1") is None
+        assert run_view(store, "z1")["status"] == "done"
+        assert run_status(store, "z1").status == "done"
+        assert runs_main(["list", "--json", "--store", store]) == 0
+        (listed,) = json.loads(capsys.readouterr().out)["runs"]
+        assert (listed["run_id"], listed["status"]) == ("z1", "done")
+        clock.advance(minutes=2)
         found = _health_of(store)
         assert (found.ok, found.queued, found.unserved) == (True, 0, ())
         assert tick(tasks, store) == []

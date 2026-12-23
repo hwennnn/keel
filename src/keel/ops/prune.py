@@ -40,6 +40,7 @@ from typing import Final
 
 from keel._checks import as_utc, require_text
 from keel._money import usd
+from keel._units import Spent, units
 from keel.ops.actions import open_existing
 from keel.ops.readmodel import all_run_ids
 from keel.runtime.control import RunView, done_fence_key, view_run
@@ -50,6 +51,7 @@ from keel.spend.ledger import HOLD_PROVIDER, subtree_sql
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, prefix_range
 from keel.store.events import Event, EventLog
+from keel.store.patience import rerun
 from keel.store.types import Conn, Row
 
 # The statuses a prune may remove. A waiting, queued, running or interrupted run can go on.
@@ -351,6 +353,7 @@ def _where(run: str) -> dict[str, tuple[str, tuple[object, ...]]]:
     }
 
 
+@rerun
 def _remove(db: Store, batch: list[_Tree], result: PruneResult) -> None:
     """Delete one batch of trees in one transaction, or count its rows for a dry run.
 
@@ -378,7 +381,7 @@ def _remove(db: Store, batch: list[_Tree], result: PruneResult) -> None:
         kept = 0
         with db.transaction() as conn:
             read = _Read(db, conn)
-            at = db.clock().isoformat()
+            at = _now(db)
             for tree in batch:
                 # The transaction holds the write lock, so what is true now stays true until
                 # the rows are gone.
@@ -417,7 +420,7 @@ class _Counted:
     at: str
     tokens_in: int
     tokens_out: int
-    cost: float
+    cost: Spent
 
 
 def _counted(read: _Read, run: str, now: str) -> list[_Counted]:
@@ -436,22 +439,31 @@ def _counted(read: _Read, run: str, now: str) -> list[_Counted]:
         "AND NOT (status = 'reserved' AND lease_expires_at IS NOT NULL)",
         (run, HOLD_PROVIDER),
     )
-    parts: dict[tuple[str, str, str], list[float]] = {}
+    parts: dict[tuple[str, str, str], list[int]] = {}
     for row in rows:
         status = str(row["status"])
         at = now if status == "reserved" else _day_of(row["at"])
-        part = parts.setdefault((str(row["provider"]), status, at), [0, 0, 0.0])
+        part = parts.setdefault((str(row["provider"]), status, at), [0, 0, 0])
         part[0] += int(row["input_tokens"] or 0)
         part[1] += int(row["output_tokens"] or 0)
-        part[2] += float(row["cost_usd"] or 0.0)
+        part[2] += units(float(row["cost_usd"] or 0.0))
     return [
-        _Counted(provider, status, at, int(tokens_in), int(tokens_out), float(cost))
+        _Counted(provider, status, at, tokens_in, tokens_out, Spent(cost))
         for (provider, status, at), (tokens_in, tokens_out, cost) in sorted(parts.items())
     ]
 
 
-# A settled row whose time does not parse is kept in a window no cap reads today.
-_NO_DAY: Final = datetime(1970, 1, 1, tzinfo=UTC)
+# A settled row whose time does not parse counts in every window, before the prune
+# (``keel.store.dialect.utc_time``) and after it.
+_NO_DAY: Final = datetime(9999, 12, 31, tzinfo=UTC)
+
+
+def _now(db: Store) -> str:
+    """The store's clock as every time is stored: ISO text in UTC."""
+
+    stamp = as_utc(db.clock().isoformat())
+    assert stamp is not None
+    return stamp.astimezone(UTC).isoformat()
 
 
 def _day_of(raw: object) -> str:
@@ -485,20 +497,22 @@ def _roll_up(db: Store, conn: Conn, run: str, tenant: str) -> float:
 
     kept = f"{ROLLUP_RUN}|{tenant}" if tenant else ROLLUP_RUN
     moved = 0.0
-    now = db.clock().isoformat()
+    now = _now(db)
     for part in _counted(_Read(db, conn), run, now):
-        if part.cost == 0 and not part.tokens_in and not part.tokens_out:
+        if not part.cost.units and not part.tokens_in and not part.tokens_out:
             continue
         moved += part.cost
         if part.status == "reserved":
             found = conn.execute(
-                "SELECT id FROM spend WHERE run_id = ? AND provider = ? AND status = 'reserved' "
+                "SELECT id, cost_usd FROM spend "
+                "WHERE run_id = ? AND provider = ? AND status = 'reserved' "
                 "AND lease_expires_at IS NULL ORDER BY id LIMIT 1",
                 (kept, part.provider),
             ).fetchone()
         else:
             found = conn.execute(
-                "SELECT id FROM spend WHERE run_id = ? AND provider = ? AND status = 'settled' "
+                "SELECT id, cost_usd FROM spend "
+                "WHERE run_id = ? AND provider = ? AND status = 'settled' "
                 "AND at = ? ORDER BY id LIMIT 1",
                 (kept, part.provider, part.at),
             ).fetchone()
@@ -512,15 +526,17 @@ def _roll_up(db: Store, conn: Conn, run: str, tenant: str) -> float:
                     part.provider,
                     part.tokens_in,
                     part.tokens_out,
-                    part.cost,
+                    float(part.cost),
                     part.status,
                 ),
             )
         else:
+            # Added in whole units, as the caps count: a sum of floats would drift.
+            total = Spent(units(found["cost_usd"]) + part.cost.units)
             conn.execute(
                 "UPDATE spend SET input_tokens = input_tokens + ?, "
-                "output_tokens = output_tokens + ?, cost_usd = cost_usd + ? WHERE id = ?",
-                (part.tokens_in, part.tokens_out, part.cost, found["id"]),
+                "output_tokens = output_tokens + ?, cost_usd = ? WHERE id = ?",
+                (part.tokens_in, part.tokens_out, float(total), found["id"]),
             )
     if tenant and moved:
         key = tenant_key(tenant, kept)

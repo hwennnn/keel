@@ -38,10 +38,10 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import Any, TypedDict
 
 from keel._checks import as_dollars, dollars
-from keel.errors import BudgetExceeded, LeaseHeld, StepMismatch, WrapError
+from keel.errors import BudgetExceeded, LeaseHeld, StepMismatch, UnknownPrice, WrapError
 from keel.llm.adapters import (
     ProviderCompletion,
     anthropic_completion,
@@ -50,8 +50,17 @@ from keel.llm.adapters import (
 )
 from keel.llm.counts import counts_missing, reported_count
 from keel.llm.fake import FakeLLM
+from keel.llm.retry_policy import Clock, RetryPolicy
 from keel.llm.step_bind import late_recorder
-from keel.llm.types import Completion, CompletionRequest, Middleware, Model, Next, call_model
+from keel.llm.types import (
+    Completion,
+    CompletionRequest,
+    Middleware,
+    Model,
+    Next,
+    call_model,
+    same_request,
+)
 from keel.policy import Policy
 from keel.runtime.control import (
     TENANT_CAP,
@@ -59,6 +68,7 @@ from keel.runtime.control import (
     done_guard,
     record_cap,
     record_loop_run,
+    refuse_other_schema,
 )
 from keel.runtime.credentials import known_secrets
 from keel.runtime.held import held_step, moment
@@ -72,12 +82,17 @@ from keel.spend.caps import (
     naming_caps,
     no_window,
     reset_tenant_cap,
-    tightest,
 )
-from keel.spend.guard import DEFAULT_MAX_OUTPUT_TOKENS, SpendGuard, estimate_input_tokens
+from keel.spend.guard import (
+    SpendGuard,
+    account_cap_for,
+    estimate_input_tokens,
+    max_output_tokens,
+)
 from keel.spend.ledger import (
     HoldLost,
     LateBill,
+    ModelCall,
     SpendLedger,
     StepHeld,
     bill_late,
@@ -85,17 +100,19 @@ from keel.spend.ledger import (
     estimate_key,
     late_key,
 )
+from keel.spend.pricing import FAKE, require_price
 from keel.store.db import Store, open_store
 from keel.store.dialect import is_postgres
 from keel.store.forks import working
 from keel.store.idempotency import WriteGuard
 from keel.telemetry import hooks as telemetry
-from keel.wrappers.sends import charged, last_try_unsent, stop_watching, watch
+from keel.wrappers.sends import charged, entering, last_try_unsent, stop_watching, watch
 from keel.wrappers.store_layers import (
     LEASE_SECONDS,
     CheckpointLayer,
     StoredForAnotherRequest,
     TraceLayer,
+    TurnHold,
     checkpoint,
     checkpoint_key,
     note_failed_try,
@@ -103,11 +120,8 @@ from keel.wrappers.store_layers import (
     replayed,
     superseded,
     trace,
-    turn_token,
+    turn_hold,
 )
-
-if TYPE_CHECKING:
-    from keel.llm.retry import Clock, RetryPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -179,7 +193,8 @@ class CapLayer:
         cap_names: tuple[str, str] = ("Policy.account_cap", "spend_cap"),
     ) -> None:
         self.amount = None if amount is None else _check_spend_cap(amount)
-        # What a refusal calls the account and spend caps, unless a run() step already named them.
+        # What a refusal calls the caps, unless a run() step already named them. An account cap
+        # goes by where it was given (``account_cap_for``) instead.
         self.cap_names = cap_names
         self.store = store
         # Where a charged step's stored completion is read when ``store`` is a ledger, which
@@ -198,8 +213,8 @@ class CapLayer:
         # ``max_turns`` and the other loop limits ``wrap`` was given; only ``max_turns`` is
         # this layer's to check.
         self.limits = NO_LIMITS
-        # An account cap given with no ``Policy`` (``wrap_step(account_cap=)``); a ``Cap``
-        # keeps its window.
+        # The account cap of the ``run()`` step this wraps for (``wrap_step(account_cap=)``),
+        # held beside the policy's; a ``Cap`` keeps its window.
         self.account_cap: float | None = None
         self._recorded: set[str] = set()
         self._model: _Adapted | None = None
@@ -246,13 +261,15 @@ class CapLayer:
             )
         self.ledger = _open_ledger(self.store, self.policy, schema=self.schema)
         self._opened_ledger = self.ledger is not self.store
-        account: float = math.inf
         openai = 0.0
-        if self.policy is not None and self.policy.account_cap is not None:
-            account = self.policy.account_cap
-        if self.account_cap is not None:
-            joined = None if math.isinf(account) else tightest((account, self.account_cap))
-            account = self.account_cap if joined is None else joined
+        # The store the run is in: a cap the run or the server around it was given is for that.
+        given = self.store
+        account = account_cap_for(
+            given.path if isinstance(given, SpendLedger) else given,
+            given.schema if isinstance(given, SpendLedger) else self.schema,
+            policy=self.policy,
+            argument=self.account_cap,
+        )
         if self.policy is not None:
             openai = self.policy.provider_caps.get("openai", 0.0)
         self.guard = SpendGuard(
@@ -306,17 +323,15 @@ class CapLayer:
         pid = os.getpid()
         noting = _failed_try.set(self._try_noter(hold.step_key))
         sends, watching = watch()
-        with _bound(opened.ledger, hold):
+        with _bound(opened.ledger, hold, self.lease_seconds) as turn:
             try:
-                if hold.token is None:
+                if turn is None:
                     # A loose call has no lease: the ledger marks its reservation live while
                     # ``hold.alive`` lives (``keep_loose``), so a long call is never listed as
                     # stuck, and one that ends any other way stops being renewed.
                     completion, kept = await nxt(request), True
                 else:
-                    completion, kept = await _call_while_held(
-                        opened.ledger, hold.row_id, hold.token, self.lease_seconds, nxt, request
-                    )
+                    completion, kept = await _call_while_held(turn, nxt, request)
             except StoredForAnotherRequest as mismatch:
                 if os.getpid() == pid:
                     self._bill_stored(opened, hold, mismatch.completion)
@@ -331,15 +346,25 @@ class CapLayer:
                 if os.getpid() == pid:
                     if sends.unbilled(exc):
                         _release_if_reserved(opened.ledger, hold.row_id, hold.token)
-                    else:
-                        opened.ledger.bill_unknown(hold.row_id, owner_token=hold.token)
+                    elif (
+                        not opened.ledger.bill_unknown(hold.row_id, owner_token=hold.token)
+                        and hold.token is not None
+                        and opened.ledger.row_state(hold.row_id)[1] != hold.token
+                    ):
+                        # Another worker holds the row: the estimate goes on one of its own.
+                        key = estimate_key(hold.step_key, hold.row_id)
+                        usage = hold.estimate_in, hold.estimate_out, hold.estimate_usd
+                        _bill_apart(opened, hold, key, usage)
                 raise
             finally:
                 _failed_try.reset(noting)
                 stop_watching(watching)
-            if not kept:
-                return self._lost_during_call(opened, hold, request, completion)
-            return self._finish(opened, hold, request, completion)
+            if turn is not None and turn.settled:
+                return completion
+            # A retry that replays a reply another worker stored made no call to bill.
+            if not kept and not replayed.get():
+                return self._lost_during_call(opened, hold, completion, turn)
+            return self._finish(opened, hold, request, completion, turn)
 
     def _try_noter(self, step_key: str | None) -> Callable[[BaseException], None] | None:
         """What keeps a failed try of the turn under ``step_key``, or None for no key."""
@@ -358,10 +383,7 @@ class CapLayer:
             _finish_replay(
                 opened.ledger,
                 hold.row_id,
-                stored,
-                hold.model_name,
-                hold.estimate_in,
-                hold.estimate_out,
+                hold.usage(stored),
                 hold.token,
                 run_id=opened.run_id,
                 step_key=hold.step_key,
@@ -382,76 +404,28 @@ class CapLayer:
         row = next((row for row in opened.ledger.rows() if row.id == hold.row_id), None)
         if row is None or row.status != "settled":
             return False
-        incoming, outgoing, _price = _usage(
-            completion, hold.model_name, hold.estimate_in, hold.estimate_out
-        )
+        incoming, outgoing, _price = hold.usage(completion)
         return (row.input_tokens, row.output_tokens) == (incoming, outgoing)
 
     def _lost_during_call(
-        self, opened: _Opened, hold: _Hold, request: CompletionRequest, completion: Completion
+        self, opened: _Opened, hold: _Hold, completion: Completion, turn: TurnHold | None
     ) -> Completion:
-        if superseded.get():
-            # Another worker took the row over and called too, and its reply was stored first:
-            # the row is that call's charge, so this one is billed on a row of its own.
-            _bill_late(opened, hold, completion)
-            stored = _stored_checkpoint(self._completions(), hold.step_key or "")
-            if stored is not None and opened.ledger.step_charged(
-                opened.run_id, hold.step_key or ""
-            ):
-                # The call whose reply was stored took the row back as its late bill.
-                return _stored_reply(opened, request, stored)
-            raise HoldLost(
-                f"spend row {hold.row_id} was lost during the model call: another worker took "
-                "the step over and its reply was stored first. This call is billed on a row of "
-                "its own; its reply is not returned."
-            )
-        # The checkpoint is written inside the call, so a replay can settle the row before
-        # the renew that follows it.
-        if self._settled_by_replay(opened, hold, completion):
-            return completion
-        if not self._take_back(opened, hold, completion):
-            # A row still this worker's goes; the call's bill is a row of its own.
-            _release_if_reserved(opened.ledger, hold.row_id, hold.token)
-            _bill_late(opened, hold, completion)
-        raise HoldLost(
-            f"spend row {hold.row_id} was lost during the model call: its lease ran out or its "
-            "renewal failed. The call was made and is billed once; its reply is not returned. "
-            "A step whose checkpoint is stored is charged on its own row, and the next call for "
-            "it replays the reply."
-        )
+        """Another worker took the row over: it is not touched, and the call is billed apart.
 
-    def _take_back(self, opened: _Opened, hold: _Hold, completion: Completion) -> bool:
-        """Bill a call whose checkpoint is the step's as the step's charge, late; False when
-        no checkpoint is stored.
-
-        The checkpoint stored inside the call is this call's when no takeover's was stored
-        first. A worker that claimed the row since can only replay it, have called with a
-        reply that lost, or have failed and let the row go, so the step's charge is this
-        call's (``charge_stored``): the row while it is reserved, otherwise a row under the
-        step's own key, which a later replay reads as paid.
+        With spend in a second database the reply can be stored before the row is lost, and a
+        replay of it may have settled the row: then the call is billed, and the reply stands.
         """
 
-        if (
-            hold.token is None
-            or not hold.step_key
-            or _stored_completion(self._completions(), hold.step_key) is None
-        ):
-            return False
-        incoming, outgoing, price = _usage(
-            completion, hold.model_name, hold.estimate_in, hold.estimate_out
+        stored = turn is not None and turn.stored
+        if stored and self._settled_by_replay(opened, hold, completion):
+            return completion
+        _bill_late(opened, hold, completion)
+        raise HoldLost(
+            f"spend row {hold.row_id} for step {hold.step_key!r} was lost during the model "
+            "call: its lease ran out and another worker took the step over, or the row was "
+            "released. The model call was made and is billed on a row of its own; its reply is "
+            "not returned."
         )
-        opened.ledger.charge_stored(
-            LateBill(
-                run_id=opened.run_id,
-                provider=hold.provider,
-                model=hold.model_name,
-                step_key=hold.step_key,
-                cost_usd=price,
-                input_tokens=incoming,
-                output_tokens=outgoing,
-            )
-        )
-        return True
 
     def _reserve(self, request: CompletionRequest, opened: _Opened) -> _Hold | Completion:
         """Reserve the estimate, or return the stored completion of an already charged step."""
@@ -482,6 +456,7 @@ class CapLayer:
             "guard": done_guard(run_id),
         }
         step_key = checkpoint_key(run_id, request)
+        self._require_price(opened, model_name, step_key, getattr(request, "premium", ""))
         if self.limits.max_turns is not None:
             # Before anything is recorded or reserved, as a cap refuses a call.
             stored = self._completions()
@@ -525,11 +500,31 @@ class CapLayer:
             model_name,
             estimate_in,
             estimate_out,
+            charge["cost_usd"],
             charge["spend_cap"],
             charge["account_cap"],
             provider_cap,
             alive,
         )
+
+    def _require_price(
+        self, opened: _Opened, model_name: str, step_key: str | None, premium: str
+    ) -> None:
+        """Raise ``UnknownPrice`` for a call that would be held at a guessed price.
+
+        Before anything is recorded, reserved or sent. A step whose reply is stored, or which
+        is already charged, is replayed and not sent, so it needs no price.
+        """
+
+        try:
+            opened.model.require_price(model_name, premium)
+        except UnknownPrice:
+            if step_key is not None and (
+                _stored_completion(self._completions(), step_key) is not None
+                or opened.ledger.step_charged(opened.run_id, step_key)
+            ):
+                return
+            raise
 
     def _record_cap(self, run_id: str, cap: float) -> None:
         """Store ``cap`` for the run before this layer's first reservation on it.
@@ -554,7 +549,12 @@ class CapLayer:
             self._recorded.add(run_id)
 
     def _finish(
-        self, opened: _Opened, hold: _Hold, request: CompletionRequest, completion: Completion
+        self,
+        opened: _Opened,
+        hold: _Hold,
+        request: CompletionRequest,
+        completion: Completion,
+        turn: TurnHold | None,
     ) -> Completion:
         """Settle the row and return the reply the caller gets, which is what a replay returns."""
 
@@ -566,10 +566,7 @@ class CapLayer:
                 _finish_replay(
                     opened.ledger,
                     hold.row_id,
-                    completion,
-                    hold.model_name,
-                    hold.estimate_in,
-                    hold.estimate_out,
+                    hold.usage(completion),
                     hold.token,
                     run_id=opened.run_id,
                     step_key=hold.step_key,
@@ -589,29 +586,11 @@ class CapLayer:
             _settle(
                 opened.ledger,
                 hold.row_id,
-                completion if stored is None else stored[0],
-                hold.model_name,
-                hold.estimate_in,
-                hold.estimate_out,
+                hold.usage(completion if stored is None else stored[0]),
                 hold.token,
             )
         except HoldLost:
-            if superseded.get():
-                _bill_late(opened, hold, completion)
-                raise
-            if self._settled_by_replay(opened, hold, completion):
-                return completion
-            if self._take_back(opened, hold, completion):
-                return completion
-            # A row still this worker's goes; the call's bill is a row of its own.
-            _release_if_reserved(opened.ledger, hold.row_id, hold.token)
-            _bill_late(opened, hold, completion)
-            raise HoldLost(
-                f"spend row {hold.row_id} for step {hold.step_key!r} was no longer this "
-                "worker's to settle: its lease ran out and another worker took the step over "
-                "or the row was released. The model call was made and is billed on a row of "
-                "its own; its reply is not returned."
-            ) from None
+            return self._lost_during_call(opened, hold, completion, turn)
         if not superseded.get():
             return completion
         _bill_late(opened, hold, completion)
@@ -657,7 +636,7 @@ class CapLayer:
                 self.ledger.release_failed(left.id, owner_token=owner_token)
             return
         incoming, outgoing, price = _usage(
-            completion, left.model, left.input_tokens, left.output_tokens
+            completion, left.model, left.input_tokens, left.output_tokens, left.cost_usd
         )
         self.ledger.settle_stored(
             left.id,
@@ -707,11 +686,19 @@ class _Hold:
     model_name: str
     estimate_in: int
     estimate_out: int
+    estimate_usd: float
     spend_cap: float
     account: float
     provider_cap: float | None
     # What a loose call holds while it runs: its reservation is renewed only while this lives.
     alive: object = None
+
+    def usage(self, completion: Completion) -> tuple[int, int, float]:
+        """The input tokens, output tokens and dollars ``completion`` settles this call at."""
+
+        return _usage(
+            completion, self.model_name, self.estimate_in, self.estimate_out, self.estimate_usd
+        )
 
 
 class _LooseCall:
@@ -719,17 +706,20 @@ class _LooseCall:
 
 
 @contextmanager
-def _bound(ledger: SpendLedger, hold: _Hold) -> Iterator[None]:
+def _bound(ledger: SpendLedger, hold: _Hold, lease_seconds: float) -> Iterator[TurnHold | None]:
+    turn = None
+    if hold.token is not None and hold.step_key is not None:
+        turn = TurnHold(ledger, hold.row_id, hold.token, hold.step_key, lease_seconds, hold.usage)
     ledger_token = _ledger.set(ledger)
     row_token = _row.set(hold.row_id)
     run_token = _spend_cap.set(hold.spend_cap)
     account_token = _account.set(hold.account)
     provider_token = _provider_cap.set(hold.provider_cap)
-    owner_token = turn_token.set(hold.token)
+    turn_token = turn_hold.set(turn)
     try:
-        yield
+        yield turn
     finally:
-        turn_token.reset(owner_token)
+        turn_hold.reset(turn_token)
         _ledger.reset(ledger_token)
         _row.reset(row_token)
         _spend_cap.reset(run_token)
@@ -743,15 +733,13 @@ class RetryLayer:
     name = "retry"
 
     def __init__(self, policy: RetryPolicy | None = None) -> None:
-        # Lazy so workflow replay, which loads ``keel``, never imports the HTTP stack.
-        from keel.llm.retry import RetryPolicy
-
         self.policy = policy or RetryPolicy()
         # Set only by ``keel._clock.with_retry_clock``, for the tests.
         self._clock: Clock | None = None
 
     async def __call__(self, request: CompletionRequest, nxt: Next) -> Completion:
-        from keel.llm.retry import charge_known, classify_failure  # lazy, as in __init__
+        # Lazy so workflow replay, which loads ``keel``, never imports the HTTP stack.
+        from keel.llm.retry import charge_known, classify_failure
 
         last: BaseException | None = None
         pid = os.getpid()
@@ -759,6 +747,12 @@ class RetryLayer:
         # The waits between tries stop at ``total_seconds``: past it the last error is raised.
         started = self._clock.time() if self._clock is not None else time.monotonic()
         for number in range(1, attempts + 1):
+            turn = turn_hold.get()
+            if number > 1 and turn is not None:
+                # Another call: a reservation that ran out meanwhile has to fit the caps again.
+                # One that is lost sends nothing (``TurnHold.require``), but a reply the new
+                # owner stored is still replayed.
+                turn.gone = not turn.ledger.renew_hold(turn.row_id, turn.token, turn.lease_seconds)
             try:
                 return await nxt(request)
             except Exception as exc:
@@ -866,6 +860,11 @@ def wrap(
     wrappers with different caps store the same one in either order. A run ``run()`` started
     keeps its own cap.
 
+    A client whose ``model`` is an id with no price raises ``UnknownPrice`` before the call:
+    set ``KEEL_PRICE_IN_PER_MTOK`` and ``KEEL_PRICE_OUT_PER_MTOK`` for it. A function, or a
+    client with no ``model``, is held at a guess, $15 and $75 per million tokens, which can be
+    lower than the real price. It settles at the price of the model its reply names.
+
     ``tenant_id`` records the run under that tenant, so ``list_runs(tenant_id=)`` finds it, and
     holds every call to the tenant's cap: the smaller of ``policy.tenant_caps`` and the
     operator's policy file, across all the tenant's runs. A run keeps its first tenant;
@@ -896,6 +895,10 @@ def wrap(
         )
     amount = _check_spend_cap(spend_cap)
     limits = loop_limits(max_turns, max_tool_calls, max_repeats)
+    if schema is None:
+        # Before the store is opened: a task started in a named schema gets no wrapper that
+        # would keep its run in the default one.
+        refuse_other_schema("a wrapped loop")
     if not isinstance(store, (str, os.PathLike, SpendLedger)) or store == "":
         raise WrapError(
             "keel.wrap requires store=. Pass a SQLite path or a database URL. "
@@ -994,10 +997,10 @@ def wrap_step(
 
     It is ``wrap``, except that ``spend_cap=None`` means the run has no cap of its own, as
     ``run(spend_cap=None)`` does: the call still reserves and settles a spend row, against
-    the account and tenant caps. ``account_cap`` is ``run(account_cap=)`` when no ``Policy``
-    carries it; a ``Cap`` keeps its window, so a daily cap has room again the next day. The
-    step passes its open ``SpendLedger`` as ``store`` and its open ``Store`` as ``db``, so the
-    call opens no connection of its own, and closing the wrapper leaves both open. A
+    the account and tenant caps. ``account_cap`` is the account cap that run is held to
+    (``account_cap_for``); a ``Cap`` keeps its window, so a daily cap has room again the next
+    day. The step passes its open ``SpendLedger`` as ``store`` and its open ``Store`` as
+    ``db``, so the call opens no connection of its own, and closing the wrapper leaves both open. A
     ``policy.ledger`` still moves spend to that database.
     """
 
@@ -1157,8 +1160,8 @@ class WrappedModel:
         ``cancelled`` and a refused tool ``denied``. Leaving the block closes the wrapper.
         ``async with`` works the same.
 
-        Once a call in the block has raised ``RunSuspended``, ``ApprovalDenied`` or
-        ``LoopLimit``, or a model call ``BudgetExceeded``, every later ``complete``,
+        Once a call in the block has raised ``RunSuspended``, ``ApprovalDenied``,
+        ``LoopLimit`` or ``BudgetExceeded``, every later ``complete``,
         ``durable_tool`` call and wait in the block raises that same error and sends
         nothing, so code that catches the stop cannot go on, and the block stores the stop's
         outcome whatever its code does next.
@@ -1238,9 +1241,15 @@ class WrappedModel:
         with self._places:
             first = self._claimed.setdefault(step, digest)
         stored = read_checkpoint(db, f"{self.run_id}:{step}")
-        if stored is not None and stored[1] == digest:
+        if stored is not None and same_request(stored[1], request):
             return request
         own = replace(request, step=f"{step}{_OWN_TURN}{digest[:12]}")
+        for was in request.earlier_hashes if stored is not None else ():
+            # A turn of its own that Keel 0.1 stored under the digest it gave this request.
+            older = f"{step}{_OWN_TURN}{was[:12]}"
+            if read_checkpoint(db, f"{self.run_id}:{older}") is not None:
+                own = replace(request, step=older)
+                break
         if first != digest:
             return own
         if stored is None or read_checkpoint(db, f"{self.run_id}:{own.step}") is None:
@@ -1263,7 +1272,11 @@ class WrappedModel:
         superseded.set(False)
 
         async def call_model(req: CompletionRequest) -> Completion:
-            return await self._inner.complete(req)
+            turn = turn_hold.get()
+            if turn is not None:
+                turn.require()
+            with entering():
+                return await self._inner.complete(req)
 
         call: Next = call_model
         for layer in reversed(self._layers):
@@ -1326,6 +1339,9 @@ class WrappedRun(ToolRunScope):
         self._tool_spend_cap = cap
         self._tool_scope = scope
         self._tool_lease_seconds = wrapped._lease_seconds
+        if wrapped._lease_seconds != LEASE_SECONDS:
+            # ``wrap(lease_seconds=)`` was given: tools in the block take it too.
+            self._tool_lease_given = wrapped._lease_seconds
         self._tool_token = None
 
     def __enter__(self) -> WrappedModel:  # type: ignore[override]
@@ -1339,13 +1355,21 @@ class WrappedRun(ToolRunScope):
         self.wrapped.close()
 
 
+# The model name of a client that gives none.
+_NO_NAME = "unknown"
+# Names that are no model id: a caller's own function or double, not a live model.
+_NO_ID = (_NO_NAME, FAKE)
+# How a client passed to ``run()``, ``wrap`` or ``live_complete`` gets a price.
+_PRICE_HINT = "Use a client whose model attribute is an id the table has."
+
+
 class _Adapted:
     """Make a ``complete`` object or a plain callable look async."""
 
     def __init__(self, model: Model) -> None:
         self.model = model
         self.provider = _text_attr(model, "provider") or "model"
-        self.model_name = _text_attr(model, "model") or "unknown"
+        self.model_name = _text_attr(model, "model") or _NO_NAME
         # A FakeLLM's price is the one it settles at, so it reserves that too.
         self.fixed_price = model.price() if isinstance(model, FakeLLM) else None
         # ``rates=`` a client wrapper was given: what its replies settle at.
@@ -1361,6 +1385,18 @@ class _Adapted:
         with the ``KEEL_PRICE_*`` variables, as the provider adapters read it."""
 
         return price_tokens(model_name, input_tokens, output_tokens, self.rates)
+
+    def require_price(self, model_name: str, premium: str = "") -> None:
+        """Raise ``UnknownPrice`` when ``model_name`` is a model id ``cost`` has no price for:
+        not a FakeLLM's own, nor ``rates=``, the table's or the ``KEEL_PRICE_*`` variables'.
+
+        A function, a client with no ``model`` attribute and one named ``fake`` name no id.
+        Their calls are held at the fallback rate, and settle at the price of the model the
+        reply names.
+        """
+
+        if self.fixed_price is None and self.rates is None and model_name not in _NO_ID:
+            require_price(model_name, _PRICE_HINT, premium=premium)
 
     async def complete(self, request: CompletionRequest) -> Completion:
         complete = getattr(self.model, "complete", None)
@@ -1412,8 +1448,8 @@ def _text_attr(model: object, name: str) -> str | None:
 def _reserved_output(request: CompletionRequest, default: int) -> int:
     value = getattr(request, "max_output_tokens", None)
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        return default
-    return value
+        value = default
+    return value * max(1, getattr(request, "choices", 1))
 
 
 def _measured_price(completion: Completion) -> float | None:
@@ -1423,13 +1459,13 @@ def _measured_price(completion: Completion) -> float | None:
 
 
 def _max_output(model: object) -> int:
-    settings = getattr(model, "settings", None)
-    if settings is None:
-        settings = getattr(getattr(model, "model", None), "settings", None)
-    value = getattr(settings, "max_output_tokens", None)
+    inner = getattr(model, "model", None)
+    settings = getattr(model, "settings", None) or getattr(inner, "settings", None)
+    # A ``provider_client()`` has the limit itself (``KEEL_MAX_OUTPUT_TOKENS``).
+    value = getattr(inner if settings is None else settings, "max_output_tokens", None)
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value
-    return DEFAULT_MAX_OUTPUT_TOKENS
+    return max_output_tokens()
 
 
 def _run_id(run_id: str | None) -> str:
@@ -1485,17 +1521,14 @@ def _log_cap_off() -> None:
 def _finish_replay(
     ledger: SpendLedger,
     row_id: int,
-    completion: Completion,
-    model_name: str,
-    estimate_in: int,
-    estimate_out: int,
+    usage: tuple[int, int, float],
     token: str | None,
     *,
     run_id: str,
     step_key: str | None,
 ) -> None:
     """Bill a checkpointed call once: release the estimate if the step settled, else settle the
-    row from stored usage. A stale token raises ``HoldLost`` without clearing the row."""
+    row at ``usage``, the stored call's. A stale token raises ``HoldLost`` and leaves the row."""
 
     if ledger.step_charged(run_id, step_key or ""):
         _release_if_reserved(ledger, row_id, token)
@@ -1504,10 +1537,7 @@ def _finish_replay(
         _settle(
             ledger,
             row_id,
-            completion,
-            model_name,
-            estimate_in,
-            estimate_out,
+            usage,
             token,
         )
     except HoldLost:
@@ -1525,27 +1555,30 @@ def _stored_reply(
     """
 
     reply, stored_hash = stored
-    if stored_hash != request.request_hash:
+    if not same_request(stored_hash, request):
         raise StepMismatch(opened.run_id, str(request.step), billed=True)
     return reply
 
 
 def _bill_late(opened: _Opened, hold: _Hold, completion: Completion) -> None:
-    """Bill ``completion`` on a settled row keyed ``{step}#late``, in one insert.
+    """Bill ``completion`` on a settled row keyed ``{step}#late``, in one insert."""
+
+    if hold.step_key:
+        _bill_apart(opened, hold, late_key(hold.step_key), hold.usage(completion))
+
+
+def _bill_apart(opened: _Opened, hold: _Hold, key: str, usage: tuple[int, int, float]) -> None:
+    """Bill a call whose row is not its own any more on a settled row under ``key``.
 
     Inside a ``run()`` model step the insert commits with that step's try (``late_recorder``).
     """
 
-    if not hold.step_key:
-        return
-    incoming, outgoing, price = _usage(
-        completion, hold.model_name, hold.estimate_in, hold.estimate_out
-    )
+    incoming, outgoing, price = usage
     bill = LateBill(
         run_id=opened.run_id,
         provider=hold.provider,
         model=hold.model_name,
-        step_key=late_key(hold.step_key),
+        step_key=key,
         cost_usd=price,
         input_tokens=incoming,
         output_tokens=outgoing,
@@ -1580,7 +1613,7 @@ def _already_charged(
     found = _stored_checkpoint(store, step_key)
     if found is not None:
         saved, stored_hash = found
-        if stored_hash != request.request_hash:
+        if not same_request(stored_hash, request):
             raise StepMismatch(run_id, str(request.step).strip())
         return saved
     raise WrapError(
@@ -1656,34 +1689,52 @@ def _release_if_reserved(ledger: SpendLedger, row_id: int, token: str | None) ->
 def _settle(
     ledger: SpendLedger,
     row_id: int,
-    completion: Completion,
-    model_name: str,
-    estimate_in: int,
-    estimate_out: int,
+    usage: tuple[int, int, float],
     token: str | None,
 ) -> None:
-    incoming, outgoing, price = _usage(completion, model_name, estimate_in, estimate_out)
-    ledger.settle(
-        row_id, input_tokens=incoming, output_tokens=outgoing, cost_usd=price, owner_token=token
+    incoming, outgoing, price = usage
+    if token is None:
+        ledger.settle(row_id, input_tokens=incoming, output_tokens=outgoing, cost_usd=price)
+        return
+    ledger.finish(
+        row_id,
+        owner_token=token,
+        lease_seconds=0,
+        store=lambda conn: True,
+        cost_usd=price,
+        tokens=(incoming, outgoing),
     )
 
 
 def _usage(
-    completion: Completion, model_name: str, estimate_in: int, estimate_out: int
+    completion: Completion,
+    model_name: str,
+    estimate_in: int,
+    estimate_out: int,
+    estimate_usd: float,
 ) -> tuple[int, int, float]:
-    """The input tokens, output tokens and dollars ``completion`` settles at."""
+    """The input tokens, output tokens and dollars ``completion`` settles at.
 
-    incoming = reported_count(completion.input_tokens)
-    outgoing = reported_count(completion.output_tokens)
+    ``estimate_usd`` is what the call reserved, at its own ``rates=`` if it has any.
+    """
+
+    given = (completion.input_tokens, completion.output_tokens)
+    incoming = reported_count(given[0])
+    outgoing = reported_count(given[1])
+    # A value that is no count (negative, a fraction, past any call's size) beside a good
+    # one is not half a measurement: the call settles at its estimate.
+    unusable = (given[0] is not None and incoming is None) or (
+        given[1] is not None and outgoing is None
+    )
     # ``None`` is not a measurement but an explicit ``0`` is; one missing count beside a zero
     # is still missing, as in production settle.
-    if counts_missing(incoming, outgoing):
+    if unusable or counts_missing(incoming, outgoing):
         incoming = estimate_in
         outgoing = estimate_out
         # A missing measurement is not $0: unless the adapter marked a positive price as
         # measured, the reservation estimate stands (even when priced_usd is 0).
         measured = _measured_price(completion)
-        price = price_tokens(model_name, incoming, outgoing) if measured is None else measured
+        price = estimate_usd if measured is None else measured
     else:
         incoming = 0 if incoming is None else incoming
         outgoing = 0 if outgoing is None else outgoing
@@ -1699,7 +1750,7 @@ def _turn_estimate() -> float | None:
     row_id = _row.get()
     if ledger is None or row_id is None:
         return None
-    row = next((item for item in ledger.rows() if item.id == row_id), None)
+    row = next(iter(ledger.rows(row_id=row_id)), None)
     return None if row is None or row.status != "reserved" else row.cost_usd
 
 
@@ -1755,28 +1806,20 @@ def _note_billed(cost: float | None, error: BaseException, *, estimate: bool = F
 
 
 async def _call_while_held(
-    ledger: SpendLedger,
-    row_id: int,
-    token: str,
-    lease: float,
-    nxt: Next,
-    request: CompletionRequest,
+    hold: TurnHold, nxt: Next, request: CompletionRequest
 ) -> tuple[Completion, bool]:
     """Renew the lease during the call so no second wrap claims the row.
 
-    Returns the completion and whether the token still owns the row after the call. A row
-    lost before the call raises ``HoldLost`` and the model is not called.
+    Returns the completion and whether the call's row is still its own, or was settled as the
+    reply was stored. A row lost before the call raises ``HoldLost`` and the model is not called.
     """
 
-    if not ledger.renew_hold(row_id, token, lease):
-        raise HoldLost(
-            f"spend row {row_id} was no longer this worker's before the model call: its lease "
-            "ran out and another worker took the step over. The model was not called."
-        )
-    with ledger.holding(row_id, token, lease) as lost:
+    ledger, row = hold.ledger, (hold.row_id, hold.token, hold.lease_seconds)
+    hold.gone = not ledger.renew_hold(*row)
+    hold.require()
+    with ledger.holding(*row):
         completion = await nxt(request)
-    kept = not lost.is_set() and ledger.renew_hold(row_id, token, lease)
-    return completion, kept
+    return completion, hold.settled or (not hold.lost and ledger.still_held(*row))
 
 
 def _reserve_or_reclaim(
@@ -1796,7 +1839,9 @@ def _reserve_or_reclaim(
     provider_cap: float | None,
     guard: WriteGuard | None,
 ) -> int:
-    """Reclaim a crashed hold once its lease expires (a live one raises), or insert one."""
+    """Reclaim a crashed hold once its lease expires (a live one raises), or insert one.
+
+    A reclaimed row becomes this call's: its model, estimate and caps, not the crashed one's."""
 
     held = ledger.reserved(run_id, step_key)
     if held is not None:
@@ -1809,6 +1854,7 @@ def _reserve_or_reclaim(
             account_cap=account_cap,
             spend_cap=spend_cap,
             run_id=run_id,
+            call=ModelCall(provider, model, input_tokens, output_tokens, cost_usd, provider_cap),
         ):
             return row_id
         raise _live_hold(ledger, run_id, step_key, lease_seconds)
@@ -1849,6 +1895,8 @@ def _as_completion(result: object) -> Completion:
 
 def _from_mapped(mapped: ProviderCompletion) -> Completion:
     completion = mapped.as_completion()
-    completion.input_tokens = mapped.usage.input_tokens
-    completion.output_tokens = mapped.usage.output_tokens
+    # As before the mapper priced the turn itself: the wrap prices the counts, with its own
+    # model name. Counts a call cannot have are already dropped, so it settles at the estimate.
+    completion.priced_usd = None
+    completion.price_measured = False
     return completion

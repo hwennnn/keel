@@ -7,7 +7,7 @@ description: Every public name, its page, and what it is for, in one table.
 
 Use this page to look up a public name's import line, signature and docstring: find the name below and follow its page.
 
-Public means a name listed here. Any other name or module path is internal and can change in a 0.x release. Most names come from `keel`; the rest show their module.
+Public means a name listed here, and [Compatibility](/docs/reference/compatibility) says what a release may change about it. Any other name or module path is internal and can change in any release. Most names come from `keel`; the rest show their module.
 
 | Name | Page | What it is |
 | --- | --- | --- |
@@ -17,8 +17,10 @@ Public means a name listed here. Any other name or module path is internal and c
 | `ApprovalDenied` | [Approvals](/docs/reference/api/approvals#approvaldenied) | A person denied this approval step. |
 | `ApprovalRefused` | [Approvals](/docs/reference/api/approvals#approvalrefused) | No decision was stored. |
 | `approve` | [Approvals](/docs/reference/api/approvals#approve) | Store an approval for the request the run waits on and return the stored decision. |
+| `ApprovedForOtherArguments` | [Approvals](/docs/reference/api/approvals#approvedforotherarguments) | A tool call reached an approval that was asked for the same call with other arguments. |
 | `async_run` | [run() and its result](/docs/reference/api/run#async_run) | Await `run` with the same arguments without blocking the event loop. |
 | `AsyncDurableMessages` (`keel.wrappers.messages`) | [Wrapped clients](/docs/reference/api/wrap#asyncdurablemessages) | `await messages.create(...)` for a client whose `create` is async. |
+| `AsyncFunctionError` | [run() and its result](/docs/reference/api/run#asyncfunctionerror) | A step list was given an `async def` model, tool, `reconcile` or `when` function where nothing can await it. |
 | `BlockClosed` | [Durable tools](/docs/reference/api/tools#blockclosed) | A `durable_tool` call began after the wrapped block it belongs to had ended. |
 | `BudgetExceeded` | [Spend and policy](/docs/reference/api/spend-and-policy#budgetexceeded) | The next call's estimate does not fit in the account or in this run. |
 | `build_worker` (`keel.temporal`) | [Temporal](/docs/reference/api/temporal#build_worker) | A worker that runs `RunWorkflow` for the apps in `apps`, keyed by task name. |
@@ -61,14 +63,15 @@ Public means a name listed here. Any other name or module path is internal and c
 | `FakeOpenAI` | [Testing](/docs/reference/api/testing#fakeopenai) | Play back scripted turns as an OpenAI client would, for Chat Completions and Responses. |
 | `Fenced` | [Serving and workers](/docs/reference/api/workers#fenced) | Another worker owns what this one was about to write, so this one stops and writes nothing. |
 | `ForkedStore` | [Stores](/docs/reference/api/stores#forkedstore) | A child of `os.fork` used a store it cannot open again, or a SQLite file it cannot. |
-| `GPT5_MINI` (`keel.spend.pricing`) | [Types and constants](/docs/reference/api/types-and-constants#gpt5_mini) | The model id `wrap_openai` prices a turn with by default. |
+| `GPT5_MINI` (`keel.spend.pricing`) | [Types and constants](/docs/reference/api/types-and-constants#gpt5_mini) | The default OpenAI model until 0.2.0. |
+| `GPT6_LUNA` (`keel.llm.openai_models`) | [Types and constants](/docs/reference/api/types-and-constants#gpt6_luna) | The OpenAI model Keel uses when you name none. |
 | `grants_sql` (`keel.store.grants`) | [Stores](/docs/reference/api/stores#grants_sql) | The same statements as :func:`grant_statements`, one per line. |
-| `guarded_model` (`keel.integrations.pydantic_ai`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_model) |  |
-| `guarded_model` (`keel.integrations.langgraph`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_model-1) |  |
-| `guarded_model` (`keel.integrations.openai_agents`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_model-2) |  |
-| `guarded_tool` (`keel.integrations.pydantic_ai`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_tool) |  |
-| `guarded_tool` (`keel.integrations.langgraph`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_tool-1) |  |
-| `guarded_tool` (`keel.integrations.openai_agents`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_tool-2) |  |
+| `guarded_model` (`keel.integrations.pydantic_ai`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_model) | Put a Pydantic AI `model` under Keel for one run. |
+| `guarded_model` (`keel.integrations.langgraph`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_model-1) | Put a LangChain chat `model` under Keel for one run. |
+| `guarded_model` (`keel.integrations.openai_agents`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_model-2) | Put an Agents SDK `model` under Keel for one run. |
+| `guarded_tool` (`keel.integrations.pydantic_ai`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_tool) | Make a Pydantic AI `Tool` whose calls are `durable_tool` steps. |
+| `guarded_tool` (`keel.integrations.langgraph`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_tool-1) | Make a LangChain tool whose calls are `durable_tool` steps. |
+| `guarded_tool` (`keel.integrations.openai_agents`) | [Agent SDK integrations](/docs/reference/api/integrations#guarded_tool-2) | Make an Agents SDK function tool whose calls are `durable_tool` steps. |
 | `HAIKU` (`keel.spend.pricing`) | [Types and constants](/docs/reference/api/types-and-constants#haiku) | The model id `wrap_messages` prices a turn with by default. |
 | `HoldLost` | [Serving and workers](/docs/reference/api/workers#holdlost) | This worker no longer owns the spend row it tried to renew, settle, release or replace. |
 | `InputMismatch` | [Errors](/docs/reference/api/errors#inputmismatch) | A start passed an `input` or a tenant the run was not first started with. |
@@ -77,10 +80,10 @@ Public means a name listed here. Any other name or module path is internal and c
 | `instrumented` (`keel.telemetry`) | [Telemetry](/docs/reference/api/telemetry#instrumented) | True while runs in this process are being reported. |
 | `JSON` (`keel.api`) | [Types and constants](/docs/reference/api/types-and-constants#json) | A JSON value you pass in: `None`, a bool, a number, text, or a sequence or mapping of those. |
 | `KeelError` | [Errors](/docs/reference/api/errors#keelerror) | Catch this to handle any refusal, stop or conflict the runtime raises. |
-| `KeelModel` (`keel.integrations.pydantic_ai`) | [Agent SDK integrations](/docs/reference/api/integrations#keelmodel) |  |
-| `KeelModel` (`keel.integrations.langgraph`) | [Agent SDK integrations](/docs/reference/api/integrations#keelmodel-1) |  |
-| `KeelModel` (`keel.integrations.openai_agents`) | [Agent SDK integrations](/docs/reference/api/integrations#keelmodel-2) |  |
-| `KeelTool` (`keel.integrations.langgraph`) | [Agent SDK integrations](/docs/reference/api/integrations#keeltool) |  |
+| `KeelModel` (`keel.integrations.pydantic_ai`) | [Agent SDK integrations](/docs/reference/api/integrations#keelmodel) | A Pydantic AI model whose every request is one capped, stored Keel step. |
+| `KeelModel` (`keel.integrations.langgraph`) | [Agent SDK integrations](/docs/reference/api/integrations#keelmodel-1) | A LangChain chat model whose every turn is one capped, stored Keel step. |
+| `KeelModel` (`keel.integrations.openai_agents`) | [Agent SDK integrations](/docs/reference/api/integrations#keelmodel-2) | An Agents SDK `Model` whose every turn is one capped, stored Keel step. |
+| `KeelTool` (`keel.integrations.langgraph`) | [Agent SDK integrations](/docs/reference/api/integrations#keeltool) | The LangChain tool `guarded_tool` makes. |
 | `label` | [Labels and replay](/docs/reference/api/learning#label-1) | Store a hit or miss label on a run, or on one of its steps, and return its body. |
 | `Label` (`keel.ops.learning`) | [Labels and replay](/docs/reference/api/learning#label) | A stored hit or miss label; `step` is None for a label on the run itself. |
 | `labels` | [Labels and replay](/docs/reference/api/learning#labels) | The latest label for the run and for each step, oldest first. |
@@ -93,11 +96,14 @@ Public means a name listed here. Any other name or module path is internal and c
 | `MessagesClient` (`keel.wrappers.messages`) | [Types and constants](/docs/reference/api/types-and-constants#messagesclient) | What `wrap_messages` needs from a client: `client.messages.create`. |
 | `Middleware` (`keel.llm.types`) | [Types and constants](/docs/reference/api/types-and-constants#middleware) | One layer: it gets the request and the rest of the chain. |
 | `MissingExtra` | [Errors](/docs/reference/api/errors#missingextra) | The call needs an optional extra that is not installed. |
+| `MissingProviderConfig` | [Model calls](/docs/reference/api/model-calls#missingproviderconfig) | One or more of the provider environment variables is unset. |
 | `Model` (`keel.llm.types`) | [Types and constants](/docs/reference/api/types-and-constants#model) | What `wrap` takes: a client with `complete`, or a function. |
 | `ModelClient` (`keel.llm.types`) | [Types and constants](/docs/reference/api/types-and-constants#modelclient) | A client `wrap` can call: `complete` takes the request, sync or async. |
 | `NetworkDisabled` | [Model calls](/docs/reference/api/model-calls#networkdisabled) | The process is not allowed to call a model provider. |
 | `Next` (`keel.llm.types`) | [Types and constants](/docs/reference/api/types-and-constants#next) | The rest of the chain, as a middleware layer calls it. |
+| `NoCatalog` | [Stores](/docs/reference/api/stores#nocatalog) | `verify` found no catalog at all: a store nothing has created yet. |
 | `note_tool_cost` | [Durable tools](/docs/reference/api/tools#note_tool_cost) | From inside a tool, settle this call at `cost_usd` instead of the estimate. |
+| `NotGuarded` | [Errors](/docs/reference/api/errors#notguarded) | A wrapped client was asked for a method Keel does not guard, such as `parse`, `with_raw_response`, `beta`, `batches` or `embeddings`. |
 | `NotSent` | [Model calls](/docs/reference/api/model-calls#notsent) | The call was never sent, so the provider cannot have billed it. |
 | `openai_completion` (`keel.llm.adapters`) | [Model calls](/docs/reference/api/model-calls#openai_completion) | Read an OpenAI chat completion, with `prompt_tokens` as the input count. |
 | `OperatorState` (`keel.api`) | [Types and constants](/docs/reference/api/types-and-constants#operatorstate) | The status words the store reports: the `RunState` words, plus `queued` and `running`. |
@@ -137,11 +143,12 @@ Public means a name listed here. Any other name or module path is internal and c
 | `RetryPolicy` (`keel.llm.retry`) | [Types and constants](/docs/reference/api/types-and-constants#retrypolicy) | How many times to try, and how long the waits may last. |
 | `RetryRefused` | [Errors](/docs/reference/api/errors#retryrefused) | The run cannot be retried from that step. |
 | `run` | [run() and its result](/docs/reference/api/run#run) | Start or resume run `run_id` of the task the arguments describe; see `App.run`. |
-| `run_agent` (`keel.integrations.openai_agents`) | [Agent SDK integrations](/docs/reference/api/integrations#run_agent) |  |
+| `run_agent` (`keel.integrations.openai_agents`) | [Agent SDK integrations](/docs/reference/api/integrations#run_agent) | `Runner.run`, with an error from a `guarded_tool` raised as itself. |
 | `run_report` | [Run reports](/docs/reference/api/reports#run_report) | Collect every step, wait, approval, check, denial, cost and error for one run. |
 | `run_status` | [Run status](/docs/reference/api/status#run_status) | Read one run without reserving, settling or migrating. |
 | `RunCancelled` | [Errors](/docs/reference/api/errors#runcancelled) | Raised before a new model call, tool call, or wait when a cancel request is stored. |
 | `RunOutcome` (`keel.temporal`) | [Temporal](/docs/reference/api/temporal#runoutcome) | What one attempt left behind: the `RunResult` fields the workflow decides on. |
+| `RunPruned` | [Stores](/docs/reference/api/stores#runpruned) | `keel runs prune` removed this run id, so it cannot be started again. |
 | `RunReport` (`keel.ops.report`) | [Run reports](/docs/reference/api/reports#runreport) | The result of `run_report`. |
 | `RunRequest` (`keel.temporal`) | [Temporal](/docs/reference/api/temporal#runrequest) | Start `task` from the worker's table as `run_id`. |
 | `RunResult` | [run() and its result](/docs/reference/api/run#runresult) | What one call to `run` left behind. |
@@ -150,7 +157,9 @@ Public means a name listed here. Any other name or module path is internal and c
 | `RunStatus` | [Run status](/docs/reference/api/status#runstatus) | Report what one run has reserved, settled, fenced and late-billed. |
 | `RunSuspended` | [Errors](/docs/reference/api/errors#runsuspended) | Raised when the run starts to wait; the process can exit and a later start continues. |
 | `RunWorkflow` (`keel.temporal`) | [Temporal](/docs/reference/api/temporal#runworkflow) | Run attempts until the task finishes, waking a waiting run on a signal or its deadline. |
+| `SchemaMismatch` | [Stores](/docs/reference/api/stores#schemamismatch) | The database is not at the catalog version, or predates it. |
 | `ScriptedTurn` | [Testing](/docs/reference/api/testing#scriptedturn) | One canned assistant turn. |
+| `ScriptExhausted` | [Testing](/docs/reference/api/testing#scriptexhausted) | The transcript asked for a turn the script does not contain. |
 | `signal` | [Waits and signals](/docs/reference/api/waits#signal) | Store a payload for the next open occurrence of `name`, or for one chosen occurrence. |
 | `SignalConflict` | [Waits and signals](/docs/reference/api/waits#signalconflict) | Raised when `signal` cannot store a payload for the occurrence; nothing is stored. |
 | `SpendLedger` (`keel.spend.ledger`) | [Spend and policy](/docs/reference/api/spend-and-policy#spendledger) | Spend file with one connection and one lock, shaped like `Store`. |
@@ -165,11 +174,14 @@ Public means a name listed here. Any other name or module path is internal and c
 | `stop_requested` (`keel.runtime.drain`) | [Serving and workers](/docs/reference/api/workers#stop_requested) | True after `request_stop` or a drain. |
 | `Store` (`keel.store.db`) | [Stores](/docs/reference/api/stores#store) | One database, and a clock the durable modules can replace in tests. |
 | `Stored` (`keel.api`) | [Types and constants](/docs/reference/api/types-and-constants#stored) | A stored JSON object read back, such as a step's checkpoint. |
+| `StoreUnavailable` | [Stores](/docs/reference/api/stores#storeunavailable) | The store could not be read or written for as long as Keel waits for it. |
+| `StreamRefused` | [Errors](/docs/reference/api/errors#streamrefused) | A streamed call was asked of a wrapped client. |
 | `TASK_QUEUE` (`keel.temporal`) | [Types and constants](/docs/reference/api/types-and-constants#task_queue) | The Temporal task queue a worker polls unless you name another. |
 | `TaskChanged` | [Serving and workers](/docs/reference/api/workers#taskchanged) | A start's step list does not fit the work the run has stored. |
 | `TaskFn` (`keel.runtime.tasks`) | [Types and constants](/docs/reference/api/types-and-constants#taskfn) | A task `keel serve` can run: a function that takes the request's `Call` and returns the `RunResult`. |
 | `tick` | [Serving and workers](/docs/reference/api/workers#tick) | Start every ready run once and say what happened to each. |
 | `Ticked` | [Serving and workers](/docs/reference/api/workers#ticked) | What `tick` did with one ready run. |
+| `TimeoutRequired` | [Errors](/docs/reference/api/errors#timeoutrequired) | The Anthropic SDK refused a call that could run longer than 10 minutes, because it was neither streamed nor given a `timeout`. |
 | `Tool` | [Steps and tools in a step list](/docs/reference/api/step-lists#tool) | Register a function the task may call; `prior` and `input` are injected. |
 | `ToolAllow` (`keel.runtime.run`) | [Types and constants](/docs/reference/api/types-and-constants#toolallow) | System ids: a set, list or tuple of them, or one comma-separated string. |
 | `ToolCall` | [Testing](/docs/reference/api/testing#toolcall) | One request from the model. |
@@ -177,10 +189,12 @@ Public means a name listed here. Any other name or module path is internal and c
 | `ToolFn` (`keel.api`) | [Types and constants](/docs/reference/api/types-and-constants#toolfn) | A tool function. |
 | `ToolResultError` | [Errors](/docs/reference/api/errors#toolresulterror) | The tool returned a value that cannot be stored. |
 | `ToolSpec` (`keel.llm.types`) | [Model calls](/docs/reference/api/model-calls#toolspec) | One tool as the model sees it: a name, a description, a JSON schema. |
+| `ToolsRefused` | [Model calls](/docs/reference/api/model-calls#toolsrefused) | The request has tools, and OpenAI takes them for that model on the Responses API only. |
 | `trace` (`keel.wrappers.middleware`) | [Middleware](/docs/reference/api/middleware#trace) | Build the trace layer, which records one span per attempt. |
 | `TraceLayer` (`keel.wrappers.middleware`) | [Middleware](/docs/reference/api/middleware#tracelayer) | Record one span per attempt on the checkpoint's store. |
 | `TraceLog` (`keel.store.traces`) | [Stores](/docs/reference/api/stores#tracelog) | Spans for every run in one store. |
 | `uninstrument` (`keel.telemetry`) | [Telemetry](/docs/reference/api/telemetry#uninstrument) | Stop reporting. |
+| `UnknownPrice` | [Spend and policy](/docs/reference/api/spend-and-policy#unknownprice) | A model has no price here: its id is not in the table and no rate was given for it. |
 | `UnknownRun` | [Errors](/docs/reference/api/errors#unknownrun) | The store has no evidence that the run started. |
 | `UnknownStep` | [Errors](/docs/reference/api/errors#unknownstep) | The run has no step of that name, so nothing about it was stored. |
 | `UnknownStore` | [Stores](/docs/reference/api/stores#unknownstore) | The SQLite file is not there. |

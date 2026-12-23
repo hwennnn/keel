@@ -1765,3 +1765,43 @@ def test_serve_answers_health_as_json(tmp_path: Path) -> None:
         service.stop()
     assert status == 503
     assert body["tick_stale"] is True and body["last_tick"] is None
+
+
+@pytest.mark.parametrize("lease", ["0", "-5", "nan", "inf", "soon"])
+@pytest.mark.parametrize("command", [["start", "greet", "r1"], ["tick"]])
+def test_a_lease_that_is_no_length_of_time_is_refused(
+    command: list[str], lease: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as refused:
+        runs_main([*command, "--app", "nowhere:TASKS", f"--lease-seconds={lease}"])
+    assert refused.value.code == 2
+    assert f"lease must be a finite number > 0, not {lease!r}" in capsys.readouterr().err
+
+
+def test_a_signal_nothing_waits_for_says_so(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = str(tmp_path / "s.sqlite")
+
+    def said(run_id: str, name: str) -> list[str]:
+        argv = ["signal", run_id, name, "--payload", "1", "--store", store]
+        assert runs_main(argv) == 0
+        return capsys.readouterr().out.splitlines()
+
+    def start() -> str:
+        steps = [Step("shipped", wait=True)]
+        return keel.run(name="t", goal="g", steps=steps, store=store, run_id="r1").status
+
+    assert said("r2", "shipped") == [
+        "signaled r2 shipped",
+        "The store has no run r2 yet. The signal is kept for it.",
+    ]
+    assert start() == "waiting"
+    assert said("r1", "shiped") == [
+        "signaled r1 shiped",
+        "The run waits for shipped, not shiped. The signal is kept for a later wait of that name.",
+    ]
+    found = said("r1", "shipped")
+    assert found[0] == "signaled r1 shipped" and "kept" not in found[1]
+    assert start() == "done"
+    assert said("r1", "later")[1] == "The run is done, so no wait will read this signal."

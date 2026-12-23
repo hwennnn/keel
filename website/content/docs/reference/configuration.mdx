@@ -7,15 +7,15 @@ Use this page to look up a policy key, a cap, an environment variable or an extr
 
 ## The policy file
 
-`Policy.from_file(path)` reads one JSON object and refuses a key it does not know. `Policy.from_env()` reads the file `KEEL_POLICY` names and overlays the environment: a set variable wins over the file, and `KEEL_ENV` selects a block of `environments` that wins over the top level.
+`Policy.from_file(path)` reads one JSON object and refuses a key it does not know. So does every other reader of the file: a wrapped client, `run()` and `keel serve` raise `PolicyError: unknown policy field '<key>'` for a misspelt key, at the top level, in an `environments` block or in a tenant, and for a cap that is not a finite number of dollars. `keel serve --policy FILE` prints that line and exits 1 before it listens, as it does for a file that is missing or not JSON. `Policy.from_env()` reads the file `KEEL_POLICY` names and overlays the environment: a set variable wins over the file, and `KEEL_ENV` selects a block of `environments` that wins over the top level.
 
 A `Policy` is read when your code builds it. One built at the top of a module, as `POLICY = Policy.from_file(...)`, is read once, when the process imports the module: a running `keel serve` or worker keeps it until it restarts, and each `keel runs tick` reads the file again. After you change a cap or an allow list in the file, restart the long-running processes.
 
 In code, `Policy(spend_cap=, tools=, tenant_tools=, tenant_caps=, provider_caps=, ...)` takes the same values.
 
-<include cwd lang="json" meta='title="policy.json"'>../docs/snippets/policy.json</include>
+<include cwd lang="json" meta='title="docs/snippets/policy.json"'>../docs/snippets/policy.json</include>
 
-<include cwd lang="python" meta='title="policy_file.py"'>../docs/snippets/policy_file.py#load</include>
+<include cwd lang="python" meta='title="docs/snippets/policy_file.py (load)"'>../docs/snippets/policy_file.py#load</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/policy_file.out</include>
 
@@ -124,17 +124,17 @@ Each table lists a variable, what an unset one means, and what it sets.
 | --- | --- | --- |
 | `KEEL_ALLOW_NETWORK` | off | `1` allows a provider call to open a socket. Only `1` is true. |
 | `KEEL_PROVIDER` | chosen by the key that is set | `anthropic`, `openai`, `gemini` or `anthropic-compatible`. |
-| `KEEL_MODEL` | the Haiku id for Anthropic, `gpt-5-mini` for OpenAI | Model id. |
+| `KEEL_MODEL` | the Haiku id for Anthropic, `gpt-6-luna` for OpenAI | Model id. |
 | `KEEL_API_KEY`, `KEEL_BASE_URL` | none | The key and base URL of a provider that is not named by `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. See [Which provider is chosen](#which-provider-is-chosen). |
 | `KEEL_PRICE_IN_PER_MTOK`, `KEEL_PRICE_OUT_PER_MTOK` | Keel's price table | Input and output dollars per million tokens. Set both or neither. |
-| `KEEL_MAX_OUTPUT_TOKENS` | 1024 | Output tokens assumed when a live call's cost is estimated. |
+| `KEEL_MAX_OUTPUT_TOKENS` | 1024 | Output tokens assumed for a live call that sets no limit, when its cost is estimated. `provider_client()` also sends it to Claude as `max_tokens`. |
 
 **Spend**
 
 | Name | Unset | Meaning |
 | --- | --- | --- |
 | `KEEL_SPEND_CAP` | 1 | The run cap for a live call made outside a run. `Policy.from_env()` reads it as `spend_cap`. |
-| `KEEL_ACCOUNT_CAP` | 10 | The account cap for a live call made outside a run. `Policy.from_env()` reads it as `account_cap`. |
+| `KEEL_ACCOUNT_CAP` | 10 a day | The account cap, in dollars across every run in the store. It holds every wrapped model call, every `run()` and every priced tool. It counts all spend, unless the `KEEL_POLICY` file sets `account_cap_per`. When no account cap is given anywhere, a built-in $10 per UTC day holds, so a new store cannot spend much by accident. When several are given, the smallest refuses. This variable replaces the amount in the `KEEL_POLICY` file and keeps its window. See [Which account cap holds](/docs/reference/spend-accounting#which-account-cap-holds). A value that is not a finite number of dollars raises `PolicyError`. `Policy.from_env()` reads it as `account_cap`. |
 | `KEEL_OPENAI_CAP` | 10 | The cap on calls to `openai`, in dollars. The policy's `provider_caps.openai`. |
 | `KEEL_LEDGER_PATH` | `keel_spend.sqlite` in the current directory | The spend database for a live call made outside a run. |
 | `KEEL_RUN_ID` | `live` | The run id for a live call made outside a run. Give concurrent workers distinct run ids. |
@@ -151,13 +151,19 @@ Each table lists a variable, what an unset one means, and what it sets.
 | `KEEL_THREAD_HOOK` | on | `0`, `false`, `no` or `off` stops threads started inside a model step from inheriting the step. See [Lower-level API](/docs/reference/lower-level). |
 | `KEEL_DEBUG` | off | `1` prints the traceback, with the store password hidden, after the one-line message for a store error. |
 
+**A store that is away.**
+
+| Name | Unset | Meaning |
+| --- | --- | --- |
+| `KEEL_STORE_WAIT_SECONDS` | 30 | How long a write waits for a SQLite file another connection keeps locked, or for a Postgres server that cannot be reached, asking again with a growing pause. Past it the call raises `StoreUnavailable`. Zero tries once. On Postgres it is one limit for the whole recovery: every connection attempt and lock wait in it counts. A lease renewal gives up within its lease instead. In `async` code a lost Postgres connection is waited for on the event loop, since giving up would lose the reply of a call you paid for, so other tasks may stand still for up to this long. |
+
 **Postgres timeouts**, in seconds. Zero waits without end, or turns the limit off.
 
 | Name | Unset | Meaning |
 | --- | --- | --- |
-| `KEEL_PG_LOCK_WAIT_SECONDS` | 20 | How long a writer waits for the store's write lock before `LockNotAvailable`. |
-| `KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS` | 120 | How long opening a store waits while `keel migrate` holds it, before `LockNotAvailable`. |
-| `KEEL_PG_IDLE_TRANSACTION_SECONDS` | 10 | How long a Keel transaction may sit idle before the server ends it. |
+| `KEEL_PG_LOCK_WAIT_SECONDS` | 20 | How long a writer waits for the store's write lock before `StoreUnavailable` (also the driver's `LockNotAvailable`). |
+| `KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS` | 120 | How long opening a store waits while `keel migrate` holds it, before `StoreUnavailable` (also the driver's `LockNotAvailable`). |
+| `KEEL_PG_IDLE_TRANSACTION_SECONDS` | 10 | How long a Keel transaction may sit idle before the server ends it. Nothing of it is stored. A paused writer that wakes up makes Keel's own write again from its start; your own transaction raises `StoreUnavailable`. |
 | `KEEL_PG_DEAD_PEER_SECONDS` | 20 | How long a server may answer nothing before Keel drops the connection. |
 
 ### `KEEL_SECRET_ENV` and `KEEL_SECRET_NAMES`
@@ -178,7 +184,7 @@ Each table lists a variable, what an unset one means, and what it sets.
 | You set | Keel calls |
 | --- | --- |
 | `ANTHROPIC_API_KEY`, or `KEEL_PROVIDER=anthropic` | Anthropic, on Haiku unless `KEEL_MODEL` names another model. `KEEL_API_KEY` and `KEEL_BASE_URL` stand in for an unset `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`. |
-| `KEEL_PROVIDER=openai`, or `OPENAI_API_KEY` with no `KEEL_PROVIDER` and no `ANTHROPIC_API_KEY` | OpenAI, on `gpt-5-mini` unless a model is set. It reads `OPENAI_API_KEY` and `OPENAI_BASE_URL` only. |
+| `KEEL_PROVIDER=openai`, or `OPENAI_API_KEY` with no `KEEL_PROVIDER` and no `ANTHROPIC_API_KEY` | OpenAI, on `gpt-6-luna` unless a model is set. It reads `OPENAI_API_KEY` and `OPENAI_BASE_URL` only. |
 | `KEEL_PROVIDER=gemini` or `anthropic-compatible` | That provider's compatible endpoint. Needs `KEEL_API_KEY` and `KEEL_MODEL`. |
 | `KEEL_BASE_URL`, `KEEL_API_KEY` and `KEEL_MODEL`, with no `KEEL_PROVIDER` and neither provider key | Any Chat Completions server. |
 

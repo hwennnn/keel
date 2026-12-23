@@ -8,11 +8,14 @@ import collections
 import concurrent.futures
 import contextvars
 import functools
+import inspect
 import os
 import threading
 from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
+
+from keel.errors import AsyncFunctionError
 
 T = TypeVar("T")
 
@@ -36,6 +39,80 @@ def _forget_pool() -> None:
     _pool = None
     _pool_lock = threading.Lock()
     _exit_pool = None
+
+
+# The event loop ``async_run`` was awaited on, for the thread that runs the run's steps.
+caller_loop: contextvars.ContextVar[asyncio.AbstractEventLoop | None] = contextvars.ContextVar(
+    "keel_caller_loop", default=None
+)
+
+
+def is_async(fn: object) -> bool:
+    """True for an ``async def`` function, a partial of one, or an object whose ``__call__``
+    is one."""
+
+    if inspect.iscoroutinefunction(fn):
+        return True
+    call = getattr(fn, "__call__", None)  # noqa: B004
+    return call is not None and inspect.iscoroutinefunction(call)
+
+
+def awaited(value: Any, what: str) -> Any:
+    """``value``, a step function's result, awaited when it is awaitable.
+
+    Called on the thread that runs a step list. Under ``async_run`` the awaitable is awaited
+    on the caller's event loop, which is free while this thread works, and its own context
+    is this thread's (the live step, the tenant). Under ``run()`` nothing can await it:
+    ``AsyncFunctionError``, and a coroutine is closed so Python does not warn about it.
+    ``what`` names the function for that error.
+    """
+
+    if not inspect.isawaitable(value):
+        return value
+    loop = caller_loop.get()
+    if loop is None or not loop.is_running():
+        if inspect.iscoroutine(value):
+            value.close()
+        raise AsyncFunctionError(not_awaited(what))
+
+    async def wait() -> Any:
+        return await value
+
+    context = contextvars.copy_context()
+    done: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+    def start() -> None:
+        try:
+            task = loop.create_task(wait(), context=context)
+        except BaseException as exc:
+            done.set_exception(exc)
+            return
+        task.add_done_callback(_hand_over(done))
+
+    loop.call_soon_threadsafe(start)
+    return done.result()
+
+
+def _hand_over(done: concurrent.futures.Future[Any]) -> Callable[[asyncio.Task[Any]], None]:
+    def finished(task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            done.set_exception(asyncio.CancelledError())
+        elif (error := task.exception()) is not None:
+            done.set_exception(error)
+        else:
+            done.set_result(task.result())
+
+    return finished
+
+
+def not_awaited(what: str) -> str:
+    """The one line ``AsyncFunctionError`` says for ``what``."""
+
+    return (
+        f"{what} is async, and run() calls a step's function without awaiting it, so nothing "
+        "would run. Make it a plain def, or start the run with await async_run(...) or "
+        "await app.async_run(...), which await it."
+    )
 
 
 def run_sync(coro: Coroutine[Any, Any, T]) -> T:

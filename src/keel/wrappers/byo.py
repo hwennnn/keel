@@ -13,24 +13,25 @@ import json
 import os
 import warnings
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
+from typing import Any, TypeAlias, TypeVar, cast
 
 from keel._aio import run_sync
 from keel._checks import canon
-from keel.errors import KeelError, StepMismatch, WrapError
-from keel.llm.types import Completion, CompletionRequest, Model
-from keel.runtime.control import ensure_running
+from keel.errors import StepMismatch, WrapError
+from keel.errors import StreamRefused as StreamRefused
+from keel.llm.retry_policy import RetryPolicy
+from keel.llm.types import Completion, CompletionRequest, Model, same_request
+from keel.runtime.control import ensure_running, refuse_other_schema
 from keel.runtime.keys import check_run_id
 from keel.runtime.stored_errors import stored_class
 from keel.runtime.tool_run import NO_SCOPE, RunScope, stopping
+from keel.spend.guard import estimate_payload_tokens
 from keel.spend.pricing import require_price
 from keel.store.db import Store
 from keel.wrappers.middleware import WrappedModel, wrap
 from keel.wrappers.store_layers import LEASE_SECONDS, checkpoint_owner, read_checkpoint, replayed
-
-if TYPE_CHECKING:
-    from keel.llm.retry import RetryPolicy
 
 _Client = TypeVar("_Client")
 
@@ -49,10 +50,6 @@ _UNSET_TYPE_NAMES = frozenset({"NotGiven", "Omit"})
 _SDK_PACKAGES = ("anthropic", "openai")
 
 
-class StreamRefused(KeelError, NotImplementedError, ValueError):
-    """A streamed call was asked of a wrapped client. Nothing was sent or reserved."""
-
-
 def refuse_stream(wrapper: str, call: str) -> StreamRefused:
     """The error for a streamed call on ``wrapper``; ``call`` is what the caller wrote."""
 
@@ -66,10 +63,93 @@ def refuse_stream(wrapper: str, call: str) -> StreamRefused:
 def check_no_stream(wrapper: str, kwargs: Mapping[str, SdkValue]) -> None:
     """Raise ``StreamRefused`` when the ``create`` arguments ask for a stream."""
 
-    value = kwargs.get("stream")
-    if is_unset(value) or not value:
-        return
-    raise refuse_stream(wrapper, "create(stream=True)")
+    for value, call in (
+        (kwargs.get("stream"), "create(stream=True)"),
+        (sent_request(kwargs).get("stream"), 'create(extra_body={"stream": True})'),
+    ):
+        if not is_unset(value) and value:
+            raise refuse_stream(wrapper, call)
+
+
+# Settings an adapter's own SDK adds to the request, handed to ``create`` beside the arguments
+# Keel hashes. They count as sent, as ``extra_body`` does, and are no part of the hash.
+ADDED = "keel_added"
+
+
+def sent_request(kwargs: Mapping[str, SdkValue]) -> dict[str, SdkValue]:
+    """The request the SDK sends for these ``create`` arguments: ``extra_body`` laid over them.
+
+    Both SDKs merge it key by key at the top level, and its value wins (``_merge_mappings`` in
+    their ``_base_client``). Everything Keel reads to price or refuse a call is read from
+    here. The request hash and the step are not: a stored turn keeps the ones it has.
+    """
+
+    sent = {key: value for key, value in kwargs.items() if key not in ("extra_body", ADDED)}
+    for name in (ADDED, "extra_body"):
+        more = kwargs.get(name)
+        if isinstance(more, Mapping):
+            # An adapter's settings can hold an ``extra_body`` of their own.
+            sent.update(sent_request(more) if name == ADDED else more)
+        elif not is_unset(more):
+            sent[name] = more
+    return sent
+
+
+def _whole(sent: Mapping[str, SdkValue], name: str) -> int | None:
+    """The whole number the request gives for ``name``, or None when it gives none.
+
+    Any other value raises ``WrapError``: read as "not given", it would shrink the estimate.
+    """
+
+    value = sent.get(name)
+    if is_unset(value):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise WrapError(
+            f"{name}={value!r} is not a whole number, so Keel cannot tell what this call may "
+            f"cost. Nothing was sent. Pass {name} as an int."
+        )
+    return value
+
+
+def cost_fields(sent: Mapping[str, SdkValue], *limits: str) -> dict[str, Any]:
+    """The ``CompletionRequest`` fields that say how much ``sent`` may write, and at what rate.
+
+    ``limits`` are the names the API has for the output limit; the largest one given counts.
+    """
+
+    given = [number for name in limits if (number := _whole(sent, name)) is not None]
+    return {
+        "max_output_tokens": positive_int(max(given, default=0)),
+        "choices": max(1, _whole(sent, "n") or 1),
+        "premium": premium_mode(sent),
+    }
+
+
+# The request fields that buy a faster answer at a higher price per token, and their values.
+# https://platform.claude.com/docs/en/build-with-claude/fast-mode,
+# https://developers.openai.com/api/docs/guides/priority-processing and
+# https://developers.openai.com/api/docs/guides/ultrafast-mode, read on 2026-12-23.
+_PREMIUM = {"speed": ("fast",), "service_tier": ("fast", "priority", "ultrafast")}
+
+
+def premium_mode(sent: Mapping[str, SdkValue]) -> str:
+    """The setting in ``sent`` that costs more than the price table's standard rates, or ""."""
+
+    for name, values in _PREMIUM.items():
+        value = sent.get(name)
+        if isinstance(value, str) and value.strip().lower() in values:
+            return f"{name}={value.strip()!r}"
+    return ""
+
+
+def named_model(sent: Mapping[str, SdkValue], model: str) -> str:
+    """The model the request names, or ``model`` when it names none."""
+
+    named = sent.get("model")
+    return named.strip() if isinstance(named, str) and named.strip() else model
 
 
 def _sdk_class(value: object) -> bool:
@@ -158,23 +238,26 @@ def sdk_object(raw: object) -> Any:
     )
 
 
-def plain(value: SdkValue) -> SdkValue:
+def plain(value: SdkValue, *, nulls: bool = False) -> SdkValue:
     """``value`` with each SDK object in it replaced by its JSON, for hashing.
 
     A loop appends the response's own blocks to its transcript. Their JSON is the same on the
-    live call and on a replay, in this process and the next. An SDK object that cannot be
+    live call and on a replay, in this process and the next. A field of an SDK object that is
+    None is left out, so the JSON is also the same under an SDK version that added an
+    optional field to the class: a run stored under one version replays under the next.
+    ``nulls=True`` keeps them, which is what Keel 0.1 hashed. An SDK object that cannot be
     written as JSON raises ``WrapError``, since its hash would differ from one process to the
     next.
     """
 
     if isinstance(value, Mapping):
-        return {key: plain(item) for key, item in value.items()}
+        return {key: plain(item, nulls=nulls) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [plain(item) for item in value]
+        return [plain(item, nulls=nulls) for item in value]
     dump = getattr(value, "model_dump", None)
     if callable(dump) and not isinstance(value, type):
         try:
-            return _json_of(dump)
+            body = _json_of(dump)
         except Exception as err:
             if _sdk_class(value):
                 raise WrapError(
@@ -182,7 +265,18 @@ def plain(value: SdkValue) -> SdkValue:
                     f"as JSON ({type(err).__name__}), so the turn cannot be matched on replay."
                 ) from err
             return value
+        return body if nulls else _set_fields(body)
     return value
+
+
+def _set_fields(body: Any) -> Any:
+    """An SDK object's JSON without the fields that are None, at any depth."""
+
+    if isinstance(body, dict):
+        return {key: _set_fields(item) for key, item in body.items() if item is not None}
+    if isinstance(body, list):
+        return [_set_fields(item) for item in body]
+    return body
 
 
 def is_unset(value: object) -> bool:
@@ -206,11 +300,12 @@ def hash_call(
     model: str,
     *,
     ignored: frozenset[str],
+    nulls: bool = False,
 ) -> str:
     """Hash one ``create`` call's arguments, leaving out the transport knobs in ``ignored``.
 
     ``None``, ``NotGiven`` and ``Omit`` count as leaving the argument out. The model is the
-    one the call names, or ``model`` when it names none.
+    one the call names, or ``model`` when it names none. ``nulls`` is ``plain``'s.
     """
 
     named = kwargs.get("model")
@@ -222,9 +317,63 @@ def hash_call(
             continue
         body[str(key)] = value
     encoded = json.dumps(
-        canon(plain(body)), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        canon(plain(body, nulls=nulls)), sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def call_hashes(
+    kwargs: Mapping[str, SdkValue], model: str, *, ignored: frozenset[str]
+) -> dict[str, Any]:
+    """``request_hash`` and ``earlier_hashes`` of one ``create`` call, for its request.
+
+    The earlier one is what Keel 0.1 stored: the same digest with each SDK object's None
+    fields kept. It is listed only when it differs, which is when the transcript holds an SDK
+    object, so a run stored by 0.1 replays under the SDK version it was stored with.
+    """
+
+    now = hash_call(kwargs, model, ignored=ignored)
+    was = hash_call(kwargs, model, ignored=ignored, nulls=True)
+    return {"request_hash": now, "earlier_hashes": () if was == now else (was,)}
+
+
+def payload_tokens(kwargs: Mapping[str, SdkValue], *, ignored: frozenset[str]) -> int:
+    """The input tokens to reserve for one ``create`` call: everything it sends, counted
+    high (``estimate_payload_tokens``), leaving out the transport knobs in ``ignored``."""
+
+    sent = sent_request(kwargs)
+    # A field only ``extra_body`` names may be prompt text Keel does not know.
+    text = _PROMPT_TEXT | (sent.keys() - kwargs.keys())
+    body = [
+        value
+        for key, value in sent.items()
+        if key not in ignored
+        and not is_unset(value)
+        # Text the model reads, and every structured argument. A plain option beside them
+        # (``max_tokens``, ``temperature``, ``tool_choice="auto"``) is no part of the prompt.
+        and (key in text if isinstance(value, (str, int, float, bool)) else True)
+    ]
+    return estimate_payload_tokens(plain(body))
+
+
+# The ``create`` arguments whose text is prompt: Messages ``system``, Responses
+# ``instructions`` and ``input``, and a completion's ``prompt``.
+_PROMPT_TEXT = frozenset({"system", "instructions", "input", "prompt"})
+
+
+def note_replay(client: object) -> None:
+    """Tell a scripted fake that the turn it would have answered was replayed.
+
+    ``FakeMessages`` and ``FakeOpenAI`` pick a turn from the requests they have seen. After
+    a restart the stored turns never reach the fake, so the wrapper shows it each replayed
+    request (``client._keel_replayed(**kwargs)``); it then answers the first live request
+    with the turn the first process would have got. A client with no such method is left
+    alone.
+    """
+
+    seen = getattr(client, "_keel_replayed", None)
+    if callable(seen):
+        seen(**(call_kwargs_var.get() or {}))
 
 
 def invocations(client: object) -> int:
@@ -250,6 +399,7 @@ class DurableStep:
         to_response: Callable[[Completion, str], SimpleNamespace],
         wrapper: str = "wrap_messages",
         priced: bool = False,
+        earlier_model: str | None = None,
     ) -> None:
         self._client = client
         self._wrapped = wrapped
@@ -262,7 +412,38 @@ class DurableStep:
         # The wrapper's name, for its errors, and whether it was given ``rates=``.
         self._wrapper = wrapper
         self._priced = priced
+        # The model an earlier Keel used for a call that names none, when that was another.
+        self._earlier_model = earlier_model
         self._real_calls = 0
+
+    def _requested(self, kwargs: Mapping[str, SdkValue]) -> CompletionRequest:
+        """The request of one ``create`` call, with the digests an earlier Keel gave it."""
+
+        request = self._request_from(kwargs, self._model)
+        was = self._as_earlier(kwargs)
+        if was is None or was.request_hash is None:
+            return request
+        hashes = (*request.earlier_hashes, was.request_hash, *was.earlier_hashes)
+        return replace(request, earlier_hashes=hashes)
+
+    def _as_earlier(self, kwargs: Mapping[str, SdkValue]) -> CompletionRequest | None:
+        """The request an earlier Keel made of a call that names no model, or None when the
+        call names one or the default was the same."""
+
+        named = kwargs.get("model")
+        if self._earlier_model is None or (isinstance(named, str) and named.strip()):
+            return None
+        return self._request_from(kwargs, self._earlier_model)
+
+    def _as_stored(self, request: CompletionRequest, stored_hash: str | None) -> CompletionRequest:
+        """``request`` on the model its stored turn was made with."""
+
+        if stored_hash == request.request_hash:
+            return request
+        was = self._as_earlier(call_kwargs_var.get() or {})
+        if was is None or not same_request(stored_hash, was):
+            return request
+        return replace(request, model=was.model)
 
     def close(self) -> None:
         """Close the store and the middleware connections ``open_wrapped`` opened."""
@@ -289,7 +470,7 @@ class DurableStep:
 
     async def acreate(self, **kwargs: SdkValue) -> Any:
         check_no_stream(self._wrapper, kwargs)
-        request = self._request_from(kwargs, self._model)
+        request = self._requested(kwargs)
         token = call_kwargs_var.set(dict(kwargs))
         try:
             with (
@@ -307,12 +488,14 @@ class DurableStep:
         saved = read_checkpoint(self._store, key)
         if saved is not None:
             completion, stored_hash = saved
-            if stored_hash != request.request_hash:
+            if not same_request(stored_hash, request):
                 raise StepMismatch(self._run_id, str(request.step))
+            request = self._as_stored(request, stored_hash)
             # A crash between the checkpoint and the settle left the call reserved.
             self._wrapped.settle_replayed(
                 request, completion, owner_token=checkpoint_owner(self._store, key)
             )
+            note_replay(self._client)
             return self._response(completion, request)
         if not self._priced:
             # Before the run is claimed and before anything is reserved or sent.
@@ -320,6 +503,7 @@ class DurableStep:
                 request.model or self._model,
                 "Pass rates=(input, output), in dollars per million tokens, to "
                 f"{self._wrapper}, or a model= the table has.",
+                premium=request.premium,
             )
         ensure_running(self._store, self._run_id)
         before = invocations(self._client)
@@ -329,6 +513,7 @@ class DurableStep:
         # a client that does not expose a call list.
         if replayed.get():
             real = False
+            note_replay(self._client)
         if real:
             self._real_calls += 1
             if self._after_turn is not None:
@@ -371,9 +556,6 @@ def without_sdk_retries(client: _Client) -> tuple[_Client, RetryPolicy | None]:
     retries = retry_count(getattr(client, "max_retries", None))
     if retries is None:
         return client, None
-    # Lazy, as in ``RetryLayer``: workflow replay loads ``keel`` without the HTTP stack.
-    from keel.llm.retry import RetryPolicy
-
     if retries == 0:
         return client, RetryPolicy(max_attempts=1)
     quiet = quiet_copy(client)
@@ -424,6 +606,9 @@ def open_wrapped(
     if not isinstance(run_id, str) or not run_id.strip():
         raise ValueError("a wrapped client needs a run_id. A restart has to find the same steps.")
     run_id = check_run_id(run_id)
+    # Before the store is opened, so a task started in a named schema creates no tables in
+    # the default one on its way to being refused.
+    refuse_other_schema("a wrapped loop")
     db = Store(store, policy=None)
     lease = LEASE_SECONDS if lease_seconds is None else lease_seconds
     try:

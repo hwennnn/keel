@@ -9,11 +9,13 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
-from typing import Any, NamedTuple, Required, TypedDict
+from typing import Any, NamedTuple, Required, TypedDict, cast
 
 from keel._checks import json_or_raw
 from keel._money import usd
+from keel._printed import one_line, one_line_each
 from keel.api import OperatorState, Stored
 from keel.errors import UnknownRun
 from keel.ops.actions import RETRY_STARTED
@@ -39,13 +41,13 @@ from keel.runtime.control import (
     view_run,
 )
 from keel.runtime.keys import check_run_id, is_tool_call, wait_name
-from keel.runtime.loop_tries import loop_tries
+from keel.runtime.loop_tries import is_model_turn, loop_tries
 from keel.runtime.queue import queued_in
 from keel.runtime.secret_names import mask_secrets
 from keel.runtime.status import RunTotals, child_runs_words, read_run, run_totals
 from keel.runtime.task_steps import spend_owner
 from keel.runtime.waits import request_id
-from keel.spend.ledger import HOLD_PROVIDER
+from keel.spend.ledger import ESTIMATE_TAIL, HOLD_PROVIDER
 from keel.store.dialect import KEY_STARTS, missing_relation, prefix_range
 from keel.store.readonly import ReadStore, open_readonly
 from keel.store.types import Params, Row
@@ -121,7 +123,11 @@ class ReportStep(TypedDict, total=False):
     ``{at, cause, outcome, charge_usd}`` plus what that try stored (``model``, ``error`` and
     ``message``, ``reasons``, or ``from`` and ``by``). A try stopped because a provider's bill
     for a failed call passed a cap also has ``provider_error``, ``{error, message}`` of the
-    provider's own error with credentials redacted.
+    provider's own error with credentials redacted. A try charged at Keel's estimate for a
+    failed call that may have been billed has ``estimate_rows``, the ids of those spend rows:
+    ``keel runs void-charge ID`` takes one out when the provider did not bill it. A model
+    turn that settled at its estimate because the provider's token counts were not usable
+    has ``usage_problem``, which says what the provider reported.
 
     A settled spend row no try lists is shown on a try too, so the tries add up to the run's settled
     spend. A late bill no try lists is added to the step's last try when that try failed, and
@@ -315,16 +321,24 @@ def run_report(
                 step["tool"] = str(body["tool"])
             step["status"] = "skipped"
 
+    # Keel's estimates for failed calls: the rows ``keel runs void-charge`` takes.
+    estimates = {
+        int(row["id"]) for row in paid if str(row["step_key"] or "").endswith(ESTIMATE_TAIL)
+    }
     for row in events:
         body = json_or_raw(row["value"])
         if row["field"] == _ATTEMPT and isinstance(body, dict) and body.get("step") in steps:
             tries = steps[body["step"]].setdefault("attempts", [])
-            tries.append(
-                {
-                    "at": row["recorded_at"],
-                    **{k: v for k, v in body.items() if k not in _NOT_SHOWN},
-                }
-            )
+            one = {
+                "at": row["recorded_at"],
+                **{k: v for k, v in body.items() if k not in _NOT_SHOWN},
+            }
+            voidable = [
+                int(row_id) for row_id in body.get("spend_rows") or () if row_id in estimates
+            ]
+            if voidable:
+                one["estimate_rows"] = voidable
+            tries.append(one)
     if not order:
         # A wrapped loop or an agent SDK run: it stores no try events, so its tries are
         # read from its checkpoints, its tool rows and its spend rows (``loop_tries``).
@@ -340,6 +354,7 @@ def run_report(
                     "at": found[0]["at"],
                     "attempts": found,
                 }
+        _add_unfinished(steps, stored, held, prefix)
     place = {name: index for index, name in enumerate(order)}
     _add_unlisted(steps, events, paid, prefix, place)
     for step in steps.values():
@@ -640,8 +655,16 @@ def _add_unlisted(
 
 
 def render_report(report: RunReport) -> str:
-    """Render a ``run_report`` result as plain-language Markdown."""
+    """Render a ``run_report`` result as plain-language Markdown.
 
+    Every line is one Keel wrote. Text the run stored (a model's reply, a tool's arguments and
+    result, an error's message, a note) is printed inside its line with each control character
+    written out (``\\n``, ``\\u001b``: ``keel._printed``), so a reply that holds a newline and
+    ``## Approvals`` cannot add a section to the report, and an escape sequence cannot erase
+    or hide a line in a terminal. Letters of every script print as written.
+    """
+
+    report = cast(RunReport, one_line_each(report))
     spend = report["spend"]
     cap = "no cap" if spend["spend_cap"] is None else f"{usd(spend['spend_cap'])} cap"
     lines = [
@@ -775,7 +798,7 @@ def _step_lines(index: int, step: ReportStep) -> list[str]:
         out += [f"   - {_try_line(number, item)}" for number, item in enumerate(tries, 1)]
     elif tries and tries[0].get("charge_usd"):
         # One plain try: its line is left out, and what it cost goes on the step's own.
-        out[0] += f" Charged {usd(float(tries[0]['charge_usd']))}."
+        out[0] += _charged(tries[0])
     denied = step.get("denied")
     if denied:
         out.append(f"   - Refused: {_short(denied.get('reason'))}")
@@ -821,9 +844,27 @@ def _try_line(number: int, item: Stored) -> str:
         what = "check failed: " + _short("; ".join(str(r) for r in item.get("reasons") or []))
     else:
         what = _OUTCOME_WORDS.get(str(outcome), str(outcome))
+    return f"Try {number}{how}: {what}.{_charged(item)}"
+
+
+def _charged(item: Stored) -> str:
+    """`` Charged $0.002.`` for a try that was charged, and why when it was an estimate."""
+
     charge = item.get("charge_usd") or 0
-    billed = f" Charged {usd(charge)}." if charge else ""
-    return f"Try {number}{how}: {what}.{billed}"
+    if not charge:
+        return ""
+    said = f" Charged {usd(charge)}"
+    rows = [int(row_id) for row_id in item.get("estimate_rows") or ()]
+    if rows:
+        ids = ", ".join(str(row_id) for row_id in rows)
+        return (
+            f"{said} at Keel's estimate, as the call may have been billed (spend row "
+            f"{ids}). If the provider did not bill it: keel runs void-charge {rows[0]} "
+            "--by NAME --note WHY."
+        )
+    if item.get("usage_problem"):
+        return f"{said} at Keel's estimate: {_short(item['usage_problem'])}."
+    return said + "."
 
 
 _CAUSE_WORDS = {
@@ -1005,6 +1046,44 @@ def _pydantic_ai_text(content: object) -> str | None:
     return "\n".join(texts)
 
 
+def _add_unfinished(
+    steps: dict[str, ReportStep], stored: Mapping[str, Row], held: Iterable[Row], prefix: str
+) -> None:
+    """List each call of a wrapped loop that began and stored no outcome: ``started``.
+
+    Only for a run with no step list. A ``durable_tool`` call holds its step while its
+    function runs, by its own row or by a reserved spend row under its key, and a model turn
+    by its reserved spend row. A worker that died inside the call leaves that hold and nothing
+    else, so without this the record would not show a write that may already be out. A held
+    row whose lease ran out is listed too: only the next start can say how the call ended.
+    """
+
+    begun: dict[str, str | None] = {}
+    for key, row in stored.items():
+        if row["status"] == "in_progress" and key.startswith("tool:") and is_tool_call(key):
+            begun.setdefault(key, None)
+    for row in held:
+        key = str(row["step_key"] or "")
+        if not key.startswith(prefix):
+            continue
+        tail = key[len(prefix) :].partition("#")[0]
+        if tail and tail not in _MARKS:
+            begun[tail] = str(row["at"] or "") or begun.get(tail)
+    for tail, at in begun.items():
+        if tail in steps:
+            continue
+        if tail.startswith("tool:") and is_tool_call(tail):
+            steps[tail] = {
+                "name": tail,
+                "kind": "tool",
+                "tool": tail[len("tool:") :].rpartition(":")[0],
+                "at": at,
+                "attempts": [],
+            }
+        elif is_model_turn(tail):
+            steps[tail] = {"name": tail, "kind": "model", "at": at, "attempts": []}
+
+
 def _loop_step(steps: dict[str, ReportStep], key: str, body: object, row: Row) -> None:
     """List what a wrapped loop finished: a ``wrap_openai`` turn, or a ``durable_tool`` call.
 
@@ -1093,7 +1172,7 @@ def _flat_item(key: object, item: object) -> str:
         # A model's tool call keeps its arguments as JSON text, where a letter of another
         # script may be a ``\\u`` code: print the text as it was written.
         try:
-            return _short(json.dumps(json.loads(item), ensure_ascii=False))
+            return _short(one_line(json.dumps(json.loads(item), ensure_ascii=False)))
         except ValueError:
             return _flat(item)
     return _flat(item)

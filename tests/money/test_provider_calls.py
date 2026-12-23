@@ -32,6 +32,7 @@ import pytest
 from tests.byo_messages import EXAMPLE_ANSWER, client_for, run_loop
 from tests.byo_openai import client_for as openai_client_for
 from tests.byo_openai import run_chat
+from tests.left_by_0_1 import outcome_alone
 from tests.race import Worker
 from tests.support import empty_store, request_of, store_case
 
@@ -45,6 +46,7 @@ from keel.errors import BudgetExceeded, LeaseHeld, WrapError
 from keel.llm.adapters import anthropic_completion, openai_completion, price_tokens
 from keel.llm.factory import live_complete
 from keel.llm.fake import ScriptExhausted
+from keel.llm.openai_models import GPT6_LUNA
 from keel.llm.provider import MissingProviderConfig, NetworkDisabled, ensure_network_allowed
 from keel.llm.retry import CallError, RetryPolicy, classify_failure
 from keel.llm.types import Completion, CompletionRequest, Message, ToolCall, ToolSpec
@@ -53,7 +55,7 @@ from keel.policy import Policy
 from keel.runtime.drain import clear_drain
 from keel.serve.app import Service
 from keel.spend.guard import DEFAULT_MAX_OUTPUT_TOKENS, SpendGuard, estimate_input_tokens
-from keel.spend.ledger import HoldLost, LateBill, SpendLedger
+from keel.spend.ledger import HoldLost, SpendLedger
 from keel.spend.pricing import GPT5_MINI, HAIKU, SONNET, cost_usd, rates_for
 from keel.store.db import Store
 from keel.store.idempotency import renew_until
@@ -213,6 +215,69 @@ def test_pydantic_ai_charges_each_request(
     assert len(sent) == len(_charged(store, "p")) == requests
 
 
+def _langchain_model(kind: str, sent: list[Any], options: dict[str, int]) -> Any:
+    """A LangChain chat model that sends through a counted transport: the provider package's
+    own (``ChatOpenAI``, ``ChatAnthropic``), or a model of the same shape, which holds an
+    ``openai`` client and the ``chat.completions`` made from it."""
+
+    if kind == "langchain_openai":
+        chat = pytest.importorskip("langchain_openai").ChatOpenAI
+        http = _client("openai", sent)._client
+        return chat(model="gpt-5-mini", api_key="sk-test", http_client=http, **options)
+    if kind == "langchain_anthropic":
+        chat = pytest.importorskip("langchain_anthropic").ChatAnthropic
+        made = chat(model="claude-haiku-4-5", api_key="sk-ant-test", max_tokens=100, **options)
+        # ``ChatAnthropic`` builds its client on first use, from its own ``max_retries``.
+        sdk = _client("anthropic", sent, max_retries=made.max_retries)
+        made.__dict__["_client"] = sdk
+        return made
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    class Shaped(BaseChatModel):
+        model_name: str = "gpt-5-mini"
+        max_retries: int | None = None
+        root_client: Any = None
+        client: Any = None
+
+        @property
+        def _llm_type(self) -> str:
+            return "shaped"
+
+        def _generate(self, messages: Any, stop: Any = None, **kwargs: Any) -> ChatResult:
+            reply = self.client.create(
+                model=self.model_name, messages=MSG, max_completion_tokens=100
+            )
+            text = reply.choices[0].message.content
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
+
+    sdk = _client("openai", sent, **options)
+    return Shaped(root_client=sdk, client=sdk.chat.completions, **options)
+
+
+@pytest.mark.usefixtures("_no_backoff")
+@pytest.mark.parametrize("kind", ["shaped", "langchain_openai", "langchain_anthropic"])
+@pytest.mark.parametrize(("options", "requests"), _RETRIES)
+def test_langgraph_charges_each_request(
+    tmp_path: Path, kind: str, options: dict[str, int], requests: int
+) -> None:
+    pytest.importorskip("langchain_core")
+    from keel.integrations.langgraph import guarded_model
+
+    sent: list[Any] = []
+    inner = _langchain_model(kind, sent, options)
+    store = empty_store(tmp_path / "k.sqlite")
+    with guarded_model(
+        inner, store=store, run_id="g", spend_cap=5.0, max_output_tokens=100
+    ) as model:
+        with pytest.raises(Exception):  # noqa: B017 - the SDK's timeout error, however wrapped
+            model.invoke("hi")
+    assert len(sent) == len(_charged(store, "g")) == requests
+    # The caller's own model keeps the retries it was made with.
+    assert inner.max_retries == options.get("max_retries", inner.max_retries)
+
+
 @pytest.mark.usefixtures("_no_backoff")
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize(("options", "requests"), _RETRIES)
@@ -223,6 +288,83 @@ def test_each_request_sent_is_charged_once(
     store = empty_store(tmp_path / "k.sqlite")
     assert _call(kind, _client(kind, sent, **options), store, "r") is not None
     assert len(sent) == len(_charged(store, "r")) == requests
+
+
+@pytest.mark.usefixtures("_no_backoff")
+@pytest.mark.parametrize("kind", KINDS)
+def test_with_options_on_the_wrapped_client_sets_the_tries_and_the_timeout(
+    kind: str, tmp_path: Path
+) -> None:
+    sent: list[Any] = []
+    timeouts: list[Any] = []
+    store = empty_store(tmp_path / "k.sqlite")
+    on_messages = kind.endswith("anthropic")
+    args: dict[str, Any] = {"model": "claude-haiku-4-5", "max_tokens": 100, "messages": MSG}
+    if not on_messages:
+        args = {"model": "gpt-5-mini", "max_completion_tokens": 100, "messages": MSG}
+    wrapper = getattr(
+        keel, {"anthropic": "wrap_messages", "openai": "wrap_openai"}.get(kind, ""), None
+    )
+    if wrapper is None:
+        wrapper = keel.wrap_async_messages if on_messages else keel.wrap_async_openai
+    opened = wrapper(_client(kind, sent, timeouts), store=store, spend_cap=50.0, run_id="r")
+
+    def create(client: Any) -> Any:
+        view = client.with_options(timeout=7.5, max_retries=4)
+        return (view.messages if on_messages else view.chat.completions).create(**args)
+
+    async def go() -> None:
+        async with opened as client:
+            await create(client)
+
+    with pytest.raises(Exception):  # noqa: B017 - the SDK's timeout error
+        if kind.startswith("async"):
+            asyncio.run(go())
+        else:
+            with opened as client:
+                create(client)
+    # Five tries, each sent once and charged under the run, each with the view's timeout.
+    assert len(sent) == len(_charged(store, "r")) == 5
+    assert all(t is not None and t.get("read") == 7.5 for t in timeouts)
+
+
+def test_a_long_anthropic_call_says_to_pass_a_timeout_and_then_goes_through(
+    tmp_path: Path, _no_backoff: None
+) -> None:
+    sdk = pytest.importorskip("anthropic")
+    lib, client_cls, _ = _lib(sdk.Anthropic)
+    sent: list[Any] = []
+    reply = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-4-5",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+
+    def handle(request: Any) -> Any:
+        sent.append(request)
+        return lib.Response(200, json=reply)
+
+    client = sdk.Anthropic(
+        api_key="sk-ant-test", http_client=client_cls(transport=lib.MockTransport(handle))
+    )
+    store = empty_store(tmp_path / "k.sqlite")
+    asked: dict[str, Any] = {"model": "claude-haiku-4-5", "max_tokens": 128_000, "messages": MSG}
+    with keel.wrap_messages(client, store=store, spend_cap=50.0, run_id="r") as wrapped:
+        with pytest.raises(keel.TimeoutRequired, match=r"timeout=900.*max_tokens") as refused:
+            wrapped.messages.create(**asked)
+        # The SDK's own error is a ``ValueError``; code that caught that still does.
+        assert isinstance(refused.value, ValueError)
+        assert isinstance(refused.value, keel.KeelError)
+        assert "max_tokens=128000" in str(refused.value)
+        assert sent == [] and _charged(store, "r") == []
+        assert wrapped.messages.create(**asked, timeout=900).content[0].text == "ok"
+    assert len(sent) == len(_charged(store, "r")) == 1
+    assert run_status(store, "r").status == "done"
 
 
 @pytest.mark.usefixtures("_no_backoff")
@@ -402,18 +544,6 @@ def _hold(ledger: SpendLedger, run_id: str, token: str, lease: float, **fields: 
 _BILL = 0.02
 
 
-def _bill(run_id: str) -> LateBill:
-    return LateBill(
-        run_id=run_id,
-        provider="fake",
-        model="scripted",
-        step_key=f"{run_id}:plan",
-        cost_usd=_BILL,
-        input_tokens=7,
-        output_tokens=3,
-    )
-
-
 def _settled_bills(store: str, run_id: str) -> list[tuple[str | None, float, bool]]:
     with SpendLedger(store) as ledger:
         return [
@@ -423,46 +553,24 @@ def _settled_bills(store: str, run_id: str) -> list[tuple[str | None, float, boo
         ]
 
 
-def test_two_workers_that_charge_one_stored_step_at_once_charge_it_once(
+def test_workers_that_replay_one_reply_0_1_left_unsettled_charge_it_once(
     tmp_path: Path, backend: str
 ) -> None:
     store, run_id = store_case(tmp_path, backend, "charge-twice")
-    SpendLedger(store).close()
+    with SpendLedger(store) as ledger:
+        row_id = _hold(ledger, run_id, "dead", 30, cost_usd=0.05)
     start = threading.Barrier(4)
 
-    def charge() -> None:
+    def replay() -> bool:
         with SpendLedger(store) as ledger:
             start.wait(10)
-            ledger.charge_stored(_bill(run_id))
+            return ledger.settle_stored(row_id, owner_token="dead", cost_usd=_BILL, tokens=(7, 3))
 
-    for worker in [Worker(charge) for _ in range(4)]:
-        worker.result()
-    assert _settled_bills(store, run_id) == [(f"{run_id}:plan", _BILL, True)]
-
-
-@pytest.mark.parametrize(
-    "holder_settled_first",
-    [pytest.param(True, id="replay-settled-first"), pytest.param(False, id="held-by-another")],
-)
-def test_charging_a_stored_step_takes_its_row_once(
-    tmp_path: Path, backend: str, holder_settled_first: bool
-) -> None:
-    """A row a replay settled first is the charge, and nothing is added; a row another worker
-    holds is taken as the late charge, and that worker's settle is refused."""
-
-    store, run_id = store_case(tmp_path, backend, f"charge-{holder_settled_first}")
-    with SpendLedger(store) as ledger:
-        fake = {"provider": "fake", "model": "scripted", "spend_cap": 1.0, "cost_usd": 0.05}
-        row_id = _hold(ledger, run_id, "holder", 30, **fake)
-        settle = {"owner_token": "holder", "input_tokens": 7, "output_tokens": 3}
-        if holder_settled_first:
-            ledger.settle(row_id, cost_usd=_BILL, **settle)
-        ledger.charge_stored(_bill(run_id))
-        if not holder_settled_first:
-            with pytest.raises(HoldLost):
-                ledger.settle(row_id, cost_usd=0.09, **settle)
-    late = not holder_settled_first
-    assert _settled_bills(store, run_id) == [(f"{run_id}:plan", _BILL, late)]
+    assert sorted(worker.result() for worker in [Worker(replay) for _ in range(4)]) == [
+        *(False, False, False),
+        True,
+    ]
+    assert _settled_bills(store, run_id) == [(f"{run_id}:plan", _BILL, False)]
 
 
 _NAMES = [f"s{index}" for index in range(6)]
@@ -1902,10 +2010,8 @@ def test_a_renew_that_does_not_extend_does_not_settle(
             asyncio.run(wrapped.complete(_request("plan")))
         rows = wrapped.guard.ledger.rows("job")
         assert rows
-        # The step's own row is not settled, so a worker that takes the step over is charged
-        # on it. The call may have been billed, so its estimate is on a row of its own.
-        assert all(row.status != "settled" for row in rows if row.step_key == "job:plan")
-        assert [row.step_key for row in rows if row.status == "settled"] == ["job:plan#est#billed"]
+        # The model was not called, so nothing is charged and the step is free again.
+        assert [(row.step_key, row.status) for row in rows] == [("job:plan", "released")]
 
 
 def test_a_renew_error_gives_up_after_three_tries() -> None:
@@ -1922,22 +2028,26 @@ def test_a_renew_error_gives_up_after_three_tries() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("change", "billed_late"),
+    ("change", "rows"),
     [
-        pytest.param("lease_expires_at = '1'", True, id="expired-unclaimed"),
-        pytest.param("owner_token = 'other'", True, id="reclaimed"),
-        pytest.param("status = 'settled', owner_token = 'other'", False, id="settled-by-another"),
+        pytest.param(
+            "lease_expires_at = '1'", [("job:plan", "settled", False)], id="expired-unclaimed"
+        ),
+        pytest.param(
+            "owner_token = 'other'",
+            [("job:plan", "reserved", False), ("job:plan#late", "settled", True)],
+            id="reclaimed",
+        ),
+        pytest.param(
+            "status = 'settled', owner_token = 'other'",
+            [("job:plan", "settled", False), ("job:plan#late", "settled", True)],
+            id="settled-by-another",
+        ),
     ],
 )
-async def test_a_hold_lost_during_the_call_is_billed_late_or_raises_when_another_settled_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, billed_late: bool
+async def test_a_hold_lost_during_the_call_is_billed_apart_and_one_nobody_took_is_kept(
+    tmp_path: Path, change: str, rows: list[tuple[str, str, bool]]
 ) -> None:
-    """The call was made and its checkpoint stored, so its own row is its late bill: a worker
-    that reclaimed the row can only replay that checkpoint. A row another worker settled
-    raises ``HoldLost`` instead of returning success."""
-
-    if billed_late:
-        monkeypatch.setattr(SpendLedger, "renew_hold", lambda self, row_id, token, lease: True)
     ledgers: list[SpendLedger] = []
 
     def lose_the_hold() -> Completion:
@@ -1948,15 +2058,15 @@ async def test_a_hold_lost_during_the_call_is_billed_late_or_raises_when_another
     model = _Model(lose_the_hold)
     with wrap(model, spend_cap=5, store=store, run_id="job", lease_seconds=30) as wrapped:
         ledgers.append(wrapped.guard.ledger)
-        if not billed_late:
+        if len(rows) == 1:
+            assert (await wrapped.complete(_request("plan"))).content == "ok"
+        else:
             with pytest.raises(HoldLost):
                 await wrapped.complete(_request("plan"))
-            return
-        assert (await wrapped.complete(_request("plan"))).content == "ok"
-        rows = wrapped.guard.ledger.rows("job")
-        assert [(row.status, row.late_billed, row.input_tokens) for row in rows] == [
-            ("settled", True, 1)
-        ]
+            with Store(store) as db:
+                assert db.fetchone("SELECT key FROM idempotency WHERE key = 'job:plan'") is None
+        found = wrapped.guard.ledger.rows("job")
+        assert [(row.step_key, row.status, row.late_billed) for row in found] == rows
 
 
 @pytest.mark.asyncio
@@ -1990,26 +2100,23 @@ class _Boom(BaseException):
 
 @contextmanager
 def _killed(where: str) -> Iterator[None]:
-    """The worker dies ``before_checkpoint``, ``after_checkpoint`` (before its settle), or
-    ``after_settle``."""
+    """The worker dies ``before_checkpoint``, ``after_settle``, or ``after_checkpoint``: with
+    the reply stored and the row not settled, as a worker of Keel 0.1 could."""
 
     with pytest.MonkeyPatch.context() as patch:
-        if where == "after_settle":
-            real_settle = middleware._settle
+        real_save = store_layers._save_checkpoint
 
-            def settle_then_die(*args: Any, **kwargs: Any) -> None:
-                real_settle(*args, **kwargs)
-                raise _Boom(where)
+        def boom() -> None:
+            raise _Boom(where)
 
-            patch.setattr(middleware, "_settle", settle_then_die)
+        def die(*args: Any, **kwargs: Any) -> None:
+            if where == "after_settle":
+                real_save(*args, **kwargs)
+            boom()
+
+        if where == "after_checkpoint":
+            outcome_alone(patch, boom)
         else:
-            real_save = store_layers._save_checkpoint
-
-            def die(store, key, completion, *, request_hash=None, **more):  # type: ignore[no-untyped-def]
-                if where == "after_checkpoint":
-                    real_save(store, key, completion, request_hash=request_hash, **more)
-                raise _Boom(where)
-
             patch.setattr(store_layers, "_save_checkpoint", die)
         with pytest.raises(_Boom):
             yield
@@ -2495,10 +2602,10 @@ def test_an_anthropic_message_maps_to_the_usage_cost() -> None:
     call = mapped.tool_calls[0]
     assert (call.name, call.arguments) == ("lookup", '{"q": "note"}')
     assert (mapped.usage.input_tokens, mapped.usage.output_tokens) == (15, 4)
-    # 15 * $0.10 + 4 * $0.50, per million.
-    assert mapped.usage.cost_usd == pytest.approx(0.0000035)
+    # 10 * $0.10 + 5 read from the cache at a tenth of it + 4 * $0.50, per million.
+    assert mapped.usage.cost_usd == pytest.approx(0.00000305)
     overridden = anthropic_completion(message, rates=(1.0, 2.0))
-    assert overridden.usage.cost_usd == pytest.approx((15 * 1.0 + 4 * 2.0) / 1_000_000)
+    assert overridden.usage.cost_usd == pytest.approx((10.5 * 1.0 + 4 * 2.0) / 1_000_000)
 
 
 def test_an_openai_chat_completion_maps_to_the_usage_cost() -> None:
@@ -2553,15 +2660,17 @@ def test_the_price_override_changes_the_cost(monkeypatch: pytest.MonkeyPatch) ->
     assert rated.usage.cost_usd == pytest.approx((15 * 1.0 + 4 * 2.0) / 1_000_000)
 
 
-def test_missing_usage_has_no_cost_and_zero_stays_zero() -> None:
+def test_missing_usage_has_no_cost_and_a_zero_no_reply_can_have_is_no_measurement() -> None:
     missing = anthropic_completion(_anthropic_reply("Noted."))
     assert (missing.usage.input_tokens, missing.usage.output_tokens) == (None, None)
-    assert missing.usage.cost_usd is None
+    assert missing.usage.cost_usd is None and missing.usage.problem is None
     half = anthropic_completion(_anthropic_reply("Noted.", input_tokens=None, output_tokens=0))
     assert half.usage.cost_usd is None
+    # A reply with text used input and output tokens: zeros are not what it cost.
     explicit = openai_completion(_openai_reply("Noted.", prompt_tokens=0, completion_tokens=0))
-    assert (explicit.usage.input_tokens, explicit.usage.output_tokens) == (0, 0)
-    assert explicit.usage.cost_usd == pytest.approx(0.0)
+    assert (explicit.usage.input_tokens, explicit.usage.output_tokens) == (None, None)
+    assert explicit.usage.cost_usd is None
+    assert "prompt_tokens=0" in str(explicit.usage.problem)
     for empty in (SimpleNamespace(), SimpleNamespace(choices=[]), SimpleNamespace(choices=None)):
         with pytest.raises(ValueError, match="no choices"):
             openai_completion(empty)
@@ -2714,7 +2823,7 @@ def test_openai_reads_only_its_own_key_and_host() -> None:
     client = provider_client(env=_env(KEEL_PROVIDER="openai", OPENAI_API_KEY="sk-oa"))
     sdk = _sdk_of(client)
     assert isinstance(sdk, openai.AsyncOpenAI)
-    assert (client.provider, client.model, sdk.api_key) == ("openai", GPT5_MINI, "sk-oa")
+    assert (client.provider, client.model, sdk.api_key) == ("openai", GPT6_LUNA, "sk-oa")
     assert _base_url(client).startswith("https://api.openai.com/v1")
     hosted = _env(OPENAI_API_KEY="sk-oa", OPENAI_BASE_URL="https://openai.example/v1")
     assert _base_url(provider_client(env=hosted)).startswith("https://openai.example/v1")
@@ -2784,16 +2893,18 @@ async def test_a_chat_call_sends_the_transcript_and_reads_the_tool_call(tmp_path
     client = provider_client(env=_env(KEEL_PROVIDER="openai", OPENAI_API_KEY="sk-oa"))
     function = SimpleNamespace(name="get_contact", arguments='{"contact_id": "c_1"}')
     call = SimpleNamespace(id="call_1", type="function", function=function)
-    recorder = _Recorder(_openai_reply(None, calls=[call], prompt_tokens=20, completion_tokens=8))
+    reply = _openai_reply(None, calls=[call], prompt_tokens=20, completion_tokens=8)
+    reply.model = GPT6_LUNA
+    recorder = _Recorder(reply)
     client._model._create = recorder.create
     with wrap(client, spend_cap=5, store=tmp_path / "s.sqlite", run_id="oa") as wrapped:
         completion = await wrapped.complete(_request(text="Look up c_1."))
         assert completion.tool_calls[0].name == "get_contact"
-        assert recorder.calls[0]["model"] == GPT5_MINI
+        assert recorder.calls[0]["model"] == GPT6_LUNA
         assert recorder.calls[0]["messages"] == [{"role": "user", "content": "Look up c_1."}]
         row = wrapped.guard.ledger.rows("oa")[0]
         assert (row.provider, row.status) == ("openai", "settled")
-        assert row.cost_usd == pytest.approx(cost_usd(GPT5_MINI, 20, 8))
+        assert row.cost_usd == pytest.approx(cost_usd(GPT6_LUNA, 20, 8))
 
 
 def test_a_messages_body_merges_the_tool_results_into_one_user_turn() -> None:

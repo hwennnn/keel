@@ -6,15 +6,18 @@ from __future__ import annotations
 
 import json
 import os
+import signal as signals
 import sqlite3
+import subprocess
+import sys
 import time
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.soak.audit import Evidence, RunRecord, audit
-from tests.soak.driver import Options, Soak, run_soak
+from tests.soak.audit import _BILL_SECONDS, Action, Evidence, RunRecord, audit
+from tests.soak.driver import LockLog, Options, Soak, _connect, _create_database, run_soak
 from tests.soak.external import Ctx, External, credential
 from tests.soak.workflow import (
     APPROVAL_STEP,
@@ -30,6 +33,7 @@ from tests.support import request_of
 import keel.runtime.steps as steps_module
 from keel import approve, signal
 from keel.ops.actions import cancel_run
+from keel.store.db import Store
 
 _NO_FAULTS = dict.fromkeys(
     ("error_before", "lost_reply", "die_before", "die_after", "slow", "leak"), 0.0
@@ -98,20 +102,28 @@ def _finished(tmp_path: Path) -> Evidence:
     records = []
     for index, tenant in enumerate(TENANTS[:2]):
         record = RunRecord(f"run-{index}", tenant, {"tenant": tenant, "hire_id": f"h-{index}"})
-        _start(store, external, record)
-        signal(store, record.run_id, WAIT_STEP, {"tracking": "1Z"})
-        _start(store, external, record)
-        approve(
-            store,
-            record.run_id,
-            APPROVAL_STEP,
-            by="it-lead",
-            request=request_of(store, record.run_id, APPROVAL_STEP),
-        )
-        assert _start(store, external, record) == "done"
-        now = time.time()
-        record.history = [(now - 2, now - 1, "waiting"), (now, now, "done")]
+        _finish(store, external, record)
         records.append(record)
+    return _evidence(store, external, records)
+
+
+def _finish(store: str, external: External, record: RunRecord) -> None:
+    _start(store, external, record)
+    signal(store, record.run_id, WAIT_STEP, {"tracking": "1Z"})
+    _start(store, external, record)
+    approve(
+        store,
+        record.run_id,
+        APPROVAL_STEP,
+        by="it-lead",
+        request=request_of(store, record.run_id, APPROVAL_STEP),
+    )
+    assert _start(store, external, record) == "done"
+    now = time.time()
+    record.history = [(now - 2, now - 1, "waiting"), (now, now, "done")]
+
+
+def _evidence(store: str, external: External, records: list[RunRecord]) -> Evidence:
     return Evidence(
         store=store,
         schema=None,
@@ -408,6 +420,113 @@ def test_a_bill_whose_try_died_with_its_cancelled_run_is_the_reports_unrecorded_
     checks, _ = audit(replace(evidence, runs=[*evidence.runs, record]))
 
     assert [(check.name, check.problems) for check in checks if not check.ok] == []
+
+
+_ANSWERED = """
+import sys
+from tests.soak.external import External
+from tests.soak.test_soak import _NO_FAULTS
+from tests.soak.workflow import onboard
+real = External.model_call
+def model_call(self, ctx, model, *, op="complete"):
+    call = real(self, ctx, model, op=op)
+    print("answered", flush=True)
+    sys.stdin.readline()
+    return call
+External.model_call = model_call
+store, record, tenant = sys.argv[1:]
+onboard(store=store, run_id="run-0", input={"tenant": tenant, "hire_id": "h-0"},
+        external=External(record, faults=_NO_FAULTS), spend_cap=0.06, account_cap=1.0,
+        lease_seconds=5)
+"""
+_HOLDS = """
+import os, signal, sys
+from keel.store.db import Store
+with Store(sys.argv[1]) as db, db.transaction():
+    print("held", flush=True)
+    os.kill(os.getpid(), signal.SIGSTOP)
+"""
+
+
+def test_a_worker_killed_while_its_bill_waits_for_a_frozen_lock_holder_leaves_a_reservation(
+    tmp_path: Path,
+) -> None:
+    """The one unbilled call the audit excuses past ``_BILL_SECONDS``, and only on a logged
+    holder: a worker frozen inside a write keeps every other one from billing."""
+
+    from postgres_dsn import require_postgres
+
+    admin, name = require_postgres(), f"keel_held_{os.getpid()}"
+    store = _create_database(admin, name)
+    external = External(tmp_path / "external.sqlite", faults=_NO_FAULTS)
+    root = Path(__file__).resolve().parents[2]
+    path = os.pathsep.join([str(root / "src"), str(root), str(root / "tests")])
+    procs: list[subprocess.Popen[str]] = []
+
+    def start(code: str, *args: str) -> subprocess.Popen[str]:
+        procs.append(
+            subprocess.Popen(
+                [sys.executable, "-c", code, *args],
+                cwd=root,
+                env={**os.environ, "PYTHONPATH": path},
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+        )
+        return procs[-1]
+
+    def rows() -> list[tuple[str, float]]:
+        with Store(store) as db:
+            found = db.fetchall("SELECT status, cost_usd FROM spend WHERE run_id = 'run-0'")
+        return [(row["status"], row["cost_usd"]) for row in found]
+
+    try:
+        worker = start(_ANSWERED, store, str(tmp_path / "external.sqlite"), TENANTS[0])
+        assert worker.stdout is not None and worker.stdin is not None
+        assert worker.stdout.readline() == "answered\n"
+        holder = start(_HOLDS, store)
+        assert holder.stdout is not None and holder.stdout.readline() == "held\n"
+        froze, log = time.time(), LockLog(store)
+        worker.stdin.write("go\n")
+        worker.stdin.flush()
+        while time.time() < froze + _BILL_SECONDS + 1:
+            log.look()
+            time.sleep(0.1)
+        killed = time.time()
+        worker.kill()
+        worker.wait()
+        log.look()
+        log.close()
+        woke = time.time()
+        holder.send_signal(signals.SIGCONT)
+        assert holder.wait(timeout=20) == 0
+
+        assert [call["outcome"] for call in external.calls()] == ["ok"]
+        assert [status for status, _cost in rows()] == ["reserved"]
+        time.sleep(5.5)  # the dead worker's lease
+        record = RunRecord("run-0", TENANTS[0], {"tenant": TENANTS[0], "hire_id": "h-0"})
+        _finish(store, external, record)
+
+        actions = [
+            Action("kill", "", killed, killed, True, pid=worker.pid),
+            Action("stall", "", froze, woke, False, pid=holder.pid),
+        ]
+        evidence = replace(_evidence(store, external, [record]), actions=actions)
+        failed = {check.name: check.problems for check in audit(evidence)[0] if not check.ok}
+        assert list(failed) == ["spend"], failed
+        assert "1 bills and the model answered 2 calls" in str(failed), failed
+        checks, _ = audit(replace(evidence, actions=[*actions, *log.held()]))
+        assert [(check.name, check.problems) for check in checks if not check.ok] == []
+    finally:
+        for proc in procs:
+            proc.kill()
+            proc.wait()
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    pipe.close()
+        with _connect(admin) as conn:
+            conn.execute(f"DROP DATABASE {name} WITH (FORCE)")
 
 
 def _soak_databases(admin: str, seed: int) -> list[str]:

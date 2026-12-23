@@ -23,7 +23,6 @@ from __future__ import annotations
 import asyncio
 import math
 import os
-import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -38,12 +37,12 @@ from keel.api import CostEstimate as CostEstimate
 from keel.api import Stored
 from keel.api import ToolArgs as ToolArgs
 from keel.api import ToolKwargs as ToolKwargs
-from keel.errors import BudgetExceeded, Fenced, LeaseHeld
+from keel.errors import BudgetExceeded, LeaseHeld, StoreUnavailable
 from keel.llm.step_bind import late_recorder
 from keel.runtime.control import cap_mark
 from keel.runtime.drain import draining, exit_requested
 from keel.runtime.tool_run import ToolRun
-from keel.spend.guard import env_account_cap
+from keel.spend.guard import account_cap_for
 from keel.spend.ledger import (
     HOLD_PROVIDER,
     HoldLost,
@@ -54,8 +53,10 @@ from keel.spend.ledger import (
     billed_key,
     late_key,
 )
+from keel.store.types import Conn
 
 if TYPE_CHECKING:
+    from keel.policy import Policy
     from keel.runtime.tool_step import Retry
 
 T = TypeVar("T")
@@ -104,7 +105,19 @@ def renew_bill(bill: Bill | None) -> bool:
 
     if bill is None or bill.row_id is None or bill.closed:
         return True
-    return bill.ledger.renew_hold(bill.row_id, bill.token, bill.lease)
+    return _renew_to_call(bill, bill.row_id)
+
+
+def _renew_to_call(bill: Bill, row_id: int) -> bool:
+    """``SpendLedger.renew_hold``, before the function is called. A row that no longer fits its
+    caps is released, and ``BudgetExceeded`` is the caller's: the function did not fail."""
+
+    try:
+        return bill.ledger.renew_hold(row_id, bill.token, bill.lease)
+    except BudgetExceeded:
+        bill.refused = True
+        release_tool(bill)
+        raise
 
 
 def wait_owned(policy: Retry, not_before: float, bill: Bill | None) -> bool:
@@ -175,6 +188,8 @@ class Bill:
         # True from the start of the function's body until it raises: what it spent is unknown
         # meanwhile, so a stop keeps the row (``release_stopped``).
         self.spending = False
+        # True once a renewal before the call found no room under the caps.
+        self.refused = False
         # True when the row was one an earlier call left reserved and never settled or
         # released: that call's process stopped inside the step.
         self.reclaimed = False
@@ -204,6 +219,7 @@ def reserve_tool(
     *,
     lease: float | None = None,
     spend_cap: float | None = None,
+    policy: Policy | None = None,
 ) -> Bill:
     """Reserve ``estimate``, or reclaim the row a crash left reserved.
 
@@ -211,6 +227,10 @@ def reserve_tool(
     A late bill is a run whose result was never stored, so the run about to start reserves its
     own row. A live reservation raises ``LeaseHeld``. Never reached once a tool result is stored.
     ``lease`` is the tool's ``lease_seconds`` and ``spend_cap`` its own cap, None for neither.
+
+    A priced tool is held to the account cap a model call in the same place is
+    (``account_cap_for``): the environment's, the run's around it, and ``policy``'s, the policy
+    of the tool or of the wrapped block it is in.
     """
 
     seconds = tool_lease_seconds() if lease is None else lease
@@ -219,6 +239,7 @@ def reserve_tool(
         if estimate is None:
             return _reserve_hold(ledger, state, key, name, seconds)
         cap = _spend_cap(state, spend_cap)
+        account_cap = account_cap_for(state.store, state.schema, policy=policy)
         if _paid_on_time(ledger, state.run_id, key):
             return Bill(ledger, None, "", estimate, key, lease=seconds)
         held = ledger.reserved(state.run_id, key)
@@ -231,7 +252,7 @@ def reserve_tool(
                 token,
                 seconds,
                 tool_cost=estimate,
-                account_cap=env_account_cap(),
+                account_cap=account_cap,
                 spend_cap=cap,
                 run_id=state.run_id,
             ):
@@ -250,7 +271,7 @@ def reserve_tool(
             raise LeaseHeld(key)
         try:
             row_id = ledger.reserve_within(
-                account_cap=env_account_cap(),
+                account_cap=account_cap,
                 spend_cap=cap,
                 run_id=state.run_id,
                 provider="tool",
@@ -462,41 +483,35 @@ def bill_noted_failure(bill: Bill | None) -> None:
     )
 
 
-def settle_tool(bill: Bill | None, actual: float) -> None:
-    """Settle ``bill`` at ``actual``, for a call whose result is the one its step stored.
+def store_outcome(bill: Bill, store: Callable[[Conn], bool], cost: float | None) -> bool:
+    """Write the step's outcome through ``store`` and settle ``bill`` at ``cost``, or release it
+    for None, in one transaction (``SpendLedger.finish``).
 
-    The step's row is that result's charge. A row another worker claimed meanwhile is taken
-    back and billed late (``settle_late``); one a replay of the result already settled is the
-    charge as it stands. A row neither reserved nor settled leaves the call to a ``#late`` row
-    of its own, written before ``Fenced`` is raised.
+    False when another call's outcome was there already, and then nothing is written. A step
+    another worker took over is that worker's: this call stores nothing, is billed for ``cost``
+    on a row of its own, and ``HoldLost`` is raised.
     """
 
-    if bill is None or bill.row_id is None or bill.forked():
-        return
-    cost = cost_dollars(actual)
+    assert bill.row_id is not None
     try:
-        bill.ledger.settle(
+        return bill.ledger.finish(
             bill.row_id,
-            input_tokens=0,
-            output_tokens=0,
-            cost_usd=cost,
             owner_token=bill.token,
+            lease_seconds=bill.lease,
+            store=store,
+            cost_usd=None if bill.hold else cost,
         )
     except HoldLost:
-        if bill.ledger.settle_late(bill.row_id, cost_usd=cost):
-            return
-        if bill.ledger.row_state(bill.row_id)[0] == "settled":
-            return
-        _bill_own_row(bill, cost)
-        raise Fenced(bill.key) from None
+        if cost is not None:
+            bill_lost(bill, cost)
+        raise
 
 
 def settle_replay(bill: Bill, cost: float) -> None:
     """Settle the row ``bill`` holds at ``cost``, for a result another call stored.
 
-    The row is the stored result's charge. One lost meanwhile is taken as that charge
-    (``settle_late``) while it is still reserved; once it is not, the call that stored the
-    result, or another replay, billed it. This caller made no call of its own to bill.
+    The row is the stored result's charge. One lost meanwhile is another worker's, which found
+    the same result and charges it. This caller made no call of its own to bill.
     """
 
     if bill.row_id is None or bill.forked():
@@ -510,7 +525,7 @@ def settle_replay(bill: Bill, cost: float) -> None:
             owner_token=bill.token,
         )
     except HoldLost:
-        bill.ledger.settle_late(bill.row_id, cost_usd=cost)
+        return
 
 
 def bill_outrun(bill: Bill, saved: Stored, actual: float) -> None:
@@ -574,54 +589,64 @@ def _bill_own_row(bill: Bill, amount: float) -> None:
     bill_late(bill.ledger, late, late_recorder(bill.run_id, bill.ledger))
 
 
-def call_held(bill: Bill | None, fn: Callable[[], T], price: Callable[[T], float]) -> T:
-    """Run ``fn`` while renewing the reservation; a lost hold raises ``HoldLost``.
+def call_held(
+    bill: Bill | None,
+    fn: Callable[[], T],
+    then: Callable[[T], R],
+    failed: Callable[[Exception], R],
+) -> R:
+    """Run ``fn`` while renewing the reservation; one lost before the call raises ``HoldLost``.
 
-    The caller then neither settles nor checkpoints, so a second worker running the tool cannot
-    also see this call look finished. A call that returned is billed first (``bill_lost``) at
-    ``price`` of its value. A stop inside ``fn`` bills a noted cost and releases the row, or
-    leaves it reserved (``settle_stopped``).
+    Returns ``then(value)``, or ``failed(exc)`` when ``fn`` raises. Both check that the hold is
+    still this caller's in the transaction that stores the outcome (``store_outcome``). Only
+    ``fn``'s own error is a failure of the tool: one from the store, before or after ``fn``, is
+    raised as it is, and the step has no outcome on record. A stop inside ``fn`` bills a noted
+    cost and releases the row, or leaves it reserved (``settle_stopped``).
     """
 
     if bill is None or bill.row_id is None:
-        return fn()
-    lease = bill.lease
-    if not bill.ledger.renew_hold(bill.row_id, bill.token, lease):
+        try:
+            value = fn()
+        except (HoldLost, StoreUnavailable):
+            raise
+        except Exception as exc:
+            return failed(exc)
+        return then(value)
+    if not _renew_to_call(bill, bill.row_id):
         raise HoldLost(bill.row_id)
-    with bill.ledger.holding(bill.row_id, bill.token, lease) as lost:
+    with bill.ledger.holding(bill.row_id, bill.token, bill.lease):
         bill.spending = True
         try:
             value = fn()
         except STOPS:
             settle_stopped(bill)
             raise
-        except Exception:
-            bill.spending = False
+        except (HoldLost, StoreUnavailable):
             raise
-    if bill.forked():
-        return value
-    if lost.is_set() or not bill.ledger.renew_hold(bill.row_id, bill.token, lease):
-        bill_lost(bill, price(value))
-        raise HoldLost(bill.row_id)
-    return value
+        except Exception as exc:
+            if bill.refused:
+                raise
+            bill.spending = False
+            error = exc
+        else:
+            return then(value)
+    return failed(error)
 
 
 async def call_held_async(
     bill: Bill | None,
     body: Callable[[], Awaitable[T]],
-    price: Callable[[T], float],
     then: Callable[[T], R],
     failed: Callable[[Exception], R],
 ) -> R:
     """``call_held`` for an ``async def`` tool, with every store call off the event loop.
 
     Returns ``then(value)``, or ``failed(exc)`` when ``body`` raises. The hold is renewed on
-    the ledger's renewal thread while ``body`` runs, and the renewals before and after it run
-    on Keel's own thread pool (``off_loop``): a renewal that waits for the store's write lock,
-    or for a renewal already sent, blocks a thread and never the loop. The renewal after
-    ``body`` and ``then`` are one call on that pool, sent as ``body`` returns, so a cancel that
-    lands after it returned cannot keep its result from being stored and settled; the hold is
-    still renewed while that call waits. ``failed`` is one call there too. A cancel inside
+    the ledger's renewal thread while ``body`` runs, and the renewal before it runs on Keel's
+    own thread pool (``off_loop``): a renewal that waits for the store's write lock, or for a
+    renewal already sent, blocks a thread and never the loop. ``then`` is one call on that
+    pool, sent as ``body`` returns, so a cancel that lands after it returned cannot keep its
+    result from being stored and settled. ``failed`` is one call there too. A cancel inside
     ``body`` bills a noted cost and releases the row, off the loop, or leaves it reserved
     (``settle_stopped``).
 
@@ -632,7 +657,7 @@ async def call_held_async(
     if bill is None or bill.row_id is None:
         try:
             value = await body()
-        except HoldLost:
+        except (HoldLost, StoreUnavailable):
             raise
         except Exception as exc:
             if bill is not None and bill.forked():
@@ -643,9 +668,9 @@ async def call_held_async(
         return await off_loop(then, value)
     lease = bill.lease
     ledger, row_id, token = bill.ledger, bill.row_id, bill.token
-    if not await off_loop(ledger.renew_hold, row_id, token, lease):
+    if not await off_loop(_renew_to_call, bill, row_id):
         raise HoldLost(row_id)
-    with ledger.holding(row_id, token, lease) as lost:
+    with ledger.holding(row_id, token, lease):
         bill.spending = True
         try:
             value = await body()
@@ -653,9 +678,11 @@ async def call_held_async(
             if not bill.forked():
                 await off_loop(settle_stopped, bill)
             raise
-        except HoldLost:
+        except (HoldLost, StoreUnavailable):
             raise
         except Exception as exc:
+            if bill.refused:
+                raise
             bill.spending = False
             if bill.forked():
                 raise
@@ -663,20 +690,5 @@ async def call_held_async(
         else:
             if bill.forked():
                 return then(value)
-            return await off_loop(_kept_then, bill, lease, lost, value, price, then)
+            return await off_loop(then, value)
     return await off_loop(failed, error)
-
-
-def _kept_then(
-    bill: Bill,
-    lease: float,
-    lost: threading.Event,
-    value: T,
-    price: Callable[[T], float],
-    then: Callable[[T], R],
-) -> R:
-    assert bill.row_id is not None
-    if lost.is_set() or not bill.ledger.renew_hold(bill.row_id, bill.token, lease):
-        bill_lost(bill, price(value))
-        raise HoldLost(bill.row_id)
-    return then(value)

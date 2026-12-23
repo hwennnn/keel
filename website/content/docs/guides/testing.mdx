@@ -30,6 +30,8 @@ A `ScriptedTurn` with `tool_calls=(ToolCall(id, name, json_arguments),)` asks fo
 
 The reply is not the SDK's own class, but the calls a loop makes on one work: attribute access, `model_dump()` (with `exclude_none=True`), `model_dump_json()`, `to_dict()` and `to_json()`. So `messages.append(message.model_dump(exclude_none=True))` reads the same against the fake and the real client.
 
+It has the fields a tool loop reads: `id`, `model`, `role`, the content, the tool calls, the stop reason, and `usage` with its totals and cache counts. A field the SDK leaves `None` on an ordinary turn reads as `None` here too: `message.refusal`, `stop_sequence`, a text block's `citations`, `logprobs`. `model_dump()` leaves those out. `isinstance` against an SDK type is `False`.
+
 ### Which turn a request gets
 
 | The request | The turn it gets |
@@ -37,6 +39,8 @@ The reply is not the SDK's own class, but the calls a loop makes on one work: at
 | The first one, or one that adds to the request before it | The turn its assistant messages count to. A new process after a crash or an approval starts at the right turn, because the stored turns are already in its transcript. |
 | The same request again | The same turn, so a retry does not skip one. |
 | One that does not extend the request before it: a trimmed history, or a helper call with a conversation of its own | The next turn in call order. Script the turns in the order your loop asks for them. |
+
+To test a restart, start the run again with a new fake and the same whole script, as a new process would. The wrapped client shows the fake each turn it replays from the store, so the first live request gets the turn after them, even when the loop trims its history or the next call starts a conversation of its own. Do not pass only the turns that are left.
 
 ### What a scripted turn costs
 
@@ -56,7 +60,7 @@ Both runs print the same outputs by step name, and `0.0` charged: the first line
 
 `keel.testing.fake_clock(start=None)` yields a clock with `now()`, `advance(seconds=, minutes=, hours=, days=)` and `move_to(moment)`. Inside the block, deadlines, leases, cap windows, `tick` and report times follow it, for the whole process. Your own `datetime.now()` does not.
 
-<include cwd lang="python" meta='title="test_access.py" {11,16,19,26}'>../docs/snippets/fake_clock.py#clock</include>
+<include cwd lang="python" meta='title="docs/snippets/fake_clock.py (the tests)" {16,21,24,31}'>../docs/snippets/fake_clock.py#clock</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/fake_clock.out</include>
 

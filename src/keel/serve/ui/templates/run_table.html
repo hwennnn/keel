@@ -11,7 +11,7 @@
   {% if line.problem_kind == "refused" %} {{ p.badge("denied", "by the allow list") }}{% endif %}
   {% if line.problem_kind == "denied" %} {{ p.badge("denied", "by a person") }}{% endif %}
   {% if note %}<div class='small'>{{ note }}</div>{% endif %}</td>
-  <td class='num'>{{ line.charged_usd|usd }}<span class='small'>{% if line.spend_cap is not none %} of {{ line.spend_cap|usd }}{% endif %}</span></td>
+  <td class='num' title='{{ line.charged_usd|usd }}'>{{ line.charged_usd|usd_cell(line.spend_cap) }}<span class='small'>{% if line.spend_cap is not none %} of {{ line.spend_cap|usd }}{% endif %}</span></td>
   <td class='num'>{% if line.last %}{{ p.time(line.last, now) }}{% endif %}</td></tr>
 {% endfor %}
 </tbody></table>

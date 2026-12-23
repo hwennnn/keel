@@ -1,0 +1,181 @@
+---
+title: Upgrade from 0.1
+description: What to check before you move from Keel 0.1.x to 0.2.0, how to upgrade, and every change you may have to act on.
+---
+
+After this page your 0.1.x agent runs on 0.2.0, with its store and its runs. The store stays at catalog 19 and gets a new table, `spend_total`, with a small helper table on SQLite. SQLite needs nothing from you. Postgres needs [two commands](#upgrade).
+
+## Before you upgrade
+
+<Steps>
+<Step title="Set an account cap if you spend more than $10 a day">
+
+Skip this step if all the runs of your store together spend less than $10 a day, or if you already give an account cap in a policy, `account_cap=` or `keel serve --account-cap`.
+
+The account cap now holds model calls and every `run()`, not only priced tools. When you give none, a built-in cap of $10 per UTC day holds. A call past it is refused with `BudgetExceeded`, and the cap starts again at 00:00 UTC.
+
+To allow more, set your own wherever your agent, `keel serve`, workers or cron run. **A cap you give this way counts everything the store has ever spent,** 0.1.x included, so use the dollars it may spend in all:
+
+```bash
+export KEEL_ACCOUNT_CAP=500
+```
+
+For a larger cap per day, give a window in code: `Policy(account_cap=Cap(50, per="day"))`. Your own cap replaces the built-in one. When you give more than one, the smallest refuses.
+
+</Step>
+<Step title="Cancel runs where one approval could cover two calls">
+
+**On 0.1.x one approval could let a second call run that nobody was asked about.** 0.2.0 fixes that for new runs. An approval that 0.1.x already stored keeps the fault, because the store does not say which call it was for.
+
+You are affected only if one run makes both calls of a pair, with the same tool and the same arguments:
+
+| Your code | The pair |
+| --- | --- |
+| A `durable_tool` with `approval=` and `call_id=` | A call whose id is only digits, such as `"0"`, and a call where `call_id` returns `None`. |
+| A step list with `Tool(approval=)` | Steps named `id-a` and `a`, for any name in place of `a`. |
+
+With other arguments the second call is refused, not run.
+
+If your code has such a pair, list the runs of that task while you are still on 0.1.x. A wrapped loop has a task name only if you gave it `task=`; without one, leave out `--task`:
+
+```bash
+keel runs list --task NAME --store "$KEEL_STORE"
+```
+
+Cancel each one that is not `done`, `denied` or `cancelled`, then upgrade and start the work under a new run id:
+
+```bash
+keel runs cancel RUN --by NAME --store "$KEEL_STORE"
+```
+
+Finishing the run on 0.1.x does not help: 0.1.x has the same fault. **Cancelling does not undo what already ran.** A new run id starts from nothing, so a tool that ran in the old run runs again. Read `keel runs report RUN` first, and leave out the work that is done.
+
+</Step>
+<Step title="Finish runs whose approval has a new name">
+
+Two kinds of approval are named differently in 0.2.0. A run that waits on one when you upgrade is asked again. It then finishes, and each tool runs once at no extra cost, but the run goes on reading `waiting`:
+
+| Waiting on the approval of | 0.1.x | 0.2.0 |
+| --- | --- | --- |
+| A `durable_tool` call whose id is only digits | `review.send.7` | `review.send.id-7` |
+| A step whose name starts with `id-` and whose tool has `Tool(approval=)` | `review.send.a` | `review.send.id-a` |
+
+An id comes from `durable_tool(call_id=...)`, or from your model provider under an agent SDK adapter.
+
+Look for them while you are still on 0.1.x:
+
+```bash
+keel runs list --status waiting --store "$KEEL_STORE"
+```
+
+This run waits on the call with the id `7`:
+
+```text title="Output"
+digits  waiting  waiting on review.send.7 (approval request 08a44e169704)
+```
+
+A call with no id is numbered by its place, so its approval ends in a number too. Those carry over. If you cannot tell which you have, finish both.
+
+Decide the request, and start the run again on 0.1.x until it reads `done`. For a run you missed:
+
+- **Not started on 0.2.0 yet:** `keel runs cancel RUN --by NAME` cancels either kind.
+- **A digit id, already run on 0.2.0:** the same command clears it. It reads `cancelled`, though its work was done.
+- **An `id-` step, already run on 0.2.0:** nothing clears it. The run is finished, so cancel refuses it, and it reads `waiting` for good. `keel runs tick` starts it each time, which repeats no call and costs nothing.
+
+</Step>
+<Step title="Check your model ids">
+
+A model id has a price only when Keel's table lists it, with or without its snapshot date. 0.1.x also priced an id that only started like a listed one. Such an id now raises `UnknownPrice` before the call. So does a client you pass to `run()` or `wrap` whose model has no price: 0.1.x held it at $15 and $75 per million tokens. So does a call that asks for a faster mode at a higher price, such as `speed="fast"` or `service_tier="priority"`. Give it a price: see [Use a live model](/docs/guides/live-model#give-a-price-to-a-model-keel-does-not-know).
+
+</Step>
+<Step title="Check your policy file">
+
+A misspelt key is now an error everywhere the file is read. Before, a wrapped client, `run()` and `keel serve` dropped it. This prints nothing when the file is good:
+
+```bash
+python -c 'from keel import Policy; Policy.from_file("policy.json")'
+```
+
+</Step>
+</Steps>
+
+## Upgrade
+
+```bash
+pip install --upgrade "keel-runtime>=0.2,<0.3"
+```
+
+Then upgrade the store. The new table keeps spend totals, so a cap check no longer reads the whole ledger. What 0.1.x spent is in them.
+
+**On SQLite** the first open adds it, and the helper table `spend_total_replaced`. If every process that opens the store has a writer policy, run this once:
+
+```bash
+keel migrate --store "$KEEL_STORE"
+```
+
+**On Postgres** run both commands as the role that owns the tables, in this order. Use the role names you granted to before. If every process connects as the owner, leave out `keel grants`:
+
+```bash
+keel migrate --store "$ADMIN" --role migrator
+keel grants --store "$ADMIN" --apply \
+  --reader dashboard --writer worker --migrator migrator
+```
+
+`keel migrate` prints `added spend totals: a cap no longer reads the whole ledger`. Run again, it prints `catalog 19, nothing to do`.
+
+`keel migrate --mode verify` exits 1 until the totals are there, so run it after these, not before.
+
+Until both have run, every cap is right but slower. Workers on 0.1.x can go on using the upgraded store, and the caps count what they spend. Upgrade and restart each one.
+
+To go back, install 0.1.1 again: it continues the same store.
+
+## What else changed
+
+Look for the rows that name something you use. The [changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md) has every change.
+
+### Spend
+
+| Change | What to do |
+| --- | --- |
+| Cached input is charged at each model's own cached price, for Anthropic and OpenAI. Cache writes cost what the provider bills. | Nothing. Charges with prompt caching differ from 0.1.x. |
+| The default OpenAI model is `gpt-6-luna`. OpenAI shut down `gpt-5-mini`, the old one, on 2026-12-11. | Replace `gpt-5-mini` where you name it, at a point where no run is in flight: a changed model is a changed request. A run that named no model goes on. |
+| The price table has OpenAI's text models and the current Claude models, with their long-prompt rates. | Drop a `rates=` you passed only because an id was missing. |
+| `KEEL_ACCOUNT_CAP` replaces the amount of `account_cap` in the `KEEL_POLICY` file, and keeps the file's window. | Unset the variable to use the file's amount. |
+| The estimate before a call counts the whole request: system prompt, tool schemas, documents and pictures. | Raise a run's cap if a large request that used to pass is now refused. |
+| A priced tool over a cap stops the wrapped block, as a model call does. | Do not catch `BudgetExceeded` to go on in the same block. |
+| A cap that is `nan`, `inf`, negative or not a number is refused. | Fix the value. |
+| The LangGraph adapter makes the retries itself. | Nothing. A timeout sends 3 requests, not 9. |
+
+### Approvals and reports
+
+| Change | What to do |
+| --- | --- |
+| The approval view shows text that 0.1.x masked because it only looked like a credential: a broken private key block, or three dotted parts that are no JWT. | Register a real secret with `KEEL_SECRET_ENV`. It is then masked everywhere. |
+| An approval request says how many values it masked, in `masked`. | Nothing. Read it if you show requests in your own page. |
+| A report prints a result of several lines on one line, with `\n` in it. | Read `keel runs report --json` in a script. |
+
+### Commands and files
+
+| Change | What to do |
+| --- | --- |
+| `keel runs tick` skips a run a Temporal workflow hosts. | Send the workflow `resume`. The command prints how. |
+| `keel runs tick`, `list`, `due` and `health` exit 1 on a store with no Keel tables. | Fix the `--store` or `--schema`, or run `keel migrate` first. |
+| `keel runs tick` exits 0 when the SQLite file does not exist yet. | Nothing. |
+| A new SQLite store is readable by its owner only (`0600`). An existing file keeps its mode. | `chmod` the file if another user has to read it. |
+| `keel serve --policy FILE` exits 1 when the file is missing or wrong. | Fix the file. |
+| `keel migrate` says `nothing to do` or `nothing changed`. | Change a script that matches the old text. |
+| A wrapped loop, `durable_tool` or wait outside `run()` is refused in a named Postgres schema (`--schema`). | Keep such tasks in the default schema. |
+
+### Python
+
+| Change | What to do |
+| --- | --- |
+| A client method Keel does not guard raises `NotGuarded`, still an `AttributeError`. | Nothing. |
+| An Anthropic call that could run past 10 minutes raises `TimeoutRequired`, still a `ValueError`. | Pass `timeout=`. |
+| `run()` refuses an `async def` model or tool. | Use `async_run()`. |
+| Seven exceptions moved to `keel.errors`. | Nothing. The old imports work. |
+
+## Next
+
+- [Compatibility](/docs/reference/compatibility): what later releases may change.
+- [Run in production](/docs/guides/production#upgrade-keel): upgrades with many workers.
