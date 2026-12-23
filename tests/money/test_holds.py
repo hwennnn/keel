@@ -1538,7 +1538,10 @@ def test_parallel_calls_in_a_model_step_renew_their_holds_in_one_statement_a_bea
     assert result.status == "done"
     assert client.calls == 2
     assert beats.count(3) >= 3
-    assert set(beats) <= {1, 2, 3}
+    # Until the third full beat let the calls answer, every beat found its rows. A later one can
+    # find none: they can settle between the beat's list of holds and its statement.
+    third = [at for at, kept in enumerate(beats) if kept == 3][2]
+    assert set(beats[: third + 1]) <= {1, 2, 3}
     # The step's row and each call's row are renewed on their own only before the call: what
     # stores its reply checks the row.
     assert len(alone) == 3

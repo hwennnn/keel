@@ -237,9 +237,11 @@ def _sized(value: object, depth: int) -> tuple[int, int]:
         return len(str(value)), 0
     chars = pictures = 0
     if isinstance(value, Mapping):
-        if value.get("type") in _PICTURES:
+        # In a tool's schema ``type`` can be a parameter's name, with a schema as its value.
+        kind = value.get("type")
+        if isinstance(kind, str) and kind in _PICTURES:
             return 0, 1
-        named = not any(word in value for word in _ENVELOPE)
+        named = not any(isinstance(value.get(word), str) for word in _ENVELOPE)
         for key, item in value.items():
             more, seen = _sized(item, depth + 1)
             chars += more + (len(str(key)) if named else 0)

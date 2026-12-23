@@ -605,6 +605,40 @@ def test_usage_no_call_can_have_settles_at_the_estimate_and_the_report_says_so(
     assert "at Keel's estimate: the provider reported token counts no call can have" in text
 
 
+@pytest.mark.parametrize("usage", [{"input_tokens": 0, "output_tokens": 0}, None])
+@pytest.mark.parametrize("model", [SONNET_45, "a-gateway-model"])
+def test_a_reply_with_no_usable_counts_settles_at_what_was_reserved_with_rates(
+    usage: dict[str, Any] | None, model: str, tmp_path: Path
+) -> None:
+    store = str(tmp_path / "s.sqlite")
+    reserved: list[float] = []
+
+    class Looks(_Anthropic):
+        def create(self, **request: Any) -> Any:
+            reserved.append(run_status(store, "r").reserved_usd)
+            return super().create(**request)
+
+    client = Looks(usage)
+    with wrap_messages(client, store=store, spend_cap=5, run_id="r", rates=(300, 1500)) as guarded:
+        guarded.messages.create(model=model, max_tokens=1000, messages=HI)
+    assert reserved[0] > 1.5
+    assert run_status(store, "r").charged_usd == pytest.approx(reserved[0])
+
+
+@pytest.mark.parametrize("kind", [{"type": "string"}, ["string", "null"]])
+def test_a_tool_with_a_parameter_named_type_can_be_sent(kind: Any, tmp_path: Path) -> None:
+    schema = {"type": "object", "properties": {"type": kind, "a_long_name": {"type": "string"}}}
+    tool = {"name": "find", "description": "Find.", "input_schema": schema}
+    client = _Anthropic({"input_tokens": 5, "output_tokens": 5})
+    store = str(tmp_path / "s.sqlite")
+    with wrap_messages(client, store=store, spend_cap=1, run_id="r") as guarded:
+        guarded.messages.create(model=SONNET_45, max_tokens=16, messages=HI, tools=[tool])
+    assert run_status(store, "r").settled == 1
+    # The names beside it are text the model reads, and count.
+    shorter = {"type": "object", "properties": {"type": kind, "a": {"type": "string"}}}
+    assert estimate_payload_tokens(schema) > estimate_payload_tokens(shorter)
+
+
 def test_usage_a_call_can_have_is_what_it_settles_at(tmp_path: Path) -> None:
     store = str(tmp_path / "s.sqlite")
     with wrap_messages(

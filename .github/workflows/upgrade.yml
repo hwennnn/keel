@@ -53,8 +53,9 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
+      # openai: one test carries a run with ``provider_client()`` over to this checkout.
       - name: Install
-        run: pip install -e ".[dev,postgres]"
+        run: pip install -e ".[dev,postgres,openai]"
       - name: Test
         run: pytest -m upgrade tests/upgrade
         env:

@@ -383,10 +383,7 @@ class CapLayer:
             _finish_replay(
                 opened.ledger,
                 hold.row_id,
-                stored,
-                hold.model_name,
-                hold.estimate_in,
-                hold.estimate_out,
+                hold.usage(stored),
                 hold.token,
                 run_id=opened.run_id,
                 step_key=hold.step_key,
@@ -407,9 +404,7 @@ class CapLayer:
         row = next((row for row in opened.ledger.rows() if row.id == hold.row_id), None)
         if row is None or row.status != "settled":
             return False
-        incoming, outgoing, _price = _usage(
-            completion, hold.model_name, hold.estimate_in, hold.estimate_out
-        )
+        incoming, outgoing, _price = hold.usage(completion)
         return (row.input_tokens, row.output_tokens) == (incoming, outgoing)
 
     def _lost_during_call(
@@ -571,10 +566,7 @@ class CapLayer:
                 _finish_replay(
                     opened.ledger,
                     hold.row_id,
-                    completion,
-                    hold.model_name,
-                    hold.estimate_in,
-                    hold.estimate_out,
+                    hold.usage(completion),
                     hold.token,
                     run_id=opened.run_id,
                     step_key=hold.step_key,
@@ -594,10 +586,7 @@ class CapLayer:
             _settle(
                 opened.ledger,
                 hold.row_id,
-                completion if stored is None else stored[0],
-                hold.model_name,
-                hold.estimate_in,
-                hold.estimate_out,
+                hold.usage(completion if stored is None else stored[0]),
                 hold.token,
             )
         except HoldLost:
@@ -647,7 +636,7 @@ class CapLayer:
                 self.ledger.release_failed(left.id, owner_token=owner_token)
             return
         incoming, outgoing, price = _usage(
-            completion, left.model, left.input_tokens, left.output_tokens
+            completion, left.model, left.input_tokens, left.output_tokens, left.cost_usd
         )
         self.ledger.settle_stored(
             left.id,
@@ -704,6 +693,13 @@ class _Hold:
     # What a loose call holds while it runs: its reservation is renewed only while this lives.
     alive: object = None
 
+    def usage(self, completion: Completion) -> tuple[int, int, float]:
+        """The input tokens, output tokens and dollars ``completion`` settles this call at."""
+
+        return _usage(
+            completion, self.model_name, self.estimate_in, self.estimate_out, self.estimate_usd
+        )
+
 
 class _LooseCall:
     """The token a loose call holds for as long as it runs (``SpendLedger.keep_loose``)."""
@@ -713,11 +709,7 @@ class _LooseCall:
 def _bound(ledger: SpendLedger, hold: _Hold, lease_seconds: float) -> Iterator[TurnHold | None]:
     turn = None
     if hold.token is not None and hold.step_key is not None:
-
-        def usage(completion: Completion) -> tuple[int, int, float]:
-            return _usage(completion, hold.model_name, hold.estimate_in, hold.estimate_out)
-
-        turn = TurnHold(ledger, hold.row_id, hold.token, hold.step_key, lease_seconds, usage)
+        turn = TurnHold(ledger, hold.row_id, hold.token, hold.step_key, lease_seconds, hold.usage)
     ledger_token = _ledger.set(ledger)
     row_token = _row.set(hold.row_id)
     run_token = _spend_cap.set(hold.spend_cap)
@@ -758,7 +750,9 @@ class RetryLayer:
             turn = turn_hold.get()
             if number > 1 and turn is not None:
                 # Another call: a reservation that ran out meanwhile has to fit the caps again.
-                turn.ledger.renew_hold(turn.row_id, turn.token, turn.lease_seconds)
+                # One that is lost sends nothing (``TurnHold.require``), but a reply the new
+                # owner stored is still replayed.
+                turn.gone = not turn.ledger.renew_hold(turn.row_id, turn.token, turn.lease_seconds)
             try:
                 return await nxt(request)
             except Exception as exc:
@@ -1278,6 +1272,9 @@ class WrappedModel:
         superseded.set(False)
 
         async def call_model(req: CompletionRequest) -> Completion:
+            turn = turn_hold.get()
+            if turn is not None:
+                turn.require()
             with entering():
                 return await self._inner.complete(req)
 
@@ -1524,17 +1521,14 @@ def _log_cap_off() -> None:
 def _finish_replay(
     ledger: SpendLedger,
     row_id: int,
-    completion: Completion,
-    model_name: str,
-    estimate_in: int,
-    estimate_out: int,
+    usage: tuple[int, int, float],
     token: str | None,
     *,
     run_id: str,
     step_key: str | None,
 ) -> None:
     """Bill a checkpointed call once: release the estimate if the step settled, else settle the
-    row from stored usage. A stale token raises ``HoldLost`` without clearing the row."""
+    row at ``usage``, the stored call's. A stale token raises ``HoldLost`` and leaves the row."""
 
     if ledger.step_charged(run_id, step_key or ""):
         _release_if_reserved(ledger, row_id, token)
@@ -1543,10 +1537,7 @@ def _finish_replay(
         _settle(
             ledger,
             row_id,
-            completion,
-            model_name,
-            estimate_in,
-            estimate_out,
+            usage,
             token,
         )
     except HoldLost:
@@ -1573,8 +1564,7 @@ def _bill_late(opened: _Opened, hold: _Hold, completion: Completion) -> None:
     """Bill ``completion`` on a settled row keyed ``{step}#late``, in one insert."""
 
     if hold.step_key:
-        usage = _usage(completion, hold.model_name, hold.estimate_in, hold.estimate_out)
-        _bill_apart(opened, hold, late_key(hold.step_key), usage)
+        _bill_apart(opened, hold, late_key(hold.step_key), hold.usage(completion))
 
 
 def _bill_apart(opened: _Opened, hold: _Hold, key: str, usage: tuple[int, int, float]) -> None:
@@ -1699,13 +1689,10 @@ def _release_if_reserved(ledger: SpendLedger, row_id: int, token: str | None) ->
 def _settle(
     ledger: SpendLedger,
     row_id: int,
-    completion: Completion,
-    model_name: str,
-    estimate_in: int,
-    estimate_out: int,
+    usage: tuple[int, int, float],
     token: str | None,
 ) -> None:
-    incoming, outgoing, price = _usage(completion, model_name, estimate_in, estimate_out)
+    incoming, outgoing, price = usage
     if token is None:
         ledger.settle(row_id, input_tokens=incoming, output_tokens=outgoing, cost_usd=price)
         return
@@ -1720,9 +1707,16 @@ def _settle(
 
 
 def _usage(
-    completion: Completion, model_name: str, estimate_in: int, estimate_out: int
+    completion: Completion,
+    model_name: str,
+    estimate_in: int,
+    estimate_out: int,
+    estimate_usd: float,
 ) -> tuple[int, int, float]:
-    """The input tokens, output tokens and dollars ``completion`` settles at."""
+    """The input tokens, output tokens and dollars ``completion`` settles at.
+
+    ``estimate_usd`` is what the call reserved, at its own ``rates=`` if it has any.
+    """
 
     given = (completion.input_tokens, completion.output_tokens)
     incoming = reported_count(given[0])
@@ -1740,7 +1734,7 @@ def _usage(
         # A missing measurement is not $0: unless the adapter marked a positive price as
         # measured, the reservation estimate stands (even when priced_usd is 0).
         measured = _measured_price(completion)
-        price = price_tokens(model_name, incoming, outgoing) if measured is None else measured
+        price = estimate_usd if measured is None else measured
     else:
         incoming = 0 if incoming is None else incoming
         outgoing = 0 if outgoing is None else outgoing
@@ -1821,11 +1815,8 @@ async def _call_while_held(
     """
 
     ledger, row = hold.ledger, (hold.row_id, hold.token, hold.lease_seconds)
-    if not ledger.renew_hold(*row):
-        raise HoldLost(
-            f"spend row {hold.row_id} was no longer this worker's before the model call: its "
-            "lease ran out and another worker took the step over. The model was not called."
-        )
+    hold.gone = not ledger.renew_hold(*row)
+    hold.require()
     with ledger.holding(*row):
         completion = await nxt(request)
     return completion, hold.settled or (not hold.lost and ledger.still_held(*row))

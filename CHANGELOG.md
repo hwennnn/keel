@@ -74,11 +74,11 @@ Python:
 
 Spend:
 
-- A reply's token counts that no call can have (negative, a fraction, past a billion, or zero for a real reply) settle at Keel's estimate, and the report says so. A gateway that reported zeros made every call free.
+- A reply's token counts that no call can have (negative, a fraction, past a billion, or zero for a real reply) settle at Keel's estimate, and the report says so. A gateway that reported zeros made every call free. With `rates=` the estimate is at your rates.
 - A call that took over a crashed one kept the old model name and estimate on its spend row, and caps were checked against the old estimate. The same held for a priced tool whose cost had changed. The row and the caps now follow the call that is made.
 - A `run()` step made cheaper since a crash was refused at its old cost. It is checked at its new one.
 - A claim could pass a cap when another call's reservation ran out during the check. The check and the claim now read one time, under the lock.
-- A worker that stopped past its lease between the reservation and the call could pass a cap: it renewed its reservation although another call had taken the room. The renewal before a call or a new attempt now asks the caps again. With no room it raises `BudgetExceeded`, sends nothing and frees the reservation.
+- A worker that stopped past its lease between the reservation and the call could pass a cap: it renewed its reservation although another call had taken the room. The renewal before a call or a new attempt now asks the caps again. With no room it raises `BudgetExceeded`, sends nothing and frees the reservation. A new attempt whose reservation another worker took over raises `HoldLost` and sends nothing.
 - A model call that ended before the model was called, because its lease was lost or the store was away, was charged at its estimate. It is not charged.
 - A reply never settles below the price of the model the request named.
 - The LangGraph adapter makes the retries itself, so a provider that times out gets 3 requests, each charged, not 9 with 3 charged. Your model object is not changed.

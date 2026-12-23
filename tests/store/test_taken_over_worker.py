@@ -337,6 +337,43 @@ def test_a_refused_call_that_replays_the_new_owners_reply_is_not_billed(store: s
     assert [(row.status, row.step_key) for row in rows] == [("settled", f"{run_id}:one")]
 
 
+@pytest.mark.parametrize("renewal", ["taken over", "gave up"])
+def test_a_retry_whose_row_is_lost_sends_nothing(
+    store: str, monkeypatch: pytest.MonkeyPatch, renewal: str
+) -> None:
+    """The new owner has not answered yet, so there is no reply to replay either."""
+
+    run_id = Call(store, lambda: None).run_id
+    key = f"{run_id}:one"
+    asked: list[str] = []
+
+    async def first(request: CompletionRequest) -> Completion:
+        asked.append("first")
+        if len(asked) > 1:
+            return Completion("unreserved", input_tokens=8, output_tokens=9)
+        if renewal == "gave up":
+            monkeypatch.setattr(SpendLedger, "renew_hold", lambda *args: False)
+        else:
+            _run_out(store, run_id)
+            with SpendLedger(store) as other:
+                row = other.reserved(run_id, key)
+                assert row is not None
+                assert other.claim(row.id, key, "second", 60, spend_cap=5, run_id=run_id)
+        raise _Overloaded("529")
+
+    request = CompletionRequest(messages=[Message(role="user", content="hi")], step="one")
+    thrice = RetryPolicy(max_attempts=3, base_delay=0.0)
+    with wrap(first, spend_cap=5, store=store, run_id=run_id, retry_policy=thrice) as model:
+        with pytest.raises(HoldLost, match="not called"):
+            asyncio.run(model.complete(request))
+        monkeypatch.undo()
+    assert asked == ["first"]
+    with SpendLedger(store) as ledger:
+        rows = ledger.rows(run_id)
+    left = "reserved" if renewal == "taken over" else "released"
+    assert [(row.status, row.step_key) for row in rows] == [(left, key)]
+
+
 @pytest.mark.parametrize("ends", ["taken over", "renewal gave up", "store away"])
 def test_a_call_that_ends_before_the_model_is_called_is_not_billed(
     store: str, monkeypatch: pytest.MonkeyPatch, ends: str

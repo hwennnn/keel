@@ -49,7 +49,8 @@ class TurnHold:
     ``usage`` gives what a reply settles at: input tokens, output tokens and dollars.
     ``settled`` is set once the reply is stored and the row settled, in one transaction;
     ``stored`` once it is stored alone, with spend in a second database; and ``lost`` once
-    another worker was found to hold the row: then nothing was stored.
+    another worker was found to hold the row: then nothing was stored. ``gone`` is set when the
+    renewal before a try did not keep the row: that try must not reach the model.
     """
 
     ledger: SpendLedger
@@ -61,6 +62,16 @@ class TurnHold:
     settled: bool = False
     stored: bool = False
     lost: bool = False
+    gone: bool = False
+
+    def require(self) -> None:
+        """Raise ``HoldLost`` before a call whose row the last renewal did not keep."""
+
+        if self.gone:
+            raise HoldLost(
+                f"spend row {self.row_id} was no longer this worker's before the model call: its "
+                "lease ran out and another worker took the step over. The model was not called."
+            )
 
     def store(self, db: Store, completion: Completion, put: Callable[[Conn], bool]) -> bool:
         """Store the reply with ``put`` if the row is still this call's; False when the step
