@@ -157,7 +157,12 @@ class SpendLedger(
     policy: Policy | None = None,
 )
     def total(self, run_id: str | None = None, *, provider: str | None = None) -> float
-    def rows(self, run_id: str | None = None) -> list[SpendRow]
+    def rows(
+        self,
+        run_id: str | None = None,
+        *,
+        row_id: int | None = None,
+    ) -> list[SpendRow]
     def close(self) -> None
 ```
 
@@ -166,7 +171,7 @@ Spend file with one connection and one lock, shaped like `Store`.
 A file path opens SQLite; a `postgresql://` URL opens the database `Store` uses, so
 workers share the ledger rows.
 
-Only the methods shown are public. Every other method and attribute is internal and can change in a 0.x release.
+Only the methods shown are public. Every other method and attribute is internal and can change in any release.
 
 ### `SpendRow`
 
@@ -192,6 +197,17 @@ operator, `release_stuck_hold`).
 
 `late_billed` marks a call that returned after its owner token was lost (an empty
 `step_key` is not that mark).
+
+### `UnknownPrice`
+
+```python
+from keel import UnknownPrice
+class UnknownPrice(KeelError, RuntimeError)
+```
+
+A model has no price here: its id is not in the table and no rate was given for it.
+
+Also raised when only one of the two override prices is set.
 
 ## Next
 

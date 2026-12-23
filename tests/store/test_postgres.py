@@ -49,6 +49,7 @@ from keel import (
     MissingExtra,
     ScriptedTurn,
     Step,
+    StoreUnavailable,
     Tool,
     approve,
     cli,
@@ -505,107 +506,55 @@ _LOST = psycopg.errors.ConnectionFailure
 
 
 @pytest.mark.parametrize(
-    ("statement", "error", "in_transaction", "retried"),
+    "statement",
     [
-        pytest.param("SELECT 1 AS n", _LOST, False, True, id="a-lost-read"),
+        pytest.param("SELECT 1 AS n", id="a-lost-read"),
         pytest.param(
-            "INSERT INTO run_parent(run_id, parent_run_id) VALUES ('a', '1')",
-            _LOST,
-            False,
-            False,
-            id="a-lost-write",
+            "INSERT INTO run_parent(run_id, parent_run_id) VALUES ('a', '1')", id="a-lost-write"
         ),
-        pytest.param("SELECT 1 AS n", psycopg.errors.QueryCanceled, False, False, id="a-cancel"),
-        pytest.param("SELECT 1 AS n", _LOST, True, False, id="a-lost-read-in-a-transaction"),
-        pytest.param("COMMIT", _LOST, True, False, id="a-lost-commit"),
-        pytest.param("ROLLBACK", psycopg.OperationalError, True, False, id="a-failed-rollback"),
     ],
 )
-def test_only_a_lost_read_outside_a_transaction_is_tried_once_more(
-    pg_db: str, statement: str, error: type, in_transaction: bool, retried: bool
+def test_a_lone_statement_whose_session_is_lost_is_answered_by_a_new_one(
+    pg_db: str, statement: str
+) -> None:
+    with Store(pg_db) as store:
+        calls, _original = _fail_once(store._conn, statement.split("(")[0], _LOST("lost"))
+        store._conn.execute(statement)
+        assert calls["n"] == 1
+        assert _parents(store) == ["a"] * statement.startswith("INSERT")
+
+
+@pytest.mark.parametrize("statement", ["SELECT 1 AS n", "COMMIT", "ROLLBACK"])
+def test_a_transaction_whose_session_is_lost_stores_nothing_and_says_so(
+    pg_db: str, statement: str
 ) -> None:
     with Store(pg_db) as store:
         conn = store._conn
-        if in_transaction:
-            conn.execute("BEGIN IMMEDIATE")
-        calls, original = _fail_once(conn, statement.split("(")[0], error("lost"))
-        if retried:
-            assert int(store.fetchone(statement)["n"]) == 1
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO run_parent(run_id, parent_run_id) VALUES ('b', '1')")
+        calls, _original = _fail_once(conn, statement, _LOST("lost"))
+        if statement == "ROLLBACK":
+            conn.execute(statement)
         else:
-            with pytest.raises(error):
+            with pytest.raises(StoreUnavailable):
                 conn.execute(statement)
         assert calls["n"] == 1
-        if in_transaction:
-            assert conn._open is False
-            conn._conn.execute = original
-            original("ROLLBACK")
+        # Nothing more goes into the block until it is ended.
+        conn.execute("ROLLBACK")
         assert _parents(store) == []
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("COMMIT")
 
 
-class _ScriptedSession:
-    """A connection double. The first insert is recorded, then the socket dies."""
-
-    def __init__(self, commits: list[str], *, fail_begin: bool) -> None:
-        self._commits = commits
-        self._fail_begin = fail_begin
-
-    def execute(self, statement, params=None, **kwargs):
-        text = str(statement)
-        if text.startswith("BEGIN"):
-            if self._fail_begin:
-                raise psycopg.OperationalError("connection lost")
-            return None
-        if text.upper().startswith("SET ") or text in {"COMMIT", "ROLLBACK"}:
-            return None
-        if text.upper().startswith("INSERT"):
-            self._commits.append(text)
-            raise psycopg.OperationalError("connection lost")
-        raise AssertionError(text)
-
-    def close(self) -> None:
-        return None
+def test_a_canceled_statement_is_not_a_lost_session(pg_db: str) -> None:
+    with Store(pg_db) as store:
+        calls, _original = _fail_once(store._conn, "SELECT 1", psycopg.errors.QueryCanceled("no"))
+        with pytest.raises(psycopg.errors.QueryCanceled):
+            store._conn.execute("SELECT 1 AS n")
+        assert calls["n"] == 1
 
 
-_INSERT_A = "INSERT INTO run_parent(run_id, parent_run_id) VALUES ('a', '1')"
-
-
-@pytest.mark.parametrize(
-    ("first_begin_fails", "statement", "sessions"),
-    [
-        # The insert reached the server, so it may have committed: it is not sent again.
-        pytest.param(False, _INSERT_A, 1, id="a-sent-write"),
-        pytest.param(True, "BEGIN IMMEDIATE", 2, id="a-lost-begin"),
-        # The first session died before the insert was sent; the second sends it once.
-        pytest.param(True, _INSERT_A, 2, id="a-write-lost-before-it-was-sent"),
-    ],
-)
-def test_a_statement_is_tried_on_a_new_session_only_if_it_was_never_sent(
-    first_begin_fails: bool, statement: str, sessions: int
-) -> None:
-    commits: list[str] = []
-    opened = {"n": 0}
-
-    def connect(dsn: str, **kwargs: object) -> _ScriptedSession:
-        opened["n"] += 1
-        return _ScriptedSession(commits, fail_begin=first_begin_fails and opened["n"] == 1)
-
-    conn = PgConnection(_NOWHERE, connect=connect, retry_sleep=0)
-    try:
-        if statement.startswith("BEGIN"):
-            conn.execute(statement)
-            assert conn._open is True
-        else:
-            with pytest.raises(psycopg.OperationalError, match="connection lost"):
-                conn.execute(statement)
-            assert commits == [statement]
-        assert opened["n"] == sessions
-    finally:
-        conn.close()
-
-
-def test_a_committed_reserve_is_not_retried(pg_db: str) -> None:
+def test_a_reserve_whose_commit_landed_is_not_sent_again(pg_db: str) -> None:
     ledger = SpendLedger(pg_db)
     original = ledger._conn._conn.execute
     calls = {"inserts": 0, "armed": False}
@@ -624,13 +573,45 @@ def test_a_committed_reserve_is_not_retried(pg_db: str) -> None:
 
     ledger._conn._conn.execute = wrapped
     try:
-        with pytest.raises(psycopg.OperationalError, match="connection lost"):
-            _reserve(ledger)
+        row_id = _reserve(ledger)
         assert calls["inserts"] == 1
         assert ledger.total() == 0.25
-        assert ledger.rows("r")[0].status == "reserved"
+        assert [(row.id, row.status) for row in ledger.rows("r")] == [(row_id, "reserved")]
     finally:
         ledger.close()
+
+
+def test_a_reserve_made_again_returns_the_id_of_the_row_that_is_there(pg_db: str) -> None:
+    """The lost insert took a number from the sequence too."""
+
+    with SpendLedger(pg_db) as ledger:
+        calls, _original = _fail_once(ledger._conn, "COMMIT", _LOST("lost"))
+        first = _reserve(ledger)
+        assert calls["n"] == 1
+        assert [row.id for row in ledger.rows("r")] == [first]
+        assert _reserve(ledger) > first
+
+
+def test_a_lost_transaction_another_writer_overtook_writes_nothing(pg_db: str) -> None:
+    """What it read changed while its session was down."""
+
+    with Store(pg_db) as store, Store(pg_db) as other:
+        conn = store._conn
+        conn.execute("BEGIN IMMEDIATE")
+        read = "SELECT COUNT(*) AS n FROM run_parent"
+        assert conn.execute(read).fetchone()["n"] == 0
+        conn.execute(_INSERT_A)
+        conn._conn.close()
+        with other.transaction() as theirs:
+            _insert(theirs, "other")
+        with pytest.raises(StoreUnavailable):
+            conn.execute("COMMIT")
+        conn.execute("ROLLBACK")
+        assert conn._open is False
+        assert _parents(store) == ["other"]
+
+
+_INSERT_A = "INSERT INTO run_parent(run_id, parent_run_id) VALUES ('a', '1')"
 
 
 def _writer_can_begin(path: str) -> None:
@@ -650,9 +631,10 @@ def test_a_write_that_fails_leaves_no_row_and_frees_the_lock(
         original = store._conn._conn.execute
 
         def wrapped(statement, params=None, **kwargs):
-            original(statement, params, **kwargs)
+            answer = original(statement, params, **kwargs)
             if "INSERT INTO run_parent" in str(statement):
                 raise error
+            return answer
 
         store._conn._conn.execute = wrapped
         with pytest.raises(type(error)):
@@ -731,7 +713,7 @@ def test_a_writer_paused_inside_its_transaction_is_cut_off_and_others_write(
     try:
         assert not blocked, "the other writer was still waiting for the lock"
         [error] = raised
-        assert isinstance(error, psycopg.errors.IdleInTransactionSessionTimeout)
+        assert isinstance(error, StoreUnavailable)
         assert paused._conn._open is False
         # Nothing the paused writer sent was committed.
         assert _parents(other) == ["other", "other-2"]
@@ -772,7 +754,11 @@ def test_a_writer_that_waits_too_long_for_the_lock_gets_a_retryable_error(
             holder._conn.execute("ROLLBACK")
             thread.join(10)
         assert not blocked, "the waiter was still waiting for the lock"
-        assert [type(exc) for exc in raised] == [psycopg.errors.LockNotAvailable] * 2
+        assert len(raised) == 2
+        for exc in raised:
+            # Keel's error, so a step waits for its next start, and still the driver's.
+            assert isinstance(exc, StoreUnavailable)
+            assert isinstance(exc, psycopg.errors.LockNotAvailable)
         assert "Nothing was written; try again" in str(raised[0])
         # The waiter's session is not left inside a failed transaction.
         assert waiter._conn._open is False
@@ -885,16 +871,16 @@ def test_an_open_inside_a_lock_deadline_waits_for_the_catalog_no_longer_than_the
     assert frozen == [None]
 
 
-def test_an_opener_stopped_inside_a_routine_open_is_cut_off_and_others_open(
+def test_an_opener_stopped_inside_a_routine_open_lets_others_open_and_then_opens(
     pg_db: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("KEEL_PG_IDLE_TRANSACTION_SECONDS", "0.5")
-    [error], opened, _waited, still_waiting = _while_an_opener_is_frozen(
+    frozen, opened, _waited, still_waiting = _while_an_opener_is_frozen(
         pg_db, monkeypatch, lambda: Store(pg_db).close()
     )
     assert not still_waiting
     assert opened == [None]
-    assert isinstance(error, psycopg.errors.IdleInTransactionSessionTimeout)
+    assert frozen == [None]
 
 
 @pytest.mark.parametrize("value", ["-1", "soon", "inf"])
@@ -906,14 +892,15 @@ def test_a_bad_timeout_setting_is_refused(
         Store(pg_db)
 
 
-def test_a_dropped_session_is_reopened_for_the_next_read(pg_db: str) -> None:
+def test_a_dropped_session_is_reopened_for_the_next_statement(pg_db: str) -> None:
     with Store(pg_db) as store:
         store._conn._conn.close()
         assert int(store.fetchone("SELECT 1 AS n")["n"]) == 1
         store._conn.execute("BEGIN IMMEDIATE")
         store._conn._conn.close()
-        with pytest.raises(psycopg.Error):
-            store._conn.execute("SELECT 1")
+        with pytest.raises(StoreUnavailable):
+            store._conn.execute("SELECT 1 AS n")
+        store._conn.execute("ROLLBACK")
         assert store._conn._open is False
         assert int(store.fetchone("SELECT 1 AS n")["n"]) == 1
 

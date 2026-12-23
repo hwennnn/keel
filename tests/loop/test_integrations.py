@@ -5,6 +5,7 @@ not installed; the surface checks at the top need none. Nothing calls a model pr
 """
 
 import asyncio
+import contextlib
 import importlib
 import inspect
 import json
@@ -127,6 +128,93 @@ def test_the_api_page_lists_the_adapters_and_points_at_the_guide() -> None:
         assert f"keel.{module}" in text
         for name in names:
             assert f"`{name}`" in text, f"the guide does not document {module}.{name}"
+
+
+# What each tab's install line must bring for the tab's own code to import: the module a
+# sample imports, and the requirement on the install line that provides it.
+_TAB_NEEDS = {
+    "Pydantic AI": {
+        "pydantic_ai": "keel-runtime[pydantic-ai]",
+        # ``guarded_model("openai:gpt-5-mini")`` imports the provider's SDK.
+        "openai": "pydantic-ai-slim[openai]",
+    },
+    "LangGraph": {
+        "langchain": "keel-runtime[langgraph]",
+        "langchain_openai": "langchain-openai",
+    },
+    "OpenAI Agents SDK": {
+        "agents": "keel-runtime[openai-agents]",
+        # The Agents SDK depends on ``openai`` itself.
+        "openai": "keel-runtime[openai-agents]",
+    },
+}
+
+
+def test_each_tab_s_install_line_brings_what_the_tab_s_code_imports() -> None:
+    guide = _ROOT / "website" / "content" / f"{INTEGRATIONS_GUIDE.strip('/')}.mdx"
+    tabs = guide.read_text(encoding="utf-8").split('<Tab title="')[1:]
+    assert [tab.split('"', 1)[0] for tab in tabs] == list(_TAB_NEEDS)
+    for tab in tabs:
+        title = tab.split('"', 1)[0]
+        body = tab.split("</Tab>", 1)[0]
+        (install,) = [line for line in body.splitlines() if line.startswith("pip install ")]
+        installed = set(install.removeprefix("pip install ").replace('"', "").split())
+        needs = _TAB_NEEDS[title]
+        assert installed == set(needs.values()), title
+        # Every third-party module a sample in the tab imports is one the line provides.
+        code = "\n".join(block.split("```", 1)[0] for block in body.split("```python\n")[1:])
+        imported = {
+            line.split()[1].split(".")[0]
+            for line in code.splitlines()
+            if line.startswith(("from ", "import "))
+        }
+        assert imported - {"keel", "asyncio"} <= set(needs), title
+
+
+def test_a_langgraph_tool_takes_a_function_with_no_docstring() -> None:
+    pytest.importorskip("langchain_core")
+    from keel.integrations.langgraph import guarded_tool
+
+    def read_contact(contact: str) -> str:
+        return contact
+
+    def documented(contact: str) -> str:
+        """Read a contact from the CRM."""
+        return contact
+
+    # The same plain function works under all three SDKs; LangChain alone needs a description.
+    assert guarded_tool(read_contact, system="crm", access="read").description == "read_contact"
+    assert guarded_tool(documented, system="crm").description == "Read a contact from the CRM."
+    assert guarded_tool(read_contact, description="Look one up.").description == "Look one up."
+    for sdk in ("pydantic_ai", "openai_agents"):
+        if sdk == "pydantic_ai":
+            pytest.importorskip("pydantic_ai")
+        else:
+            pytest.importorskip("agents")
+        other = importlib.import_module(f"keel.integrations.{sdk}").guarded_tool
+        assert other(read_contact, system="crm", access="read") is not None
+
+
+def test_a_bare_durable_tool_gives_each_sdk_the_function_s_own_schema() -> None:
+    def read_contact(contact: str, limit: int = 3) -> str:
+        """Read a contact from the CRM."""
+        return contact
+
+    tool = durable_tool(read_contact, system="crm", access="read")
+    checked = 0
+    with contextlib.suppress(ImportError):
+        from langchain_core.tools import tool as langchain_tool
+
+        assert langchain_tool(tool).args == langchain_tool(read_contact).args
+        checked += 1
+    with contextlib.suppress(ImportError):
+        from pydantic_ai import Tool
+
+        bare = Tool(read_contact).function_schema.json_schema
+        assert Tool(tool).function_schema.json_schema == bare
+        checked += 1
+    if not checked:
+        pytest.skip("neither LangChain nor Pydantic AI is installed")
 
 
 def test_a_pydantic_ai_turn_reads_as_text_and_tool_calls_in_the_report() -> None:
@@ -293,7 +381,7 @@ class _OpenAIAgents:
     module = "examples.integrations.openai_agents_email"
     answer = "The email is sent and the CRM has a note."
     wait = "review.send.call_send"
-    slack = 0.001
+    slack = 0.0004
     models_once = [0, 3, 4, 5]
     tools_once = ["company_news", "log_sent", "past_threads", "read_contact", "send"]
     refused = ("tool:export_contacts:id-call_export", "warehouse")
@@ -309,12 +397,13 @@ class _OpenAIAgents:
     """.split()
 
     def __init__(self, root: Path) -> None:
-        from keel.spend.pricing import GPT5_MINI, cost_usd
+        from keel.llm.openai_models import GPT6_LUNA
+        from keel.spend.pricing import cost_usd
 
         self.ex = ex = importlib.import_module(self.module)
         self.root, self.store = root, str(root / "email.sqlite")
         self.world = ex.World(root / "world")
-        self.turn = cost_usd(GPT5_MINI, ex.TURN_IN, ex.TURN_OUT)
+        self.turn = cost_usd(GPT6_LUNA, ex.TURN_IN, ex.TURN_OUT)
         self.search = ex.SEARCH_COST
         self.done_usd = 4 * self.turn + self.search
 
@@ -1057,6 +1146,91 @@ def test_a_stream_makes_one_capped_call_and_a_reply_keeps_only_its_text(tmp_path
         )
 
 
+def test_an_adapter_turn_pays_for_cache_writes_and_never_settles_on_zeros(tmp_path: Path) -> None:
+    d = _sdk("langgraph", tmp_path)
+    from langchain_core.messages import AIMessage
+
+    from keel.integrations.langgraph import guarded_model
+
+    # A million tokens written to the 1-hour cache: twice the input price of Sonnet 4.5.
+    written = {
+        "input_tokens": 1_000_000,
+        "output_tokens": 10,
+        "total_tokens": 1_000_010,
+        "input_token_details": {"cache_creation": 0, "ephemeral_1h_input_tokens": 1_000_000},
+    }
+    # What an SDK fills in for a reply that reported no usage.
+    zeros = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    for run_id, tokens in (("cached", written), ("zeros", zeros)):
+        with guarded_model(
+            d.ex.ScriptedChat(
+                systems=d.world, turns=[AIMessage(content="Hi.", usage_metadata=tokens)]
+            ),
+            store=d.store,
+            run_id=run_id,
+            spend_cap=10.0,
+            priced_as="claude-sonnet-4-5",
+        ) as model:
+            model.invoke("hi")
+    assert run_status(d.store, "cached").settled_usd == pytest.approx(6.00015)
+    # The zeros are no measurement: the turn cost its estimate, and the report says why.
+    assert run_status(d.store, "zeros").settled_usd > 0.01
+    turn = run_report(d.store, "zeros")["steps"][0]["attempts"][-1]
+    assert "token counts no call can have" in turn["usage_problem"]
+
+
+def test_an_adapter_turn_pays_a_tenth_for_what_claude_read_from_the_cache(tmp_path: Path) -> None:
+    d = _sdk("langgraph", tmp_path)
+    from langchain_core.messages import AIMessage
+
+    from keel.integrations.langgraph import guarded_model
+
+    # A million input tokens, all read from the cache.
+    read = {
+        "input_tokens": 1_000_000,
+        "output_tokens": 10,
+        "total_tokens": 1_000_010,
+        "input_token_details": {"cache_read": 1_000_000},
+    }
+    # Sonnet 4.5 at $3 in: $0.30 for the reads. GPT-5 mini at $0.25 in: $0.025, the cached
+    # price OpenAI lists for it.
+    for run_id, priced_as, owed in (
+        ("claude", "claude-sonnet-4-5", 0.30015),
+        ("other", "gpt-5-mini", 0.02502),
+    ):
+        with guarded_model(
+            d.ex.ScriptedChat(
+                systems=d.world, turns=[AIMessage(content="Hi.", usage_metadata=read)]
+            ),
+            store=d.store,
+            run_id=run_id,
+            spend_cap=10.0,
+            priced_as=priced_as,
+        ) as model:
+            model.invoke("hi")
+        assert run_status(d.store, run_id).settled_usd == pytest.approx(owed)
+
+
+def test_checked_counts_reads_an_sdk_s_cache_split() -> None:
+    from keel.llm.adapters import checked_counts
+    from keel.llm.types import Completion
+
+    # 5-minute writes cost 1.25 times the input price, 1-hour writes twice.
+    turn = checked_counts(
+        Completion("ok", input_tokens=3_000, output_tokens=0),
+        "claude-sonnet-4-5",
+        replied=False,
+        cache_writes=(2_000, 1_000),
+    )
+    assert turn.priced_usd == pytest.approx((3_000 * 3 + 2_000 * 3 * 0.25 + 1_000 * 3) / 1e6)
+    plain = checked_counts(
+        Completion("ok", input_tokens=10, output_tokens=2), "claude-sonnet-4-5", replied=True
+    )
+    assert (plain.priced_usd, plain.usage_problem, plain.input_tokens) == (None, None, 10)
+    missing = checked_counts(Completion("ok"), "claude-sonnet-4-5", replied=True)
+    assert (missing.usage_problem, missing.input_tokens) == (None, None)
+
+
 def test_the_guide_shows_the_offline_fake_the_example_and_its_crash_tests_use(
     tmp_path: Path,
 ) -> None:
@@ -1124,7 +1298,9 @@ def test_a_reply_keeps_its_text_and_tool_calls_and_drops_a_reasoning_item(tmp_pa
     assert [item.type for item in result.new_items] == ["message_output_item"]
 
 
-def _one_tool_agent(store: str, tool: Any, **options: Any) -> tuple[Any, Any]:
+def _one_tool_agent(
+    store: str, tool: Any, priced_as: str = "gpt-5-mini", **options: Any
+) -> tuple[Any, Any]:
     """An Agents SDK model that calls ``tool`` once and then answers, and its agent."""
 
     from agents import Agent, Usage
@@ -1143,9 +1319,25 @@ def _one_tool_agent(store: str, tool: Any, **options: Any) -> tuple[Any, Any]:
         return ModelStep(output=[said], usage=usage)
 
     inner = ScriptedModel([ModelStep.respond(turn) for _ in range(4)])
-    model = guarded_model(inner, store=store, run_id="r", spend_cap=1.0, priced_as="gpt-5-mini")
+    model = guarded_model(inner, store=store, run_id="r", spend_cap=1.0, priced_as=priced_as)
     agent = Agent(name="a", model=model, tools=[guarded_tool(tool, name="send", **options)])
     return model, agent
+
+
+def test_a_responses_only_model_takes_tools_under_the_agents_sdk(tmp_path: Path) -> None:
+    """The SDK's model sends the request on the API it is for, so Keel's rule for Chat
+    Completions does not refuse it."""
+
+    d = _sdk("openai_agents", tmp_path)
+    from keel.integrations.openai_agents import run_agent
+
+    def send() -> str:
+        """Send."""
+        return "sent"
+
+    model, agent = _one_tool_agent(d.store, send, "gpt-6.1-terra", access="read")
+    with model:
+        assert asyncio.run(run_agent(agent, "go")).final_output == "done"
 
 
 def test_a_guarded_tool_outside_the_with_block_raises_and_the_run_does_not_go_on(

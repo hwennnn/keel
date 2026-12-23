@@ -9,7 +9,7 @@ and ``tenant_rows`` adds the runs up per tenant. All of them only read.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -29,21 +29,29 @@ from keel.runtime.cap_gate import _tenant_spend
 from keel.runtime.control import (
     OPERATOR_STATUSES,
     TENANT_CAP_HEAD,
+    FailedView,
+    RunView,
+    TaskView,
+    _view,
     stopped_by_cap,
     stopped_by_limit,
     stored_task,
+    task_view,
     view_run,
 )
+from keel.runtime.keys import RESERVED_RUN_HEAD
+from keel.runtime.pause_marks import TENANT_PAUSE_HEAD, tenant_pause_key
 from keel.runtime.queue import queued_in
-from keel.runtime.secret_names import mask_secrets
-from keel.runtime.status import RunTotals, run_totals
+from keel.runtime.secret_names import MASK, mask_secrets
+from keel.runtime.status import RunTotals, expired_reservation, run_totals
 from keel.spend.caps import Cap, window_since
 from keel.spend.ledger import HOLD_PROVIDER
 from keel.store.dialect import KEY_STARTS, missing_relation, prefix_range
 from keel.store.readonly import ReadStore
 from keel.store.types import Row
 
-# The most runs one scan reads. A store with more says so on the page.
+# The cap a scan had before 0.2.0, kept for code that imports it. ``scan`` reads every run:
+# a count, an approval or a tenant's spend read from part of the store is wrong.
 SCAN_CAP = 2000
 
 # The run id head of the spend rows a prune keeps.
@@ -66,6 +74,11 @@ class RunLine:
     ``denied`` for a run that stopped, with ``problem`` saying why in words; both are ``""``
     for any other run. ``ready`` is True when a start now would move the run on, and
     ``totals`` is its own spend and its spend with every run below it.
+
+    ``brief`` is True for a line ``scan(brief=True)`` read with the whole store in a few
+    statements: it has everything a count, a filter or a sort reads, and not ``title``,
+    ``input``, ``spend_cap``, ``waiting_call``, ``waiting_on`` and ``totals``, which
+    ``detail`` reads for the lines a page shows.
     """
 
     run_id: str
@@ -91,6 +104,7 @@ class RunLine:
     ready: bool = False
     waiting_on: Mapping[str, Any] | None = None
     totals: RunTotals = field(default_factory=lambda: RunTotals(SpendTotal(), SpendTotal(), 0))
+    brief: bool = False
 
     @property
     def charged_usd(self) -> float:
@@ -107,7 +121,12 @@ class RunLine:
 
 @dataclass(frozen=True)
 class Scan:
-    """The runs read, newest activity first, and how many the store holds.
+    """Every run of the store, newest activity first, and how many the store holds.
+
+    ``runs`` is all of them unless ``scan(limit=)`` cut it, so a count by status, the
+    approvals that wait and a tenant's spend are those of the store, whatever its size.
+    ``texts`` is, for a brief scan, each run's id, goal, task, tenant and input as stored:
+    ``search`` reads it to find the runs worth reading in full, and nothing shows it.
 
     ``tenant_totals`` is each tenant's spend as its cap counts it: every run of the tenant,
     the totals ``keel runs prune`` kept for the runs it removed included. ``tenant_caps`` is
@@ -126,6 +145,7 @@ class Scan:
     last_tick: datetime | None = None
     stuck_holds: tuple[StuckHold, ...] = ()
     tenant_today: Mapping[str, float] = field(default_factory=dict)
+    texts: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -155,13 +175,29 @@ class TenantRow:
         return self.cap is not None and self.counted_usd >= self.cap - 1e-9
 
 
-def scan(reader: ReadStore, *, now: datetime | None = None, limit: int = SCAN_CAP) -> Scan:
-    """Read up to ``limit`` runs. ``now`` decides which charges count as today's."""
+def scan(
+    reader: ReadStore,
+    *,
+    now: datetime | None = None,
+    limit: int | None = None,
+    brief: bool = False,
+) -> Scan:
+    """Read every run. ``now`` decides which charges count as today's.
+
+    ``limit`` keeps only that many runs, the ones with the newest activity; ``Scan.total``
+    still counts them all. ``brief=True`` reads the store in a few statements for all runs
+    instead of several for each (``RunLine.brief``), which is what a page over a store of
+    thousands of runs needs: it then calls ``detail`` for the lines it shows.
+    """
 
     moment = now or utcnow()
-    ids = all_run_ids(reader)
-    lines = run_lines(reader, ids[:limit], now=moment)
+    texts: dict[str, str] = {}
+    if brief:
+        lines = _brief_lines(reader, moment, texts)
+    else:
+        lines = run_lines(reader, all_run_ids(reader), now=moment)
     lines.sort(key=lambda line: (-(line.last.timestamp() if line.last else 0.0), line.run_id))
+    total = len(lines)
     today = _today(reader, _midnight(moment))
     tenants = {line.tenant for line in lines if line.tenant} | _pruned_tenants(reader)
     totals = {tenant: _tenant_spend(reader, tenant) for tenant in sorted(tenants)}
@@ -172,7 +208,71 @@ def scan(reader: ReadStore, *, now: datetime | None = None, limit: int = SCAN_CA
         for run_id, spent in today.items()
         if run_id == PRUNED_SPEND or run_id.startswith(PRUNED_SPEND + "|")
     }
-    return Scan(tuple(lines), len(ids), totals, caps, last_tick(reader), holds, kept)
+    if limit is not None:
+        lines = lines[: max(0, limit)]
+    return Scan(tuple(lines), total, totals, caps, last_tick(reader), holds, kept, texts)
+
+
+def detail(
+    reader: ReadStore,
+    lines: Sequence[RunLine],
+    *,
+    now: datetime | None = None,
+) -> list[RunLine]:
+    """``lines`` with each brief one read in full, in the order given.
+
+    A run that went meanwhile (a prune) keeps its brief line.
+    """
+
+    wanted = [line.run_id for line in lines if line.brief]
+    if not wanted:
+        return list(lines)
+    full = {line.run_id: line for line in run_lines(reader, wanted, now=now)}
+    return [
+        full[line.run_id] if line.brief and full[line.run_id].status else line for line in lines
+    ]
+
+
+def detailed(
+    reader: ReadStore,
+    found: Scan,
+    lines: Sequence[RunLine],
+    *,
+    now: datetime | None = None,
+) -> Scan:
+    """``found`` with ``lines`` read in full (``detail``) in place of their brief lines."""
+
+    full = {line.run_id: line for line in detail(reader, lines, now=now)}
+    if not full:
+        return found
+    return replace(found, runs=tuple(full.get(line.run_id, line) for line in found.runs))
+
+
+def search(
+    reader: ReadStore,
+    found: Scan,
+    lines: Sequence[RunLine],
+    query: str,
+    *,
+    now: datetime | None = None,
+) -> list[RunLine]:
+    """The runs of ``lines`` that ``filter_runs(query=)`` finds, read in full.
+
+    What is searched is what a page shows, with secrets masked. Only the runs whose stored
+    text holds the query are read in full to check, unless the query holds the mask's own
+    character, which stored text need not.
+    """
+
+    needle = query.strip().casefold()
+    if not needle:
+        return list(lines)
+    if MASK[0] not in needle:
+        lines = [
+            line
+            for line in lines
+            if not line.brief or needle in found.texts.get(line.run_id, needle)
+        ]
+    return filter_runs(detail(reader, lines, now=now), query=query)
 
 
 def run_lines(
@@ -364,29 +464,7 @@ def _line(
     task = stored_task(reader, run_id)
     money = run_money(reader, run_id)
     first, last, title = bounds.get(run_id, (None, None, ""))
-    kind, problem, problem_at = "", "", None
-    if status == "failed" and failed is not None:
-        kind = (
-            "cap" if stopped_by_cap(failed) else "limit" if stopped_by_limit(failed) else "failed"
-        )
-        where = f"{failed['step']}: " if failed.get("step") else ""
-        words = ": ".join(part for part in (failed.get("error"), failed["message"]) if part)
-        problem, problem_at = f"{where}{words}", view.marked_at
-    refused = [item for item in events if item[0] == "permission_denied"]
-    denied = [
-        item for item in events if item[0] == "approval" and item[1].get("decision") == "deny"
-    ]
-    if status in ("denied", "queued") and refused:
-        _field, body, at = refused[-1]
-        kind, problem_at = "refused", _when(at)
-        problem = "; ".join(
-            f"{item[1].get('step')}: {item[1].get('reason')}" for item in refused[-4:]
-        )
-    elif status == "denied" and denied:
-        _field, body, at = denied[-1]
-        note = f": {body['note']}" if body.get("note") else ""
-        kind, problem_at = "denied", _when(at)
-        problem = f"{body.get('step')}: denied by {body.get('by')}{note}"
+    kind, problem, problem_at = _problem(status, failed, view.marked_at, events)
     waiting = status == "waiting" and bool(view.wait_name)
     kind_waiting = _wait_kind(reader, run_id, view.wait_name) if waiting else ""
     # A list masks the call broadly; ``keel runs show`` is the approver's view.
@@ -418,6 +496,253 @@ def _line(
         waiting_on=listed,
         totals=run_totals(reader, run_id),
     )
+
+
+def _problem(
+    status: object,
+    failed: FailedView | None,
+    marked_at: datetime | None,
+    events: list[tuple[str, dict[str, Any], str]],
+) -> tuple[str, str, datetime | None]:
+    """``(problem_kind, problem, problem_at)`` of a run that stopped; the words unmasked."""
+
+    kind, problem, problem_at = "", "", None
+    if status == "failed" and failed is not None:
+        kind = (
+            "cap" if stopped_by_cap(failed) else "limit" if stopped_by_limit(failed) else "failed"
+        )
+        where = f"{failed['step']}: " if failed.get("step") else ""
+        words = ": ".join(part for part in (failed.get("error"), failed["message"]) if part)
+        problem, problem_at = f"{where}{words}", marked_at
+    refused = [item for item in events if item[0] == "permission_denied"]
+    denied = [
+        item for item in events if item[0] == "approval" and item[1].get("decision") == "deny"
+    ]
+    if status in ("denied", "queued") and refused:
+        _field, body, at = refused[-1]
+        kind, problem_at = "refused", _when(at)
+        problem = "; ".join(
+            f"{item[1].get('step')}: {item[1].get('reason')}" for item in refused[-4:]
+        )
+    elif status == "denied" and denied:
+        _field, body, at = denied[-1]
+        note = f": {body['note']}" if body.get("note") else ""
+        kind, problem_at = "denied", _when(at)
+        problem = f"{body.get('step')}: denied by {body.get('by')}{note}"
+    return kind, problem, problem_at
+
+
+# The marks whose body a status reads (``control._status_rows``); a step's stored result can
+# be large and no rule reads it. ``LIKE`` may match more, and ``_all_views`` drops those.
+_ALL_MARKS = (
+    "SELECT key, status, CASE WHEN key LIKE ? OR key LIKE ? OR key LIKE ? OR key LIKE ? "
+    "OR key LIKE ? OR key LIKE ? OR key LIKE ? THEN result END AS result, "
+    "lease_expires_at AS at "
+    "FROM idempotency"
+)
+_MARK_LIKE = (
+    "%:wait:%",
+    "%:signal:%",
+    "%:failed",
+    "%:task",
+    "%:open",
+    "%:paused",
+    TENANT_PAUSE_HEAD + "%",
+)
+_BODY_MARKS = ("failed", "task", "open", "paused")
+
+
+def _all_views(
+    reader: ReadStore, now: datetime
+) -> dict[str, tuple[RunView, TaskView, dict[str, dict[str, Any]]]]:
+    """Every run's ``view_run``, its task mark and its wait rows, from one read of each table.
+
+    The rows each run gets are the rows ``view_run`` reads for it, so the status is the same.
+    A run with no mark (only a span or a spend row) is here too, with a view of no status.
+    """
+
+    rows: dict[str, list[Any]] = {}
+    pauses: dict[str, Any] = {}
+    for row in _rows(reader, _ALL_MARKS, _MARK_LIKE):
+        key = str(row["key"])
+        if key.startswith(TENANT_PAUSE_HEAD):
+            pauses[key] = row
+            continue
+        run, sep, tail = key.partition(":")
+        if not sep or run.startswith(RESERVED_RUN_HEAD):
+            continue
+        read = tail.startswith(("wait:", "signal:")) or tail in _BODY_MARKS
+        rows.setdefault(run, []).append(
+            {
+                "source": "mark",
+                "key": key,
+                "status": row["status"],
+                "result": row["result"] if read else None,
+                "at": row["at"],
+            }
+        )
+    listed = {run for run, marks in rows.items() if _has_run_mark(run, marks)}
+    for row in _rows(reader, "SELECT DISTINCT trace_id AS id FROM spans"):
+        listed.add(str(row["id"]))
+    for row in _rows(
+        reader, "SELECT DISTINCT run_id AS id FROM spend WHERE provider <> ?", (HOLD_PROVIDER,)
+    ):
+        listed.add(str(row["id"]))
+    for row in _rows(
+        reader,
+        "SELECT span_id, status, CAST(ended_ns AS TEXT) AS at FROM spans WHERE span_id LIKE ?",
+        ("%:run",),
+    ):
+        run = str(row["span_id"])[: -len(":run")]
+        rows.setdefault(run, []).append(
+            {
+                "source": "span",
+                "key": row["span_id"],
+                "status": row["status"],
+                "result": None,
+                "at": row["at"],
+            }
+        )
+    for row in _rows(
+        reader,
+        "SELECT run_id, status, lease_expires_at AS at FROM spend "
+        "WHERE status = 'reserved' AND lease_expires_at IS NOT NULL",
+    ):
+        rows.setdefault(str(row["run_id"]), []).append(
+            {
+                "source": "hold",
+                "key": None,
+                "status": row["status"],
+                "result": None,
+                "at": row["at"],
+            }
+        )
+    found = {}
+    for run in listed:
+        if run.startswith(RESERVED_RUN_HEAD):
+            continue
+        marks = rows.get(run, [])
+        task_row = next(
+            (row for row in marks if row["source"] == "mark" and row["key"] == f"{run}:task"),
+            None,
+        )
+        task = task_view(_json(task_row["result"]) if task_row is not None else None)
+        pause = pauses.get(tenant_pause_key(task["tenant"])) if task["tenant"] else None
+        if pause is not None:
+            marks = [
+                *marks,
+                {
+                    "source": "tenant_pause",
+                    "key": pause["key"],
+                    "status": pause["status"],
+                    "result": pause["result"],
+                    "at": pause["at"],
+                },
+            ]
+        waits = {
+            str(row["key"]): _json(row["result"])
+            for row in marks
+            if row["source"] == "mark" and str(row["key"]).startswith(f"{run}:wait:")
+        }
+        found[run] = (_view(run, marks, now), task, waits)
+    return found
+
+
+def _has_run_mark(run: str, marks: list[Any]) -> bool:
+    """True when a mark makes ``run`` a run: any but a signal stored ahead of it."""
+
+    head = f"{run}:signal:"
+    return any(not str(row["key"]).startswith(head) for row in marks)
+
+
+def _all_money(reader: ReadStore) -> dict[str, tuple[float, float]]:
+    """Each run's ``(reserved, settled)`` spend, as ``run_money`` sums one run's."""
+
+    expired, clock = expired_reservation("?")
+    found: dict[str, tuple[float, float]] = {}
+    for row in _rows(
+        reader,
+        "SELECT run_id, status, SUM(cost_usd) AS cost FROM spend "
+        f"WHERE provider <> ? AND NOT ({expired}) GROUP BY run_id, status",
+        (HOLD_PROVIDER, *clock),
+    ):
+        reserved, settled = found.get(str(row["run_id"]), (0.0, 0.0))
+        amount = float(row["cost"] or 0.0)
+        if row["status"] == "reserved":
+            reserved += amount
+        elif row["status"] == "settled":
+            settled += amount
+        found[str(row["run_id"])] = (reserved, settled)
+    return found
+
+
+def _brief_lines(reader: ReadStore, now: datetime, texts: dict[str, str]) -> list[RunLine]:
+    """A brief ``RunLine`` for every run, and into ``texts`` what ``search`` reads of each."""
+
+    bounds = _bounds(reader)
+    events = _events(reader)
+    today = _today(reader, _midnight(now))
+    money = _all_money(reader)
+    jobs = {job.run_id: job for job in queued_in(reader)}
+    lines = []
+    for run_id, (view, task, waits) in _all_views(reader, now).items():
+        status, failed, ready = view.status, view.failed, view.ready
+        if status not in OPERATOR_STATUSES:
+            status, failed, ready = run_outcome(reader, run_id)
+        first, last, title = bounds.get(run_id, (None, None, ""))
+        kind, problem, problem_at = _problem(status, failed, view.marked_at, events.get(run_id, []))
+        waiting = status == "waiting" and bool(view.wait_name)
+        asked = waits.get(f"{run_id}:wait:{view.wait_name}:0", {}) if waiting else {}
+        name, tenant = task["name"], task["tenant"]
+        if run_id in jobs and status not in ("running", "cancelled", "denied"):
+            status = "queued"
+            name, tenant = name or jobs[run_id].task, tenant or jobs[run_id].tenant
+        reserved, settled = money.get(run_id, (0.0, 0.0))
+        texts[run_id] = " ".join(
+            (run_id, title, name, tenant, json.dumps(task["input"], ensure_ascii=False))
+        ).casefold()
+        lines.append(
+            RunLine(
+                run_id=run_id,
+                task=name,
+                tenant=tenant,
+                status=str(status or ""),
+                paused=view.paused,
+                opened=_ns(first),
+                last=_ns(last),
+                settled_usd=settled,
+                reserved_usd=reserved,
+                today_usd=today.get(run_id, 0.0),
+                waiting_step=view.wait_name if waiting else "",
+                waiting_kind=("approval" if asked.get("approval") else "wait") if waiting else "",
+                deadline=view.wait_deadline if waiting else None,
+                problem_kind=kind,
+                problem=mask_secrets(problem) if problem else "",
+                problem_at=problem_at or _ns(last),
+                ready=ready,
+                brief=True,
+            )
+        )
+    known = {line.run_id for line in lines}
+    for job in jobs.values():
+        if job.run_id in known:
+            continue
+        queued_at = _when(job.enqueued_at)
+        texts[job.run_id] = " ".join(
+            (job.run_id, "", job.task, job.tenant, json.dumps(job.payload, ensure_ascii=False))
+        ).casefold()
+        lines.append(
+            RunLine(
+                run_id=job.run_id,
+                task=job.task,
+                tenant=job.tenant,
+                status="queued",
+                opened=queued_at,
+                last=queued_at,
+                brief=True,
+            )
+        )
+    return lines
 
 
 def _wait_kind(reader: ReadStore, run_id: str, name: str) -> str:

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from keel._checks import as_dollars
 from keel._cli import add_store, need_store
 from keel.errors import PolicyError, install_hint
+from keel.policy import check_operator_policy
 from keel.runtime.drain import draining, request_drain
 from keel.runtime.tasks import check_app_stores, load_tasks
 from keel.serve.options import (
@@ -77,6 +78,16 @@ def _cap_arg(text: str) -> float:
     return value
 
 
+def _port_arg(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = -1
+    if not 0 <= value <= 65535:
+        raise argparse.ArgumentTypeError(f"port must be a number from 0 to 65535, not {text!r}")
+    return value
+
+
 def _account_cap_arg(text: str) -> float:
     value = _cap_arg(text)
     if value == 0:
@@ -104,6 +115,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.policy:
         # The same file the runs read: the served Apps, the tenant caps the dashboard shows.
         os.environ["KEEL_POLICY"] = args.policy
+    try:
+        # Before anything is bound: a server whose policy file is missing or misread would
+        # run every tenant with no cap and show "no spend cap known" for each.
+        check_operator_policy()
+    except PolicyError as exc:
+        print(f"keel serve: {exc}", file=sys.stderr)
+        return 1
     try:
         host = resolve_host(args.host)
     except ServeError as exc:
@@ -160,7 +178,9 @@ def _parser() -> argparse.ArgumentParser:
             f"Leave it out to serve the dashboard and the decisions only. {_APP_HINT}"
         ),
     )
-    parser.add_argument("--port", type=int, default=0, help="Port. Default 0: a free one.")
+    parser.add_argument(
+        "--port", type=_port_arg, default=0, help="Port, 0 to 65535. Default 0: a free one."
+    )
     parser.add_argument("--host", default=None, help="Address to bind. Default 127.0.0.1.")
     parser.add_argument(
         "--allowed-host",
@@ -192,7 +212,8 @@ def _parser() -> argparse.ArgumentParser:
         type=_account_cap_arg,
         default=None,
         metavar="USD",
-        help="A cap across every run in the store. Default: none.",
+        help="A cap across every run in the store. With no account cap given here, in "
+        "KEEL_ACCOUNT_CAP or in a policy, the built-in $10 per day holds.",
     )
     parser.add_argument(
         "--workers", default="8", metavar="N", help="Runs at once in this process. Default 8."

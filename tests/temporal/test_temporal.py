@@ -41,6 +41,7 @@ import keel
 from keel import App, BudgetExceeded, Step, Tool, approve, run_report, run_status, signal
 from keel.errors import KeelError, MissingExtra
 from keel.llm.retry import CallError
+from keel.ops.cli import main as runs_main
 from keel.runtime.credentials import REDACTED, SCRUB_HEAD, remember_key
 from keel.runtime.drain import clear_drain, request_drain
 from keel.temporal import Decision, RunWorkflow, WaitSignal, build_worker, start_task, worker
@@ -298,6 +299,81 @@ async def test_resume_picks_up_a_decision_stored_outside_temporal(tmp_path) -> N
 
     assert (await _finish(app, "r-resume", decide)).status == "done"
     assert _outputs(app, "r-resume")["ship_ok"]["by"] == "cli"
+
+
+@pytest.mark.asyncio
+async def test_tick_leaves_a_temporal_run_alone_and_the_cli_says_to_send_resume(
+    tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store, model = tmp_path / "run.sqlite", Model()
+    app = make_app(store, (Step("ship_ok", approval=True), Step("draft")), model=model)
+    run_id, where = "r-owned", ["--store", str(store)]
+
+    async def decide(handle) -> None:
+        await parked(handle, store)
+        asked = request_of(str(store), run_id, "ship_ok")
+        capsys.readouterr()
+        assert (
+            runs_main(["approve", run_id, "ship_ok", "--request", asked, "--by", "sam", *where])
+            == 0
+        )
+        said = capsys.readouterr().out
+        # The run names its host, so the line names the one way on.
+        assert "A Temporal workflow runs this run" in said
+        assert f"temporal workflow signal --workflow-id {run_id} --name resume" in said
+        assert "run `keel runs tick" not in said
+        # The run is ready, and tick does not finish it outside the workflow.
+        assert run_status(str(store), run_id).ready
+        (ticked,) = keel.tick({"greet": app}, str(store))
+        assert (ticked.run_id, ticked.outcome) == (run_id, "skipped")
+        assert "a Temporal workflow runs this run" in ticked.detail
+        assert "resume" in ticked.detail
+        assert run_status(str(store), run_id).status == "waiting" and model.calls == 0
+        description = await handle.describe()
+        assert description.status == WorkflowExecutionStatus.RUNNING
+        await handle.signal(RunWorkflow.resume)
+
+    assert (await _finish(app, run_id, decide)).status == "done"
+    assert model.calls == 1
+    # A run no Temporal worker started keeps the line that names tick.
+    plain = make_app(tmp_path / "plain.sqlite", (Step("ship_ok", approval=True),))
+    assert plain.run("p1").status == "waiting"
+    there = ["--store", str(tmp_path / "plain.sqlite")]
+    asked = request_of(there[1], "p1", "ship_ok")
+    capsys.readouterr()
+    assert runs_main(["approve", "p1", "ship_ok", "--request", asked, "--by", "sam", *there]) == 0
+    assert "run `keel runs tick --app MODULE:ATTR`" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_cancel_and_retry_of_a_temporal_run_say_to_send_resume(
+    tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (Step("reply", wait=True, timeout=1), Step("draft")))
+    where = ["--store", str(store)]
+    hint = "temporal workflow signal --workflow-id {run} --name resume"
+
+    # The wait times out: the run is failed, and a retry stored with the CLI needs a resume.
+    cause = await _cause(app, "r-late")
+    assert isinstance(cause, ApplicationError) and cause.type == "RunFailed"
+    capsys.readouterr()
+    assert runs_main(["retry", "r-late", "reply", "--by", "sam", *where]) == 0
+    said = capsys.readouterr().out
+    assert "queued r-late from reply by sam" in said and hint.format(run="r-late") in said
+    (ticked,) = keel.tick({"greet": app}, str(store))
+    assert (ticked.outcome, run_status(str(store), "r-late").status) == ("skipped", "queued")
+
+    async def cancel(handle) -> None:
+        await parked(handle, store)
+        capsys.readouterr()
+        assert runs_main(["cancel", "r-stop", "--by", "sam", *where]) == 0
+        said = capsys.readouterr().out
+        assert "cancelled r-stop" in said and hint.format(run="r-stop") in said
+        await handle.signal(RunWorkflow.resume)
+
+    stopped = await _cause(make_app(store, (Step("reply", wait=True),)), "r-stop", cancel)
+    assert isinstance(stopped, ApplicationError) and stopped.type == "RunCancelled"
 
 
 @pytest.mark.asyncio
@@ -1072,7 +1148,22 @@ def test_only_the_errors_another_worker_or_attempt_can_clear_are_retried() -> No
         for name, cls in _keel_errors().items()
         if issubclass(cls, KeelError) and cls is not CallError and cls.retryable
     }
-    assert retried == {"LeaseHeld", "StepHeld", "Fenced", "HoldLost", "StaleToken", "NotSent"}
+    # A store that stayed away is retried too: the next attempt asks the tool's reconcile first.
+    assert retried == {
+        "LeaseHeld",
+        "StepHeld",
+        "Fenced",
+        "HoldLost",
+        "StaleToken",
+        "NotSent",
+        "StoreUnavailable",
+        "SqliteUnavailable",
+        "PgUnavailable",
+        "PgLockBusy",
+        "WriteLost",
+        "PgWriteLost",
+        "PgOutcomeUnknown",
+    }
 
     class OverBudget(BudgetExceeded):
         pass

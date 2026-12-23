@@ -23,6 +23,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.left_by_0_1 import outcome_alone, store_reply
+from tests.race import Killed
 from tests.support import empty_store, expire_spend, reserve_hold, store_case, wait_until
 
 from durable_tool_support import _rows as _tool_rows
@@ -460,8 +462,9 @@ def test_a_claim_that_waited_for_the_lock_counts_its_lease_from_when_it_got_it(
             conn.close()
     if expires.tzinfo is None:
         expires = expires.replace(tzinfo=UTC)
-    # Counted from before the wait, the lease would have about 1 second left here.
-    assert (expires - datetime.now(UTC)).total_seconds() > 1.6
+    # Counted from before the wait, the lease would have about 1 second left here. On a loaded
+    # machine the read after the claim took half a second (1.48 left), so the line is at 1.3.
+    assert (expires - datetime.now(UTC)).total_seconds() > 1.3
 
 
 def test_a_resumed_priced_tool_row_is_checked_against_the_cap(tmp_path: Path) -> None:
@@ -584,14 +587,19 @@ class _NoWait:
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_a_retry_loop_keeps_a_settled_charge(
-    tmp_path: Path, backend: str, asynchronous: bool
+    tmp_path: Path, backend: str, asynchronous: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A stale owner that stores its checkpoint takes the row back as its call's bill. The
-    # attempt that held the row then replays the checkpoint and leaves the settled charge alone.
+    # A worker of Keel 0.1 that lost its row stores its checkpoint all the same, then dies. The
+    # attempt that holds the row replays the checkpoint and settles the row once, as its charge.
     from durable_tool_support import _case
 
     store, run_id = _case(tmp_path, "f3", backend)
     record_cap(store, run_id, 1.0)
+
+    def dies() -> None:
+        raise Killed
+
+    outcome_alone(monkeypatch, dies)
     encoding, go, p_done = threading.Event(), threading.Event(), threading.Event()
     retry = with_retry_clock(Retry(max_attempts=3, backoff=0), _NoWait())
 
@@ -635,7 +643,7 @@ def test_a_retry_loop_keeps_a_settled_charge(
 @pytest.mark.parametrize(
     ("crash", "total"),
     [
-        pytest.param("before_settle", 0.60, id="only-settles-a-recorded-reply"),
+        pytest.param("before_settle", 0.60, id="only-settles-a-reply-0.1-stored"),
         pytest.param("before_reply", 0.30, id="must-call-again-over-the-cap"),
     ],
 )
@@ -654,6 +662,8 @@ def test_a_resume_is_refused_by_the_cap_only_if_it_must_call_again(
 
     with pytest.raises(RunCrash), _crash_at(crash):
         app().run("run-a")
+    if crash == "before_settle":
+        store_reply(path, "run-a:write", "Email Dana")
     _expire_lease(path)
     app().run("run-b")
     paid = calls["n"]
@@ -755,12 +765,16 @@ def test_authorized_renews_while_the_block_runs_and_settles_an_unknown_outcome(
 
     store = empty_store(tmp_path / "keel.sqlite")
     guard = _guard(store)
-    with guard.authorized(run_id="r", provider="anthropic", model="m", input_tokens=10) as row:
+    with guard.authorized(
+        run_id="r", provider="anthropic", model="claude-haiku-4-5", input_tokens=10
+    ) as row:
         _age(store, row, 2)
         wait_until(lambda: _renewed(store, row), timeout=10)
         guard.settle(row, model="m", input_tokens=10, output_tokens=10)
     with pytest.raises(Stop):
-        with guard.authorized(run_id="r", provider="anthropic", model="m", input_tokens=10) as gone:
+        with guard.authorized(
+            run_id="r", provider="anthropic", model="claude-haiku-4-5", input_tokens=10
+        ) as gone:
             raise Stop
     statuses = {spent.id: spent.status for spent in guard.ledger.rows("r")}
     # The block raised after the call may have been sent: its estimate is billed, not dropped.
@@ -884,7 +898,7 @@ def test_the_renewal_runs_by_itself_while_the_call_runs(tmp_path: Path, backend:
         guard = _guard(store, 10.0)
         # ``authorized`` keeps the hold alive while its block runs; ``authorize`` does not.
         with guard.authorized(
-            run_id=run_id, provider="anthropic", model="m", input_tokens=10
+            run_id=run_id, provider="anthropic", model="claude-haiku-4-5", input_tokens=10
         ) as row:
             clock.advance(minutes=61)
             wait_until(lambda: _stuck(store) == [], timeout=10)
@@ -1241,7 +1255,7 @@ def test_an_async_durable_tool_ends_without_blocking_the_loop_while_a_renewal_wa
         # A renewal of one hold or of all of them: either is a renewal in flight.
         in_flight = _count_renewals(
             monkeypatch,
-            "renew_hold",
+            "still_held",
             "renew_holds",
             on_call=lambda: sent.set() if locked.is_set() else None,
         )
@@ -1432,16 +1446,11 @@ def _two_calls(client: _Slow) -> Any:
     return reply
 
 
-@pytest.mark.parametrize(
-    ("backend", "returning"),
-    [("sqlite", True), ("sqlite", False), ("postgres", True)],
-    ids=["sqlite", "sqlite-before-3.35", "postgres"],
-)
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 def test_one_renewal_keeps_the_holds_still_owned_and_names_the_rest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Any, backend: str, returning: bool
+    tmp_path: Path, clock: Any, backend: str
 ) -> None:
     # A row a peer took over is left out for its old owner and kept for the peer.
-    monkeypatch.setattr(ledger_mod, "_SQLITE_RETURNING", returning)
     store, run_id = store_case(tmp_path, backend, "renew-holds")
     with SpendLedger(store, policy=None) as owner, SpendLedger(store, policy=None) as peer:
         rows = {
@@ -1530,9 +1539,9 @@ def test_parallel_calls_in_a_model_step_renew_their_holds_in_one_statement_a_bea
     assert client.calls == 2
     assert beats.count(3) >= 3
     assert set(beats) <= {1, 2, 3}
-    # The step's row and each call's row are renewed on their own only before and after the
-    # call: two each.
-    assert len(alone) == 6
+    # The step's row and each call's row are renewed on their own only before the call: what
+    # stores its reply checks the row.
+    assert len(alone) == 3
     with SpendLedger(str(tmp_path / "s.sqlite"), policy=None) as ledger:
         rows = ledger.rows("r")
     # The step's own estimate is released: the calls carry the step's charge.

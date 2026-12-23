@@ -64,7 +64,7 @@ from keel import (
     run_report,
 )
 from keel.integrations.openai_agents import guarded_model, guarded_tool, run_agent
-from keel.spend.pricing import GPT5_MINI
+from keel.llm.openai_models import GPT6_LUNA
 
 # ----------------------------------------------------------------------------------
 # The systems the agent touches: fake, kept in files so a second process sees them.
@@ -300,7 +300,7 @@ async def run_email(
         spend_cap=spend_cap,
         tenant_id=TENANT,
         policy=policy(tenant_cap),
-        priced_as=GPT5_MINI,
+        priced_as=GPT6_LUNA,
     ) as model:
         agent = Agent(
             name="Outreach",

@@ -44,13 +44,16 @@ CALL_COST = 0.25
 TOOL_COST = 0.25
 # plan, charge, the child, and close. notify does not spend.
 CLEAN_USD = 3 * CALL_COST + TOOL_COST
-# A paused owner of ``charge`` that wakes after another worker took the row over has run the
-# tool a second time, and that run is billed on a late row; the cap has room for it.
+# A paused owner of ``charge`` or of a model call that wakes after another worker took the row
+# over has made the call a second time, and that call is billed on a late row; the cap has room
+# for it.
 SPEND_CAP = CLEAN_USD + TOOL_COST
 BACKOFF_SECONDS = 30.0
 # The calls log line for a run of ``charge`` that returned. A run killed inside the call never
 # returned, so it is not owed a bill and its reservation is released.
 RETURNED_CHARGE = "charge returned"
+_CHARGE_ROW = ("tool", "charge")
+_MODEL_ROW = ("fake", "scripted")
 # The dev-server startup ceiling. A child that has not printed park by then
 # is stuck. Stopping the wait sooner deadlocks: the child reaches ``_park``
 # after the parent has given up, then both sides wait for each other.
@@ -694,17 +697,16 @@ def check_finished(
     text: str,
     *,
     no_crash_usd: float,
-    late_runs: int | None = 0,
+    late_row: tuple[str, str] | None = None,
 ) -> float:
     """The end state a finished run has to match, crash or not.
 
     ``no_crash_usd`` is the settled total of the run that was never killed.
     Each run of ``charge`` that returned is billed once at ``TOOL_COST``: the
     first on the step's row, which ``no_crash_usd`` holds, and each other on a
-    late row, so the settled dollars are ``no_crash_usd`` plus ``TOOL_COST``
-    for every returned run past the first. ``late_runs`` also pins the late
-    rows; ``None`` takes the count the returned runs give. Returns this run's
-    settled dollars less the late rows.
+    late row. ``late_row`` is the provider and model of the one late row a
+    paused owner has to leave; a model call it made is there too, at
+    ``CALL_COST``. Returns this run's settled dollars less the late rows.
     """
 
     from keel import run_status
@@ -718,19 +720,26 @@ def check_finished(
     if effect_lines(effects) != list(effect_texts()):
         raise AssertionError(repr(effect_lines(effects)))
     status = run_status(store, run_id, spend_cap=SPEND_CAP)
-    late = _late_charge_rows(store, run_id)
+    late_rows = _late_rows(store, run_id)
+    late, late_replies = len(late_rows), late_rows.count(_MODEL_ROW)
     calls = _calls(effects.parent / "calls")
     extra = calls.count("charge") - 1
     returned = calls.count(RETURNED_CHARGE)
-    if late != returned - 1 or late_runs is not None and late != late_runs or late > extra:
+    if late_row is not None and late_rows != [late_row]:
+        raise AssertionError(f"late rows {late_rows}, expected {late_row}")
+    if late_replies and late_row != _MODEL_ROW:
+        raise AssertionError(f"late rows {late_rows}")
+    late_charges = late_rows.count(_CHARGE_ROW)
+    if late_charges != returned - 1 or late_charges > extra or late_charges + late_replies != late:
         raise AssertionError(
-            f"late charge rows {late}, charge returned {returned} times and ran {extra} extra"
+            f"late rows {late_rows}, charge returned {returned} times and ran {extra} extra"
         )
     if status.reserved != 0 or status.settled != 4 + late or status.late_billed != late:
         raise AssertionError(
             f"reserved {status.reserved} settled {status.settled} late {status.late_billed}"
         )
-    billed = no_crash_usd + (returned - 1) * TOOL_COST
+    late_usd = (returned - 1) * TOOL_COST + late_replies * CALL_COST
+    billed = no_crash_usd + late_usd
     if abs(status.settled_usd - billed) > 1e-9 or abs(status.charged_usd - billed) > 1e-9:
         raise AssertionError(
             f"settled {status.settled_usd} charged {status.charged_usd} expected {billed}"
@@ -751,27 +760,33 @@ def check_finished(
     shown = _cli_status(["show", run_id, "--store", store, "--json"], run_id, runs_main)
     if shown != word:
         raise AssertionError(f"status show {shown} dashboard {word}")
-    return status.settled_usd - late * TOOL_COST
+    return status.settled_usd - late_usd
 
 
 def _calls(path: Path) -> list[str]:
     return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
 
-def _late_charge_rows(store: str, run_id: str) -> int:
-    """How many late rows the run has, each checked to bill a run of ``charge``."""
+def _late_rows(store: str, run_id: str) -> list[tuple[str, str]]:
+    """The provider and model of each late row the run and its child have."""
 
     db = Store(store, policy=None)
     try:
         rows = db.fetchall(
-            "SELECT provider, model FROM spend WHERE run_id = ? AND late_billed = 1", (run_id,)
+            "SELECT provider, model FROM spend WHERE run_id IN (?, ?) AND late_billed = 1",
+            (run_id, child_id(run_id)),
         )
     finally:
         db.close()
-    for row in rows:
-        if (row["provider"], row["model"]) != ("tool", "charge"):
-            raise AssertionError(f"late row {dict(row)}")
-    return len(rows)
+    return [(str(row["provider"]), str(row["model"])) for row in rows]
+
+
+def _stale_row(point: str | None) -> tuple[str, str] | None:
+    """The call an owner parked at ``point`` made that the takeover made again."""
+
+    if point == "charge_in_call":
+        return _CHARGE_ROW
+    return _MODEL_ROW if point is not None and point.endswith("_before_settle") else None
 
 
 def _cli_status(argv: list[str], run_id: str, runs_main) -> str:
@@ -932,15 +947,13 @@ def suite(
             done = drive(
                 root, store, one, seed=seed, point=point, race=race, term=term, stale=stale
             )
-            # The owner parked in ``charge`` wakes after the takeover ran it again.
-            late_runs = 1 if stale and point == "charge_in_call" else None
             check_finished(
                 store,
                 one,
                 root / one / "effects",
                 done,
                 no_crash_usd=clean_usd,
-                late_runs=late_runs,
+                late_row=_stale_row(point) if stale else None,
             )
         except Exception as exc:
             raise AssertionError(f"seed {seed} point {point} race {race}: {exc}") from exc

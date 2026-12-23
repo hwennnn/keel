@@ -13,7 +13,7 @@ Anthropic, native Messages API, Haiku unless a model is set:
     # export KEEL_MODEL=claude-sonnet-5-5
     python scripts/smoke_live.py
 
-OpenAI, Chat Completions. The model defaults to ``gpt-5-mini``.
+OpenAI, Chat Completions. The model defaults to ``gpt-6-luna``.
 The key is ``OPENAI_API_KEY``, not the Anthropic key:
 
     export KEEL_PROVIDER=openai

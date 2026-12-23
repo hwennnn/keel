@@ -65,6 +65,22 @@ Sending the same decision by the same person again returns the stored one and ap
 nothing. Raises `ApprovalRefused` when the run does not wait on `step`, the deadline
 has passed, or a different decision is already stored.
 
+### `ApprovedForOtherArguments`
+
+```python
+from keel import ApprovedForOtherArguments
+class ApprovedForOtherArguments(run_id: str, name: str)
+```
+
+A tool call reached an approval that was asked for the same call with other arguments.
+
+The approval stands for the arguments the approver was shown, which the run report keeps,
+so this call was not run and nothing was reserved. The arguments the caller passed changed
+between starts: they were read fresh (the time, a database, a list fetched again) instead
+of from a stored step, or new code was deployed while the run waited. A call that differs
+only in a default, or in the earlier steps' outputs a tool step reads, is asked again
+instead (`check_asked_arguments`).
+
 ### `DecisionRecord`
 
 ```python
@@ -137,6 +153,7 @@ class PendingApproval(TypedDict):
     shows: dict[str, Any] | None
     deadline: str | None
     cut: list[str]
+    masked: dict[str, int]
 ```
 
 One approval request a run waits on, as `pending_approvals` lists it.
@@ -154,6 +171,10 @@ approval (`wait_for_approval`, `Step`), masked the same way, or None.
 a text longer than 65,536 characters, shown as `\{"$cut": ..., "sha256": ..., "text":
 ...\}` with its first characters, its full length and the digest of all of it. Empty when
 everything is shown whole. A decision applies to the whole value either way.
+
+`masked` says how many values the approval view hid, by where: `{"statement": 1}` when
+one registered secret or known credential token in `statement` reads `***`. Empty when
+nothing was hidden, so a `***` in the arguments is then the text itself.
 
 ### `StaleApproval`
 
@@ -221,7 +242,8 @@ the dashboard), and it is part of the request: a later start that passes another
 
 Inside a `durable_tool` function the approval is one for each call of the tool, as
 `durable_tool(approval=)` asks: it is named `{name}.{tool}.{n}` (or
-`{name}.{tool}.{call id}`), stores the call's arguments for the approver, and holds only
+`{name}.{tool}.{call id}`, with `id-` before a call id made only of digits), stores
+the call's arguments for the approver, and holds only
 for those arguments, so a later call needs its own decision, a call whose arguments
 changed since raises `ApprovedForOtherArguments` (a `StepMismatch`), and a call that
 differs only in a default is asked again.

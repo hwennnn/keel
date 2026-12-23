@@ -14,6 +14,7 @@ import threading
 import time
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -48,8 +49,10 @@ import keel.runtime.control as control
 import keel.runtime.model_step as model_step
 from keel import (
     App,
+    FakeMessages,
     LeaseHeld,
     Retry,
+    ScriptedTurn,
     Step,
     Tool,
     cancel_run,
@@ -58,6 +61,9 @@ from keel import (
     run,
     run_report,
     run_status,
+    start_run,
+    tick,
+    wrap_messages,
 )
 from keel._clock import with_retry_clock
 from keel.ops.cli import main as runs_main
@@ -1105,3 +1111,66 @@ async def test_the_attempt_reports_which_try_it_was(tmp_path: Path) -> None:
             handle = await start_task(env.client, "greet", "r-try", task_queue=task_queue)
             outcome = await handle.result()
     assert (outcome.status, outcome.attempt) == ("done", 2)
+
+
+# --- a wrapped loop drains as a step list does --------------------------------------------------
+
+
+def _loop_task(sent: list[str], on_send=lambda: None):
+    """A task function: a wrapped loop of two model turns with a ``send`` tool between them."""
+
+    @durable_tool(system="mail")
+    def send(to: str) -> str:
+        sent.append(to)
+        on_send()
+        return "sent"
+
+    def loop(call) -> str:
+        turns = [ScriptedTurn(content="one"), ScriptedTurn(content="two")]
+        with wrap_messages(
+            FakeMessages(turns), store=call.store, run_id=call.run_id, spend_cap=0.5, task="loop"
+        ) as client:
+            said = [{"role": "user", "content": "go"}]
+            client.messages.create(model="claude-haiku-5-5", max_tokens=50, messages=said)
+            send("ana")
+            said += [{"role": "assistant", "content": "one"}, {"role": "user", "content": "and"}]
+            reply = client.messages.create(model="claude-haiku-5-5", max_tokens=50, messages=said)
+            return str(reply.content[0].text)
+
+    return {"loop": loop}
+
+
+def test_a_drained_wrapped_loop_reads_interrupted_and_tick_finishes_it(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    sent: list[str] = []
+    # SIGTERM arrives while the tool runs: the tool finishes, and the loop takes no new call.
+    tasks = _loop_task(sent, on_send=request_drain)
+    result = start_run(tasks, "loop", "x1", store=store)
+    assert result.status == "interrupted"
+    status = run_status(store, "x1")
+    assert (status.status, status.ready) == ("interrupted", True)
+    assert sent == ["ana"]
+    steps = {step["name"]: step["status"] for step in run_report(store, "x1")["steps"]}
+    assert steps == {"0": "done", "tool:send:0": "done"}
+
+    clear_drain()  # the next worker
+    ticked = tick(_loop_task(sent), store)
+    assert [(t.run_id, t.outcome) for t in ticked] == [("x1", "done")]
+    assert run_status(store, "x1").status == "done"
+    # The stored tool call replayed: the mail went out once.
+    assert sent == ["ana"]
+
+
+def test_a_wrapped_loop_past_the_grace_reads_interrupted_not_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = str(tmp_path / "s.sqlite")
+    monkeypatch.setenv("KEEL_DRAIN_SECONDS", "0")
+    sent: list[str] = []
+    tasks = _loop_task(sent, on_send=request_drain)
+    with pytest.raises(Drained):
+        # Called with no task table: the loop's own code sees the ``Drained``.
+        tasks["loop"](SimpleNamespace(store=store, run_id="x2"))
+    status = run_status(store, "x2")
+    assert (status.status, status.ready) == ("interrupted", True)
+    assert status.failed is False

@@ -139,8 +139,14 @@ def test_a_new_store_has_exactly_the_core_catalog(tmp_path: Path) -> None:
         }
     finally:
         conn.close()
-    assert {name for kind, name in objects if kind == "table"} == {"schema_migrations", *TABLES}
-    assert {name for kind, name in objects if kind == "index"} == _catalog_indexes(None)
+    totals = {"spend_total", "spend_total_replaced"}
+    assert {name for kind, name in objects if kind == "table"} == {
+        "schema_migrations",
+        *TABLES,
+        *totals,
+    }
+    indexes = {name for kind, name in objects if kind == "index"}
+    assert indexes == _catalog_indexes(None) | {"spend_reserved"}
     assert _versions(str(path), None) == [LATEST]
     Store(path, migrate="verify").close()
 
@@ -604,7 +610,7 @@ def test_create_builds_missing_indexes_again_and_says_so(populated, capsys) -> N
     with pytest.raises(Exception, match="(?i)unique"):
         _execute(store, schema, insert)
     _migrate(store, schema, "create")
-    assert capsys.readouterr().out == ""
+    assert capsys.readouterr().out.splitlines()[-1] == f"catalog {LATEST}, nothing to do"
 
 
 def test_keel_migrate_says_what_it_created_and_then_nothing(layout, capsys) -> None:
@@ -615,9 +621,13 @@ def test_keel_migrate_says_what_it_created_and_then_nothing(layout, capsys) -> N
     assert lines[1] == f"created catalog version {LATEST}"
     # Only a Postgres store has roles to grant the new tables to.
     assert ("Run `keel grants --apply` on this store again" in "\n".join(lines)) is bool(schema)
+    # A repeat says it ran and changed nothing, so it is told from a command that failed.
     _migrate(store, schema, "create")
     _migrate(store, schema, "verify")
-    assert capsys.readouterr().out == ""
+    assert capsys.readouterr().out.splitlines() == [
+        f"catalog {LATEST}, nothing to do",
+        f"catalog {LATEST} verified, nothing changed",
+    ]
 
 
 def _reads(store: str, schema: str | None):
@@ -741,7 +751,11 @@ def test_the_grants_sql_matches_the_golden_file() -> None:
     assert any(line.startswith("ALTER TABLE") and "OWNER TO" in line for line in migrator)
     # The writer reads the version table and nothing lets it write a version row.
     assert '"schema_migrations"' not in writer[1]
-    assert writer[3] == 'GRANT SELECT ON TABLE "keel"."schema_migrations" TO "keel_writer";'
+    # The same goes for the spend totals: the triggers on ``spend`` keep them as their owner.
+    assert '"spend_total"' not in writer[1] + writer[2]
+    assert writer[3] == (
+        'GRANT SELECT ON TABLE "keel"."schema_migrations", "keel"."spend_total" TO "keel_writer";'
+    )
     # No default privileges are granted: they would cover every table in the schema.
     defaults = [line for line in sql.splitlines() if "DEFAULT PRIVILEGES" in line]
     assert len(defaults) == 2 and all(" REVOKE ALL ON TABLES FROM " in line for line in defaults)
@@ -753,6 +767,8 @@ def test_every_runtime_delete_is_granted_to_the_writer() -> None:
     for path in (_ROOT / "src" / "keel").rglob("*.py"):
         names.update(re.findall(r"DELETE\s+FROM\s+([A-Za-z_][A-Za-z0-9_]*)", path.read_text()))
     assert names
+    # Only a migration and the triggers on ``spend``, which run as their owner, clear totals.
+    names -= {"spend_total", "spend_total_replaced"}
     assert set(WRITER_DELETE) == names
     lines = grants_sql().splitlines()
     for name in names:

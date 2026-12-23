@@ -1,4 +1,4 @@
 first start: waiting on review.send.call_send; emails sent: 0
 next start: The email is sent and the CRM has a note.
 emails sent: 1
-done: {'model': 4, 'tool': 5, 'approval': 1}, $0.0152 charged
+done: {'model': 4, 'tool': 5, 'approval': 1}, $0.0116 charged

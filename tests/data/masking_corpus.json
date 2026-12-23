@@ -468,9 +468,9 @@
    "ciOiJIUzI1NiJ9.LEAK5jwt.c2ln"
   ],
   "broad": "masked",
-  "approval": "masked",
+  "approval": "shown",
   "source": "test_r6_masking.py:JWT",
-  "format": "jwt"
+  "accepted_change": "the approval view takes three dotted parts for a JWT only when the header decodes to a JSON object that names an alg and the payload to a JSON object, so that no other text can ride inside one; this value's parts do not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "365ddf765b0fda81",
@@ -491,9 +491,9 @@
    "AK7pemblock\n-----END RSA PRIVATE KEY-----"
   ],
   "broad": "masked",
-  "approval": "masked",
+  "approval": "shown",
   "source": "test_r6_masking.py:PEM under a plain name",
-  "format": "pem"
+  "accepted_change": "the approval view takes a PEM block for a token only when all that stands between its BEGIN and END lines is a key's base64 body (64 characters or more, in lines of one width), so that no other text can ride inside one; this stand-in is not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "b0989ace3f5d9516",
@@ -638,9 +638,9 @@
    "BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----"
   ],
   "broad": "masked",
-  "approval": "masked",
+  "approval": "shown",
   "source": "test_r6_masking.py:name example ssh_key (value synthesized)",
-  "format": "pem"
+  "accepted_change": "the approval view takes a PEM block for a token only when all that stands between its BEGIN and END lines is a key's base64 body (64 characters or more, in lines of one width), so that no other text can ride inside one; this stand-in is not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "12d451d82a16979e",
@@ -1657,9 +1657,9 @@
    "--\\nFAKE\\n-----END PRIVATE KEY-----\\n\"}"
   ],
   "broad": "masked",
-  "approval": "masked",
+  "approval": "shown",
   "source": "names_old.txt/names_new.txt:service_account_json False/False, SA JSON synthesized",
-  "format": "pem"
+  "accepted_change": "the approval view takes a PEM block for a token only when all that stands between its BEGIN and END lines is a key's base64 body (64 characters or more, in lines of one width), so that no other text can ride inside one; this stand-in is not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "030632a3c77caf33",
@@ -2451,9 +2451,9 @@
    "on=eyJhbGciOi.payload.sig; HttpOnly"
   ],
   "broad": "masked",
-  "approval": "masked",
+  "approval": "shown",
   "source": "probe_mask.py:set_cookie",
-  "format": "jwt"
+  "accepted_change": "the approval view takes three dotted parts for a JWT only when the header decodes to a JSON object that names an alg and the payload to a JSON object, so that no other text can ride inside one; this value's parts do not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "988d8c48e6c2bbb0",
@@ -2579,9 +2579,9 @@
    "--\\nMIIEv\\n-----END PRIVATE KEY-----\\n\"}"
   ],
   "broad": "masked",
-  "approval": "masked",
+  "approval": "shown",
   "source": "probe_mask.py:gcp_sa JSON text",
-  "format": "pem"
+  "accepted_change": "the approval view takes a PEM block for a token only when all that stands between its BEGIN and END lines is a key's base64 body (64 characters or more, in lines of one width), so that no other text can ride inside one; this stand-in is not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "38436185deea9a2e",
@@ -2610,9 +2610,9 @@
    "--\\nMIIEv\\n-----END PRIVATE KEY-----\\n"
   ],
   "broad": "masked",
-  "approval": "masked",
+  "approval": "shown",
   "source": "probe_mask.py:gcp_sa private_key (escaped newlines)",
-  "format": "pem"
+  "accepted_change": "the approval view takes a PEM block for a token only when all that stands between its BEGIN and END lines is a key's base64 body (64 characters or more, in lines of one width), so that no other text can ride inside one; this stand-in is not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "544c0c558b253fbf",
@@ -4579,9 +4579,9 @@
    "ciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.P1-aqTuw7HFqI9yRwhyFPQWYq4xB1yyY_JOyr7TQ.-Uf2T2vEN1FiZ79iq-L8PU3WavHEhgNYab01b6HN6Su"
   ],
   "broad": "masked",
-  "approval": "masked",
+  "approval": "shown",
   "source": "common:jwt",
-  "format": "jwt"
+  "accepted_change": "the approval view takes three dotted parts for a JWT only when the header decodes to a JSON object that names an alg and the payload to a JSON object, so that no other text can ride inside one; this value's parts do not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "553f78a22bc01e4e",
@@ -4591,9 +4591,9 @@
    "ciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.P1-aqTuw7HFqI9yRwhyFPQWYq4xB1yyY_JOyr7TQ.-Uf2T2vEN1FiZ79iq-L8PU3WavHEhgNYab01b6HN6Su"
   ],
   "broad": "masked",
-  "approval": "masked",
+  "approval": "shown",
   "source": "common:jwt named",
-  "format": "jwt"
+  "accepted_change": "the approval view takes three dotted parts for a JWT only when the header decodes to a JSON object that names an alg and the payload to a JSON object, so that no other text can ride inside one; this value's parts do not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "e9147af6a47fe8a4",
@@ -4603,9 +4603,9 @@
    "ciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.P1-aqTuw7HFqI9yRwhyFPQWYq4xB1yyY_JOyr7TQ.-Uf2T2vEN1FiZ79iq-L8PU3WavHEhgNYab01b6HN6Su"
   ],
   "broad": "masked",
-  "approval": "masked",
+  "approval": "shown",
   "source": "common:jwt bearer in text",
-  "format": "jwt"
+  "accepted_change": "the approval view takes three dotted parts for a JWT only when the header decodes to a JSON object that names an alg and the payload to a JSON object, so that no other text can ride inside one; this value's parts do not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "5228ad390a63ed8e",
@@ -6376,10 +6376,7 @@
    ]
   },
   "approval": {
-   "hides": [
-    "LEAK5jwt",
-    "LEAK7pemblock"
-   ],
+   "hides": [],
    "keeps": [
     "DB_PASSWORD",
     "/prod/db/password",
@@ -6392,12 +6389,14 @@
     "LEAK3hdrpairs",
     "LEAK4passphrase",
     "LEAK6signingkey",
-    "LEAK8cookieline"
+    "LEAK8cookieline",
+    "LEAK5jwt",
+    "LEAK7pemblock"
    ]
   },
   "source": "r6/test_r6_masking.py:keys() tool output (pairs, passphrase, jwt, signing_key, PEM, cookie line)",
   "why": "unsure: signing_key is not in the listed strong names; review r6 M1 calls it a credential name, so its value is hidden",
-  "accepted_change": "broad masking now reads names only for a short list of secret words and three text shapes; this name or shape is not one of them, so the value is shown: register the secret (current_credential, remember_key, KEEL_SECRET_ENV) to mask it everywhere"
+  "accepted_change": "the approval view takes a PEM block for a token only when all that stands between its BEGIN and END lines is a key's base64 body (64 characters or more, in lines of one width), so that no other text can ride inside one; this stand-in is not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "cd8d58e7fc365d67",
@@ -7968,19 +7967,19 @@
    ]
   },
   "approval": {
-   "hides": [
+   "hides": [],
+   "keeps": [
+    "Set-Cookie:",
     {
      "$join": [
       "eyJh",
       "bGciOi.payload.sig"
      ]
     }
-   ],
-   "keeps": [
-    "Set-Cookie:"
    ]
   },
-  "source": "r8/probe_mask.py:set_cookie"
+  "source": "r8/probe_mask.py:set_cookie",
+  "accepted_change": "the approval view takes three dotted parts for a JWT only when the header decodes to a JSON object that names an alg and the payload to a JSON object, so that no other text can ride inside one; this value's parts do not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "9a826facb5f323fa",
@@ -8236,17 +8235,17 @@
    ]
   },
   "approval": {
-   "hides": [
-    "MIIEv"
-   ],
+   "hides": [],
    "keeps": [
     "\"type\": \"service_account\"",
     "\"private_key_id\"",
-    "a1b2c3d4e5f6"
+    "a1b2c3d4e5f6",
+    "MIIEv"
    ]
   },
   "source": "r8/probe_mask.py:gcp_sa",
-  "why": "private_key_id value hidden: private_key is a whole part and the value is generated-looking (matches the corpus row)"
+  "why": "private_key_id value hidden: private_key is a whole part and the value is generated-looking (matches the corpus row)",
+  "accepted_change": "the approval view takes a PEM block for a token only when all that stands between its BEGIN and END lines is a key's base64 body (64 characters or more, in lines of one width), so that no other text can ride inside one; this stand-in is not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "fb63d986fa1b00b3",
@@ -11773,19 +11772,19 @@
    ]
   },
   "approval": {
-   "hides": [
+   "hides": [],
+   "keeps": [
+    "Set-Cookie:",
     {
      "$join": [
       "eyJ1",
       "c2VyIjoiYm9iIn0.Zx9.abcdEFGH"
      ]
     }
-   ],
-   "keeps": [
-    "Set-Cookie:"
    ]
   },
-  "source": "r9/probe_mask.py:set-cookie text"
+  "source": "r9/probe_mask.py:set-cookie text",
+  "accepted_change": "the approval view takes three dotted parts for a JWT only when the header decodes to a JSON object that names an alg and the payload to a JSON object, so that no other text can ride inside one; this value's parts do not, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "2dcd649757ff5c28",
@@ -17507,9 +17506,9 @@
    "RVktLS0tLQpNSUlFb3dJQkFBS0NBUUVB"
   ],
   "broad": "masked",
-  "approval": "masked",
+  "approval": "shown",
   "source": "release-gate-10.md:H3 pem-base64 under its own name",
-  "format": "pem-base64"
+  "accepted_change": "the approval view takes base64 that starts as a PEM line for a token only when the whole of it decodes to one PEM private key block; this value stops inside the key's first line, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "11a025e6d917b88e",
@@ -17519,9 +17518,9 @@
    "RVktLS0tLQpNSUlFb3dJQkFBS0NBUUVB"
   ],
   "broad": "masked",
-  "approval": "masked",
+  "approval": "shown",
   "source": "release-gate-10.md:H3 pem-base64 under a plain name",
-  "format": "pem-base64"
+  "accepted_change": "the approval view takes base64 that starts as a PEM line for a token only when the whole of it decodes to one PEM private key block; this value stops inside the key's first line, and the approver is shown it. Broad masking hides it as before"
  },
  {
   "id": "bbe0386dc06906e1",
@@ -18427,5 +18426,137 @@
   "approval": "masked",
   "source": "release-gate-11.md:H5 a Square EAAA token with _ first",
   "format": "square"
+ },
+ {
+  "id": "151f48361c1a858f",
+  "name": "jwt",
+  "value": [
+   "eyJh",
+   "bGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlNhbSBMZWUifQ.KCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkc"
+  ],
+  "broad": "masked",
+  "approval": "masked",
+  "source": "fix2/view F1:a JWT whose header and payload are JSON",
+  "format": "jwt"
+ },
+ {
+  "id": "9800e753be997b5a",
+  "name": "id_token",
+  "value": [
+   "eyJh",
+   "bGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlNhbSBMZWUifQ.KCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkc"
+  ],
+  "broad": "masked",
+  "approval": "masked",
+  "source": "fix2/view F1:a JWT under a token name",
+  "format": "jwt"
+ },
+ {
+  "id": "29cfe47fa07493d1",
+  "name": "note",
+  "value": [
+   "Authorization: Bearer eyJh",
+   "bGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlNhbSBMZWUifQ.KCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkc"
+  ],
+  "broad": "masked",
+  "approval": "masked",
+  "source": "fix2/view F1:a JWT after Bearer in text",
+  "format": "jwt"
+ },
+ {
+  "id": "17c39f436115075d",
+  "name": "Set-Cookie",
+  "value": [
+   "_session=eyJh",
+   "bGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlNhbSBMZWUifQ.KCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkc; HttpOnly"
+  ],
+  "broad": "masked",
+  "approval": "masked",
+  "source": "fix2/view F1:a JWT as a cookie's value",
+  "format": "jwt"
+ },
+ {
+  "id": "1d5f930097934714",
+  "name": "pem",
+  "value": [
+   "-----BEGIN RSA",
+   " PRIVATE KEY-----\nAAsWISw3Qk1YY255hI+apbC7xtHc5/L9CBMeKTQ/SlVga3aBjJeirbjDztnk7/oF\nEBsmMTxHUl1oc36JlJ+qtcDL1uHs9wINGCMuOURPWmVwe4aRnKeyvcjT3un0/woV\nICs2QUxXYm14g46ZpK+6xdDb5vH8BxIdKDM+SVRfanWAi5ahrLfCzdjj7vkEDxol\nMDtGUVxncn2Ik56ptL/K1eDr9gEMFyItOENOWWRveoWQm6axvMfS3ejz/gkUHyo1\nQEtWYWx3go6ZpK+6xdDb5vH8BxIdKDM+SVRfanWAi5ahrLfCzdjj7vkEDxolMDtG\nUVxncn2Ik56ptL/K1eDr9gEMFyItOENOWWRveoWQm6axvMfS3ejz/gkUHyo1QEtW\nYWx3go2Yo665xM/a5fD7BhEcJzI9SFNeaXR/ipWgq7bBzNfi7fgDDhkkLzpFUFtm\ncXyHkp2os77J1N/q9QALFiEsN0JNWGNueYSPmqWwu8bR3Ofy/QgTHik0P0pVYGt2\ngYyXoq24w87Z5O/6BRAcJzI9SFNeaXR/ipWgq7bBzNfi7fgDDhkkLzpFUFtmcXyH\nkp2os77J1N/q9QALFiEsN0JNWGNueYSPmqWwu8bR3Ofy/QgTHik0P0pVYGt2gYyX\noq24w87Z5O/6BRAbJjE8R1JdaHN+iZSfqrXAy9bh7PcCDRgjLjlET1plcHuGkZyn\nsr3I097p9P8KFSArNkFMV2JteIOOmaSvusXQ2+bx/AcSHSgzPklUX2p1gIuWoay3\nws3Y4+75BA8aJTA7RlFcZ3J9iJOeqrXAy9bh7PcCDRgjLg==\n-----END RSA PRIVATE KEY-----"
+  ],
+  "broad": "masked",
+  "approval": "masked",
+  "source": "fix2/view F1:an RSA key block of full lines",
+  "format": "pem"
+ },
+ {
+  "id": "f3865c20ce14d98b",
+  "name": "private_key",
+  "value": [
+   "-----BEGIN PRI",
+   "VATE KEY-----\\nAAsWISw3Qk1YY255hI+apbC7xtHc5/L9CBMeKTQ/SlVga3aBjJeirbjDztnk7/oF\\nEBsmMTxHUl1oc36JlJ+qtcDL1uHs9wINGCMuOURPWmVwe4aRnKeyvcjT3un0/woV\\nICs2QUxXYm14g46ZpK+6xdDb5vH8BxIdKDM=\\n-----END PRIVATE KEY-----\\n"
+  ],
+  "broad": "masked",
+  "approval": "masked",
+  "source": "fix2/view F1:a key block with newlines as JSON writes them",
+  "format": "pem"
+ },
+ {
+  "id": "8870773e3b145d2a",
+  "name": "service_account_json",
+  "value": [
+   "{\"type\": \"service_account\", \"private_key\": \"-----BEGIN PRI",
+   "VATE KEY-----\\nAAsWISw3Qk1YY255hI+apbC7xtHc5/L9CBMeKTQ/SlVga3aBjJeirbjDztnk7/oF\\nEBsmMTxHUl1oc36JlJ+qtcDL1uHs9wINGCMuOURPWmVwe4aRnKeyvcjT3un0/woV\\nICs2QUxXYm14g46ZpK+6xdDb5vH8BxIdKDM=\\n-----END PRIVATE KEY-----\\n\"}"
+  ],
+  "broad": "masked",
+  "approval": "masked",
+  "source": "fix2/view F1:a service account file as JSON text",
+  "format": "pem"
+ },
+ {
+  "id": "39dfa997fafbd500",
+  "name": "note",
+  "value": [
+   "{\"type\": \"service_account\", \"private_key\": \"-----BEGIN PRI",
+   "VATE KEY-----\\nAAsWISw3Qk1YY255hI+apbC7xtHc5/L9CBMeKTQ/SlVga3aBjJeirbjDztnk7/oF\\nEBsmMTxHUl1oc36JlJ+qtcDL1uHs9wINGCMuOURPWmVwe4aRnKeyvcjT3un0/woV\\nICs2QUxXYm14g46ZpK+6xdDb5vH8BxIdKDM=\\n-----END PRIVATE KEY-----\\n\"}"
+  ],
+  "broad": "masked",
+  "approval": "masked",
+  "source": "fix2/view F1:a service account file as JSON text under a plain name",
+  "format": "pem"
+ },
+ {
+  "id": "70035757808ca907",
+  "name": "ssh_key",
+  "value": [
+   "-----BEGIN OPE",
+   "NSSH PRIVATE KEY-----\nAAsWISw3Qk1YY255hI+apbC7xtHc5/L9CBMeKTQ/SlVga3aBjJeirbjDztnk7/oF\nEBsmMTxHUl1oc36JlJ+qtcDL1uHs9wINGCMuOURPWmVwe4aRnKeyvcjT3un0/woV\nICs2QUxXYm14g46ZpK+6xdDb5vH8BxIdKDM+SVRfanWAi5ahrLfCzdjj7vkEDxol\nMDtGUVxncn2Ik56ptL/K1eDr9gEMFyItOENOWWRveoWQm6axvMfS3ejz/gkUHyo1\nQEtWYWx3go6ZpK+6xdDb5vH8BxIdKDM+SVRfanWAi5ahrLfCzdjj7vkEDxolMDtG\nUVxncg==\n-----END OPENSSH PRIVATE KEY-----"
+  ],
+  "broad": "masked",
+  "approval": "masked",
+  "source": "fix2/view F1:an OpenSSH key block",
+  "format": "pem"
+ },
+ {
+  "id": "f8d5f92e4177f34b",
+  "name": "client-key-data",
+  "value": [
+   "LS0tLS1CRUdJTiBSU0Eg",
+   "UFJJVkFURSBLRVktLS0tLQpBQXNXSVN3M1FrMVlZMjU1aEkrYXBiQzd4dEhjNS9MOUNCTWVLVFEvU2xWZ2EzYUJqSmVpcmJqRHp0bms3L29GCkVCc21NVHhIVWwxb2MzNkpsSitxdGNETDF1SHM5d0lOR0NNdU9VUlBXbVZ3ZTRhUm5LZXl2Y2pUM3VuMC93b1YKSUNzMlFVeFhZbTE0ZzQ2WnBLKzZ4ZERiNXZIOEJ4SWRLRE0rU1ZSZmFuV0FpNWFockxmQ3pkamo3dmtFRHhvbApNRHRHVVZ4bmNuMklrNTZwdEwvSzFlRHI5Z0VNRnlJdE9FTk9XV1J2ZW9XUW02YXh2TWZTM2Vqei9na1VIeW8xClFFdFdZV3gzZ282WnBLKzZ4ZERiNXZIOEJ4SWRLRE0rU1ZSZmFuV0FpNWFockxmQ3pkamo3dmtFRHhvbE1EdEcKVVZ4bmNuMklrNTZwdEwvSzFlRHI5Z0VNRnlJdE9FTk9XV1J2ZW9XUW02YXh2TWZTM2Vqei9na1VIeW8xUUV0VwpZV3gzZ28yWW82NjV4TS9hNWZEN0JoRWNKekk5U0ZOZWFYUi9pcFdncTdiQnpOZmk3ZmdERGhra0x6cEZVRnRtCmNYeUhrcDJvczc3SjFOL3E5UUFMRmlFc04wSk5XR051ZVlTUG1xV3d1OGJSM09meS9RZ1RIaWswUDBwVllHdDIKZ1l5WG9xMjR3ODdaNU8vNkJSQWNKekk5U0ZOZWFYUi9pcFdncTdiQnpOZmk3ZmdERGhra0x6cEZVRnRtY1h5SAprcDJvczc3SjFOL3E5UUFMRmlFc04wSk5XR051ZVlTUG1xV3d1OGJSM09meS9RZ1RIaWswUDBwVllHdDJnWXlYCm9xMjR3ODdaNU8vNkJSQWJKakU4UjFKZGFITitpWlNmcXJYQXk5Ymg3UGNDRFJnakxqbEVUMXBsY0h1R2taeW4Kc3IzSTA5N3A5UDhLRlNBck5rRk1WMkp0ZUlPT21hU3Z1c1hRMitieC9BY1NIU2d6UGtsVVgycDFnSXVXb2F5Mwp3czNZNCs3NUJBOGFKVEE3UmxGY1ozSjlpSk9lcXJYQXk5Ymg3UGNDRFJnakxnPT0KLS0tLS1FTkQgUlNBIFBSSVZBVEUgS0VZLS0tLS0K"
+  ],
+  "broad": "masked",
+  "approval": "masked",
+  "source": "fix2/view F1:a whole PEM key in base64 under its own name",
+  "format": "pem-base64"
+ },
+ {
+  "id": "ab4a467805c31020",
+  "name": "note",
+  "value": [
+   "LS0tLS1CRUdJTiBSU0Eg",
+   "UFJJVkFURSBLRVktLS0tLQpBQXNXSVN3M1FrMVlZMjU1aEkrYXBiQzd4dEhjNS9MOUNCTWVLVFEvU2xWZ2EzYUJqSmVpcmJqRHp0bms3L29GCkVCc21NVHhIVWwxb2MzNkpsSitxdGNETDF1SHM5d0lOR0NNdU9VUlBXbVZ3ZTRhUm5LZXl2Y2pUM3VuMC93b1YKSUNzMlFVeFhZbTE0ZzQ2WnBLKzZ4ZERiNXZIOEJ4SWRLRE0rU1ZSZmFuV0FpNWFockxmQ3pkamo3dmtFRHhvbApNRHRHVVZ4bmNuMklrNTZwdEwvSzFlRHI5Z0VNRnlJdE9FTk9XV1J2ZW9XUW02YXh2TWZTM2Vqei9na1VIeW8xClFFdFdZV3gzZ282WnBLKzZ4ZERiNXZIOEJ4SWRLRE0rU1ZSZmFuV0FpNWFockxmQ3pkamo3dmtFRHhvbE1EdEcKVVZ4bmNuMklrNTZwdEwvSzFlRHI5Z0VNRnlJdE9FTk9XV1J2ZW9XUW02YXh2TWZTM2Vqei9na1VIeW8xUUV0VwpZV3gzZ28yWW82NjV4TS9hNWZEN0JoRWNKekk5U0ZOZWFYUi9pcFdncTdiQnpOZmk3ZmdERGhra0x6cEZVRnRtCmNYeUhrcDJvczc3SjFOL3E5UUFMRmlFc04wSk5XR051ZVlTUG1xV3d1OGJSM09meS9RZ1RIaWswUDBwVllHdDIKZ1l5WG9xMjR3ODdaNU8vNkJSQWNKekk5U0ZOZWFYUi9pcFdncTdiQnpOZmk3ZmdERGhra0x6cEZVRnRtY1h5SAprcDJvczc3SjFOL3E5UUFMRmlFc04wSk5XR051ZVlTUG1xV3d1OGJSM09meS9RZ1RIaWswUDBwVllHdDJnWXlYCm9xMjR3ODdaNU8vNkJSQWJKakU4UjFKZGFITitpWlNmcXJYQXk5Ymg3UGNDRFJnakxqbEVUMXBsY0h1R2taeW4Kc3IzSTA5N3A5UDhLRlNBck5rRk1WMkp0ZUlPT21hU3Z1c1hRMitieC9BY1NIU2d6UGtsVVgycDFnSXVXb2F5Mwp3czNZNCs3NUJBOGFKVEE3UmxGY1ozSjlpSk9lcXJYQXk5Ymg3UGNDRFJnakxnPT0KLS0tLS1FTkQgUlNBIFBSSVZBVEUgS0VZLS0tLS0K"
+  ],
+  "broad": "masked",
+  "approval": "masked",
+  "source": "fix2/view F1:a whole PEM key in base64 under a plain name",
+  "format": "pem-base64"
  }
 ]

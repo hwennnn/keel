@@ -25,13 +25,10 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
-from keel.errors import KeelError
-from keel.llm.types import Completion, CompletionRequest, Message, Reply, ToolCall
-from keel.spend.pricing import FAKE, GPT5_MINI, HAIKU
-
-
-class ScriptExhausted(KeelError, RuntimeError):
-    """The transcript asked for a turn the script does not contain."""
+from keel.errors import ScriptExhausted as ScriptExhausted
+from keel.llm.openai_models import GPT6_LUNA
+from keel.llm.types import Completion, CompletionRequest, Message, Reply, ToolCall, reply_id
+from keel.spend.pricing import FAKE, HAIKU
 
 
 @dataclass(frozen=True)
@@ -101,9 +98,7 @@ class FakeLLM:
         turns = self._turns if self._steps is None else self._step_turns(request)
         index = assistant_turn_index(request.messages)
         if index >= len(turns):
-            raise ScriptExhausted(
-                f"script has {len(turns)} turns; transcript asked for index {index}"
-            )
+            raise _exhausted(len(turns), index)
         turn = turns[index]
         return Completion(
             content=turn.content,
@@ -150,6 +145,11 @@ class _CallOrder:
     a conversation of its own) gets the next turn in call order: the one after the last
     turn handed out. When the script has no such turn, it is chosen by the assistant count,
     as every request was before, so two runs with their own conversations can share a fake.
+
+    Call order counts the turns a wrapper replayed too. A wrapped client shows the fake each
+    request it answered from the store (``seen``), so a run started again in a new process,
+    with a new fake and the same script, gets the turn after the replayed ones whatever
+    its first live request holds.
     """
 
     def __init__(self, turns: int) -> None:
@@ -160,6 +160,8 @@ class _CallOrder:
         self._held = 0
         self._index = 0
         self._last = -1
+        # The turn each request got here, so one replayed to the same fake is not counted twice.
+        self._given: dict[tuple[str, ...], int] = {}
 
     def pick(self, sent: Sequence[Any], held: int) -> int:
         """The index of the turn for a request of ``sent`` with ``held`` assistant messages."""
@@ -176,7 +178,22 @@ class _CallOrder:
                 index = held
         self._sent, self._held, self._index = now, held, index
         self._last = max(self._last, index)
+        self._given[tuple(now)] = index
         return index
+
+    def seen(self, sent: Sequence[Any], held: int) -> None:
+        """Count a request a wrapper replayed from the store.
+
+        A new fake gave it no turn, so it takes one in call order. The fake that answered it
+        in an earlier start of the same test already counted it: it goes back to that turn.
+        """
+
+        now = [json.dumps(item, default=str, sort_keys=True) for item in sent]
+        given = self._given.get(tuple(now))
+        if given is None:
+            self.pick(sent, held)
+        else:
+            self._sent, self._held, self._index = now, held, given
 
 
 class FakeMessages:
@@ -187,7 +204,9 @@ class FakeMessages:
     assistant messages the request's ``messages`` hold, so a replayed or retried request gets
     the same turn again. A request that does not extend the one before it, such as a trimmed
     history or a helper call with a conversation of its own, gets the next turn in call
-    order, so script the turns in the order the loop asks for them. A turn's ``content``
+    order, so script the turns in the order the loop asks for them. Start a run again with
+    a new fake and the same whole script: a wrapped client shows the fake the turns it
+    replayed, so the first live request gets the turn after them. A turn's ``content``
     becomes a ``text`` block, and each of its
     ``tool_calls`` a ``tool_use`` block whose ``input`` is the call's JSON ``arguments``;
     ``stop_reason`` is ``tool_use`` when the turn has calls, else ``end_turn``.
@@ -208,19 +227,26 @@ class FakeMessages:
         # A fake records what its caller sent, whatever the arguments were.
         self.calls: list[dict[str, Any]] = []
 
+    @staticmethod
+    def _asked(kwargs: Mapping[str, Any]) -> tuple[list[Any], int]:
+        sent = list(kwargs.get("messages") or ())
+        held = sum(1 for message in sent if _role(message) == "assistant")
+        # ``system`` is part of the conversation: a helper call often differs only there.
+        return [kwargs.get("system"), *sent], held
+
+    # A wrapped client replayed this request from the store (``keel.wrappers.byo``).
+    def _keel_replayed(self, **kwargs: Any) -> None:
+        self._order.seen(*self._asked(kwargs))
+
     # The Messages API takes dozens of keyword arguments; the fake reads ``messages`` only.
     def create(self, **kwargs: Any) -> Reply:
         """Return the scripted turn for this transcript, shaped like a Messages response."""
 
         self.calls.append(dict(kwargs))
+        index = self._order.pick(*self._asked(kwargs))
         sent = list(kwargs.get("messages") or ())
-        held = sum(1 for message in sent if _role(message) == "assistant")
-        # ``system`` is part of the conversation: a helper call often differs only there.
-        index = self._order.pick([kwargs.get("system"), *sent], held)
         if index >= len(self._turns):
-            raise ScriptExhausted(
-                f"script has {len(self._turns)} turns; transcript asked for index {index}"
-            )
+            raise _exhausted(len(self._turns), index)
         turn = self._turns[index]
         content: list[Reply] = []
         if turn.content or not turn.tool_calls:
@@ -244,6 +270,8 @@ class FakeMessages:
             usage=Reply(
                 input_tokens=_tokens(json.dumps(sent, default=str)),
                 output_tokens=_tokens(turn.content),
+                cache_creation_input_tokens=0,
+                cache_read_input_tokens=0,
             ),
         )
 
@@ -256,7 +284,8 @@ class FakeOpenAI:
     the turn chosen by how many assistant messages the request's ``messages`` hold, so a
     replayed or retried request gets the same turn again; a request that does not extend the
     one before it (a trimmed history, a helper call with a conversation of its own) gets the
-    next turn in call order. ``client.responses.create(...)``
+    next turn in call order. Start a run again with a new fake and the same whole script:
+    the wrapped client shows the fake the turns it replayed. ``client.responses.create(...)``
     chooses by ``previous_response_id`` (the turn after the one that id names), else by how
     many assistant messages and function calls ``input`` holds. A turn's ``tool_calls``
     become ``tool_calls`` on the chat message, or ``function_call`` items in the Responses
@@ -271,7 +300,7 @@ class FakeOpenAI:
     """
 
     def __init__(
-        self, turns: Sequence[ScriptedTurn], *, model: str = GPT5_MINI, awaitable: bool = False
+        self, turns: Sequence[ScriptedTurn], *, model: str = GPT6_LUNA, awaitable: bool = False
     ) -> None:
         self._turns = list(turns)
         self._order = _CallOrder(len(self._turns))
@@ -279,14 +308,16 @@ class FakeOpenAI:
         self._awaitable = awaitable
         # A fake records what its caller sent, whatever the arguments were.
         self.calls: list[dict[str, Any]] = []
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._chat_create))
+        self.chat = SimpleNamespace(
+            completions=SimpleNamespace(
+                create=self._chat_create, _keel_replayed=self._chat_replayed
+            )
+        )
         self.responses = SimpleNamespace(create=self._responses_create)
 
     def _turn(self, index: int) -> ScriptedTurn:
         if index >= len(self._turns):
-            raise ScriptExhausted(
-                f"script has {len(self._turns)} turns; transcript asked for index {index}"
-            )
+            raise _exhausted(len(self._turns), index)
         return self._turns[index]
 
     def _answer(self, response: Reply) -> Any:
@@ -298,11 +329,20 @@ class FakeOpenAI:
 
         return later()
 
+    @staticmethod
+    def _asked(kwargs: Mapping[str, Any]) -> tuple[list[Any], int]:
+        sent = list(kwargs.get("messages") or ())
+        return sent, sum(1 for message in sent if _role(message) == "assistant")
+
+    # A wrapped client replayed this chat request from the store (``keel.wrappers.byo``). A
+    # Responses turn is chosen by ``previous_response_id``, which needs no count.
+    def _chat_replayed(self, **kwargs: Any) -> None:
+        self._order.seen(*self._asked(kwargs))
+
     # The Chat Completions API takes dozens of keyword arguments; the fake reads ``messages``.
     def _chat_create(self, **kwargs: Any) -> Any:
         self.calls.append(dict(kwargs))
-        sent = list(kwargs.get("messages") or ())
-        held = sum(1 for message in sent if _role(message) == "assistant")
+        sent, held = self._asked(kwargs)
         turn = self._turn(index := self._order.pick(sent, held))
         tool_calls = [
             Reply(
@@ -315,10 +355,12 @@ class FakeOpenAI:
         message = Reply(
             role="assistant", content=turn.content or None, tool_calls=tool_calls or None
         )
+        asked, made = _tokens(json.dumps(sent, default=str)), _tokens(turn.content)
         return self._answer(
             Reply(
                 id=f"chatcmpl_fake_{index}",
                 object="chat.completion",
+                created=0,
                 model=str(kwargs.get("model") or self.model),
                 choices=[
                     Reply(
@@ -327,10 +369,7 @@ class FakeOpenAI:
                         message=message,
                     )
                 ],
-                usage=Reply(
-                    prompt_tokens=_tokens(json.dumps(sent, default=str)),
-                    completion_tokens=_tokens(turn.content),
-                ),
+                usage=_chat_usage(asked, made),
             )
         )
 
@@ -368,21 +407,169 @@ class FakeOpenAI:
                     content=[Reply(type="output_text", text=turn.content)],
                 )
             )
+        asked, made = _tokens(json.dumps(sent, default=str)), _tokens(turn.content)
         return self._answer(
             Reply(
                 id=f"{prefix}{index}",
                 object="response",
+                created_at=0,
                 model=str(kwargs.get("model") or self.model),
                 status="completed",
                 incomplete_details=None,
                 output=output,
                 output_text=turn.content,
-                usage=Reply(
-                    input_tokens=_tokens(json.dumps(sent, default=str)),
-                    output_tokens=_tokens(turn.content),
-                ),
+                usage=_responses_usage(asked, made),
             )
         )
+
+
+def _exhausted(turns: int, index: int) -> ScriptExhausted:
+    """The error for a request past the end of a script of ``turns`` turns."""
+
+    return ScriptExhausted(
+        f"script has {turns} turns; transcript asked for index {index}. The loop asked the "
+        f"fake for turn {index + 1}: add a ScriptedTurn for it, or end the script with a turn "
+        "that has no tool_calls so the loop stops."
+    )
+
+
+def _chat_usage(asked: int | None, made: int | None) -> Reply:
+    """A Chat Completions ``usage`` with the fields the SDK's has on an ordinary turn."""
+
+    return Reply(
+        prompt_tokens=asked,
+        completion_tokens=made,
+        total_tokens=(asked or 0) + (made or 0),
+        prompt_tokens_details=Reply(cached_tokens=0),
+        completion_tokens_details=Reply(reasoning_tokens=0),
+    )
+
+
+def _responses_usage(asked: int | None, made: int | None) -> Reply:
+    """A Responses ``usage`` with the fields the SDK's has on an ordinary turn."""
+
+    return Reply(
+        input_tokens=asked,
+        output_tokens=made,
+        total_tokens=(asked or 0) + (made or 0),
+        input_tokens_details=Reply(cached_tokens=0),
+        output_tokens_details=Reply(reasoning_tokens=0),
+    )
+
+
+def chat_reply(completion: Completion, model: str) -> Reply:
+    """``completion`` as a Chat Completions reply: what a wrapped client hands back for a turn
+    that stored no SDK object (a fake's), with the fields a loop reads on the SDK's own."""
+
+    tool_calls = [
+        Reply(
+            id=call.call_id,
+            type="function",
+            function=Reply(name=call.name, arguments=call.arguments or ""),
+        )
+        for call in completion.tool_calls
+    ]
+    if isinstance(completion.stop_reason, str) and completion.stop_reason.strip():
+        finish = completion.stop_reason.strip()
+    elif tool_calls:
+        finish = "tool_calls"
+    else:
+        finish = "stop"
+    message = Reply(
+        role="assistant",
+        content=completion.content or None,
+        tool_calls=tool_calls or None,
+    )
+    return Reply(
+        id=completion.response_id or _turn_id("chatcmpl", completion, model),
+        object="chat.completion",
+        created=0,
+        model=model,
+        choices=[Reply(index=0, finish_reason=finish, message=message)],
+        usage=_chat_usage(completion.input_tokens, completion.output_tokens),
+    )
+
+
+def responses_reply(completion: Completion, model: str) -> Reply:
+    """``completion`` as a Responses reply, as ``chat_reply`` is for Chat Completions."""
+
+    output: list[Reply] = []
+    for call in completion.tool_calls:
+        output.append(
+            Reply(
+                type="function_call",
+                call_id=call.call_id,
+                name=call.name,
+                arguments=call.arguments or "",
+            )
+        )
+    if completion.content:
+        output.append(
+            Reply(
+                type="message",
+                role="assistant",
+                content=[Reply(type="output_text", text=completion.content)],
+            )
+        )
+    stop = completion.stop_reason if isinstance(completion.stop_reason, str) else ""
+    details = None
+    if stop == "max_output_tokens":
+        status = "incomplete"
+        details = Reply(reason="max_output_tokens")
+    elif stop.strip():
+        status = stop.strip()
+    else:
+        status = "completed"
+    return Reply(
+        id=completion.response_id,
+        object="response",
+        created_at=0,
+        model=model,
+        status=status,
+        incomplete_details=details,
+        output=output,
+        output_text=completion.content or "",
+        usage=_responses_usage(completion.input_tokens, completion.output_tokens),
+    )
+
+
+def messages_reply(completion: Completion, model: str) -> Reply:
+    """``completion`` as an Anthropic Messages reply, as ``chat_reply`` is for OpenAI."""
+
+    blocks: list[Reply] = []
+    if completion.content:
+        blocks.append(Reply(type="text", text=completion.content))
+    for call in completion.tool_calls:
+        try:
+            payload = json.loads(call.arguments or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+        blocks.append(Reply(type="tool_use", id=call.call_id, name=call.name, input=payload))
+    if isinstance(completion.stop_reason, str) and completion.stop_reason.strip():
+        stop = completion.stop_reason.strip()
+    elif completion.tool_calls:
+        stop = "tool_use"
+    else:
+        stop = "end_turn"
+    return Reply(
+        id=completion.response_id or _turn_id("msg", completion, model),
+        type="message",
+        role="assistant",
+        stop_reason=stop,
+        content=blocks,
+        model=model,
+        usage=Reply(
+            input_tokens=completion.input_tokens,
+            output_tokens=completion.output_tokens,
+            cache_creation_input_tokens=0,
+            cache_read_input_tokens=0,
+        ),
+    )
+
+
+def _turn_id(prefix: str, completion: Completion, model: str) -> str:
+    calls = [(call.call_id, call.name, call.arguments) for call in completion.tool_calls]
+    return reply_id(prefix, model, completion.content, calls, completion.input_tokens)
 
 
 # A message is a dict in a caller's transcript, or an SDK object with ``role``.

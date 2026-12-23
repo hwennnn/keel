@@ -29,18 +29,22 @@ from keel.errors import (
     PermissionDenied,
     RunSuspended,
     StepMismatch,
+    StoreUnavailable,
 )
 from keel.policy import Policy, unsafe_tenant_id
 from keel.runtime.control import (
     close_block,
     mark_done,
     mark_failed,
+    mark_queued,
     open_block,
-    record_cap,
     refuse_on_done_run,
+    refuse_other_schema,
     renew_block,
+    start_loop_run,
 )
 from keel.runtime.credentials import known_secrets, store_text
+from keel.runtime.drain import Drained, draining, grace_expired
 from keel.runtime.loop_limits import NO_LIMITS, LoopLimits
 from keel.spend.ledger import SpendLedger
 from keel.store.db import Store
@@ -56,9 +60,11 @@ _ANOTHER_HOLDER = (LeaseHeld, Fenced, HoldLost)
 _NOT_A_FAILURE = (*_ANOTHER_HOLDER, PermissionDenied)
 
 # A call inside a wrapped block that ends with one of these has stopped the run: it waits on a
-# signal or a person, a person denied it, or it passed a loop limit. A spend cap's refusal
-# (``BudgetExceeded``) stops it too when the refused call was a model call.
-_STOPS_THE_BLOCK = (RunSuspended, ApprovalDenied, LoopLimit)
+# signal or a person, a person denied it, it passed a loop limit, a spend cap refused it
+# (a model call or a priced tool call alike: the run has no room left), or the store stayed
+# away (a call that was made has no outcome on record, and a loop that went on would make it
+# again under a new step and pay for both; the next start asks its ``reconcile`` first).
+_STOPS_THE_BLOCK = (RunSuspended, ApprovalDenied, LoopLimit, BudgetExceeded, StoreUnavailable)
 
 # The wrapped run a durable_tool uses when the caller does not pass a store.
 # Set for the body of ``with wrap_messages(...)`` / ``with wrap_openai(...)``
@@ -172,6 +178,8 @@ class ToolRun:
         self._pending: dict[str, int] = {}
         self._db: Store | None = None
         self._held = held
+        # The ``lease_seconds=`` of the ``with`` block that holds the run, None without one.
+        self.lease: float | None = None
         # Set when the ``with`` block that holds the run ends: a call that begins after it
         # does not start (``BlockClosed``).
         self.ended = False
@@ -180,6 +188,9 @@ class ToolRun:
         # again before anything is sent, stored or billed (``stopping``).
         self.stopped: BaseException | None = None
         self._block = held
+        # False until the first call of a run no ``with`` block and no ``run()`` step holds:
+        # that call is the run starting, which takes a ``retry_from`` mark (``take_retry``).
+        self._started = held or bool(parent)
         self._users = 0
         self._lock = threading.Lock()
 
@@ -195,12 +206,17 @@ class ToolRun:
         return SpendLedger(self.store, policy=None, schema=self.schema)
 
     @contextmanager
-    def in_use(self) -> Iterator[ToolRun]:
+    def in_use(self, *, begin: bool = True) -> Iterator[ToolRun]:
+        """Hold the run's store for one call. ``begin=False`` leaves ``begin()`` to the
+        caller: an async tool makes that store call off the event loop."""
+
         with self._lock:
             self._users += 1
         pid = os.getpid()
         try:
             with working():
+                if begin:
+                    self.begin()
                 yield self
         finally:
             # A child os.fork made inside the block leaves the count and the store to the
@@ -210,6 +226,14 @@ class ToolRun:
                     self._users -= 1
                     if not self._held and self._users == 0:
                         self._close_db()
+
+    def begin(self) -> None:
+        """Take a stored retry on the first call of a run no block and no step holds."""
+
+        with self._lock:
+            starting, self._started = not self._started, True
+        if starting:
+            start_loop_run(self.store, self.run_id, schema=self.schema)
 
     def close(self) -> None:
         """End the hold a ``with`` block had on the store.
@@ -261,9 +285,11 @@ def stopping(store: str | None, run_id: str, *, model: bool = False) -> Iterator
     once a call has stopped the run (``_STOPS_THE_BLOCK``), each later call raises that same
     error here, before it reads, sends, reserves or stores anything. A loop that catches the
     stop, as one that hands every tool error back to the model does, therefore cannot go on
-    past a pending approval. ``model`` says the call is a model call, which names its run
-    and no store. Outside a block, for another run, and once the block has ended
-    (``BlockClosed``), this does nothing.
+    past a pending approval, a spend cap or a store that stayed away. While the process
+    drains (``SIGTERM``), each new call raises ``Drained`` the same way, so the loop stops at
+    its next call and the block leaves the run ``interrupted``. ``model`` says the call is a
+    model call, which names its run and no store. Outside a block, for another run, and once
+    the block has ended (``BlockClosed``), this does nothing.
     """
 
     block = tool_run.get()
@@ -277,14 +303,13 @@ def stopping(store: str | None, run_id: str, *, model: bool = False) -> Iterator
         return
     if block.stopped is not None:
         raise block.stopped
+    if draining():
+        # A drain takes no new step: the call in flight finished, and this one does not start.
+        raise Drained(run_id, abandon=grace_expired())
     try:
         yield
     except _STOPS_THE_BLOCK as exc:
         block.stop(exc)
-        raise
-    except BudgetExceeded as exc:
-        if model:
-            block.stop(exc)
         raise
 
 
@@ -308,6 +333,9 @@ class ToolRunScope:
     _tool_pid: int
     # How long the run reads ``running`` after this process dies inside the block.
     _tool_lease_seconds: float = 30.0
+    # ``lease_seconds=`` as the wrapper was given it, None when it was not: the lease of each
+    # ``durable_tool`` called in the block that sets none of its own.
+    _tool_lease_given: float | None = None
     _tool_beat: _OpenBeat | None = None
 
     def close(self) -> None:
@@ -317,7 +345,9 @@ class ToolRunScope:
         if getattr(self, "_tool_token", None) is not None:
             raise RuntimeError("this wrapped run is already open")
         scope = self._tool_scope
+        refuse_other_schema("a wrapped loop")
         self._tool_held = ToolRun(self._tool_store, self._tool_run_id, held=True, scope=scope)
+        self._tool_held.lease = self._tool_lease_given
         self._tool_pid = os.getpid()
         self._tool_token = tool_run.set(self._tool_held)
         begin_work()
@@ -327,9 +357,10 @@ class ToolRunScope:
             # passed still leave no room, the block does not open (``cap_gate``).
             _check_caps(self._tool_store, self._tool_run_id, cap, scope)
             if cap is not None:
-                record_cap(self._tool_store, self._tool_run_id, float(cap))
+                # The cap and the open mark in one transaction: a process killed here leaves
+                # no run, or one that reads running and then interrupted.
                 self._tool_beat = _OpenBeat.start(
-                    self._tool_store, self._tool_run_id, self._tool_lease_seconds
+                    self._tool_store, self._tool_run_id, self._tool_lease_seconds, float(cap)
                 )
         except BaseException:
             # The block never opened, so ``__exit__`` will not close the wrapper.
@@ -360,6 +391,10 @@ class ToolRunScope:
             if self._tool_pid == os.getpid():
                 if exc_type is None:
                     mark_done(self._tool_store, self._tool_run_id)
+                elif issubclass(exc_type, Drained):
+                    # The process is draining: the run is handed on, as a step list's is. It
+                    # reads interrupted, and the next start continues it.
+                    mark_queued(self._tool_store, self._tool_run_id)
                 elif not _parked(exc_type) and not issubclass(exc_type, _NOT_A_FAILURE):
                     _remember_failure(
                         self._tool_store,
@@ -406,6 +441,7 @@ def _check_caps(store: str, run_id: str, cap: float | None, scope: RunScope) -> 
 
     from keel.runtime.cap_gate import check_cap_moved
     from keel.runtime.permissions import resolve_tenant_cap
+    from keel.spend.guard import account_cap_for
 
     policy = scope.policy
     run_cap = None if cap is None else float(cap)
@@ -417,7 +453,7 @@ def _check_caps(store: str, run_id: str, cap: float | None, scope: RunScope) -> 
         run_cap=run_cap,
         tenant=scope.tenant_id,
         tenant_cap=resolve_tenant_cap(policy, scope.tenant_id),
-        account_cap=None if policy is None else policy.account_cap,
+        account_cap=account_cap_for(store, policy=policy),
     )
 
 
@@ -436,8 +472,8 @@ class _OpenBeat:
         self._beat = contextlib.ExitStack()
 
     @classmethod
-    def start(cls, store: str, run_id: str, lease: float) -> _OpenBeat | None:
-        owner = open_block(store, run_id, lease)
+    def start(cls, store: str, run_id: str, lease: float, cap: float) -> _OpenBeat | None:
+        owner = open_block(store, run_id, lease, cap=cap)
         if not owner:
             return None
         beat = cls(store, run_id, owner, lease)

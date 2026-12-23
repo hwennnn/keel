@@ -4,7 +4,8 @@ Build it in code, from a JSON file, or from the ``KEEL_*`` environment. Preceden
 first: a set environment variable, the selected environment block of the file, the file's top
 level, SDK defaults.
 
-There is no default account cap. A writer or migrator must name a spend cap; a reader,
+A ``Policy`` has no default account cap: with none given here or anywhere else, the built-in one
+holds (``keel.spend.guard.account_cap_for``). A writer or migrator must name a spend cap; a reader,
 including the dashboard, may omit it.
 """
 
@@ -261,13 +262,7 @@ class Policy:
 
         if not isinstance(raw, Mapping):
             raise PolicyError(f"{source} must be an object.")
-        unknown = set(raw) - _FILE_KEYS
-        if unknown:
-            name = sorted(unknown)[0]
-            raise PolicyError(
-                f"unknown policy field {name!r} in {source}. "
-                f"Known fields: {', '.join(sorted(_FILE_KEYS))}."
-            )
+        _check_known(raw, source)
         role = _text(raw.get("role")) or "writer"
         spend_cap = _optional_money(raw.get("spend_cap"), "spend_cap", source)
         if role != "reader" and spend_cap is None and "spend_cap" not in raw:
@@ -403,6 +398,59 @@ def _select_environment(
                 **_fold_cap_keys(over_caps),
             }
     return merged
+
+
+def _check_known(raw: Mapping[str, object], source: str) -> None:
+    """Raise ``PolicyError`` naming the first field of ``raw`` a policy does not have."""
+
+    unknown = sorted(str(key) for key in set(raw) - _FILE_KEYS)
+    if unknown:
+        raise PolicyError(
+            f"unknown policy field {unknown[0]!r} in {source}. "
+            f"Known fields: {', '.join(sorted(_FILE_KEYS))}."
+        )
+
+
+def _operator_file(env: Mapping[str, str]) -> tuple[dict[str, object], str] | None:
+    """The ``KEEL_POLICY`` file with its ``KEEL_ENV`` block applied, and its path; None when
+    the variable is unset.
+
+    The file is checked as ``Policy.from_file`` checks it, whichever part the caller reads: a
+    field the policy does not have raises ``PolicyError`` naming it, so a misspelt
+    ``tenants`` cannot drop every tenant's cap, and a cap that is no finite number of
+    dollars above 0 is refused too.
+    """
+
+    path = _optional(env, "KEEL_POLICY")
+    if path is None:
+        return None
+    selected = _select_environment(_read_file(path), _optional(env, "KEEL_ENV"), path)
+    _check_known(selected, path)
+    try:
+        for name in ("spend_cap", "account_cap"):
+            _check_money(name, _optional_money(selected.get(name), name, path), required=False)
+        _windowed(1.0, selected.get("account_cap_per"), "account_cap_per", path)
+        _frozen_caps(_provider_caps(selected.get("provider_caps"), path))
+    except PolicyError as err:
+        if path in str(err):
+            raise
+        raise PolicyError(f"{err} ({path})") from None
+    return selected, path
+
+
+def check_operator_policy(env: Mapping[str, str] | None = None) -> None:
+    """Raise ``PolicyError`` when the ``KEEL_POLICY`` file cannot be used: it is missing, is
+    not a JSON object, has a field a policy does not have, or a value that does not fit its
+    field. Does nothing when the variable is unset. ``keel serve`` calls it before it binds.
+    """
+
+    source = os.environ if env is None else env
+    found = _operator_file(source)
+    if found is None:
+        return
+    selected, path = found
+    _tool_ids(selected.get("tools"), path)
+    _tenant_caps(selected.get("tenants"), path)
 
 
 def _read_file(path: str | Path) -> dict[str, object]:
@@ -591,14 +639,10 @@ def operator_tools(env: Mapping[str, str] | None = None) -> frozenset[str] | Non
     if "KEEL_TOOL_ALLOW" in source:
         names = _split(str(source.get("KEEL_TOOL_ALLOW") or ""))
         return frozenset(_grant(name, "KEEL_TOOL_ALLOW") for name in names)
-    path = _optional(source, "KEEL_POLICY")
-    if path is None:
+    found = _operator_file(source)
+    if found is None:
         return None
-    selected = _select_environment(
-        _read_file(path),
-        _optional(source, "KEEL_ENV"),
-        path,
-    )
+    selected, path = found
     return _tool_ids(selected.get("tools"), str(path))
 
 
@@ -617,29 +661,41 @@ def operator_tenants(
     """The ``tenants`` block of the ``KEEL_POLICY`` file, or None."""
 
     source = os.environ if env is None else env
-    path = _optional(source, "KEEL_POLICY")
-    if path is None:
+    found = _operator_file(source)
+    if found is None:
         return None
-    selected = _select_environment(
-        _read_file(path),
-        _optional(source, "KEEL_ENV"),
-        path,
-    )
+    selected, path = found
     return _tenants(selected.get("tenants"), str(path))
+
+
+def operator_account_cap(
+    env: Mapping[str, str] | None = None, *, variable: float | None = None
+) -> float | None:
+    """``account_cap`` from the ``KEEL_POLICY`` file (with its ``KEEL_ENV`` block), or None.
+
+    ``variable`` is what ``KEEL_ACCOUNT_CAP`` gives, when it is set: it replaces the file's
+    amount, as every variable wins over the file, and keeps the file's ``account_cap_per``.
+    """
+
+    source = os.environ if env is None else env
+    found = _operator_file(source)
+    if found is None:
+        return variable
+    selected, path = found
+    amount = _optional_money(selected.get("account_cap"), "account_cap", path)
+    amount = amount if variable is None else variable
+    held: float | None = _windowed(amount, selected.get("account_cap_per"), "account_cap_per", path)
+    return held
 
 
 def operator_tenant_caps(env: Mapping[str, str] | None = None) -> Mapping[str, float] | None:
     """Each tenant's ``tenant_cap`` from the ``KEEL_POLICY`` file, or None."""
 
     source = os.environ if env is None else env
-    path = _optional(source, "KEEL_POLICY")
-    if path is None:
+    found = _operator_file(source)
+    if found is None:
         return None
-    selected = _select_environment(
-        _read_file(path),
-        _optional(source, "KEEL_ENV"),
-        path,
-    )
+    selected, path = found
     return _tenant_caps(selected.get("tenants"), str(path))
 
 

@@ -5,9 +5,10 @@
     python tests/hooked.py -m keel serve ...      # a package: its __main__.main(ARGS)
 
 ``HOOK_EXIT_AFTER_CHECKPOINT=1``
-    exit 9 right after a tool result is stored, before its spend settles.
+    exit 9 once a tool result is stored alone, as a worker of Keel 0.1 could die: its spend
+    row is left reserved.
 ``HOOK_HOLD_AFTER_CHECKPOINT=DIR``
-    after that checkpoint write ``DIR/ready`` and wait for ``DIR/go``; exit 9 after 8 s.
+    after a result is stored write ``DIR/ready`` and wait for ``DIR/go``; exit 9 after 8 s.
 ``HOOK_HOLD_CLAIMS=PATH``
     the serve queue claims no job while ``PATH`` is not a file.
 
@@ -47,16 +48,25 @@ def install(env: dict[str, str] | None = None) -> None:
     source = os.environ if env is None else env
     hold = source.get("HOOK_HOLD_AFTER_CHECKPOINT")
     exit_after = source.get("HOOK_EXIT_AFTER_CHECKPOINT") == "1"
-    if hold or exit_after:
+    if exit_after:
+        import pytest
+
+        import keel.runtime.tool_step as tool_step
+        from left_by_0_1 import outcome_alone
+
+        # A tool's outcome, not a model call's, which is stored through the same method.
+        store_outcome, tools = tool_step.store_outcome, []
+
+        def of_a_tool(*args: object) -> bool:
+            tools.append(True)
+            return store_outcome(*args)
+
+        tool_step.store_outcome = of_a_tool
+        outcome_alone(pytest.MonkeyPatch(), _exit_after_checkpoint, when=lambda: bool(tools))
+    if hold:
         import keel.runtime.tool_step as tool_step
 
-        def after() -> None:
-            if hold:
-                _hold_after_checkpoint(Path(hold))
-            if exit_after:
-                _exit_after_checkpoint()
-
-        tool_step._after_tool_checkpoint = after
+        tool_step._after_tool_checkpoint = lambda: _hold_after_checkpoint(Path(hold))
     claims = source.get("HOOK_HOLD_CLAIMS")
     if claims:
         import keel.serve.app as serve

@@ -1,6 +1,6 @@
 # Keel
 
-Keel is a Python library that puts guardrails on the AI agent you already have. It wraps the model client and the tools, and adds spend caps, writes that happen once, permissions, approvals and a record of every run. No server and no account: runs are stored in a SQLite file. Alpha (0.1.0): the API can still change.
+Keel is a Python library that puts guardrails on the AI agent you already have. It wraps the model client and the tools, and adds spend caps, writes that happen once, permissions, approvals and a record of every run. No server and no account: runs are stored in a SQLite file. Beta (0.2.0): a minor release can still change the API, and [says how](https://hwennnn.github.io/keel/docs/reference/compatibility).
 
 [![CI](https://github.com/hwennnn/keel/actions/workflows/ci.yml/badge.svg)](https://github.com/hwennnn/keel/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/keel-runtime)](https://pypi.org/project/keel-runtime/) [![Python versions](https://img.shields.io/pypi/pyversions/keel-runtime)](https://pypi.org/project/keel-runtime/) [![License](https://img.shields.io/github/license/hwennnn/keel)](LICENSE)
 
@@ -14,7 +14,17 @@ Keel is a Python library that puts guardrails on the AI agent you already have. 
 pip install keel-runtime
 ```
 
-Python 3.11 or newer. The package is `keel-runtime` and the import is `keel`. Wrap the `anthropic` or `openai` client you already have; the core adds only `httpx`. The HTTP API and the dashboard (`keel serve`) need the `serve` extra, which adds Jinja2: `pip install "keel-runtime[serve]"`. `provider_client()` builds that SDK's client from the environment and needs its extra (`anthropic` or `openai`): see [Use a live model](https://hwennnn.github.io/keel/docs/guides/live-model). To install a commit that is not released yet: `pip install "keel-runtime @ git+https://github.com/hwennnn/keel.git"`.
+Python 3.11 or newer. You install `keel-runtime` and import `keel`. Keep the `anthropic` or
+`openai` client you already have: Keel wraps it, and adds only `httpx`.
+
+Extras, for when you need them:
+
+| You want | Install |
+| --- | --- |
+| The dashboard and HTTP API (`keel serve`) | `pip install "keel-runtime[serve]"` |
+| `provider_client()` to build the model client for you (the `anthropic` or `openai` extra) | `pip install "keel-runtime[anthropic]"` |
+
+[Configuration](https://hwennnn.github.io/keel/docs/reference/configuration) lists every extra.
 
 ## Your loop under Keel
 
@@ -84,12 +94,16 @@ This runs an email agent three times and prints what Keel did each time. It is o
 
 ## Status and limits
 
-- Alpha, version 0.1.1, Python only.
+- Beta, version 0.2.0, Python only. A 0.x minor release can still change the API: see [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility).
 - No streaming: a streamed call is refused before anything is sent. That is `stream=True` and `messages.stream()` on `wrap_messages`, `stream=True` on `wrap_openai`, and the agent SDK adapters' stream methods.
 - A wrapped loop has no `when` rules (run a step only if a condition holds) and no check steps (a last step that reads the real system, so the run is done only if it passes). Both need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps), where Keel runs the steps.
 - A tool whose write cannot be read back can still write twice after a crash.
 - `keel serve` has one shared token, not per-user access control.
 - Not tested against a live model provider in CI. [Crash cases](https://hwennnn.github.io/keel/docs/reference/crash-cases) lists what is tested.
+
+## Compatibility
+
+A 0.x patch breaks nothing on purpose. A breaking change waits for a minor release and is under "Changed" in the [changelog](CHANGELOG.md) with what to do. Your store carries over: a test continues stores written by 0.1.0 and 0.1.1, with exceptions for a few unfinished 0.1.x runs. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) has the whole promise, and [Upgrade from 0.1](https://hwennnn.github.io/keel/docs/guides/upgrade) says what to check first.
 
 ## Next steps
 

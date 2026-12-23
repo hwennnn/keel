@@ -13,9 +13,11 @@ import sys
 import textwrap
 import threading
 import time
+import typing
 import warnings
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -28,13 +30,16 @@ from keel import (
     PermissionDenied,
     Policy,
     Retry,
+    Step,
     StepMismatch,
+    Tool,
     ToolCost,
     current_attempt,
     current_step_key,
     durable_tool,
     note_tool_cost,
     render_report,
+    run,
     run_report,
     run_status,
     wrap_messages,
@@ -1938,3 +1943,47 @@ if __name__ == "__main__" and os.environ.get("KEEL_TOOL_WORKER") == "1":
 
     hooked.install()
     raise SystemExit(_worker(sys.argv))
+
+
+# A module with ``from __future__ import annotations`` holds its annotations as text, which
+# only that module's names resolve.
+@pytest.mark.parametrize("future", ["", "from __future__ import annotations"])
+def test_a_tool_s_type_hints_are_the_function_s(future: str) -> None:
+    source = textwrap.dedent(
+        """
+        class Contact: pass
+        def read(contact: Contact, limit: int = 3) -> str: ...
+        async def aread(contact: Contact, limit: int = 3) -> str: ...
+        class Reader:
+            def read(self, contact: Contact, limit: int = 3) -> str: ...
+            def __call__(self, contact: Contact, limit: int = 3) -> str: ...
+        """
+    )
+    made: dict[str, Any] = {"__name__": "crm"}
+    exec(f"{future}\n{source}", made)
+    hints = {"contact": made["Contact"], "limit": int, "return": str}
+    reader = made["Reader"]()
+    for fn in (made["read"], made["aread"], reader.read, reader, partial(made["read"], limit=1)):
+        assert typing.get_type_hints(durable_tool(fn, name="read")) == hints, fn
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="annotations are evaluated at once")
+def test_a_name_imported_for_type_checkers_only_does_not_stop_a_tool_or_a_step(
+    tmp_path: Path,
+) -> None:
+    made: dict[str, Any] = {"__name__": "crm"}
+    exec("def read(contact: Hidden) -> str:\n    return contact.upper()", made)
+    exec("def look(prior: Hidden) -> dict[str, str]:\n    return {'seen': str(len(prior))}", made)
+    tool = durable_tool(made["read"], store=tmp_path / "k.db", run_id="r")
+    assert tool("ada") == "ADA"
+    assert tool("ada") == "ADA"
+    done = run(
+        name="look",
+        goal="look",
+        steps=[Step("look", tool="look", system="crm", access="read")],
+        tools=[Tool("look", made["look"])],
+        tool_allow=["crm"],
+        store=tmp_path / "k.db",
+        run_id="s",
+    )
+    assert done.status == "done"

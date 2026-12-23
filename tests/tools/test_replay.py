@@ -120,6 +120,10 @@ def test_list_runs_recording_and_labels_read_the_stored_runs(tmp_path: Path) -> 
 
     assert ids(tenant_id="example-co") == ["ada", "sam"]
     assert ids(name="offboard") == ["kim"]
+    # ``task=`` is the wrappers' and the CLI's word for the same filter.
+    assert ids(task="offboard") == ids(task="offboard", name="offboard") == ["kim"]
+    with pytest.raises(ValueError, match="name= or task=, not both"):
+        list_runs(store, name="offboard", task="onboard")
     assert ids(label="miss") == ["sam"]
     assert ids(tenant_id="other-co", label="miss") == []
     with pytest.raises(ValueError, match="hit or miss"):
@@ -1149,8 +1153,8 @@ def test_a_recorded_step_plays_back_free_under_any_cap(tmp_path: Path) -> None:
 def test_the_replay_cap_refuses_a_live_call_before_it_is_sent(tmp_path: Path) -> None:
     store, into = _two(tmp_path)
     _record(store, "r", spend_cap=0.02)
-    # A model with no listed price reserves at the highest rate, which the cap cannot hold.
-    client = _Client("gateway-model")
+    # At $15 and $75 per million tokens, its reservation is over the cap.
+    client = _Client("claude-opus-4-1")
 
     with pytest.raises(BudgetExceeded):
         _replay(store, "r", into, live=["welcome"], model=client)

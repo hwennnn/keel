@@ -28,6 +28,7 @@ from unittest.mock import patch
 
 import pytest
 from tests.fake_systems import FakeHR, FakeTickets
+from tests.left_by_0_1 import store_reply
 from tests.race import Worker
 from tests.run_cases import _REFUSED, _expire_lease, _fence_owner, _priced, _process_spend
 from tests.serve_support import _call, _get, _post, _start
@@ -80,7 +81,7 @@ from keel import (
 from keel._aio import run_sync
 from keel._clock import utcnow
 from keel.api import RUN_STATUSES, RunStatus
-from keel.errors import Fenced, MissingExtra, PolicyError, UnknownStore
+from keel.errors import MissingExtra, PolicyError, UnknownStore
 from keel.llm.fake import ScriptExhausted
 from keel.llm.types import Completion, CompletionRequest, Message
 from keel.llm.types import ToolCall as TypesToolCall
@@ -100,7 +101,7 @@ from keel.runtime.tasks import Call
 from keel.runtime.tool_step import Retry
 from keel.serve.app import Service
 from keel.spend.guard import SpendGuard
-from keel.spend.ledger import SpendLedger, StepHeld
+from keel.spend.ledger import HoldLost, SpendLedger, StepHeld
 from keel.store.catalog import SchemaMismatch
 from keel.store.db import Store
 from keel.store.readonly import open_readonly
@@ -233,6 +234,90 @@ def test_a_cancelled_await_stops_the_run_after_the_step_in_flight(tmp_path: Path
     assert calls == ["one"]
     resumed = app.run("r-1")
     assert (resumed.status, resumed.replayed, calls) == ("done", ("one",), ["one", "two"])
+
+
+async def _async_model(step) -> str:
+    await asyncio.sleep(0)
+    return f"reply to {step.step}"
+
+
+async def _async_send(prior: dict) -> dict:
+    await asyncio.sleep(0)
+    return {"sent": prior["draft"]["text"]}
+
+
+def _async_task(**changes: Any) -> dict[str, Any]:
+    task: dict[str, Any] = {
+        "name": "mail",
+        "goal": "g",
+        "steps": (Step("draft"), Step("send", tool="send", system="mail")),
+        "tools": (Tool("send", _async_send),),
+        "tool_allow": {"mail"},
+        "model": _async_model,
+    }
+    return task | changes
+
+
+def test_async_run_awaits_an_async_model_and_tool_function(tmp_path: Path) -> None:
+    store = str(tmp_path / "a.sqlite")
+    result = asyncio.run(async_run(store=store, run_id="r", **_async_task()))
+    # The reply and the tool's result are stored, never a coroutine's repr.
+    assert result.status == "done"
+    assert result.outputs == {
+        "draft": {"text": "reply to draft"},
+        "send": {"sent": "reply to draft"},
+    }
+    again = asyncio.run(async_run(store=store, run_id="r", **_async_task()))
+    assert (again.outputs, again.replayed) == (result.outputs, ("draft", "send"))
+
+
+@pytest.mark.parametrize(
+    ("changes", "named"),
+    [
+        ({}, "the model function"),
+        ({"model": lambda step: "ok"}, "the function of tool 'send'"),
+        (
+            {
+                "model": lambda step: "ok",
+                "tools": (Tool("send", lambda: 1, reconcile=_async_send),),
+            },
+            "the reconcile of tool 'send'",
+        ),
+        (
+            {"model": None, "models": {"draft": _async_model}, "tools": (Tool("send", lambda: 1),)},
+            "the model function of step 'draft'",
+        ),
+    ],
+)
+def test_run_refuses_an_async_function_before_anything_is_stored(
+    tmp_path: Path, recwarn: pytest.WarningsRecorder, changes: dict[str, Any], named: str
+) -> None:
+    store = tmp_path / "a.sqlite"
+    task = _async_task(**changes)
+    if "models" in task:
+        task["steps"] = (Step("draft", model="draft"), task["steps"][1])
+    with pytest.raises(keel.AsyncFunctionError, match="is async") as refused:
+        run(store=str(store), run_id="r", **task)
+    assert str(refused.value).startswith(named + " is async")
+    assert "await async_run(...)" in str(refused.value) and "\n" not in str(refused.value)
+    assert isinstance(refused.value, keel.KeelError) and isinstance(refused.value, TypeError)
+    # Nothing ran, nothing was charged, and no coroutine was left un-awaited.
+    assert not store.exists()
+    assert not [w for w in recwarn.list if "never awaited" in str(w.message)]
+
+
+def test_a_plain_function_that_returns_a_coroutine_is_refused_at_its_step(
+    tmp_path: Path, recwarn: pytest.WarningsRecorder
+) -> None:
+    store = str(tmp_path / "a.sqlite")
+    task = _async_task(model=lambda step: _async_model(step), tools=(Tool("send", lambda: 1),))
+    with pytest.raises(keel.AsyncFunctionError, match="the model function of step 'draft'"):
+        run(store=store, run_id="r", **task)
+    status = run_status(store, "r")
+    assert (status.status, status.charged_usd) == ("failed", 0.0)
+    assert not [w for w in recwarn.list if "never awaited" in str(w.message)]
+    # The same step list under async_run goes on from there.
+    assert asyncio.run(async_run(store=store, run_id="r", **task)).status == "done"
 
 
 class _Onboarding:
@@ -731,7 +816,7 @@ def test_each_complete_inside_reply_reserves(fresh_store: str) -> None:
     ("point", "left"),
     [
         pytest.param("after_settle", "settled", id="after-settle"),
-        pytest.param("before_settle", "reserved", id="before-settle"),
+        pytest.param("before_settle", "reserved", id="stored-by-0.1"),
     ],
 )
 def test_a_resumed_reply_does_not_call_or_reserve_a_stored_complete_again(
@@ -743,6 +828,8 @@ def test_a_resumed_reply_does_not_call_or_reserve_a_stored_complete_again(
     with pytest.raises(RunCrash), _crash_at(point):
         app.run("run-a")
     assert (script.n, seen) == (1, [])
+    if left == "reserved":
+        store_reply(fresh_store, "run-a:write:call:1", "alpha")
     assert [row.status for row in _spend(fresh_store)[0]] == [left]
     # The stored reply proves the call was made: the resume settles its row, lease or not.
     assert app.run("run-a").outputs["write"]["text"] == "alpha|beta"
@@ -802,21 +889,9 @@ def test_a_reply_past_its_lease_is_billed_once_and_every_resume_reads_its_text(
 
 
 def test_an_unmetered_fence_then_a_crash_then_resume(fresh_store: str) -> None:
-    from keel.store.idempotency import Idempotency
-
     calls = {"n": 0}
     reply = _fence_unmetered(fresh_store, calls)
-    real = Idempotency.once
-    blown = {"n": 0}
-
-    def once(self, key, fn):
-        blown["n"] += 1
-        stored = real(self, key, fn)
-        if blown["n"] == 1:
-            raise RunCrash("checkpoint")
-        return stored
-
-    with patch.object(Idempotency, "once", once), pytest.raises(RunCrash):
+    with _crash_at("after_settle"), pytest.raises(RunCrash):
         _metered(fresh_store, reply, lease_seconds=3).run("run-a")
     for again in (True, False):
         assert calls["n"] == 1
@@ -841,30 +916,22 @@ def test_a_tool_after_an_unmetered_fence_does_not_add_a_row(fresh_store: str) ->
     _assert_one_charge(fresh_store, "run-a:write", late=False)
 
 
-def _settle_crashes():
-    import keel.runtime.model_step as model_step
-
-    def boom(*args, **kwargs):
-        raise RunCrash("settle")
-
-    return patch.object(model_step, "_settle", boom)
-
-
 @pytest.mark.parametrize(
-    ("crash", "left"),
+    ("point", "left"),
     [
-        pytest.param(lambda: _crash_at("after_settle"), "settled", id="after-settle"),
-        pytest.param(lambda: _crash_at("before_settle"), "reserved", id="before-settle"),
-        pytest.param(_settle_crashes, "reserved", id="inside-settle"),
+        pytest.param("after_settle", "settled", id="after-settle"),
+        pytest.param("before_settle", "reserved", id="stored-by-0.1"),
     ],
 )
 def test_a_resume_after_a_crash_returns_the_stored_reply_and_bills_once(
-    fresh_store: str, crash, left: str
+    fresh_store: str, point: str, left: str
 ) -> None:
     calls = {"n": 0}
     app = _metered(fresh_store, _counting(calls, "Dear Dana"))
-    with crash(), pytest.raises(RunCrash):
+    with _crash_at(point), pytest.raises(RunCrash):
         app.run("run-a")
+    if left == "reserved":
+        store_reply(fresh_store, "run-a:write", "Dear Dana")
     assert calls["n"] == 1
     rows, total = _spend(fresh_store)
     assert ([row.status for row in rows], total) == ([left], pytest.approx(0.40))
@@ -937,55 +1004,42 @@ def test_a_replay_returns_the_whole_reply(fresh_store: str) -> None:
 
 
 def test_a_reclaimer_replays_a_stored_reply(fresh_store: str) -> None:
-    """A stalls between its checkpoint and its settle; B replays A's reply and bills its row."""
+    """A worker of Keel 0.1 stalls between its checkpoint and its settle; B replays the reply
+    and bills the row, which the first worker can no longer settle."""
 
-    started, release = threading.Event(), threading.Event()
     calls = {"n": 0}
-    real = SpendLedger.settle
-
-    def stalled(self, row_id, **kwargs):
-        if kwargs.get("owner_token") and not started.is_set():
-            started.set()
-            assert release.wait(timeout=5)
-        return real(self, row_id, **kwargs)
-
     app = _metered(fresh_store, _counting(calls, "SECRET-TEXT"))
-    with patch.object(SpendLedger, "settle", stalled):
-        worker = Worker(app.run, "run-a")
-        assert started.wait(timeout=5)
-        _expire_lease(fresh_store)
-        reclaimed = app.run("run-a")
-        release.set()
-        worker.join(timeout=5)
-    assert isinstance(worker.raised, Fenced)
-    assert reclaimed.outputs["write"]["text"] == "SECRET-TEXT"
-    assert app.run("run-a").outputs["write"]["text"] == "SECRET-TEXT"
+    with _crash_at("before_settle"), pytest.raises(RunCrash):
+        app.run("run-a")
+    store_reply(fresh_store, "run-a:write", "SECRET-TEXT")
+    with Store(fresh_store) as db:
+        held = db.fetchone("SELECT id, owner_token FROM spend WHERE run_id = 'run-a'")
+    _expire_lease(fresh_store)
+    for _ in range(2):
+        assert app.run("run-a").outputs["write"]["text"] == "SECRET-TEXT"
+    with SpendLedger(fresh_store) as ledger, pytest.raises(HoldLost):
+        ledger.settle(
+            held["id"],
+            input_tokens=0,
+            output_tokens=0,
+            cost_usd=0.40,
+            owner_token=held["owner_token"],
+        )
     assert calls["n"] == 1
     rows, total = _spend(fresh_store)
     assert [row.status for row in rows if row.status in {"reserved", "settled"}] == ["settled"]
     assert total == pytest.approx(0.40)
 
 
-@pytest.mark.parametrize(
-    ("metered", "crash"),
-    [
-        pytest.param(False, False, id="reply"),
-        pytest.param(True, False, id="complete"),
-        pytest.param(False, True, id="crash-after-the-late-bill"),
-    ],
-)
-def test_a_lease_lost_before_the_settle_bills_late_once_and_replays(
-    fresh_store: str, metered: bool, crash: bool
+@pytest.mark.parametrize("metered", [False, True], ids=["reply", "complete"])
+def test_a_lease_that_runs_out_before_the_settle_costs_nothing_while_nobody_takes_the_step(
+    fresh_store: str, metered: bool
 ) -> None:
-    real_settle, real_late = SpendLedger.settle, SpendLedger.settle_late
+    real = SpendLedger._finish
 
-    def settle(self, row_id, **kwargs):
+    def finish(self, *args):
         _expire_lease(fresh_store)
-        return real_settle(self, row_id, **kwargs)
-
-    def late(self, row_id, **kwargs):
-        real_late(self, row_id, **kwargs)
-        raise RunCrash("after-late")
+        return real(self, *args)
 
     calls = {"n": 0}
     script = _Script(["kept-text"])
@@ -997,18 +1051,43 @@ def test_a_lease_lost_before_the_settle_bills_late_once_and_replays(
         return "kept-text"
 
     app = _metered(fresh_store, reply, script if metered else None)
-    with (
-        patch.object(SpendLedger, "settle", settle),
-        patch.object(SpendLedger, "settle_late", late) if crash else nullcontext(),
-        pytest.raises(RunCrash if crash else Fenced),
-    ):
-        app.run("run-a")
     key = "run-a:write:call:1" if metered else "run-a:write"
-    for again in (True, True, False):
+    with patch.object(SpendLedger, "_finish", finish):
+        assert app.run("run-a").outputs["write"] == {"text": "kept-text"}
+    for _ in range(2):
         assert script.n + calls["n"] == 1
-        _assert_one_charge(fresh_store, key, late=True)
-        if again:
-            assert app.run("run-a").outputs["write"] == {"text": "kept-text"}
+        _assert_one_charge(fresh_store, key, late=False)
+        assert app.run("run-a").outputs["write"] == {"text": "kept-text"}
+
+
+@pytest.mark.parametrize("metered", [False, True])
+def test_a_worker_beaten_to_a_step_reserves_nothing(
+    fresh_store: str, monkeypatch: pytest.MonkeyPatch, metered: bool
+) -> None:
+    """A peer stores the step between this worker's check and its reservation, and a start that
+    replays the step then settles any row it finds reserved beside the stored reply."""
+
+    script, steps = _Script(["kept-text"]), (Step("write"), Step("go", wait=True))
+
+    def reply(step) -> str:
+        return (current_model() if metered else script).complete(step.goal)
+
+    app = _metered(fresh_store, reply, script if metered else None, steps=steps)
+    real = SpendLedger.reserve_within
+
+    def beaten(self: SpendLedger, **charge: Any) -> int:
+        monkeypatch.setattr(SpendLedger, "reserve_within", real)
+        assert app.run("run-a").status == "waiting"
+        try:
+            return real(self, **charge)
+        finally:
+            assert app.run("run-a").status == "waiting"
+
+    monkeypatch.setattr(SpendLedger, "reserve_within", beaten)
+    assert app.run("run-a").outputs["write"] == {"text": "kept-text"}
+    assert script.n == 1
+    rows, _total = _spend(fresh_store)
+    assert [(row.status, row.cost_usd) for row in rows] == [("settled", 0.40)]
 
 
 def test_two_resumes_after_expiry_run_once(fresh_store: str) -> None:
@@ -1263,14 +1342,14 @@ def test_a_late_heartbeat_keeps_an_uncontested_lease(tmp_path, monkeypatch) -> N
     path = str(tmp_path / "stall.sqlite")
     clock = {"t": 1_700_000_000.0}
     gate = threading.Lock()
-    real_renew = SpendLedger.renew_hold
+    real_renew = SpendLedger._renew_hold
 
     def renew(self, row_id, token, lease_seconds):
         with gate:
             return real_renew(self, row_id, token, lease_seconds)
 
     _frozen_ledger_clock(monkeypatch, clock)
-    monkeypatch.setattr(SpendLedger, "renew_hold", renew)
+    monkeypatch.setattr(SpendLedger, "_renew_hold", renew)
 
     def reply(step) -> str:
         with gate:
@@ -1395,10 +1474,8 @@ def test_ordinary_settled_calls_are_not_late(fresh_store: str) -> None:
         ledger.close()
     guard = SpendGuard(SpendLedger(store), account_cap=1.0, spend_cap=1.0, max_output_tokens=10)
     try:
-        reserved = guard.authorize(
-            run_id="guarded", provider="fake", model="scripted", input_tokens=1
-        )
-        guard.settle(reserved, model="scripted", input_tokens=1, output_tokens=1)
+        reserved = guard.authorize(run_id="guarded", provider="fake", model="fake", input_tokens=1)
+        guard.settle(reserved, model="fake", input_tokens=1, output_tokens=1)
     finally:
         guard.ledger.close()
     model = FakeLLM([ScriptedTurn(content="Noted")])
@@ -2474,7 +2551,7 @@ def test_the_fake_clock_starts_where_told_refuses_bad_times_and_gives_the_wall_c
         assert nine <= utcnow() < nine + timedelta(minutes=1)
 
     assert abs(utcnow() - datetime.now(UTC)) < timedelta(seconds=5)
-    assert keel.testing.__all__ == ["FakeClock", "fake_clock"]
+    assert {"FakeClock", "fake_clock"} <= set(keel.testing.__all__)
     assert "three days is tested in" in (keel.testing.__doc__ or "")
     with pytest.raises(RuntimeError), fake_clock(datetime(2031, 1, 1, tzinfo=UTC)):
         with fake_clock(datetime(2032, 1, 1, tzinfo=UTC)):

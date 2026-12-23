@@ -9,13 +9,16 @@ reads the same store, task table and token.
 
 from __future__ import annotations
 
+import dataclasses
 import errno
+import functools
 import hmac
 import io
 import json
 import math
 import os
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -45,6 +48,7 @@ from keel.errors import (
     UnknownRun,
     UnknownStep,
     UnknownStore,
+    WrapError,
 )
 from keel.ops.actions import cancel_run, retry_from
 from keel.ops.approval import approve, deny
@@ -58,7 +62,10 @@ from keel.ops.health import (
 from keel.ops.holds import release_stuck_hold
 from keel.ops.learning import label as label_step
 from keel.ops.overview import (
+    RunLine,
     Scan,
+    detail,
+    detailed,
     opened_at,
     recorded_tenant_caps,
     run_lines,
@@ -66,6 +73,7 @@ from keel.ops.overview import (
     tenant_rows,
     window_spend,
 )
+from keel.ops.overview import search as search_runs
 from keel.ops.pause import pause_run, resume_run
 from keel.ops.readmodel import (
     all_run_ids,
@@ -86,13 +94,21 @@ from keel.runtime.queue import enqueue, job_view
 from keel.runtime.run import App
 from keel.runtime.tasks import Task, call_task, result_body
 from keel.serve.options import ServeError, log_internal, log_store_error
-from keel.serve.page import LIST_LIMIT, page_headers, render_overview, render_runs, tenant_filter
+from keel.serve.page import (
+    LIST_LIMIT,
+    bare_failures,
+    overview_lines,
+    page_headers,
+    render_overview,
+    render_runs,
+    tenant_filter,
+)
 from keel.serve.ui.reads import run_cursor, spend_rows
-from keel.serve.ui.run import RunPage, render_page
+from keel.serve.ui.run import RunPage, failed_words, render_page
 from keel.serve.ui.trace import build_trace
 from keel.spend.caps import tightest, window_since
 from keel.store.catalog import NoCatalog, SchemaMismatch
-from keel.store.dialect import is_postgres, missing_relation
+from keel.store.dialect import is_postgres, missing_relation, store_failure
 from keel.store.readonly import ReadStore, open_readonly
 
 if TYPE_CHECKING:
@@ -273,9 +289,14 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as bad:
             self._json(400, {"error": public_message(str(bad))})
         except Exception as exc:
-            # The client sees a generic 500. The type and traceback stay on stderr.
+            # The type and traceback stay on stderr. A failure of the store is 503, so a
+            # client or a proxy tries again; any other is a generic 500.
             log_internal(exc, self.service.store)
-            self._json(500, {"error": "InternalError"})
+            down = _store_down(exc)
+            if down is not None:
+                self._json(503, down, retry_after=_STORE_RETRY_AFTER)
+            else:
+                self._json(500, {"error": "InternalError"})
 
     def _allow(self) -> bool:
         if self.service.token is None:
@@ -331,6 +352,7 @@ class Handler(BaseHTTPRequestHandler):
         slot = False
         unlocked = False
         crashed = False
+        down: dict[str, str] | None = None
         drained = False
         try:
             # A drain that began after the check above runs this request without a slot.
@@ -352,6 +374,7 @@ class Handler(BaseHTTPRequestHandler):
                 # The type and traceback stay on stderr; the body says where to look.
                 log_internal(exc, service.store, service.tenant_of(task, call.run_id))
                 crashed = True
+                down = _store_down(exc)
         finally:
             if slot:
                 service._release_slot()
@@ -359,6 +382,11 @@ class Handler(BaseHTTPRequestHandler):
                 service._unlock(call.run_id)
         # Every reply goes out after the slot is back, so a caller that reads `/pool` next
         # sees it free.
+        if down is not None:
+            # The store failed, not the task: the run goes on from its checkpoints at its
+            # next start.
+            self._json(503, {**down, "run_id": call.run_id}, retry_after=_STORE_RETRY_AFTER)
+            return
         if crashed:
             self._json(500, _internal_error(call.run_id))
             return
@@ -584,15 +612,23 @@ class Handler(BaseHTTPRequestHandler):
         what stopped."""
 
         service = self.service
-        if _no_store(service.store):
-            self._html(render_overview(Scan(), []))
+        trouble = _store_trouble(service)
+        if _no_store(service.store) or (trouble is not None and trouble.word == "no catalog"):
+            self._html(render_overview(Scan(), [], store_notice=_notice(trouble)))
             return
         with open_readonly(service.store, schema=service.schema) as reader:
-            found = scan(reader)
+            # Every run is read, briefly; the runs the page shows are then read in full.
+            found = scan(reader, brief=True)
+            found = detailed(reader, found, overview_lines(found))
             caps = _tenant_caps(service, found.tenant_caps)
             windows = window_spend(reader, caps)
         rows = tenant_rows(found.runs, caps, found.tenant_totals, windows, found.tenant_today)
-        self._html(render_overview(found, rows, stale_after=_stale_after()))
+        why = {line.run_id: self._why(line) for line in bare_failures(found)}
+        self._html(
+            render_overview(
+                found, rows, stale_after=_stale_after(), why=why, store_notice=_notice(trouble)
+            )
+        )
 
     def _health(self) -> None:
         """``GET /health``: when tick last read the store, which runs are stuck and which
@@ -600,12 +636,20 @@ class Handler(BaseHTTPRequestHandler):
         would exit 1. It is for monitoring; ``GET /healthz`` is the probe."""
 
         service = self.service
-        if _no_store(service.store):
-            body = Health(True, None, None, False, _stale_after(), store="missing").body()
-            self._json(200, body)
-            return
-        with open_readonly(service.store, schema=service.schema) as reader:
-            found = check_health(reader, stale_after=_stale_after())
+        trouble = _store_trouble(service)
+        if _no_store(service.store) or (trouble is not None and trouble.word == "no catalog"):
+            word, detail, ok = ("missing", None, True) if trouble is None else trouble
+            found = Health(ok, None, None, False, _stale_after(), store=word, store_detail=detail)
+        else:
+            with open_readonly(service.store, schema=service.schema) as reader:
+                found = check_health(reader, stale_after=_stale_after())
+            if trouble is not None:
+                found = dataclasses.replace(
+                    found,
+                    ok=found.ok and trouble.ok,
+                    store=trouble.word,
+                    store_detail=trouble.detail,
+                )
         self._json(200 if found.ok else 503, found.body())
 
     def _runs_page(self) -> None:
@@ -616,19 +660,35 @@ class Handler(BaseHTTPRequestHandler):
         chosen = {
             name: query.get(name, [""])[-1].strip()[:200] for name in ("status", "tenant", "q")
         }
-        found = Scan()
-        if not _no_store(service.store):
-            with open_readonly(service.store, schema=service.schema) as reader:
-                found = scan(reader)
-        page = render_runs(
-            found,
+        show = functools.partial(
+            render_runs,
             status=chosen["status"],
             tenant=tenant_filter(chosen["tenant"]),
             query=chosen["q"],
             offset=_offset(urlparse(self.path).query),
             limit=LIST_LIMIT,
+            why=self._why,
         )
+        if _no_store(service.store):
+            self._html(show(Scan()))
+            return
+        with open_readonly(service.store, schema=service.schema) as reader:
+            # Every run is read, briefly: the filters and the counts are those of the whole
+            # store. Only a text search and the page shown read runs in full.
+            found = scan(reader, brief=True)
+            page = show(
+                found,
+                search=lambda lines, text: search_runs(reader, found, lines, text),
+                detail=lambda lines: detail(reader, lines),
+            )
         self._html(page)
+
+    def _why(self, line: RunLine) -> str:
+        """Why a failed run failed, from its report: a wrapped run's own error has its words
+        on the failed try, not on the run a list reads."""
+
+        report = run_report(self.service.store, line.run_id, schema=self.service.schema)
+        return failed_words(report, step_list=bool(line.task))
 
     def _html(self, page: str, *, found: bool = True) -> None:
         self._send(
@@ -801,6 +861,8 @@ _RUN_ERROR_STATUS: tuple[tuple[type[BaseException], int], ...] = (
     (LoopLimit, 429),
     (PermissionDenied, 403),
     (PolicyError, 422),
+    # The task cannot run as it was started, such as a wrapped loop in a named schema.
+    (WrapError, 422),
     # The store is at another catalog version, or a policy found no store.
     (SchemaMismatch, 503),
 )
@@ -919,6 +981,109 @@ def _offset(query: str) -> int:
 
 def _no_store(store: str) -> bool:
     return not is_postgres(store) and not os.path.isfile(store)
+
+
+# Seconds a client waits before it asks again after a store failure.
+_STORE_RETRY_AFTER = 5
+
+
+def _store_down(exc: BaseException) -> dict[str, str] | None:
+    """The ``503`` body for a failure that is the store's, or None for any other error.
+
+    A SQLite failure is worded in full (read-only, locked, not a database): its text names
+    no host and no credential. For Postgres the body says only that the store did not
+    answer; the driver's words stay in the server log.
+    """
+
+    if store_failure(None, exc) is None:
+        return None
+    if isinstance(exc, sqlite3.Error):
+        detail = store_failure(None, exc) or ""
+    else:
+        detail = (
+            "The store did not answer or refused this request, so it was not completed. "
+            "The reason is in the server log. Try again once the store is back."
+        )
+    return {"error": "StoreUnavailable", "detail": detail}
+
+
+class _Trouble(NamedTuple):
+    """A fault the server found with its store: the ``store`` word of ``GET /health``, what
+    to do about it, and whether the server is still healthy with it."""
+
+    word: str
+    detail: str
+    ok: bool
+
+
+def _creates_store(service: Service) -> bool:
+    """True when a run started here creates a store that is not there: no policy is in
+    force (with one, only ``keel migrate`` creates), and the store was never seen."""
+
+    if service._store_seen:
+        return False
+    if os.environ.get("KEEL_POLICY") or os.environ.get("KEEL_ROLE"):
+        return False
+    return not any(
+        isinstance(task, App) and task.policy is not None for task in service.tasks.values()
+    )
+
+
+def _has_catalog(service: Service) -> bool:
+    try:
+        with open_readonly(service.store, schema=service.schema) as reader:
+            reader.fetchone("SELECT 1 FROM schema_migrations LIMIT 1")
+    except Exception as err:
+        if missing_relation(err):
+            return False
+        raise
+    return True
+
+
+def _store_trouble(service: Service) -> _Trouble | None:
+    """What is wrong with the store itself, or None.
+
+    A store that is not there yet is no fault on a server whose first run creates it. It is
+    one once this server has read the store (the file was moved or deleted under it), or
+    under a policy, where nothing but ``keel migrate`` creates a store: every start would
+    answer ``503``. The same holds for a store with no catalog. A SQLite file this user may
+    not write is a fault on a server that runs tasks.
+    """
+
+    store = service.store
+    migrate = "Put the store back, or run keel migrate --store on it and start again."
+    if _no_store(store):
+        if _creates_store(service):
+            return None
+        was = "is gone" if service._store_seen else "does not exist"
+        return _Trouble(
+            "missing", f"The store file {was}, and nothing here creates it. {migrate}", False
+        )
+    if not _has_catalog(service):
+        if _creates_store(service):
+            return _Trouble(
+                "missing", "The store has no Keel tables yet; the first run creates them.", True
+            )
+        return _Trouble(
+            "no catalog",
+            f"The store has no Keel tables, and nothing here creates them. {migrate}",
+            False,
+        )
+    service._store_seen = True
+    if not is_postgres(store) and store != ":memory:":
+        folder = os.path.dirname(os.path.abspath(store))
+        if not (os.access(store, os.W_OK) and os.access(folder, os.W_OK)):
+            return _Trouble(
+                "read-only",
+                "The store file or its folder is read-only for the user this server runs as: "
+                "runs cannot start and decisions cannot be stored. Reads still work.",
+                not service.tasks,
+            )
+    return None
+
+
+def _notice(trouble: _Trouble | None) -> str | None:
+    return None if trouble is None or trouble.ok else trouble.detail
 
 
 def _store_answers(service: Service) -> bool:
@@ -1184,7 +1349,9 @@ class RequestTable:
     ``admit`` holds the count under ``limit``, so slow clients cannot take an unbounded number
     of threads. Connections that have not sent a whole request yet may hold at most half of
     ``limit``, so a client with no token that never finishes a request cannot lock out the
-    operators. ``finish`` is the bounded wait of a shutdown.
+    operators. A connection over that half has a second to send its request, and gives its
+    place to a new connection when the table is full: reopening such sockets every second
+    cannot keep the other half taken. ``finish`` is the bounded wait of a shutdown.
     """
 
     def __init__(self, limit: int) -> None:
@@ -1194,15 +1361,31 @@ class RequestTable:
         self._threads: dict[socket.socket, threading.Thread | None] = {}
         self._in_task: set[socket.socket] = set()
         self._unsent: set[socket.socket] = set()
+        # Over the unsent share and still sending their request, oldest first.
+        self._over: dict[socket.socket, None] = {}
+        # Told to go by ``admit``; their threads are ending and no longer count.
+        self._dropped: set[socket.socket] = set()
 
     def admit(self, sock: socket.socket) -> bool:
-        """Count ``sock`` as served, or return False when ``limit`` connections already are."""
+        """Count ``sock`` as served, or return False when ``limit`` connections already are.
 
+        When the table is full and a connection over the unsent share has still not sent its
+        request, the oldest such connection is answered ``503`` and closed, and ``sock``
+        takes its place. A connection whose whole request has arrived is never dropped.
+        """
+
+        victim = None
         with self._guard:
-            if len(self._threads) >= self.limit:
-                return False
+            if len(self._threads) - len(self._dropped) >= self.limit:
+                victim = next(iter(self._over), None)
+                if victim is None:
+                    return False
+                del self._over[victim]
+                self._dropped.add(victim)
             self._threads[sock] = None
-            return True
+        if victim is not None:
+            _drop_unsent(victim)
+        return True
 
     def waiting(self, sock: socket.socket) -> bool:
         """``sock`` is waiting for its next request. True when it is over the unsent share,
@@ -1215,6 +1398,8 @@ class RequestTable:
             over = len(self._unsent) >= self.unsent_limit
             if not over:
                 self._unsent.add(sock)
+            elif sock not in self._dropped:
+                self._over[sock] = None
             return over
 
     def ready(self, sock: socket.socket) -> None:
@@ -1222,6 +1407,7 @@ class RequestTable:
 
         with self._guard:
             self._unsent.discard(sock)
+            self._over.pop(sock, None)
 
     def started(self, sock: socket.socket) -> None:
         with self._guard:
@@ -1233,10 +1419,12 @@ class RequestTable:
             self._threads.pop(sock, None)
             self._in_task.discard(sock)
             self._unsent.discard(sock)
+            self._over.pop(sock, None)
+            self._dropped.discard(sock)
 
     def count(self) -> int:
         with self._guard:
-            return len(self._threads)
+            return len(self._threads) - len(self._dropped)
 
     @contextmanager
     def in_task(self, sock: socket.socket) -> Iterator[None]:
@@ -1439,6 +1627,21 @@ _BUSY = (
     b"\r\n"
     b'{"error": "Busy"}'
 )
+
+
+def _drop_unsent(sock: socket.socket) -> None:
+    """Answer ``503`` to a connection that has not sent its request and end it, from the
+    accept thread: nothing here waits on the client, and its own thread then reads the end
+    of the connection and finishes."""
+
+    try:
+        sock.send(_BUSY, getattr(socket, "MSG_DONTWAIT", 0))
+    except OSError:
+        pass
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
 _HEALTHY_HEAD = (

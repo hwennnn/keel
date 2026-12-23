@@ -74,7 +74,7 @@ from keel.spend.caps import (
     window_start,
 )
 from keel.spend.guard import DEFAULT_MAX_OUTPUT_TOKENS, SpendGuard, estimate_input_tokens
-from keel.spend.ledger import LateBill, SpendLedger
+from keel.spend.ledger import LateBill, SpendLedger, bill_late
 from keel.spend.pricing import (
     HAIKU,
     SONNET,
@@ -85,7 +85,7 @@ from keel.spend.pricing import (
     require_price,
 )
 from keel.store.db import Store
-from keel.store.dialect import counted_since
+from keel.store.dialect import counted_since, utc_time
 from keel.store.readonly import open_readonly
 from keel.testing import fake_clock
 from keel.wrappers.middleware import wrap
@@ -250,7 +250,7 @@ _PRICE = 0.20
 class _PricedAboveItsEstimate:
     """A client whose every call the provider prices at $0.20, far above its estimate."""
 
-    model = "claude-3-5-haiku-20241022"
+    model = "claude-opus-4-1"
 
     def __init__(self) -> None:
         self.calls = 0
@@ -535,8 +535,8 @@ def test_a_late_bill_settled_by_update_counts_in_the_window_it_settled_in(
         marked, taken, _ = (_reserve(ledger, 0.3, n, account_cap=DAILY, lease=5) for n in range(3))
         clock.advance(minutes=10)  # the next day; each call returns after its lease
         assert ledger.settle_late(marked, owner_token="t0", cost_usd=0.3)
-        assert ledger.settle_late(taken, cost_usd=0.3)
-        ledger.charge_stored(LateBill("r", "anthropic", "m", "s2", 0.3))
+        assert ledger.settle_stored(taken, owner_token="t1", cost_usd=0.3)
+        bill_late(ledger, LateBill("r", "anthropic", "m", "s2#late", 0.3), None)
         today = ledger._sum(since=window_since(DAILY))
         assert today == pytest.approx(0.9)
         # The day before no longer counts them: each counts once, in the day it settled.
@@ -569,7 +569,7 @@ def test_a_row_settled_in_the_first_second_of_the_window_counts(tmp_path: Path) 
         ledger.settle(row, input_tokens=1, output_tokens=1, cost_usd=0.4, owner_token="t0")
         assert ledger._sum(since=window_since(DAILY)) == pytest.approx(0.4)
     # Postgres orders text by the database's collation, so it compares timestamps there.
-    assert "CAST(at AS timestamptz) >= CAST(? AS timestamptz)" in counted_since(True)
+    assert f"{utc_time('at', True)} >= CAST(? AS timestamptz)" in counted_since(True)
     # SQLite orders text by its bytes: a whole second sorts before its fractions.
     midnight = "2027-03-02T00:00:00+00:00"
     assert "2027-03-02T00:00:00.123+00:00" >= midnight
@@ -587,6 +587,13 @@ class _Row:
     admitted: float = 0.0
     continuous: bool = True
     settled_at: datetime | None = None
+
+
+def test_a_cap_reads_its_dollars_as_usd() -> None:
+    cap = Cap(5.0, per="day")
+    assert cap.usd == 5.0 == float(cap)
+    assert type(cap.usd) is float
+    assert copy.deepcopy(cap).usd == 5.0
 
 
 def _window_property(tmp_path: Path, seed: int, per: str, holder: str) -> None:
@@ -1254,14 +1261,14 @@ def test_the_policy_caps_hold_a_run_whatever_its_model(
         assert settled <= limit
 
 
-def test_prices_match_the_2026_11_22_card() -> None:
+def test_prices_match_the_providers_pages_read_on_2026_12_23() -> None:
     assert cost_usd(HAIKU, 1_000_000, 0) == pytest.approx(0.50)
     assert cost_usd(HAIKU, 10_000, 20_000) == pytest.approx((10_000 * 0.10 + 20_000 * 0.50) / 1e6)
     assert cost_usd(HAIKU, 100_001, 1_000) == pytest.approx((100_001 * 0.50 + 1_000 * 2.50) / 1e6)
     assert cost_usd(SONNET, 1_000_000, 1_000_000) == pytest.approx(12.0)
     assert cost_usd("claude-opus-5-5", 1_000_000, 0) == pytest.approx(4.0)
     # An unknown id pays the highest listed base rate, not zero.
-    assert cost_usd("gpt-4o-mini", 1_000_000, 0) == pytest.approx(15.0)
+    assert cost_usd("gpt-9-unheard-of", 1_000_000, 0) == pytest.approx(15.0)
 
 
 def test_concurrent_callers_cannot_reserve_past_the_cap(tmp_path: Path) -> None:

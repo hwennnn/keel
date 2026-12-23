@@ -262,15 +262,15 @@ def _die_before_recording(patch: pytest.MonkeyPatch, step: str) -> None:
 
 
 def _die_before_checkpoint(patch: pytest.MonkeyPatch, step: str) -> None:
-    """Kill the worker after ``step``'s model call is settled, before its checkpoint is stored."""
-    real = Idempotency.once
+    """Kill the worker where ``step``'s reply would be stored: its call is billed all the same."""
+    real = Idempotency.once_in
 
-    def once(self, key, fn):
+    def once_in(self, conn, key, fn):
         if key.endswith(f":{step}"):
             raise Killed
-        return real(self, key, fn)
+        return real(self, conn, key, fn)
 
-    patch.setattr(Idempotency, "once", once)
+    patch.setattr(Idempotency, "once_in", once_in)
 
 
 def _crash(case: _Onboarding, monkeypatch, dies=_die_before_recording, step="draft_welcome"):

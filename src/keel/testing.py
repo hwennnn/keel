@@ -1,5 +1,8 @@
 """Helpers for testing a workflow built on Keel. Public: import them from ``keel.testing``.
 
+The scripted models (``FakeLLM``, ``FakeMessages``, ``FakeOpenAI``, ``ScriptedTurn``,
+``ToolCall``, ``ScriptExhausted``) import from here as well as from ``keel``.
+
 ``fake_clock`` gives a test a clock it moves by hand, so a wait of three days is tested in
 milliseconds::
 
@@ -36,8 +39,22 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 from keel._clock import override_clock
+from keel.errors import ScriptExhausted
+from keel.llm.fake import FakeLLM, FakeMessages, FakeOpenAI, ScriptedTurn
+from keel.llm.types import ToolCall
 
-__all__ = ["FakeClock", "fake_clock"]
+# The scripted models are exported from ``keel`` itself; they are here too, so a test's
+# helpers all import from one module.
+__all__ = [
+    "FakeClock",
+    "FakeLLM",
+    "FakeMessages",
+    "FakeOpenAI",
+    "ScriptExhausted",
+    "ScriptedTurn",
+    "ToolCall",
+    "fake_clock",
+]
 
 
 class FakeClock:

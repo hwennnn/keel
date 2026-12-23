@@ -67,7 +67,9 @@ is the list `FakeLLM` takes for one transcript: the turn returned is chosen by h
 assistant messages the request's `messages` hold, so a replayed or retried request gets
 the same turn again. A request that does not extend the one before it, such as a trimmed
 history or a helper call with a conversation of its own, gets the next turn in call
-order, so script the turns in the order the loop asks for them. A turn's `content`
+order, so script the turns in the order the loop asks for them. Start a run again with
+a new fake and the same whole script: a wrapped client shows the fake the turns it
+replayed, so the first live request gets the turn after them. A turn's `content`
 becomes a `text` block, and each of its
 `tool_calls` a `tool_use` block whose `input` is the call's JSON `arguments`;
 `stop_reason` is `tool_use` when the turn has calls, else `end_turn`.
@@ -85,7 +87,7 @@ from keel import FakeOpenAI
 class FakeOpenAI(
     turns: Sequence[ScriptedTurn],
     *,
-    model: str = 'gpt-5-mini',
+    model: str = 'gpt-6-luna',
     awaitable: bool = False,
 )
 ```
@@ -97,7 +99,8 @@ is the same thing for an Anthropic loop. `client.chat.completions.create(...)` r
 the turn chosen by how many assistant messages the request's `messages` hold, so a
 replayed or retried request gets the same turn again; a request that does not extend the
 one before it (a trimmed history, a helper call with a conversation of its own) gets the
-next turn in call order. `client.responses.create(...)`
+next turn in call order. Start a run again with a new fake and the same whole script:
+the wrapped client shows the fake the turns it replayed. `client.responses.create(...)`
 chooses by `previous_response_id` (the turn after the one that id names), else by how
 many assistant messages and function calls `input` holds. A turn's `tool_calls`
 become `tool_calls` on the chat message, or `function_call` items in the Responses
@@ -118,6 +121,15 @@ class ScriptedTurn(content: str = '', tool_calls: tuple[ToolCall, ...] = ())
 ```
 
 One canned assistant turn. `tool_calls` empty means a final answer.
+
+### `ScriptExhausted`
+
+```python
+from keel import ScriptExhausted
+class ScriptExhausted(KeelError, RuntimeError)
+```
+
+The transcript asked for a turn the script does not contain.
 
 ### `ToolCall`
 

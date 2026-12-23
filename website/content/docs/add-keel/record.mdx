@@ -11,7 +11,7 @@ A plain loop leaves only the logs you wrote. A wrapped loop stores each model tu
 
 The record needs no extra code: a loop wrapped as in [Add Keel to your agent](/docs/add-keel) already has one. To have something to read, this agent's policy does not allow `mail`, so the run is refused at `send`:
 
-<include cwd lang="python" meta='title="docs/snippets/add_record.py"'>../docs/snippets/add_record.py#after</include>
+<include cwd lang="python" meta='title="docs/snippets/add_record.py (wrap the loop)"'>../docs/snippets/add_record.py#after</include>
 
 ## Read it
 
@@ -27,7 +27,7 @@ From a shell, `keel runs show` prints the same run:
 
 <include cwd lang="text" meta='title="keel runs show email-ana --store PATH"'>../docs/snippets/add_record.show.out</include>
 
-The complete file is [`docs/snippets/add_record.py`](https://github.com/hwennnn/keel/blob/main/docs/snippets/add_record.py).
+The file keeps its store in a temporary folder. To read the run from a shell afterwards, set `STORE` to a path of your own. The complete file is [`docs/snippets/add_record.py`](https://github.com/hwennnn/keel/blob/main/docs/snippets/add_record.py).
 
 ## Ways to read a run
 

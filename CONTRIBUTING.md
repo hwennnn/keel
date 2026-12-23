@@ -16,28 +16,20 @@ install does not mix with another copy of the package:
 
 ```bash
 python -m venv .venv
-.venv/bin/pip install -e ".[dev,serve,temporal,postgres,otel]"
+.venv/bin/pip install -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
 ```
 
 `dev` is pytest, pytest-asyncio, pytest-timeout, pytest-xdist,
-hypothesis, ruff, mypy, hatchling, and build. The test suite imports
-`temporalio`, and the type check reads the types of `temporalio` and
-`psycopg`, so install the `temporal` and `postgres` extras too. The
-`otel` extra runs the telemetry tests. Without it they skip.
+hypothesis, ruff, mypy, hatchling, and build. The other extras in that line
+are what CI's `test` job installs, and the suite needs them all: some tests
+import `temporalio`, the provider SDKs or `pydantic` and fail without them.
 
-The other extras are optional, and the tests that need one skip without
-it:
-
-| Extra | What it installs | What reads it |
-| --- | --- | --- |
-| `anthropic`, `openai` | The provider SDKs, for a caller who passes an SDK client of their own to `wrap_messages` or `wrap_openai`. | `tests/money/test_provider_calls.py`, and `provider_client()`, which returns the official SDK client. |
-| `pydantic-ai`, `langgraph`, `openai-agents` | The agent SDKs that `keel.integrations` adapts. | `tests/loop/test_integrations.py` and `examples/integrations/`. |
-| any extra that brings `pydantic` (`anthropic`, `openai`, the agent SDKs) | pydantic. | `tests/tools/test_replay.py`, which replays a pydantic `ValidationError`. |
-
-To work on an adapter, install its extra as well:
+The agent SDKs (`pydantic-ai`, `langgraph`, `openai-agents`) are optional.
+`tests/loop/test_integrations.py` skips without them. To work on an adapter,
+install its extra as well:
 
 ```bash
-.venv/bin/pip install -e ".[dev,serve,temporal,postgres,pydantic-ai,langgraph,openai-agents]"
+.venv/bin/pip install -e ".[dev,serve,temporal,postgres,anthropic,otel,pydantic-ai,langgraph,openai-agents]"
 ```
 
 No API key is required. Tests and the examples use a scripted
@@ -82,6 +74,26 @@ CI (`.github/workflows/ci.yml`) has three jobs:
 | `lint` | `ruff check .`, `ruff format --check .` and `mypy`, once, on Python 3.12. The other two jobs wait for it. |
 | `test` | `pytest -n 4 --dist worksteal --durations=15` on Python 3.11, 3.12, 3.13 and 3.14, with the `anthropic` and `openai` extras. On 3.12 the suite runs against SQLite and a Postgres service together, then `KEEL_TEST_PACKAGING=1 pytest -m packaging`; on the others, against SQLite. On 3.14 it also runs `tests/money/test_provider_calls.py` with `-X thread_inherit_context=1`. |
 | `adapters` | Installs the three agent SDK extras, runs mypy on the three adapter modules, and runs their tests. |
+
+Two more workflows run only when a file they check changes:
+
+| Workflow | What it checks |
+| --- | --- |
+| `upgrade.yml` | Stores written by each released Keel, from PyPI, go on under this checkout, on SQLite and Postgres. |
+| `lowest.yml` | The documented programs and the provider tests pass on the oldest dependency versions `pyproject.toml` allows. |
+
+After a change to the store, or to how a step, an approval or a wait is named,
+run the upgrade test yourself. It installs from PyPI, so the default `pytest`
+skips it:
+
+```bash
+KEEL_TEST_UPGRADE=1 .venv/bin/pytest -m upgrade tests/upgrade
+```
+
+What a release may change is on the
+[Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility)
+page. A breaking change goes under "Changed" in the changelog, with what to do,
+and a public name raises `DeprecationWarning` for a minor release before it goes.
 
 The Python versions are the classifiers in `pyproject.toml`;
 `tests/docs/test_docs.py` fails when the two lists differ.
@@ -271,9 +283,17 @@ python -m scripts.gen_snippet_outputs
 pytest tests/docs/test_docs.py
 ```
 
+The script runs every snippet, so a few outputs change only in a time or an id.
+Do not commit those.
+
+In a page, the title of an included block is the file's path in the
+repository. When the block is one region of the file, add the part's name in
+brackets: `docs/snippets/pending.py (read the requests)`. The site links the
+title to the file.
+
 Public means a name on the Python API page. To make a name public, add
 it to `scripts/gen_api_mdx.py` and regenerate the page; a name that is
-not there can change in a 0.x release.
+not there is internal and can change in any release.
 
 `python -m scripts.gen_api_mdx` regenerates the Python API page from
 the docstrings, and `python -m scripts.gen_spend_svg` regenerates the

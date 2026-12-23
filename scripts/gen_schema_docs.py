@@ -12,17 +12,33 @@ import re
 import sys
 from pathlib import Path
 
-from keel.store.catalog import MIGRATIONS_DDL, POSTGRES_DDL, ddl
+from keel.store.catalog import MIGRATIONS_DDL, POSTGRES_DDL, ddl, totals_ddl
 
 DOC = Path(__file__).resolve().parents[1] / "website/content/docs/reference/schema.mdx"
-_TABLE = re.compile(r"CREATE TABLE IF NOT EXISTS (\w+) \((.*)\)\s*$", re.DOTALL)
+_TABLE = re.compile(r"CREATE TABLE (?:IF NOT EXISTS )?(\w+) \((.*)\)\s*$", re.DOTALL)
+# A key over several columns, which is not a column.
+_TABLE_KEY = re.compile(r", PRIMARY KEY \([^)]*\)\s*$")
 _INDEX = re.compile(r"CREATE (?:UNIQUE )?INDEX IF NOT EXISTS \w+ ON (\w+)")
 _BLOCK = re.compile(r"(\[//\]: # \(columns:(\w+)\)\n).*?(\[//\]: # \(/columns:\2\))", re.DOTALL)
 
 
 def _columns(body: str) -> list[tuple[str, str]]:
+    body = _TABLE_KEY.sub("", body)
     parts = [" ".join(part.split()) for part in body.split(",")]
     return [tuple(part.split(" ", 1)) for part in parts if part]
+
+
+def _made() -> list[tuple[str, str]]:
+    """The tables and indexes of the spend totals on SQLite, without their triggers, and what
+    Postgres has for each: ``""`` for a table it does not have."""
+
+    def named(postgres: bool) -> dict[str, str]:
+        made = totals_ddl(postgres=postgres)
+        found = [(_TABLE.match(one) or _INDEX.match(one), one) for one in made]
+        return {match.group(1): one for match, one in found if match is not None}
+
+    there = named(postgres=True)
+    return [(one, there.get(name, "")) for name, one in named(postgres=False).items()]
 
 
 def tables() -> dict[str, str]:
@@ -30,12 +46,23 @@ def tables() -> dict[str, str]:
 
     columns: dict[str, list[tuple[str, str, str]]] = {}
     indexes: dict[str, list[str]] = {}
+    keys: dict[str, str] = {}
+    sqlite_only: set[str] = set()
     sqlite = (MIGRATIONS_DDL, *ddl(postgres=False))
     postgres = (MIGRATIONS_DDL, *ddl(postgres=True))
-    for lite, pg in zip(sqlite, postgres[: len(sqlite)], strict=True):
+    pairs = [
+        *zip(sqlite, postgres[: len(sqlite)], strict=True),
+        *_made(),
+    ]
+    for lite, pg in pairs:
         table = _TABLE.match(lite)
         if table is not None:
-            pg_columns = _columns(_TABLE.match(pg).group(2))
+            key = _TABLE_KEY.search(table.group(2))
+            if key is not None:
+                keys[table.group(1)] = key.group().lstrip(", ").strip()
+            pg_columns = _columns(_TABLE.match(pg or lite).group(2))
+            if not pg:
+                sqlite_only.add(table.group(1))
             columns[table.group(1)] = [
                 (name, kind, pg_kind)
                 for (name, kind), (_same, pg_kind) in zip(
@@ -52,7 +79,11 @@ def tables() -> dict[str, str]:
         lines = ["| Column | SQLite | Postgres |", "| --- | --- | --- |"]
         for column, kind, pg_kind in rows:
             shown = "same" if pg_kind == kind else f"`{pg_kind}`"
+            if name in sqlite_only:
+                shown = "no such table"
             lines.append(f"| `{column}` | `{kind}` | {shown} |")
+        if name in keys:
+            lines += ["", f"Key: `{keys[name]}`"]
         for statement in indexes.get(name, []):
             lines.append("")
             note = " (Postgres only)" if statement in POSTGRES_DDL else ""

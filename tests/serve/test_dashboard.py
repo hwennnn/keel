@@ -962,27 +962,68 @@ def test_the_overview_counts_statuses_and_lists_what_needs_a_person(
     # One tile per status, so they add up to the runs: a paused run is not counted again.
     assert sum(tiles.values()) == 16
     waiting_tile = page.split("<span class='badge s-waiting'>", 1)[1].split("</a>", 1)[0]
-    assert "1 of them paused" in waiting_tile
+    assert "1 paused" in waiting_tile
+    # When tick last read the store is beside the title, as health.
+    head = page.split("<div class='head over'>", 1)[1].split("<nav class='tiles'", 1)[0]
+    assert "<span class='badge s-ok'>tick ok</span>" in head and "Last tick 3 min ago." in head
 
     waiting = _section(page, "Needs a person")
     for run_id in ("email-jon", "email-kit", "email-mia"):
         assert f"/ui/runs/{run_id}" in waiting
     assert "review.send.0" in waiting  # a wrapped loop's send waits on its own approval
-    assert re.search(r"in 4\d h", waiting)
+    assert re.search(r"in 4\d h<div class='small'>\w+ \d+, \d\d:\d\d UTC</div>", waiting)
     assert "email-ana" not in waiting
+    # The call as lines an approver reads: the tool, then each argument by name, in order.
+    words = _text(waiting)
+    assert "review of send paused to kit@cedarline.example subject A quick note for Kit" in words
+    assert "body Hi Mia, I saw your company's news. Happy to help if it is useful." in words
+    assert "<dt>to</dt><dd title='mia@northgate.example'>mia@northgate.example</dd>" in waiting
+    assert '{"' not in html.unescape(waiting)
+    # A step list's approval has no call: it says whose step it is.
+    assert "review a step of follow_up · contact: jon" in words
 
     spend = _text(_section(page, "Spend by tenant"))
     assert "north 6 runs" in spend and "south 9 runs" in spend and "trial 1 run" in spend
     assert "$0.06 of $0.07" in spend and "$0.01 of $0.07" in spend
-    assert "$0.10 of $0.60 a day (UTC)" in spend and "$0.11 in all" in spend
+    assert "$0.07 of $0.60 a day (UTC)" in spend and "$0.11 in all" in spend
+    # Each figure says the time it covers.
+    assert "$0.06 of $0.07 in all" in spend and "Today is since midnight UTC." in spend
 
-    stopped = _section(page, "Recent refusals and failures")
+    stopped = _section(page, "Stopped, and why")
     assert "system &#39;mail&#39; is not allowed to write" in stopped
     assert "exceeds the tenant cap" in stopped and "exceeds the spend cap" in stopped
     assert "s-cap" in stopped and "loop limit" in stopped
-    assert "MailDown" in stopped and "MailDown:" not in stopped
+    # A wrapped run's own error reads as its run page says it: the step, the words, the name.
+    assert "send failed: the mail server answered 503 (MailDown)." in _text(stopped)
     assert "denied by sam: wrong tone" in stopped
     assert "email-fay" not in stopped
+    # The newest stop first.
+    assert re.findall(r"/ui/runs/(email-\w+)'", stopped) == [
+        "email-di",
+        "email-ed",
+        "email-ida",
+        "email-quin",
+        "email-gus",
+        "email-cy",
+    ]
+
+    # The latest runs say what became of each and no more: why is in the card beside them.
+    latest = _section(page, "Latest runs")
+    assert re.findall(r"/ui/runs/(email-\w+)'", latest)[:5] == [
+        "email-mia",
+        "email-nia",
+        "email-lou",
+        "email-kit",
+        "email-jon",
+    ]
+    assert "MailDown" not in latest and "BudgetExceeded" not in latest
+    assert "<span class='badge s-done'>done</span>" in latest
+    # An amount under a cent reads down the column, and its cell keeps the amount.
+    assert re.search(
+        r"<td class='num' title='\$0\.0000\d+ of its \$0\.05 cap'>&lt;\$0\.01</td>", latest
+    )
+    listed = _fetch(base, "/ui/runs?q=email-ida")[1]
+    assert "send failed: the mail server answered 503 (MailDown)." in _text(listed)
 
     # The root path opens the same overview.
     root = _html(base, "/")
@@ -1078,7 +1119,7 @@ def test_the_run_list_pages_and_keeps_its_filters() -> None:
     last = render_runs(found, tenant="a b", limit=2, offset=2, now=now)
     assert re.findall(r"/ui/runs/(r-\d+)'", last) == ["r-05"]
     assert "<a href='/ui/runs?tenant=a+b'>Previous</a>" in last and "Next</a>" not in last
-    assert "reading the first 7" in render_overview(Scan(lines, 9), [], now=now)
+    assert "reading the newest 7" in render_overview(Scan(lines, 9), [], now=now)
     assert [line.run_id for line in filter_runs(lines, tenant="c", query="R-04")] == ["r-04"]
 
 
@@ -1094,7 +1135,40 @@ def test_a_paused_run_is_counted_once_in_the_status_tiles() -> None:
     # Paused is not a status: each paused run stays in its own status's tile, once.
     assert sum(int(count) for count, _word in tiles) == 3
     assert "paused" not in [word for _count, word in tiles]
-    assert page.count("1 of them paused") == 2
+    assert page.count("<span class='small of'>1 paused</span>") == 2
+
+
+def test_an_approval_summary_is_lines_cut_at_a_word() -> None:
+    from keel.serve.page import _call_lines
+    from keel.serve.ui.parts import _first_line, usd_cell
+
+    assert _first_line("Hi Kit,\n\nmore") == "Hi Kit…"
+    assert _first_line("  one   two  ") == "one two"
+    assert _first_line("alpha beta gamma delta", 12) == "alpha beta…"
+    assert _first_line("x" * 30, 10) == "x" * 9 + "…"
+    assert _first_line("\n \n") == ""
+    call = {
+        "tool": "refund",
+        "arguments": {"order": "A-17", "amount": 900.0, "lines": [1, 2], "a": 1, "b": 2},
+        "shows": {"to": "sam@example.com"},
+    }
+    found = _call_lines(call)
+    assert found is not None and found["tool"] == "refund"
+    assert found["args"] == [
+        ("order", "A-17"),
+        ("amount", "900.0"),
+        ("lines", "[1, 2]"),
+        ("a", "1"),
+    ]
+    assert found["shows"] == [] and found["has_shows"] and found["more"] == 2
+    assert _call_lines(None) is None and _call_lines({"reads": {}}) is None
+    shown = _call_lines({"tool": None, "shows": {"to": "田中様"}})
+    assert shown is not None and shown["tool"] is None and shown["shows"] == [("to", "田中様")]
+
+    # A list cell rounds to the cent; under a cap of less than a cent it keeps its digits.
+    assert usd_cell(0.0000601, 0.05) == "<$0.01" and usd_cell(0.0100214, 0.05) == "$0.01"
+    assert usd_cell(0) == "$0.00" and usd_cell(0.006) == "<$0.01"
+    assert usd_cell(0.0001, 0.00025) == "$0.0001"
 
 
 _STATUS_PAGES = {
@@ -1346,7 +1420,10 @@ def test_refused_failed_crashed_paused_and_cancelled_run_pages(seeded) -> None:
     listed = _fetch(base, "/ui/runs?status=denied")[1]
     assert "<span class='badge s-denied'>by the allow list</span>" in listed
     assert "<span class='badge s-denied'>by a person</span>" in listed
-    assert "data-node='n-tool-company_news-0'" not in crashed
+    # The search it was killed in is listed as started, with the dollars it still holds.
+    killed = _row(crashed, "n-tool-company_news-0")
+    assert "<span class='badge s-started'>started</span>" in killed and "+$0.01 held" in killed
+    assert "Started, no outcome yet." in _text(_panel(crashed, "n-tool-company_news-0"))
 
     paused = _fetch(base, "/ui/runs/email-kit")[1]
     assert "<b>Paused</b> by ops-oncall: Hold outreach" in paused
@@ -1477,12 +1554,14 @@ def test_a_decided_approval_says_who_decided_and_offers_no_decision(
     listed = _text(_fetch(base, "/ui/runs?q=email-mia")[1])
     assert "decided, goes on at its next start" in listed
 
-    # A denial of a step list's approval: a worker or tick starts it.
+    # A denial of a step list's approval: tick or a POST /runs starts it, and no worker of
+    # this server does on its own.
     asked = request_of(store, "email-jon", "review")
     assert _act(base, "email-jon", "deny", by="Dana (ops)", step="review", request=asked)[0] == 200
     denied = _banners(_fetch(base, "/ui/runs/email-jon")[1])
     assert "Denied by Dana (ops) on " in denied
-    assert "The run stops as denied the next time it is started. A worker of this server" in denied
+    assert "The run stops as denied the next time it is started. The scheduled job" in denied
+    assert "A worker of this server" not in denied
 
     # Once the run has taken the decision, the page shows it as before.
     assert _act(base, "email-ida", "approve", by="x", step="review.send.0", request="0")[0] == 409

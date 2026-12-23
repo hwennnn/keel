@@ -18,12 +18,14 @@ from keel import __all__ as root_exports
 _ROOT = Path(__file__).resolve().parents[2]
 _EXPORTS = """
 App Cap FakeLLM FakeMessages FakeOpenAI Policy PendingApproval Recording ReplayResult Retry
-RunResult RunStatus ScriptedTurn SpendTotal Step StepInput Ticked Tool ToolCall ToolCost
-Waiting ApprovalDenied ApprovalRefused BlockClosed BudgetExceeded CancelRefused PauseRefused
-CheckFailed CheckVerdictError CredentialInError Fenced ForkedStore HoldLost InputMismatch KeelError
-LeaseHeld LoopLimit MissingExtra NetworkDisabled NotSent PermissionDenied PolicyError
-ReplayedError ReplayMissing RetryRefused RunCancelled RunSuspended SignalConflict
-StaleApproval StepMismatch TaskChanged ToolResultError UnknownRun UnknownStep UnknownStore
+RunResult RunStatus ScriptedTurn SpendTotal Step StepInput Ticked Tool ToolCall ToolCost Waiting
+ApprovalDenied ApprovalRefused ApprovedForOtherArguments AsyncFunctionError BlockClosed
+BudgetExceeded CancelRefused PauseRefused CheckFailed CheckVerdictError CredentialInError Fenced
+ForkedStore HoldLost InputMismatch KeelError LeaseHeld LoopLimit MissingExtra MissingProviderConfig
+NetworkDisabled NoCatalog NotGuarded NotSent PermissionDenied PolicyError ReplayedError
+ReplayMissing RetryRefused RunCancelled RunPruned RunSuspended SchemaMismatch ScriptExhausted
+SignalConflict StaleApproval StepMismatch StoreUnavailable StreamRefused TaskChanged
+TimeoutRequired ToolResultError ToolsRefused UnknownPrice UnknownRun UnknownStep UnknownStore
 WaitTimedOut WrapError approve async_run cancel_run pause_run resume_run current_attempt
 current_credential current_step_key deny due_waits durable_tool label labels list_runs
 note_tool_cost pending_approvals provider_client recording render_report replay retry_from run
@@ -123,7 +125,7 @@ def test_a_wheel_built_from_the_sdist_contains_the_package(tmp_path: Path) -> No
     assert [name for name, text in sources.items() if "acme" in text.lower()] == []
     assert "Sim" not in meta
     assert "Name: keel-runtime" in meta
-    assert "Version: 0.1.1" in meta
+    assert "Version: 0.2.0" in meta
     assert "Requires-Python: >=3.11" in meta
     assert "psycopg" in meta and "postgres" in meta
     core = [
@@ -160,7 +162,7 @@ def test_every_exported_exception_is_a_keel_error() -> None:
         if isinstance(getattr(keel, name), type) and issubclass(getattr(keel, name), BaseException)
     ]
     others = [Fenced, LeaseHeld, StepMismatch, WrapError, ReplayMissing, UnknownRun, PolicyError]
-    assert len(exported) == 36
+    assert len(exported) == 49
     for error in [*exported, *others]:
         assert issubclass(error, keel.KeelError), error
     assert issubclass(keel.BudgetExceeded, RuntimeError)
@@ -582,3 +584,32 @@ def test_the_wheel_installs_and_runs_the_readme_quickstart(tmp_path: Path) -> No
         outside = tmp_path / f"outside-{name}"
         outside.mkdir()
         _assert_installed(_install(tmp_path / name, artifact), outside)
+
+
+def test_every_public_signature_s_type_hints_resolve_at_run_time() -> None:
+    # pydantic, FastAPI and doc tools call ``get_type_hints``: a name imported only for type
+    # checkers made it raise ``NameError``. Run in a new interpreter, so nothing this test
+    # session imported is what makes a name resolve.
+    code = textwrap.dedent(
+        """
+        import inspect, sys, typing
+        import keel
+        from keel.api import with_retry_clock
+        from keel.spend.ledger import SpendLedger
+        from keel.wrappers.middleware import RetryLayer, retry
+        public = {name: getattr(keel, name) for name in keel.__all__}
+        for made in (with_retry_clock, SpendLedger, RetryLayer, retry):
+            public[made.__name__] = made
+        bad = {}
+        for name, made in public.items():
+            for target in [made] + ([made.__init__] if inspect.isclass(made) else []):
+                try:
+                    typing.get_type_hints(target)
+                except Exception as err:
+                    bad[name] = repr(err)
+        assert bad == {}, bad
+        assert "httpx" not in sys.modules
+        """
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr

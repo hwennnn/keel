@@ -8,7 +8,8 @@
 ``create`` is the default: it makes a missing catalog and builds a
 missing index again, and prints what it changed. ``verify`` raises when
 the database has no catalog or another version, or lacks a table, column
-or index of the catalog, naming each, and does not write DDL. ``off``
+or index of the catalog, naming each, or has no spend totals, and does not
+write DDL. ``off``
 connects and does not look at the schema. ``--role`` enforces that
 choice: a writer cannot ``create``, and a reader cannot migrate.
 ``grants`` prints GRANT statements. It applies them only with
@@ -22,12 +23,25 @@ from pathlib import Path
 from keel._cli import add_store, need_store
 from keel.errors import PolicyError
 from keel.policy import Policy
-from keel.store.catalog import Changes, SchemaMismatch
+from keel.store.catalog import LATEST, Changes, SchemaMismatch, totals_state
 from keel.store.db import Store
-from keel.store.dialect import is_postgres
+from keel.store.dialect import is_postgres, refuse_keyword_dsn
 from keel.store.grants import MIGRATOR, READER, WRITER, grant_statements
 from keel.store.names import resolve_schema
 
+# What ``verify`` says of the spend totals. A store without them opens and its caps are right, but
+# they are something ``keel migrate`` would build, as a missing index is, so it fails the check.
+_NO_TOTALS = (
+    "the spend totals are missing, or an older Keel made them, so each cap check reads the whole "
+    "ledger. Caps are still right. Run `keel migrate` on this store as its owner to add them; "
+    "on Postgres run `keel grants --apply` after it"
+)
+_TOTALS_NOTES = {
+    "unreadable": "This role may not read the spend totals, so its cap checks read the whole "
+    "ledger. Run `keel grants --apply` on this store.",
+    "newer": "A newer version of Keel keeps the spend totals, so cap checks of this version "
+    "read the whole ledger.",
+}
 _ROLES = ("reader", "writer", "migrator")
 
 
@@ -43,15 +57,31 @@ def main(argv: list[str] | None = None) -> None:
     try:
         # Before a SQLite file is created or a connection opened.
         resolve_schema(args.schema)
+        refuse_keyword_dsn(url)
     except ValueError as err:
         raise SystemExit(str(err)) from err
     if not is_postgres(url) and mode != "create" and url != ":memory:" and not Path(url).is_file():
         raise SystemExit(f"database file does not exist: {url}")
     try:
-        changes = _open(url, mode, args.schema, args.role)
+        changes, totals = _open(url, mode, args.schema, args.role)
     except (SchemaMismatch, PolicyError) as err:
         raise SystemExit(str(err)) from err
-    sys.stdout.write("".join(f"{line}\n" for line in _said(changes, is_postgres(url))))
+    if totals == "missing":
+        raise SystemExit(_NO_TOTALS)
+    lines = _said(changes, is_postgres(url)) or [_unchanged(mode)]
+    if totals in _TOTALS_NOTES:
+        lines.append(_TOTALS_NOTES[totals])
+    sys.stdout.write("".join(f"{line}\n" for line in lines))
+
+
+def _unchanged(mode: str) -> str:
+    """What a migration that changed nothing says, so a repeat is told from a silent failure."""
+
+    if mode == "off":
+        return "connected; the catalog was not checked (--mode off)"
+    if mode == "verify":
+        return f"catalog {LATEST} verified, nothing changed"
+    return f"catalog {LATEST}, nothing to do"
 
 
 def _said(changes: Changes, postgres: bool) -> list[str]:
@@ -65,6 +95,13 @@ def _said(changes: Changes, postgres: bool) -> list[str]:
         lines.append(f"created catalog version {versions}")
     if changes.indexes:
         lines.append(f"built missing indexes again: {', '.join(changes.indexes)}")
+    if changes.totals:
+        lines.append("added spend totals: a cap no longer reads the whole ledger")
+        if postgres:
+            lines.append(
+                "Run `keel grants --apply` on this store again, so the reader and the writer "
+                "can read them. Until then their caps still read the whole ledger."
+            )
     if changes.tables and postgres:
         lines.append(
             "No role but this one can use the new tables yet. Run `keel grants --apply` "
@@ -122,7 +159,9 @@ def _policy(role: str | None) -> Policy | None:
     )
 
 
-def _open(url: str, mode: str, schema: str | None, role: str | None) -> Changes:
+def _open(url: str, mode: str, schema: str | None, role: str | None) -> tuple[Changes, str]:
+    """What opening the store changed, and for ``verify`` the state of its spend totals."""
+
     policy = _policy(role)
     if policy is not None:
         policy.require_migrate(mode)
@@ -134,10 +173,18 @@ def _open(url: str, mode: str, schema: str | None, role: str | None) -> Changes:
             migrate=mode,
             schema=resolve_schema(schema),
         )
-        connection.close()
-        return connection.catalog_changes
+        try:
+            totals = (
+                totals_state(connection, postgres=True, schema=resolve_schema(schema))
+                if mode == "verify"
+                else ""
+            )
+            return connection.catalog_changes, totals
+        finally:
+            connection.close()
     with Store(url, migrate=mode, schema=schema, policy=policy) as store:
-        return store.catalog_changes
+        checked = mode == "verify"
+        return store.catalog_changes, totals_state(store._conn, postgres=False) if checked else ""
 
 
 def _grants(args: argparse.Namespace) -> None:

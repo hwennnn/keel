@@ -10,6 +10,7 @@ from typing import Any
 
 from markupsafe import Markup, escape
 
+from keel._money import usd
 from keel.runtime.secret_names import mask_secrets
 
 # No cap in the policy file, on a served App or recorded by a run. A cap that only code
@@ -123,6 +124,36 @@ def _clip(name: str, limit: int = 42) -> str:
     if len(name) <= limit:
         return name
     return name[: limit - 1] + "…"
+
+
+def _first_line(text: str, limit: int = 140) -> str:
+    """The first line of ``text`` that has words, its spaces made single, cut at a word to
+    ``limit`` characters. ``…`` ends it when anything was left out."""
+
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    if not lines:
+        return ""
+    first, cut = lines[0], len(lines) > 1
+    if len(first) > limit:
+        head = first[: limit - 1]
+        space = head.rfind(" ")
+        # A long unbroken value is cut where the limit falls.
+        first, cut = (head[:space] if space >= limit // 2 else head), True
+    return first.rstrip(" ,;:") + "…" if cut else first
+
+
+def usd_cell(amount: float, cap: float | None = None) -> str:
+    """Dollars for a cell of a list, where amounts are read down a column: ``usd`` to the
+    cent, and ``<$0.01`` for an amount under a cent. The cell's ``title`` has the amount as
+    ``usd`` prints it. Under a cap of less than a cent every amount keeps its digits."""
+
+    value = float(amount)
+    if cap is not None and 0 < float(cap) < 0.01:
+        return usd(value)
+    if 0 < value < 0.01:
+        return "<$0.01"
+    return usd(value)
 
 
 def took(seconds: float | None, *, estimated: bool = False) -> str:

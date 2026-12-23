@@ -44,17 +44,19 @@ a real provider's model and the SDKs' own session resume are not covered.
   until the lease runs out (30 seconds by default), then takes the step
   (`tests/crash/test_crash_matrix.py::test_a_killed_tool_waits_out_the_lease`).
   `keel serve --queue` keeps such a job and starts it again later; it does not fail the run.
-- A call a crash interrupted is billed once. A wrapped turn killed between its checkpoint and
-  its settle is settled from the checkpoint on replay
+- A call a crash interrupted is billed once. Its result and its charge are stored in one
+  transaction. Keel 0.1 stored them one after the other, and a wrapped turn it left between the
+  two is settled from the checkpoint on replay
   (`tests/money/test_billed_once.py::test_a_turn_killed_before_its_settle_is_billed_once_on_replay`).
   A reservation claimed back after its lease ran out is checked against the caps again.
-- When two workers race for a step, the run keeps one result. A call that returned after its
-  worker lost the lease is still billed, on a row keyed `{step}#late` when the other worker's
-  result is the one stored. A stored reply is handed only to a call that asked the same
+- When two workers race for a step, the run keeps one result. A worker whose step was taken over
+  stores nothing and does not touch the new owner's row. The call it made is billed on a row
+  keyed `{step}#late`, and it raises `Fenced` or `HoldLost`
+  (`tests/store/test_taken_over_worker.py::test_a_worker_taken_over_after_its_call_stores_nothing_and_is_billed_apart`).
+  A result whose lease ran out while nobody took the step is kept. A stored reply is handed only to a call that asked the same
   request; any other raises `StepMismatch`, and every call made stays billed.
-- A `durable_tool` call that raises stores its failure before it frees its spend row. A worker
-  killed between the two leaves a failure that the next call raises again without calling the
-  function.
+- A `durable_tool` call that raises stores its failure and frees its spend row in one
+  transaction. The next call raises the failure again without calling the function.
 - A run that reads `done` stays `done`. A start that a later start overtook, and that wakes
   after the run finished, writes nothing the status is read from: it replays the finished
   steps, raises `Fenced` at its first other write and sends no further paid call. This holds
@@ -144,6 +146,19 @@ Limits:
   (`tests/guarantees/test_r3_reconcile.py::test_a_crash_after_creating_the_account_leaves_exactly_one_account`).
   In a loop a priced call is also charged once
   (`tests/loop/test_wrapped_loop.py::test_a_crash_after_the_write_ends_with_one_account_charged_once`).
+- A store that is away when the tool returns does not cost the result. The write that stores
+  it waits for a locked SQLite file or a restarting Postgres server and is made again for up
+  to `KEEL_STORE_WAIT_SECONDS` (30 unset)
+  (`tests/store/test_store_away.py::test_a_finished_tools_result_is_stored_once_a_locked_store_is_free_again`).
+  Past that the step raises `StoreUnavailable`, no `Retry` calls the tool again in that
+  start, and the next start asks `reconcile` first
+  (`tests/store/test_store_away.py::test_a_store_locked_past_the_wait_fails_the_step_and_the_next_start_reconciles`).
+- A Postgres connection lost at any statement after the call, the commit included, keeps the
+  result and charges the call once, for tools, `run()` steps and model calls
+  (`tests/store/test_cut_connection.py::test_a_cut_at_any_statement_after_the_call_keeps_its_result`).
+  A lost write is made again from its start, so it decides on what is in the store by then, and a
+  result another worker stored meanwhile stands
+  (`tests/store/test_cut_connection.py::test_a_cut_call_does_not_write_over_the_worker_that_took_it_over`).
 - A start paused between `reconcile` and the write does not write after another worker took
   the step over: it renews its lease before the call, finds the step taken and raises `Fenced`.
 - A step that raises is not called again in the same `run()` unless it sets
@@ -157,6 +172,16 @@ Limits:
 
 Limits:
 
+- After a failover or a crash of the Postgres server it cannot be told whether the last commit
+  landed. The write raises `StoreUnavailable`, which says that the outcome is not known, and is
+  not made again
+  (`tests/store/test_lost_transaction.py::test_another_server_cannot_say_whether_a_commit_landed`,
+  `::test_a_server_that_crashed_cannot_say_whether_a_commit_landed`).
+- SQL of your own in `Store.transaction()` or an `Idempotency.once` callback is never made again.
+  A connection lost there raises `StoreUnavailable` and stores nothing of the block
+  (`tests/store/test_lost_transaction.py::test_nothing_after_a_loss_the_caller_caught_is_stored`).
+- With spend in a second database (`Policy(ledger=...)`) no transaction covers a wrapped turn's
+  reply and its charge. One cut between the two may be charged twice, never less than it cost.
 - Without a `reconcile`, a tool whose process died after the write and before the checkpoint
   writes again. Send `current_step_key()` to a system that dedupes on it.
 - A lease is a promise about time, and a stopped process does not see time pass. A worker
@@ -214,6 +239,13 @@ Limits:
   them, less exact registered secrets and whole tokens of a known credential format. It parses
   no text
   (`tests/masking/test_approval_view.py::test_the_approver_sees_what_will_run_and_every_other_way_out_masks_it`).
+- Nothing but a credential is hidden from the approver, and what is hidden is counted. The
+  view masks a span only when all of it is a token's own alphabet and shape, so text between a
+  PEM BEGIN and END line that is no key body is shown. Each request says how many values the
+  view masked, by argument (`masked`), and `keel runs show` and the run page say `Masked`
+  before the call
+  (`tests/masking/test_approval_view.py::test_an_approver_is_shown_text_a_model_wrapped_in_a_key_block`,
+  `::test_every_approval_view_says_how_many_values_it_hid_and_where`).
 - A value too long to show is marked, never cut silently. A text longer than 65,536 characters
   is shown as `{"$cut": ..., "sha256": ..., "text": ...}`: its first 65,536 characters, its
   full length and the SHA-256 of all of it. The request's `cut` list names it, and `keel runs
@@ -327,10 +359,20 @@ Limits:
   (`tests/money/test_spend_property.py::test_every_view_gives_a_parent_and_its_child_runs_the_same_totals`).
 - A wrapped run lists each step it stored and the cap its calls were held to. A replay never
   stores a cap the run did not run under, and a run with no cap reads `no cap`.
+- Every line of the report is one Keel wrote. Text the run stored (a model's reply, a tool's
+  arguments and result, an error's message, a note) is printed inside its line with each
+  control character written out (a newline as `\n`, ESC as `\u001b`), so it cannot add a
+  section or a bullet to the report, and cannot erase or hide a line in a terminal. Every
+  `keel` command that prints text does the same, and letters of every script print as written
+  (`tests/ops/test_printed_text.py::test_stored_text_cannot_add_a_line_or_a_section_to_the_report`,
+  `::test_no_command_prints_a_character_a_terminal_acts_on`).
 
 Limits:
 
 - Step arguments are not shown.
+- Stored text is on one line, so a result of several lines reads with `\n` between them. Inside
+  its line it is not quoted: a result can still hold `**bold**` or a sentence that reads like
+  Keel's. It cannot start a line.
 - `RunStatus` and `GET /runs/<id>` count a root run's child runs in its spend; `keel runs` and
   the report count the run's own rows.
 
@@ -358,7 +400,9 @@ Limits:
   (`tests/serve/test_serve_queue.py::test_a_job_refused_before_its_run_opened_reads_failed_with_why`).
   Under Temporal, a delivery that cannot apply never blocks the ones behind it.
 - `/healthz` answers without a token or an allowed `Host`, also over the connection cap.
-  Clients that have not sent a whole request hold at most half the connection cap.
+  Clients that have not sent a whole request hold at most half the connection cap: one over
+  that half has a second to finish, and gives its place to a new connection when the cap is full
+  (`tests/serve/test_serve_security.py::test_sockets_that_never_finish_a_request_cannot_fill_the_cap`).
 - A pruned run id cannot be started again, and a pruned run's late bill still counts toward its
   tenant.
 - On a store at another catalog version, `run`, `signal`, `cancel_run`, `keel runs`,

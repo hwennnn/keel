@@ -71,7 +71,7 @@ class StoreGauges:
                 from keel.store.readonly import open_readonly
 
                 with open_readonly(path, schema=schema) as reader:
-                    lines.extend(scan(reader).runs)
+                    lines.extend(scan(reader, brief=True).runs)
             except Exception:
                 # A store that is gone, busy or from another version reports nothing.
                 continue

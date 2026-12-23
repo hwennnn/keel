@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 from keel._clock import utcnow
 from keel.policy import Policy
 from keel.store.catalog import Changes, SchemaMismatch, migrate_conn
-from keel.store.dialect import is_postgres, redact_dsn
+from keel.store.dialect import is_postgres, redact_dsn, refuse_keyword_dsn
 from keel.store.forks import StoreLock, keep_copied, refuse_fork_locked
 from keel.store.names import (
     SqliteConnection,
@@ -111,12 +111,14 @@ class Store(OwnsConnection):
                     f"run keel migrate --store {raw} once as the migrator."
                 )
             raise SchemaMismatch(f"database file does not exist: {raw}")
+        refuse_keyword_dsn(raw)
         self.path = raw
         refuse_fork_locked(raw)
         # Held while the catalog is read or created, so a fork meanwhile refuses this file in
         # the child (``keel.store.forks``).
         with self._lock:
             if connection is None:
+                _create_private(self.path)
                 connection = sqlite3.connect(
                     self.path, check_same_thread=False, isolation_level=None
                 )
@@ -183,7 +185,9 @@ class Store(OwnsConnection):
     def transaction(self) -> Iterator[Conn]:
         """Run a block as one ``BEGIN IMMEDIATE`` transaction, on either backend.
 
-        On Postgres an advisory lock makes the next writer wait and then see this commit.
+        On Postgres an advisory lock makes the next writer wait and then see this commit. A
+        connection lost inside the block raises ``StoreUnavailable``, as does every statement
+        after it, and the block is not run again.
 
         The lock is not re-entrant, so do not start another transaction on this store inside the
         block, and do not ``await`` there: the connection stays checked out until it returns.
@@ -241,3 +245,23 @@ def open_mode(policy: Policy | None) -> str:
     if policy.role == "writer":
         return "verify"
     return "off"
+
+
+def _create_private(path: str) -> None:
+    """Create the SQLite file for its owner only (``0600``) when it does not exist yet.
+
+    The store holds every step's input and result unmasked, and ``sqlite3.connect`` would
+    create it with the process umask, world-readable by default. SQLite gives its journal
+    the mode of the database file. A file that exists keeps its mode: it may be shared with
+    a group on purpose.
+    """
+
+    if path == ":memory:" or path.startswith("file:"):
+        return
+    try:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except FileExistsError:
+        pass
+    except OSError:
+        # ``sqlite3.connect`` says why the file cannot be created.
+        pass

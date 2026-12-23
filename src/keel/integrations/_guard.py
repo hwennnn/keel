@@ -9,14 +9,24 @@ import hashlib
 import inspect
 import re
 import threading
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any, NoReturn, TypeVar
 
 from keel.errors import MissingExtra
+from keel.llm.types import CompletionRequest
 from keel.runtime.tool_step import durable_tool
+from keel.spend.guard import estimate_input_tokens
 from keel.spend.pricing import UnknownPrice
-from keel.wrappers.byo import StreamRefused
+from keel.wrappers.byo import (
+    StreamRefused,
+    check_no_stream,
+    cost_fields,
+    named_model,
+    payload_tokens,
+    sent_request,
+)
 
 T = TypeVar("T")
 
@@ -53,6 +63,26 @@ def refuse_stream(adapter: str, instead: str) -> StreamRefused:
     so ``except KeelError`` and ``except NotImplementedError`` both match it."""
 
     return StreamRefused(f"keel.integrations.{adapter} {STREAM_LIMIT} {instead}")
+
+
+def as_sent(request: CompletionRequest, settings: Mapping[str, Any]) -> CompletionRequest:
+    """``request`` with what ``settings`` do to its cost: the settings the SDK sends beside the
+    messages, under the provider's own names, with any ``extra_body`` laid over them.
+
+    ``max_output_tokens`` stays the larger of the request's own and the limit sent.
+    """
+
+    extra = settings.get("extra_body")
+    check_no_stream("guarded_model", {"extra_body": extra})
+    sent = sent_request(settings)
+    fields = cost_fields(sent, "max_completion_tokens", "max_tokens", "max_output_tokens")
+    limits = (request.max_output_tokens or 0, fields.pop("max_output_tokens") or 0)
+    if extra:
+        fields["input_estimate"] = estimate_input_tokens(request) + payload_tokens(
+            {"extra_body": extra}, ignored=frozenset()
+        )
+    model = named_model(sent, request.model or "")
+    return replace(request, model=model, max_output_tokens=max(limits) or None, **fields)
 
 
 def missing(error: ModuleNotFoundError, package: str, extra: str, what: str) -> NoReturn:

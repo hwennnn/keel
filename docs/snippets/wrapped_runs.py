@@ -92,7 +92,7 @@ openai_client = FakeOpenAI([ScriptedTurn(content="Hi Cy, following up.")])
 with wrap_openai(
     openai_client, store=STORE, spend_cap=0.10, run_id="email-cy"
 ) as wrapped:
-    reply = wrapped.chat.completions.create(model="gpt-5-mini", messages=ASK)
+    reply = wrapped.chat.completions.create(model="gpt-6-luna", messages=ASK)
 print(reply.choices[0].message.content)
 # endregion
 

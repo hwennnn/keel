@@ -23,7 +23,7 @@ flowchart LR
 
 Each section names one failure, shows the lines that change, and shows what the loop prints. The loop itself is written once and never edited.
 
-The page is one file read top to bottom: [`docs/snippets/guarded_loop.py`](https://github.com/hwennnn/keel/blob/main/docs/snippets/guarded_loop.py). To run it, save that file and run `python guarded_loop.py` after `pip install keel-runtime`. It needs no clone and no API key: `scripted()` in it is a stand-in model that reads a contact, sends one email, then answers.
+The page is one file read top to bottom: [`docs/snippets/guarded_loop.py`](https://github.com/hwennnn/keel/blob/main/docs/snippets/guarded_loop.py). To run it, save that file and run `python guarded_loop.py` after `pip install keel-runtime`. It needs no clone and no API key: `scripted()` in it is a stand-in model that reads a contact, sends one email, then answers. The file runs every section in turn, so an output block can hold a line printed by code between two samples. The `::part` lines it prints only split the output for this page.
 
 ## Words you need
 

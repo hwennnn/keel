@@ -5,20 +5,20 @@ description: wrap and wrap_model for one model client, Policy and Store with rol
 
 Use this page when you need one piece on its own: a single model client under a cap, a store opened with a role, or the exact figures `run_status` returns. `wrap_messages`, `wrap_openai` and `run()` are built from these.
 
-The examples are regions of [docs/snippets/sdk_tour.py](https://github.com/hwennnn/keel/blob/main/docs/snippets/sdk_tour.py), which runs offline with `python docs/snippets/sdk_tour.py`.
+The examples are regions of [docs/snippets/sdk_tour.py](https://github.com/hwennnn/keel/blob/main/docs/snippets/sdk_tour.py), which runs offline with `python docs/snippets/sdk_tour.py`. It writes `policy.json` and `sdk.sqlite` in the current folder.
 
 ## `wrap` and `wrap_model`
 
 `wrap(model, spend_cap=..., store=..., run_id=...)` puts one model client under a cap and checkpoints each call by its `step`. A second call with the same run id and step returns the stored reply and does not call the model.
 
-<include cwd lang="python" meta='title="docs/snippets/sdk_tour.py"'>../docs/snippets/sdk_tour.py#wrap</include>
+<include cwd lang="python" meta='title="docs/snippets/sdk_tour.py (wrap)"'>../docs/snippets/sdk_tour.py#wrap</include>
 
 - A step that was charged and has no stored reply raises `WrapError` and does not call the model again. A live reservation raises `LeaseHeld`: try again after the lease.
 - The wrapper holds a ledger connection and two store connections. Close it with `close()` or a `with` block. A `Store` or `SpendLedger` you passed in stays open.
 
 `wrap_model` takes the layers yourself, outermost first: `cap`, `retry`, `checkpoint`, `trace`, from `keel.wrappers.middleware`. `spend_cap=None` on `wrap_model` is the only way to wrap a model with no cap, and it logs that the cap is off.
 
-<include cwd lang="python" meta='title="docs/snippets/sdk_tour.py"'>../docs/snippets/sdk_tour.py#compose</include>
+<include cwd lang="python" meta='title="docs/snippets/sdk_tour.py (compose)"'>../docs/snippets/sdk_tour.py#compose</include>
 
 ## `Policy`, `Store` and roles
 
@@ -30,13 +30,13 @@ The examples are regions of [docs/snippets/sdk_tour.py](https://github.com/hwenn
 | `writer` | `verify`: checks the catalog and runs no DDL. It does not create a missing store. | Yes |
 | `migrator` | `create`: builds the catalog if it is missing. | No |
 
-<include cwd lang="python" meta='title="docs/snippets/sdk_tour.py"'>../docs/snippets/sdk_tour.py#policy</include>
+<include cwd lang="python" meta='title="docs/snippets/sdk_tour.py (policy)"'>../docs/snippets/sdk_tour.py#policy</include>
 
 On Postgres, `keel grants` prints the `GRANT` statements for each role. See [Run in production](/docs/guides/production).
 
 ## `run_status`
 
-`run_status(store, run_id, spend_cap=..., schema=...)` returns a `RunStatus`. It runs nothing and creates nothing: a missing SQLite file reads as an empty run.
+`run_status(store, run_id, spend_cap=..., schema=...)` returns a `RunStatus`. It runs nothing and creates nothing. A SQLite file that does not exist raises `UnknownStore`.
 
 | Field | Meaning |
 | --- | --- |

@@ -28,7 +28,7 @@ Both paths work the same way underneath:
 
 A worker serves a task table: a dict from task name to [`App`](/docs/reference/step-and-run). This table has one task, `follow_up`: a read, an approval and a model step.
 
-<include cwd lang="python" meta='title="examples/production_quickstart.py"'>../examples/production_quickstart.py#tasks</include>
+<include cwd lang="python" meta='title="examples/production_quickstart.py (the task table)"'>../examples/production_quickstart.py#tasks</include>
 
 Every worker on the task queue needs the same table and the same store, because any of them may take any attempt.
 
@@ -127,11 +127,9 @@ keel runs approve email-ana review --request ID --by sam --store prod.sqlite
 temporal workflow signal --workflow-id email-ana --name resume
 ```
 
-<Warning>
-Do not run `keel runs tick` against the workers' store. `tick` would run the rest of the steps in its own process, outside Temporal's retries and timeouts, and the workflow would stay `RUNNING` until someone sent it `resume`.
-</Warning>
+A Temporal worker records itself on the run as its host when it starts the run. `keel runs tick` skips such a run and prints a line that says to send `resume`, so a cron `tick` on the workers' store does not finish a run outside Temporal's retries and timeouts. `keel runs approve`, `deny`, `signal`, `cancel`, `retry` and `resume` print the `temporal workflow signal` command for a run a workflow hosts.
 
-The store does not record which host runs a run, so `tick` cannot skip these runs itself. The line `keel runs approve` prints names both ways to continue; on Temporal, use `resume`. If a run was ticked by mistake, send `resume`: the next attempt replays the finished steps, bills nothing and closes the workflow.
+A run that a Temporal worker started under Keel 0.1 has no host recorded until a worker starts it again, and `tick` does not skip it. If such a run was ticked, send `resume`: the next attempt replays the finished steps, bills nothing and closes the workflow.
 
 ## What each Keel thing is on Temporal
 
@@ -188,7 +186,7 @@ There is no rollback past a version a parked run has already woken under. Roll f
 
 ## Connect with TLS, an API key or tracing
 
-`keel temporal worker` connects with the address and the namespace only. For TLS, an API key, a data converter, a payload codec or a `TracingInterceptor`, connect the `Client` yourself and pass it to `build_worker`:
+`keel temporal worker` connects with the address and the namespace only. For TLS, an API key, a data converter, a payload codec or a `TracingInterceptor`, connect the `Client` yourself and pass it to `build_worker`. The `TracingInterceptor` below needs OpenTelemetry: `pip install "keel-runtime[temporal,otel]"`.
 
 ```python title="worker.py"
 import asyncio

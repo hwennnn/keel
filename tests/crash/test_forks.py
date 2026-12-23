@@ -702,9 +702,13 @@ def test_a_sqlite_file_a_call_was_inside_at_the_fork_is_refused_in_the_child_at_
     assert done.stdout.splitlines() == expected, done.stderr
 
 
-def test_a_sqlite_commit_that_fails_leaves_no_transaction_open(tmp_path: Path) -> None:
+def test_a_sqlite_commit_that_fails_leaves_no_transaction_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # A COMMIT that waits out its busy timeout behind a reader fails and leaves SQLite's
-    # transaction open; the connection must not keep the file's write lock after it.
+    # transaction open; the connection must not keep the file's write lock after it. The
+    # store's own wait for a lock is off, so the one try is the whole of it.
+    monkeypatch.setenv("KEEL_STORE_WAIT_SECONDS", "0")
     path = str(tmp_path / "store.sqlite")
     store = Store(path, policy=None)
     store._conn.execute("PRAGMA busy_timeout = 50")

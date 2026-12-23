@@ -22,8 +22,7 @@ What is in this tree, from the values a caller touches down to the database:
 The names in ``__all__`` are ``run``, ``App`` and the values a task is built
 from, ``Policy``, the wrap helpers, ``provider_client`` (the live model the
 environment names), the operator actions, labels and replay, and the exceptions
-most callers catch. Each of those is a ``KeelError``; the rest are imported from the
-module that raises them. The middleware
+a caller can meet. Each of those is a ``KeelError``. The middleware
 layers (``cap``, ``retry``, ``checkpoint``, ``trace``) are in
 ``keel.wrappers.middleware``.
 """
@@ -34,6 +33,8 @@ from keel.api import RunResult, RunStatus, SpendTotal, Step, StepInput, Tool, Wa
 from keel.errors import (
     ApprovalDenied,
     ApprovalRefused,
+    ApprovedForOtherArguments,
+    AsyncFunctionError,
     BlockClosed,
     BudgetExceeded,
     CancelRefused,
@@ -48,7 +49,10 @@ from keel.errors import (
     LeaseHeld,
     LoopLimit,
     MissingExtra,
+    MissingProviderConfig,
     NetworkDisabled,
+    NoCatalog,
+    NotGuarded,
     NotSent,
     PauseRefused,
     PermissionDenied,
@@ -57,12 +61,20 @@ from keel.errors import (
     ReplayMissing,
     RetryRefused,
     RunCancelled,
+    RunPruned,
     RunSuspended,
+    SchemaMismatch,
+    ScriptExhausted,
     SignalConflict,
     StaleApproval,
     StepMismatch,
+    StoreUnavailable,
+    StreamRefused,
     TaskChanged,
+    TimeoutRequired,
     ToolResultError,
+    ToolsRefused,
+    UnknownPrice,
     UnknownRun,
     UnknownStep,
     UnknownStore,
@@ -140,6 +152,8 @@ __all__ = [
     # Exceptions
     "ApprovalDenied",
     "ApprovalRefused",
+    "ApprovedForOtherArguments",
+    "AsyncFunctionError",
     "BlockClosed",
     "BudgetExceeded",
     "CancelRefused",
@@ -155,7 +169,10 @@ __all__ = [
     "LeaseHeld",
     "LoopLimit",
     "MissingExtra",
+    "MissingProviderConfig",
     "NetworkDisabled",
+    "NoCatalog",
+    "NotGuarded",
     "NotSent",
     "PermissionDenied",
     "PolicyError",
@@ -163,12 +180,20 @@ __all__ = [
     "ReplayMissing",
     "RetryRefused",
     "RunCancelled",
+    "RunPruned",
     "RunSuspended",
+    "SchemaMismatch",
+    "ScriptExhausted",
     "SignalConflict",
     "StaleApproval",
     "StepMismatch",
+    "StoreUnavailable",
+    "StreamRefused",
     "TaskChanged",
+    "TimeoutRequired",
     "ToolResultError",
+    "ToolsRefused",
+    "UnknownPrice",
     "UnknownRun",
     "UnknownStep",
     "UnknownStore",
@@ -214,14 +239,58 @@ __all__ = [
     "wrap_openai",
 ]
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
+
+
+# Imported on first use, so importing ``keel`` loads neither ``keel.llm.factory`` nor
+# ``keel.llm.provider``: the name, and the module it comes from.
+_LAZY = {"provider_client": "keel.llm.factory"}
 
 
 def __getattr__(name: str) -> object:
-    # Imported on first use, so importing ``keel`` loads neither ``keel.llm.factory`` nor
-    # ``keel.llm.provider``.
-    if name == "provider_client":
-        from keel.llm.factory import provider_client
+    module = _LAZY.get(name)
+    if module is None:
+        raise AttributeError(f"module 'keel' has no attribute {name!r}")
+    import importlib
 
-        return provider_client
-    raise AttributeError(f"module 'keel' has no attribute {name!r}")
+    return getattr(importlib.import_module(module), name)
+
+
+def __dir__() -> list[str]:
+    # The lazy names too, so ``dir(keel)`` and tab completion list every public name.
+    return sorted({*globals(), *_LAZY})
+
+
+def _name_annotations() -> None:
+    """Make every public signature's annotations resolve at run time.
+
+    Some modules import a name for type checkers only (importing it for real would be a
+    cycle), or use an alias or a base class whose annotations name one they never import.
+    ``typing.get_type_hints`` evaluates an annotation in its module's namespace, so
+    ``get_type_hints(Step)`` raised ``NameError`` for pydantic, FastAPI and doc tools. Every
+    import of a ``keel`` module runs this file first, so the names are put there once
+    everything is loaded.
+    """
+
+    import collections.abc
+    import sys
+
+    from keel.api import RunState
+    from keel.llm.types import ModelClient
+
+    for module, name, value in (
+        ("keel.api", "ModelClient", ModelClient),
+        ("keel.api", "Retry", Retry),
+        ("keel.ops.learning", "RunState", RunState),
+        ("keel.ops.learning", "Waiting", Waiting),
+        ("keel.runtime.tool_step", "Policy", Policy),
+        ("keel.runtime.waits", "Sequence", collections.abc.Sequence),
+        ("keel.spend.ledger", "Policy", Policy),
+    ):
+        vars(sys.modules[module]).setdefault(name, value)
+
+
+_name_annotations()
+
+# Not a name of the package: ``keel.TYPE_CHECKING`` would read as public.
+del TYPE_CHECKING

@@ -20,10 +20,10 @@ Rules for every command:
 
 - `python -m keel` is the same command. `keel COMMAND --help` prints a command's flags, and `keel --version` prints the version.
 - `--store PATH` names the store: a SQLite path or a Postgres URL. Left out, the command uses `KEEL_STORE`.
-- `--schema S` names another Postgres schema. Every `keel runs` subcommand takes it.
+- `--schema S` names another Postgres schema. Every `keel runs` subcommand takes it. Only `run()` stores a run in a named schema: a task that drives a wrapped loop, a `durable_tool` or a wait outside `run()` keeps its run in the default schema, so `keel runs start` and `keel serve` refuse it under `--schema` with `WrapError` before anything is sent.
 - A store file that does not exist prints `no such store: PATH` and exits 1. An unknown run prints `no such run: RUN` and exits 1.
 
-The examples ran against the store the repository's email example writes, with `KEEL_STORE=agent/agent.sqlite` set, so they show no `--store`. [Run the full example](/docs/getting-started/examples) makes that store.
+The examples ran against the store of the repository's step-list example, with `KEEL_STORE=agent/agent.sqlite` set, so they show no `--store`. In [a clone](/docs/getting-started/examples), `python -m examples.email_agent --dir agent` makes that store.
 
 ## `keel runs`
 
@@ -104,6 +104,8 @@ A step that ran more than once has one entry per try, in order:
 
 <include cwd lang="markdown" meta='title="A report after a failed check and a second start"'>../docs/snippets/check.report.out</include>
 
+Every line of the report is one Keel wrote. A model's reply, a tool's result, an error's message and a note are printed inside their line, with a newline written as `\n` and any other control character as `\uXXXX`, so stored text cannot add a section to the report or send an escape sequence to your terminal. Every `keel` command that prints text does the same. Text in other scripts prints as written.
+
 `--json` prints the same as data, and so does `run_report(store, run_id)` in Python. Each try in `steps[i]["attempts"]` has:
 
 | Field | Value |
@@ -125,7 +127,7 @@ Starts run `RUN` of the task `TASK`, or continues it, and prints `RUN STATUS`. `
 
 - Exits 0 when the run is `done` or `waiting`, else 1.
 - A run that waits on an approval also prints each request and the command that decides it. The request is masked broadly here, since a log keeps this output; `keel runs show` shows it as the approver sees it.
-- `--spend-cap` and `--lease-seconds` apply to a task function. No `--store` is needed when every task is an `App`.
+- `--spend-cap` and `--lease-seconds` apply to a task function. `--spend-cap` must be a finite number of dollars, 0 or more, and `--lease-seconds` a finite number above 0. No `--store` is needed when every task is an `App`.
 - From Python: `start_run(tasks, TASK, RUN, input=...)`.
 
 ### `runs tick`
@@ -140,6 +142,8 @@ Starts every ready run once and prints `RUN TASK OUTCOME` per run, as the last c
 - a run `keel serve --queue` accepted, when no `--queue` server took jobs from the store for over a minute. It starts with the task, input and tenant it was queued with. While a queue server is alive, its queue is left to it.
 
 A run another process holds, a paused run and a run still over its cap are printed as `skipped`, with the reason. Exits 1 when a start raised another error.
+
+A SQLite store file that does not exist yet is nothing to do: `tick` prints `no store at PATH yet: nothing to tick. A run's first start creates it.` and exits 0, so a cron that starts before the first run does not fail. It does not create the file. A file or a Postgres schema with no Keel tables exits 1, as for `list`, `due` and `health`.
 
 A wrapped or SDK run's cap is the one its code passes on each start. `tick` skips it while it is over that cap. When the code's cap was raised, the run goes on and its line says from which cap.
 
@@ -165,7 +169,7 @@ Stores the payload that ends the wait `NAME`. It takes no `--by`.
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/cli_tour.signal.out</include>
 
-- A signal may arrive before its run, so this is the one command that creates a store file that does not exist, and that accepts a run the store does not hold yet.
+- A signal may arrive before its run, so this is the one command that creates a store file that does not exist, and that accepts a run the store does not hold yet. When nothing waits for `NAME` now, a second line says so, since the run id or the name may be mistyped.
 - `--occurrence`, `--step` and `--signal-id` address a `wait_for` in a wrapped loop.
 
 ### `runs retry`
@@ -253,7 +257,7 @@ Releases a stuck hold: the spend row `ID` that `runs health` lists.
 Takes out Keel's estimate for a failed call, once the provider's usage shows the call was not billed.
 
 - Keel charges a call that was sent and then timed out or lost its connection at its estimate, since it cannot tell whether the provider billed it.
-- `ID` is the spend row whose key ends in `#est#billed`. `GET /runs/<id>/trace` lists it as `spend:<id>`. A row charged for a call with no step (`loose:<row>#est#billed`) can be voided too.
+- `ID` is the spend row whose key ends in `#est#billed`. `keel runs report` prints it on the failed try (`spend row <id>`), and `keel traces` and `GET /runs/<id>/trace` list it as `spend:<id>`. A row charged for a call with no step (`loose:<row>#est#billed`) can be voided too.
 - A voided row reads `abandoned` and counts toward no cap and no total.
 - `--note` is required: say what shows the call was not billed. An `operator_action` event records who, when, why and the amount.
 - Exits 1, saying why, when the row is not a settled estimate. A bill the provider reported (`#billed`) or a call's own charge is never voided.
@@ -295,8 +299,8 @@ Creates or checks the catalog: the store's tables, indexes and version. The defa
 
 | Mode | Does |
 | --- | --- |
-| `create` | Makes the catalog in a store that has none, and builds a missing index again. Prints one line per change, and nothing when the store was right. |
-| `verify` | Writes nothing. Exits non-zero for a store with no catalog or another catalog version, and names each missing table, column or index. |
+| `create` | Makes the catalog in a store that has none, and builds a missing index again. Prints one line per change, and `catalog 19, nothing to do` when the store was right. |
+| `verify` | Writes nothing. Prints `catalog 19 verified, nothing changed` for a store that is right. Exits non-zero for a store with no catalog or another catalog version, and names each missing table, column or index. Also exits non-zero when the spend totals are missing or were made by an older Keel: caps are still right, and `keel migrate` adds the totals. |
 | `off` | Only connects. Checks and writes nothing. |
 
 - `create` refuses a store that records another catalog version, and leaves it as it is.

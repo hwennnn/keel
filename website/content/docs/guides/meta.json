@@ -9,6 +9,7 @@
     "dashboard",
     "production",
     "temporal",
-    "telemetry"
+    "telemetry",
+    "upgrade"
   ]
 }

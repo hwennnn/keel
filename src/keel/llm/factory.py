@@ -25,7 +25,7 @@ from keel.spend.caps import (
     reset_tenant_cap,
 )
 from keel.spend.guard import (
-    env_account_cap,
+    account_cap_for,
     env_openai_cap,
     env_spend_cap,
     ledger_path,
@@ -117,6 +117,8 @@ def live_complete(
         run_id=step.run_id,
         lease_seconds=step.lease_seconds,
         schema=None,
+        # On the step, since a thread it started may not have the run's context.
+        account_cap=step.account_cap,
     )
     # The step's tenant cap, even on a thread that did not copy the
     # caller's context variables.
@@ -195,7 +197,7 @@ def _with_cap(client: LLMClient, source: Mapping[str, str], run_id: str) -> Wrap
 
     policy = Policy(
         spend_cap=env_spend_cap(source),
-        account_cap=env_account_cap(source),
+        account_cap=account_cap_for(ledger_path(source), env=source),
         provider_caps=_provider_caps(client, source),
     )
     return wrap_model(

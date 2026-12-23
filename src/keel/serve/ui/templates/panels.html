@@ -60,6 +60,7 @@
   {% if i is none %}
   {% elif i.type == "asked" %}
     {% if i.cut %}<p class='small note'><b>{{ i.cut }}</b></p>{% endif %}
+    {% if i.masked %}<p class='small note'><b>{{ i.masked }}</b></p>{% endif %}
     {% if i.tool is not none %}<p class='small'>The call this approval decides on, as stored:</p><b class='mono'>{{ i.tool }}</b>{{ pre(i.arguments) }}{% endif %}
     {% if i.shows %}<p class='small'>What the approver is shown (<code>shows=</code>), part of the decision: if it changes, the approval is asked again.</p>{{ pre(i.shows) }}{% endif %}
     {% if i.reads %}<div class='reads'><p class='small'>What the tool reads besides its arguments, also part of the decision: if any of it changes, the approval is asked again.</p>{{ pre(i.reads) }}</div>{% endif %}

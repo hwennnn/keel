@@ -23,7 +23,7 @@ from keel._checks import as_utc
 from keel._clock import utcnow
 from keel._scope import local_table
 from keel.api import OperatorState, Stored
-from keel.errors import Fenced, InputMismatch, RunCancelled, RunPruned
+from keel.errors import Fenced, InputMismatch, RunCancelled, RunPruned, WrapError
 from keel.llm.step_bind import current as current_live_step
 from keel.policy import Policy
 from keel.runtime.credentials import scrub_result, store_text
@@ -49,6 +49,7 @@ from keel.store.dialect import (
 )
 from keel.store.events import Event, EventLog
 from keel.store.idempotency import WriteGuard
+from keel.store.patience import rerun
 from keel.store.readonly import ReadStore, open_readonly
 from keel.store.types import Conn, Params, Row
 
@@ -110,7 +111,9 @@ class TaskView(TypedDict):
     """A run's ``{run}:task`` mark; see ``task_view``.
 
     ``steps`` is the step list of the run's last start, in order, and ``waits`` names its
-    ``Step(wait=True)`` steps.
+    ``Step(wait=True)`` steps. ``host`` is what starts the run's attempts: ``HOST_TEMPORAL``
+    once a Temporal worker has started one, else ``""`` (the caller's own process, ``tick``
+    or ``keel serve``). ``task_view`` always gives it; the stored mark has it only when set.
     """
 
     name: str
@@ -118,6 +121,14 @@ class TaskView(TypedDict):
     input: Stored
     steps: list[str]
     waits: list[str]
+    host: NotRequired[str]
+
+
+# ``TaskView.host`` of a run a Temporal workflow drives: its worker starts every attempt, so
+# ``tick`` leaves the run alone and the CLI says to send the workflow its ``resume`` signal.
+HOST_TEMPORAL = "temporal"
+# The host of the attempt this context is starting; a Temporal worker sets it around ``run()``.
+run_host: ContextVar[str] = ContextVar("keel_run_host", default="")
 
 
 class ControlKwargs(TypedDict):
@@ -619,6 +630,7 @@ TENANT_CAP = "tenant_cap"
 TENANT_CAP_HEAD = "keel|cap|tenant|"
 
 
+@rerun
 def record_cap(
     store: str | os.PathLike[str],
     owner: str,
@@ -705,7 +717,30 @@ starting_input: ContextVar[tuple[str, Stored] | None] = ContextVar(
     "keel_starting_input", default=None
 )
 
+# The Postgres schema ``call_task`` started a task function in, when it is not the default.
+starting_schema: ContextVar[str | None] = ContextVar("keel_starting_schema", default=None)
 
+
+def refuse_other_schema(what: str) -> None:
+    """Refuse a run outside ``run()`` in a task that was started in a named schema.
+
+    A wrapped loop, a ``durable_tool`` and a wait outside ``run()`` take no ``schema=``: they
+    store the run in the default schema. Started with ``--schema two`` such a task would
+    call and charge the model there, and then nothing that reads schema ``two`` would find
+    the run. So it stops before anything is sent or stored.
+    """
+
+    named = starting_schema.get()
+    if named is not None:
+        raise WrapError(
+            f"this task was started in schema {named} (--schema, or schema= on the server), "
+            f"and {what} stores its run only in the default schema: nothing was sent or "
+            "stored. Start the task without a schema, or keep its runs in a database of "
+            "their own. Only run() takes schema=call.schema."
+        )
+
+
+@rerun
 def record_loop_run(
     store: str,
     run_id: str,
@@ -754,7 +789,7 @@ def record_loop_run(
             if tenant and had is not None and had != tenant:
                 raise InputMismatch(run, tenants=(had, tenant))
             body = {
-                **task_view(None),
+                **{field: value for field, value in task_view(None).items() if field != "host"},
                 "kind": "task",
                 "name": task,
                 "tenant": tenant or had or "",
@@ -794,6 +829,7 @@ def mark_tenant(conn: Conn, tenant: str, run: str, now: str) -> None:
         )
 
 
+@rerun
 def loop_run_tenant(store: str, run_id: str) -> str:
     """The tenant ``run_id`` is recorded under, or ``""`` when it names none or is new.
 
@@ -811,6 +847,7 @@ def loop_run_tenant(store: str, run_id: str) -> str:
         return _marked_tenant(conn, run) or ""
 
 
+@rerun
 def open_attempt(
     store: str,
     run_id: str,
@@ -913,6 +950,9 @@ def _admit_task(conn: Conn, run: str, task: TaskView, now: datetime) -> None:
     if tenant is not None:
         admit_steps(conn, run, stored["steps"], task["steps"])
     listed: dict[str, Any] = {"steps": list(task["steps"]), "waits": task["waits"]}
+    if task.get("host"):
+        # Kept from then on: a later start from another host does not take the run back.
+        listed["host"] = task["host"]
     if first is not None:
         _insert(
             conn,
@@ -1064,6 +1104,7 @@ def record_refusal(
         )
 
 
+@rerun
 def refuse_on_done_run(store: str, run_id: str, error: str, message: str) -> bool:
     """Keep a done run done when a later start of it was refused; False for a run not done.
 
@@ -1112,6 +1153,7 @@ def reopen_run(conn: Conn, run: str, *, unstamp: bool = True) -> bool:
     return dropped > 0
 
 
+@rerun
 def reopen_done_run(store: Store, run: str, step: str, reached: Callable[[Conn], bool]) -> bool:
     """Reopen a done run for ``step``, a step it never ran, and append ``run_reopened``.
 
@@ -1152,6 +1194,7 @@ def append_reopened(store: Store, conn: Conn, run: str, step: str) -> None:
     )
 
 
+@rerun
 def clear_failed(
     store: str,
     run_id: str,
@@ -1167,6 +1210,7 @@ def clear_failed(
         conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run}:failed",))
 
 
+@rerun
 def mark_failed(
     store: str,
     run_id: str,
@@ -1357,7 +1401,7 @@ def task_view(mark: object) -> TaskView:
     """The ``{run}:task`` mark as a ``TaskView``; a run without one has no input and no steps."""
 
     if not isinstance(mark, dict) or mark.get("kind") != "task":
-        return {"name": "", "tenant": "", "input": {}, "steps": [], "waits": []}
+        return {"name": "", "tenant": "", "input": {}, "steps": [], "waits": [], "host": ""}
     given, steps = mark.get("input"), mark.get("steps")
     waits = mark.get("waits")
     return {
@@ -1366,6 +1410,7 @@ def task_view(mark: object) -> TaskView:
         "input": given if isinstance(given, dict) else {},
         "steps": [str(step) for step in steps] if isinstance(steps, list) else [],
         "waits": [str(step) for step in waits] if isinstance(waits, list) else [],
+        "host": str(mark.get("host") or ""),
     }
 
 
@@ -1616,6 +1661,7 @@ def _refuse_overtaken(run_id: str) -> NoReturn:
     raise Fenced(f"{run_id}:run") from sys.exception()
 
 
+@rerun
 def clear_queued(store: str, run_id: str) -> tuple[str, int]:
     """Drop the drain marks and move the run fence in one transaction; return the new owner."""
 
@@ -1627,6 +1673,7 @@ def clear_queued(store: str, run_id: str) -> tuple[str, int]:
         return owner or uuid.uuid4().hex, fence
 
 
+@rerun
 def mark_draining(
     store: str,
     run_id: str,
@@ -1690,6 +1737,7 @@ def renew_open(
         renew_open_in(db, run_id, owner=owner, fence=fence, lease_seconds=lease_seconds)
 
 
+@rerun
 def renew_open_in(db: Store, run_id: str, *, owner: str, fence: int, lease_seconds: float) -> None:
     """``renew_open`` on a store the caller has open, such as the run's own.
 
@@ -1724,6 +1772,7 @@ def renew_open_in(db: Store, run_id: str, *, owner: str, fence: int, lease_secon
             )
 
 
+@rerun
 def clear_open(
     store: str,
     run_id: str,
@@ -1760,7 +1809,8 @@ def clear_open(
         conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run}:open",))
 
 
-def open_block(store: str, run_id: str, lease_seconds: float) -> str:
+@rerun
+def open_block(store: str, run_id: str, lease_seconds: float, *, cap: float | None = None) -> str:
     """Write ``{run}:open`` for a wrapped block that is starting, and return its owner token.
 
     The mark says a process is driving the run, until ``lease_seconds`` from now; the block
@@ -1768,11 +1818,19 @@ def open_block(store: str, run_id: str, lease_seconds: float) -> str:
     dies leaves it to run out, and the run then reads ``interrupted`` instead of ``running``.
     A mark another block still holds is left alone and ``""`` is returned: that block's
     process owns the run's status, and this one is about to find its step held.
+
+    ``cap`` is the cap this opening passed (``record_cap`` with ``WRAP_CAP``). It is stored in
+    the same transaction as the open mark, so a process killed while the block opens leaves
+    either no run or one that reads ``running`` and then ``interrupted``, never a cap mark
+    alone. A ``retry_from`` mark is taken here too (``take_retry``): the block opening is the
+    run starting again.
     """
 
     run = check_run_id(run_id)
     owner = uuid.uuid4().hex
     with Store(store, policy=None) as db, db.transaction() as conn:
+        if cap is not None:
+            _put_cap(conn, f"{run}:wrap_cap", WRAP_CAP, cap, db.clock().isoformat())
         key = f"{run}:open"
         row = conn.execute(
             "SELECT token, lease_expires_at FROM idempotency WHERE key = ?", (key,)
@@ -1781,6 +1839,10 @@ def open_block(store: str, run_id: str, lease_seconds: float) -> str:
             expires = as_utc(row["lease_expires_at"])
             if expires is not None and expires > _now():
                 return ""
+        take_retry(conn, run)
+        # A drain handed the run on, and this block is the start that takes it.
+        conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run}:drain",))
+        conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run}:draining",))
         _write_lease(
             conn,
             key,
@@ -1791,6 +1853,36 @@ def open_block(store: str, run_id: str, lease_seconds: float) -> str:
     return owner
 
 
+def take_retry(conn: Conn, run: str) -> bool:
+    """Drop the ``{run}:retry_from`` mark of a run no step list drives; True when one went.
+
+    ``retry_from`` on a wrapped loop's run has already dropped the call's own rows, so the
+    mark only says the run has not started again yet. A wrapped block that opens, or a
+    ``durable_tool`` that starts the run with no block, is that start. A run that stores a
+    step list keeps its mark for ``run()``, which reads which steps to drop from it
+    (``consume_retry``).
+    """
+
+    key = f"{run}:retry_from"
+    if not _exists(conn, key) or stored_task(ConnReader(conn), run)["steps"]:
+        return False
+    conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
+    return True
+
+
+@rerun
+def start_loop_run(store: str, run_id: str, *, schema: str | None = None) -> None:
+    """``take_retry`` for a run a ``durable_tool`` drives outside any block."""
+
+    run = check_run_id(run_id)
+    with Store(store, policy=None, schema=schema) as db:
+        if db.fetchone("SELECT 1 FROM idempotency WHERE key = ?", (f"{run}:retry_from",)) is None:
+            return
+        with db.transaction() as conn:
+            take_retry(conn, run)
+
+
+@rerun
 def renew_block(store: str, run_id: str, owner: str, lease_seconds: float) -> None:
     """Extend a wrapped block's open mark while ``owner`` still holds it."""
 
@@ -1802,6 +1894,7 @@ def renew_block(store: str, run_id: str, owner: str, lease_seconds: float) -> No
         )
 
 
+@rerun
 def close_block(store: str, run_id: str, owner: str) -> None:
     """Expire a wrapped block's open mark as the block ends, while ``owner`` still holds it.
 
@@ -1818,6 +1911,7 @@ def close_block(store: str, run_id: str, owner: str) -> None:
         )
 
 
+@rerun
 def mark_queued(
     store: str,
     run_id: str,
@@ -1899,6 +1993,7 @@ def _bump_fence(conn: Conn, run: str, clock_iso: str) -> tuple[str | None, int]:
     return owner, fence
 
 
+@rerun
 def mark_done(store: str, run_id: str) -> None:
     """Mark the block returned and drop any failed mark, unless a cancel or pending wait wins.
 

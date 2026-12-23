@@ -10,20 +10,24 @@ The overview and the run list are here. The page for one run, with its trace, is
 """
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import urlencode
 
 from keel._clock import utcnow
 from keel.ops.health import DEFAULT_STALE_MINUTES
 from keel.ops.overview import RunLine, Scan, TenantRow, filter_runs
 from keel.serve.ui.layout import OVERVIEW_PAGE, RUN_PAGE, RUNS_PAGE, document, page_headers
-from keel.serve.ui.parts import _clip, _redact, _relative
+from keel.serve.ui.parts import _clip, _first_line, _redact, _relative
 from keel.serve.ui.trace import step_title
 from keel.spend.caps import window_words
 
 __all__ = [
     "LIST_LIMIT",
+    "bare_failure",
+    "bare_failures",
+    "overview_lines",
     "OVERVIEW_PAGE",
     "RUNS_PAGE",
     "RUN_PAGE",
@@ -35,6 +39,12 @@ __all__ = [
 
 # How many runs one page of the run list shows.
 LIST_LIMIT = 50
+# How many stopped runs, and how many of the latest runs, the overview lists.
+STOPPED = 8
+LATEST = 10
+# An approval's summary in the overview: this many values, each one line this long at most.
+_ARGS = 4
+_ARG_CHARS = 140
 
 
 def render_overview(
@@ -43,28 +53,28 @@ def render_overview(
     *,
     now: datetime | None = None,
     stale_after: float = DEFAULT_STALE_MINUTES,
+    why: Mapping[str, str] | None = None,
+    store_notice: str | None = None,
 ) -> str:
     """The overview: counts by status, approvals a person owes, spend per tenant against
-    its cap, and the runs that were refused or failed lately.
+    its cap, the runs that were refused or failed lately with the reason, and the latest
+    runs by status alone.
 
     The head says when ``keel runs tick`` last read the store. Past ``stale_after`` minutes
-    it is a warning, as ``keel runs health`` would fail."""
+    it is a warning, as ``keel runs health`` would fail. ``why`` gives, by run id, the words
+    for a stopped run whose ``RunLine.problem`` is only an error's name (``failed_words``).
+    ``store_notice`` is a fault of the store itself, shown above everything else."""
 
     moment = now or utcnow()
-    asked = [line for line in scan.runs if line.waiting_kind == "approval"]
-    asked.sort(key=lambda line: (line.deadline or datetime.max.replace(tzinfo=UTC), line.run_id))
-    # A run whose approval was decided, or whose deadline passed, moves at its next start
-    # (``RunLine.ready``): nobody is owed a decision on it.
-    waiting = [line for line in asked if not line.ready]
-    decided = [line for line in asked if line.ready]
-    stopped = [line for line in scan.runs if line.problem_kind]
-    stopped.sort(key=lambda line: line.problem_at or datetime.min.replace(tzinfo=UTC), reverse=True)
+    waiting, decided = _approvals(scan)
+    stopped = _stopped(scan)
     return document(
         "overview.html",
         "Overview",
         "overview",
         scan=scan,
         now=moment,
+        store_notice=store_notice,
         counted=_scan_notice(scan),
         tick=_tick(scan.last_tick, moment, stale_after),
         stale_after=stale_after,
@@ -72,12 +82,15 @@ def render_overview(
         held=sum(hold.cost_usd for hold in scan.stuck_holds),
         runs=scan.runs,
         tiles=_tiles(scan.runs),
-        waiting=[(line, _asked(line), _call_summary(line.waiting_call)) for line in waiting],
+        waiting=[(line, _asked(line), _call_lines(line.waiting_call)) for line in waiting],
         STATUS_HINTS=_STATUS_HINTS,
         decided=decided,
         tenants=tenants,
-        stopped=stopped[:12],
-        lines=_lines(scan.runs[:8], moment),
+        stopped=[
+            (line, (why or {}).get(line.run_id) or line.problem) for line in stopped[:STOPPED]
+        ],
+        more_stopped=max(0, len(stopped) - STOPPED),
+        latest=scan.runs[:LATEST],
         list_href=_list_href,
         window_words=window_words,
         PROBLEM_WORDS=_PROBLEM_WORDS,
@@ -94,13 +107,25 @@ def render_runs(
     offset: int = 0,
     limit: int = LIST_LIMIT,
     now: datetime | None = None,
+    why: Callable[[RunLine], str] | None = None,
+    search: Callable[[list[RunLine], str], list[RunLine]] | None = None,
+    detail: Callable[[list[RunLine]], list[RunLine]] | None = None,
 ) -> str:
-    """The run list, filtered by status, tenant and text, one page of ``limit`` runs."""
+    """The run list, filtered by status, tenant and text, one page of ``limit`` runs.
+
+    ``why`` gives the words for a shown run that ``bare_failure`` is true of. For a brief
+    scan (``scan(brief=True)``), ``search`` finds the runs a text matches and ``detail`` reads
+    the shown page in full (``keel.ops.overview.search`` and ``detail``)."""
 
     moment = now or utcnow()
-    found = filter_runs(scan.runs, status=status, tenant=tenant, query=query)
+    if search is not None and query.strip():
+        found = search(filter_runs(scan.runs, status=status, tenant=tenant), query)
+    else:
+        found = filter_runs(scan.runs, status=status, tenant=tenant, query=query)
     offset = max(0, offset)
     shown = found[offset : offset + limit]
+    if detail is not None:
+        shown = detail(shown)
     statuses = sorted({line.status for line in scan.runs if line.status} | {status} - {""})
     if any(line.paused for line in scan.runs) and "paused" not in statuses:
         statuses.append("paused")
@@ -124,7 +149,7 @@ def render_runs(
         query=query,
         statuses=statuses,
         names=names,
-        lines=_lines(shown, moment),
+        lines=_lines(shown, moment, why),
         first=offset + 1 if shown else 0,
         last=offset + len(shown),
         found=len(found),
@@ -132,6 +157,51 @@ def render_runs(
         links=links,
         NO_TENANT=_NO_TENANT_VALUE,
     )
+
+
+def _approvals(scan: Scan) -> tuple[list[RunLine], list[RunLine]]:
+    """The runs that wait on an approval: those a person owes a decision, then those whose
+    decision is stored or whose deadline passed, which move at their next start
+    (``RunLine.ready``). Soonest deadline first."""
+
+    asked = [line for line in scan.runs if line.waiting_kind == "approval"]
+    asked.sort(key=lambda line: (line.deadline or datetime.max.replace(tzinfo=UTC), line.run_id))
+    return [line for line in asked if not line.ready], [line for line in asked if line.ready]
+
+
+def overview_lines(scan: Scan) -> list[RunLine]:
+    """The runs ``render_overview`` shows more of than a brief line has: every approval that
+    waits, the stopped runs it lists and the latest runs. A caller that scanned briefly reads
+    these in full first (``keel.ops.overview.detailed``)."""
+
+    waiting, decided = _approvals(scan)
+    shown = {
+        line.run_id: line
+        for line in (*waiting, *decided, *_stopped(scan)[:STOPPED], *scan.runs[:LATEST])
+    }
+    return list(shown.values())
+
+
+def bare_failures(scan: Scan) -> list[RunLine]:
+    """The failed runs the overview lists whose ``problem`` is only an error's name: a
+    wrapped run keeps the words of an error its own code raised on the failed try. Their
+    report has them (``keel.serve.ui.run.failed_words``), for ``render_overview(why=)``."""
+
+    return [line for line in _stopped(scan)[:STOPPED] if bare_failure(line)]
+
+
+def bare_failure(line: RunLine) -> bool:
+    """True for a failed run whose ``problem`` is an error's name and nothing more."""
+
+    return line.problem_kind == "failed" and ": " not in line.problem
+
+
+def _stopped(scan: Scan) -> list[RunLine]:
+    """The runs that were refused or failed, the newest stop first."""
+
+    stopped = [line for line in scan.runs if line.problem_kind]
+    stopped.sort(key=lambda line: line.problem_at or datetime.min.replace(tzinfo=UTC), reverse=True)
+    return stopped
 
 
 # The ``tenant`` query value for runs that have no tenant; a tenant id cannot hold a slash.
@@ -204,30 +274,58 @@ _STATUS_HINTS = {
 }
 
 
-def _asked(line: RunLine) -> str:
-    """The approval a run waits on as its run page names it: a wrapped loop's
-    ``review.send.0`` reads ``review of send``, and a step list's step keeps its name."""
+def _asked(line: RunLine) -> tuple[str, str]:
+    """The approval a run waits on, as ``(name, of)``: a wrapped loop's ``review.send.0`` is
+    ``("review", "of send")`` as its run page names it, and a step list's step keeps its
+    name. A step list's approval has no call of its own, so ``of`` says whose step it is."""
 
     title, what = step_title(line.waiting_step, "approval", loop=not line.task)
-    return " ".join(part for part in (title, what) if part)
+    if line.task and not what:
+        given = ", ".join(f"{name}: {value}" for name, value in line.input.items())
+        what = f"a step of {line.task}" + (f" · {_clip(_redact(given), 60)}" if given else "")
+    return title, what
 
 
-def _call_summary(call: Mapping[str, object] | None) -> list[tuple[str | None, str]]:
-    """The tool and a short form of its arguments, or what ``shows=`` gave, under a request
-    in the overview, as ``(tool, text)``. The call is already masked broadly
-    (``RunLine.waiting_call``)."""
+def _call_lines(call: Mapping[str, object] | None) -> dict[str, Any] | None:
+    """The call an approval decides on, for a request in the overview: its ``tool``, then its
+    arguments and what ``shows=`` gave as ``(name, value)`` lines, in the order they were
+    given. Each value is one line, cut at a word. Past ``_ARGS`` lines, ``more`` counts the
+    rest. None when there is no call. The call is already masked broadly
+    (``RunLine.waiting_call``): this only lays it out."""
 
-    parts: list[tuple[str | None, str]] = []
-    if call and isinstance(call.get("tool"), str):
-        # Text as it was written: a name in another script is not shown as ``\u`` codes.
-        arguments = json.dumps(
-            call.get("arguments") or {}, sort_keys=True, default=str, ensure_ascii=False
-        )
-        parts.append((str(call["tool"]), " " + _clip(arguments, 90)))
-    if call and isinstance(call.get("shows"), dict):
-        shown = json.dumps(call["shows"], sort_keys=True, default=str, ensure_ascii=False)
-        parts.append((None, "shows " + _clip(shown, 90)))
-    return parts
+    if not call:
+        return None
+    tool = str(call["tool"]) if isinstance(call.get("tool"), str) else None
+    arguments = call.get("arguments") if tool is not None else None
+    shows = call.get("shows")
+    if tool is None and not isinstance(shows, dict):
+        return None
+    args = _value_lines(arguments)
+    shown = _value_lines(shows)
+    kept = args[:_ARGS]
+    kept_shown = shown[: _ARGS - len(kept)]
+    return {
+        "tool": tool,
+        "args": kept,
+        "shows": kept_shown,
+        # ``shows=`` was given, even when no line of it fits.
+        "has_shows": isinstance(shows, dict),
+        "more": len(args) + len(shown) - len(kept) - len(kept_shown),
+    }
+
+
+def _value_lines(values: object) -> list[tuple[str, str]]:
+    if not isinstance(values, Mapping):
+        return []
+    lines = []
+    for name, value in values.items():
+        if isinstance(value, str):
+            text = value
+        else:
+            # Text as it was written: a name in another script is not shown as ``\u`` codes.
+            text = json.dumps(value, default=str, ensure_ascii=False)
+        lines.append((str(name), _first_line(text, _ARG_CHARS)))
+    return lines
 
 
 _PROBLEM_WORDS = {
@@ -239,7 +337,9 @@ _PROBLEM_WORDS = {
 }
 
 
-def _lines(lines: Sequence[RunLine], now: datetime) -> list[tuple[RunLine, str, str]]:
+def _lines(
+    lines: Sequence[RunLine], now: datetime, why: Callable[[RunLine], str] | None = None
+) -> list[tuple[RunLine, str, str]]:
     """Each run of a run table, with what it was given (masked broadly) and a note."""
 
     rows = []
@@ -253,7 +353,8 @@ def _lines(lines: Sequence[RunLine], now: datetime) -> list[tuple[RunLine, str, 
             if line.deadline is not None:
                 note += ", due " + _relative(line.deadline, now)
         elif line.problem:
-            note = _clip(line.problem, 90)
+            said = why(line) if why is not None and bare_failure(line) else ""
+            note = _clip(said or line.problem, 90)
         rows.append((line, _clip(_redact(given) or line.title, 80), note))
     return rows
 
@@ -265,10 +366,12 @@ def _tick(ticked: datetime | None, now: datetime, stale_after: float) -> dict[st
         return None
     minutes = max((now - ticked).total_seconds() / 60.0, 0.0)
     said = f"Last tick {int(minutes)} min ago" if minutes >= 1 else "Last tick under a minute ago"
-    return {"said": said, "stale": minutes > stale_after}
+    return {"said": said, "stale": minutes > stale_after, "at": ticked}
 
 
 def _scan_notice(scan: Scan) -> str:
+    """Words for a scan that ``scan(limit=)`` cut; the dashboard reads every run."""
+
     if scan.total <= len(scan.runs):
         return ""
-    return f" · reading the first {len(scan.runs)}"
+    return f" · reading the newest {len(scan.runs)}"

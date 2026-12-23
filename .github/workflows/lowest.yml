@@ -1,0 +1,62 @@
+name: lowest
+
+# Installs the oldest version pyproject.toml allows of each direct dependency, and runs the
+# programs in the docs and the README, the examples and the tests that use the real provider
+# SDKs. One job, on the oldest Python. It runs only when a lower bound, a file that uses a
+# provider SDK, or a docs program changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "pyproject.toml"
+      - "src/keel/llm/**"
+      - "src/keel/wrappers/**"
+      - "docs/snippets/**"
+      - ".github/workflows/lowest.yml"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "pyproject.toml"
+      - "src/keel/llm/**"
+      - "src/keel/wrappers/**"
+      - "docs/snippets/**"
+      - ".github/workflows/lowest.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Drafts get their own group, as in ci.yml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event.pull_request.draft || false }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lowest:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Cache what uv downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: uv-lowest-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}
+      # lowest-direct takes the lower bound of what pyproject.toml names, and the newest
+      # version of everything those packages bring.
+      - name: Install
+        run: |
+          pip install uv
+          uv pip install --system --resolution lowest-direct \
+            -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
+      # The deselected test reads an error that anthropic 0.40 does not raise yet: the SDK's
+      # refusal of a call that could run past 10 minutes. That call is sent there.
+      - name: Test
+        run: >-
+          pytest -n 2
+          tests/docs tests/examples tests/money/test_provider_calls.py
+          --deselect tests/money/test_provider_calls.py::test_a_long_anthropic_call_says_to_pass_a_timeout_and_then_goes_through

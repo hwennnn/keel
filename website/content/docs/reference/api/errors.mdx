@@ -11,12 +11,14 @@ Every error is a `KeelError`. An error that belongs to one feature is on that fe
 
 - Wrapped clients: [`LoopLimit`](/docs/reference/api/wrap#looplimit)
 - Durable tools: [`BlockClosed`](/docs/reference/api/tools#blockclosed)
-- Approvals: [`ApprovalDenied`](/docs/reference/api/approvals#approvaldenied), [`ApprovalRefused`](/docs/reference/api/approvals#approvalrefused), [`StaleApproval`](/docs/reference/api/approvals#staleapproval)
+- Approvals: [`ApprovalDenied`](/docs/reference/api/approvals#approvaldenied), [`ApprovalRefused`](/docs/reference/api/approvals#approvalrefused), [`ApprovedForOtherArguments`](/docs/reference/api/approvals#approvedforotherarguments), [`StaleApproval`](/docs/reference/api/approvals#staleapproval)
 - Waits and signals: [`SignalConflict`](/docs/reference/api/waits#signalconflict), [`WaitTimedOut`](/docs/reference/api/waits#waittimedout)
-- Spend and policy: [`BudgetExceeded`](/docs/reference/api/spend-and-policy#budgetexceeded), [`PermissionDenied`](/docs/reference/api/spend-and-policy#permissiondenied), [`PolicyError`](/docs/reference/api/spend-and-policy#policyerror)
-- Model calls: [`CallError`](/docs/reference/api/model-calls#callerror), [`NetworkDisabled`](/docs/reference/api/model-calls#networkdisabled), [`NotSent`](/docs/reference/api/model-calls#notsent)
-- Stores: [`ForkedStore`](/docs/reference/api/stores#forkedstore), [`UnknownStore`](/docs/reference/api/stores#unknownstore)
+- run() and its result: [`AsyncFunctionError`](/docs/reference/api/run#asyncfunctionerror)
+- Spend and policy: [`BudgetExceeded`](/docs/reference/api/spend-and-policy#budgetexceeded), [`PermissionDenied`](/docs/reference/api/spend-and-policy#permissiondenied), [`PolicyError`](/docs/reference/api/spend-and-policy#policyerror), [`UnknownPrice`](/docs/reference/api/spend-and-policy#unknownprice)
+- Model calls: [`CallError`](/docs/reference/api/model-calls#callerror), [`MissingProviderConfig`](/docs/reference/api/model-calls#missingproviderconfig), [`NetworkDisabled`](/docs/reference/api/model-calls#networkdisabled), [`NotSent`](/docs/reference/api/model-calls#notsent), [`ToolsRefused`](/docs/reference/api/model-calls#toolsrefused)
+- Stores: [`ForkedStore`](/docs/reference/api/stores#forkedstore), [`NoCatalog`](/docs/reference/api/stores#nocatalog), [`RunPruned`](/docs/reference/api/stores#runpruned), [`SchemaMismatch`](/docs/reference/api/stores#schemamismatch), [`StoreUnavailable`](/docs/reference/api/stores#storeunavailable), [`UnknownStore`](/docs/reference/api/stores#unknownstore)
 - Serving and workers: [`Fenced`](/docs/reference/api/workers#fenced), [`HoldLost`](/docs/reference/api/workers#holdlost), [`LeaseHeld`](/docs/reference/api/workers#leaseheld), [`TaskChanged`](/docs/reference/api/workers#taskchanged)
+- Testing: [`ScriptExhausted`](/docs/reference/api/testing#scriptexhausted)
 
 ### `CancelRefused`
 
@@ -106,6 +108,21 @@ The call needs an optional extra that is not installed.
 
 A `postgresql://` store needs the `postgres` extra. `extra` is its name, and the
 message is the `pip install` line. Nothing was sent to the store.
+
+### `NotGuarded`
+
+```python
+from keel import NotGuarded
+class NotGuarded(KeelError, AttributeError)
+```
+
+A wrapped client was asked for a method Keel does not guard, such as `parse`,
+`with_raw_response`, `beta`, `batches` or `embeddings`. Nothing was sent.
+
+A call through it would be neither capped, recorded nor replayed, so the wrapped client
+does not have it. To make the call anyway, outside the run's cap and record, make it on
+the client you passed to the wrapper. It is an `AttributeError` too, so `hasattr` and
+`getattr(client, name, default)` read the method as absent.
 
 ### `PauseRefused`
 
@@ -200,6 +217,30 @@ its own messages) is a turn of its own and does not raise.
 `billed` is True when this call reached the model before the clash was found: another
 worker took the step over and stored its reply first, and this call stays billed. Otherwise
 the model was not called.
+
+### `StreamRefused`
+
+```python
+from keel import StreamRefused
+class StreamRefused(KeelError, NotImplementedError, ValueError)
+```
+
+A streamed call was asked of a wrapped client. Nothing was sent or reserved.
+
+### `TimeoutRequired`
+
+```python
+from keel import TimeoutRequired
+class TimeoutRequired(KeelError, ValueError)
+```
+
+The Anthropic SDK refused a call that could run longer than 10 minutes, because it
+was neither streamed nor given a `timeout`. The SDK raises before it sends, so nothing
+was sent, and the call is not charged.
+
+Keel does not stream, so pass `timeout=` in seconds to `create` (or
+`client.with_options(timeout=...)`), or lower `max_tokens`. It is a `ValueError`,
+as the SDK's own error is.
 
 ### `ToolResultError`
 

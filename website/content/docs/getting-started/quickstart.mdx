@@ -13,7 +13,7 @@ python3 -m venv .venv && source .venv/bin/activate
 python -m pip install keel-runtime
 ```
 
-Keel is alpha (0.1.1). The package on PyPI is `keel-runtime`; the import name and the command are `keel`. Keel does not install `anthropic` or `openai`: keep the one you use. Runs are stored in a SQLite file, so there is no server to start. The extras, such as `serve` for the dashboard, are in [Configuration](/docs/reference/configuration).
+Keel is beta (0.2.0): [Compatibility](/docs/reference/compatibility) says what a new version may change. The package on PyPI is `keel-runtime`; the import name and the command are `keel`. Keel does not install `anthropic` or `openai`: keep the one you use. Runs are stored in a SQLite file, so there is no server to start. The extras, such as `serve` for the dashboard, are in [Configuration](/docs/reference/configuration).
 
 </Step>
 <Step title="Run a loop under Keel">
@@ -41,7 +41,7 @@ Every model call, tool call, charge and approval of the run is in the store:
 keel runs report email-ana --store agent.sqlite
 ```
 
-While a run waits, `keel runs show email-ana --store agent.sqlite` prints the request and the command that approves it, so a person can decide from a shell.
+This script approves its own request, so the run never stays waiting. In your own agent a person decides: while a run waits, `keel runs show RUN --store PATH` prints the request and the command that approves it.
 
 </Step>
 <Step title="Put it around your own loop">

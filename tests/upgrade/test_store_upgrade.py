@@ -1,0 +1,764 @@
+"""A store written by a released Keel opens, and its runs go on, in this checkout.
+
+``KEEL_TEST_UPGRADE=1 pytest -m upgrade`` installs each version in ``RELEASED`` from PyPI in
+its own virtual environment, lets it write a store (``scenario.py``), and hands that store to
+the code in ``src``. SQLite always, Postgres when ``KEEL_TEST_POSTGRES`` is set. It needs a
+package index, so the default ``pytest`` skips it.
+
+A release that changes the store's catalog has to convert the stores written before it: until
+it does, every test here fails.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from collections import Counter
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import NamedTuple
+
+import pytest
+from tests.store.test_taken_over_worker import _run_out
+from tests.support import at_catalog, store_rows
+from tests.upgrade.scenario import CALL_COST
+
+from keel import __version__
+from keel._money import usd_over_cap
+from keel.llm.openai_models import GPT6_LUNA
+from keel.spend.ledger import SpendLedger
+from keel.spend.pricing import GPT5_MINI, cost_usd
+from keel.store.catalog import LATEST
+from keel.store.db import Store
+
+_ROOT = Path(__file__).resolve().parents[2]
+_SCENARIO = Path(__file__).with_name("scenario.py")
+
+# Every version on PyPI. The release checklist adds each one here once it is released.
+RELEASED = ("0.1.0", "0.1.1")
+
+# The leases the killed runs held are over after this many seconds.
+_LEASE_OVER = 3.0
+# The approval 0.1.x asks for the step ``id-a`` under, and every version the step ``a``.
+_TWIN = "review.send.a"
+_KILLED = ("kill_wrapped", "kill_call", "kill_steps")
+_WAITING = (
+    *("approval", "digits"),
+    *("steps-approval", "steps-tool-approval", "steps-id", "steps-signal"),
+)
+_RUNS = {
+    **dict.fromkeys(("done", "steps-done", "north-1"), "done"),
+    **dict.fromkeys(_WAITING, "waiting"),
+    **dict.fromkeys(("failed", "steps-failed", "north-2"), "failed"),
+    **dict.fromkeys(("killed", "killed-call", "steps-killed"), "interrupted"),
+}
+
+gated = [
+    pytest.mark.upgrade,
+    pytest.mark.skipif(
+        os.environ.get("KEEL_TEST_UPGRADE", "").strip() != "1",
+        reason="installs released versions from PyPI; set KEEL_TEST_UPGRADE=1",
+    ),
+]
+
+
+def _needs_pypi(test):
+    for mark in gated:
+        test = mark(test)
+    return test
+
+
+def _env(**extra: str) -> dict[str, str]:
+    """This environment with no Keel setting and no import path of the test run."""
+
+    kept = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith("KEEL_") and name not in ("PYTHONPATH", "PYTHONHOME")
+    }
+    return {**kept, **extra}
+
+
+class Keel(NamedTuple):
+    """One version of Keel: the interpreter that has it, and where its code is."""
+
+    python: Path
+    env: dict[str, str]
+
+    def run(self, *args: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(self.python), *map(str, args)],
+            env=self.env,
+            cwd=self.python.anchor,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+
+    def act(self, action: str, case: "Case") -> dict:
+        """What ``scenario.py ACTION`` printed. Any failure of the script fails the test."""
+
+        ran = self.run(_SCENARIO, action, case.store, case.mailbox)
+        assert ran.returncode == 0, f"{action}\n{ran.stdout}\n{ran.stderr}"
+        return json.loads(ran.stdout)["found"]
+
+
+class Case(NamedTuple):
+    """A store, the mail its runs sent, and what the version that wrote it read of it."""
+
+    version: str
+    store: str
+    mailbox: Path
+    read: dict
+
+    def sent(self) -> Counter[str]:
+        return Counter(line.split("@")[0] for line in self.mailbox.read_text().split())
+
+
+CHECKOUT = Keel(Path(sys.executable), _env(PYTHONPATH=str(_ROOT / "src")))
+
+
+@pytest.fixture(scope="session")
+def released(tmp_path_factory: pytest.TempPathFactory):
+    """``released("0.1.0")``: that version from PyPI, in a virtual environment of its own."""
+
+    made: dict[str, Keel] = {}
+
+    def install(version: str) -> Keel:
+        if version not in made:
+            venv = tmp_path_factory.mktemp("released") / version
+            python = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+            wanted = f"keel-runtime[postgres,openai]=={version}"
+            for command in (
+                [sys.executable, "-m", "venv", venv],
+                [python, "-m", "pip", "install", "-q", "--disable-pip-version-check", wanted],
+            ):
+                ran = subprocess.run(
+                    list(map(str, command)), env=_env(), capture_output=True, text=True, timeout=300
+                )
+                assert ran.returncode == 0, ran.stderr
+            made[version] = Keel(python, _env())
+            said = made[version].run("-c", "import keel; print(keel.__version__, keel.__file__)")
+            number, where = said.stdout.split(maxsplit=1)
+            assert number == version and str(venv.name) in where
+        return made[version]
+
+    return install
+
+
+def _databases(statement: str, *names: str) -> None:
+    import psycopg
+    from psycopg import sql
+
+    with psycopg.connect(os.environ["KEEL_TEST_POSTGRES"], autocommit=True) as conn:
+        conn.execute(sql.SQL(statement).format(*map(sql.Identifier, names)))
+
+
+def _new_store(backend: str, folder: Path, like: str | None = None) -> str:
+    """An empty place for a store, or a copy of ``like``."""
+
+    if backend == "sqlite":
+        path = folder / "agent.sqlite"
+        if like is not None:
+            shutil.copyfile(like, path)
+        return str(path)
+    name = f"keel_test_upgrade_{uuid.uuid4().hex[:12]}"
+    if like is None:
+        _databases("CREATE DATABASE {}", name)
+    else:
+        _databases("CREATE DATABASE {} TEMPLATE {}", name, like.rsplit("/", 1)[1])
+    return f"{os.environ['KEEL_TEST_POSTGRES'].rsplit('/', 1)[0]}/{name}"
+
+
+def _drop(store: str) -> None:
+    if store.startswith("postgres"):
+        _databases("DROP DATABASE IF EXISTS {} WITH (FORCE)", store.rsplit("/", 1)[1])
+
+
+def _clear_of_midnight() -> None:
+    """Wait out the last minutes of a UTC day: a daily cap starts again at midnight."""
+
+    now = datetime.now(UTC)
+    midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    left = (midnight - now).total_seconds()
+    if left < 120:
+        time.sleep(left + 1)
+
+
+def _write(keel: Keel, version: str, backend: str, folder: Path) -> Case:
+    """The store ``keel`` writes: every run of ``scenario.py``, three of them killed."""
+
+    _clear_of_midnight()
+    case = Case(version, _new_store(backend, folder), folder / "mailbox", {})
+    keel.act("make", case)
+    for action in _KILLED:
+        killed = keel.run(_SCENARIO, action, case.store, case.mailbox)
+        assert killed.returncode == -9, f"{action}\n{killed.stderr}"
+    time.sleep(_LEASE_OVER)
+    return case._replace(read=keel.act("read", case))
+
+
+@pytest.fixture(
+    scope="session",
+    params=[(version, backend) for version in RELEASED for backend in ("sqlite", "postgres")],
+    ids="-".join,
+)
+def written(request, released, tmp_path_factory, _postgres_session_database):
+    """The store one released version wrote on one backend. Tests take a copy of it."""
+
+    version, backend = request.param
+    if backend == "postgres" and not os.environ.get("KEEL_TEST_POSTGRES", "").strip():
+        pytest.skip("KEEL_TEST_POSTGRES is not set")
+    case = _write(released(version), version, backend, tmp_path_factory.mktemp("written"))
+    yield case
+    _drop(case.store)
+
+
+@pytest.fixture
+def old(written: Case, tmp_path: Path):
+    backend = "postgres" if written.store.startswith("postgres") else "sqlite"
+    mailbox = tmp_path / "mailbox"
+    shutil.copyfile(written.mailbox, mailbox)
+    case = written._replace(
+        store=_new_store(backend, tmp_path, like=written.store), mailbox=mailbox
+    )
+    yield case
+    _drop(case.store)
+
+
+@_needs_pypi
+def test_every_run_reads_the_same_status_spend_and_waits(old: Case) -> None:
+    assert {run: found["status"] for run, found in old.read.items()} == _RUNS
+    assert old.read["done"]["charged_usd"] > 0
+    assert old.read["north-2"]["stopped_by_cap"]
+    assert CHECKOUT.act("read", old) == old.read
+
+
+@_needs_pypi
+def test_every_run_goes_on_and_no_mail_is_sent_twice(old: Case) -> None:
+    found = CHECKOUT.act("proceed", old)
+    _asked_again(found)
+    assert [name for name, got in found.items() if "raised" in got] == []
+    # A finished model call is read from the old store, not made again.
+    calls = {name: got["model_calls"] for name, got in found.items() if "model_calls" in got}
+    assert calls == {
+        "done": 0,
+        "approval": 1,
+        "digits-again": 1,
+        "failed": 1,
+        "killed": 1,
+        "killed-call": 2,
+    }
+    after = CHECKOUT.act("read", old)
+    # north-2 is still over its tenant's cap. digits and steps-id: the known limits below.
+    not_done = {run for run, got in after.items() if got["status"] != "done"}
+    assert not_done == {"north-2", "digits", "steps-id"}
+    for run in ("steps-approval", "steps-tool-approval", "steps-signal", "steps-failed"):
+        assert after[run]["charged_usd"] == pytest.approx(0.02), run
+    for run in ("steps-id", "steps-killed"):
+        assert after[run]["charged_usd"] == pytest.approx(0.02), run
+    assert after["done"] == old.read["done"]
+    # steps-signal has no send. north-2 stopped after its own.
+    assert old.sent() == dict.fromkeys(_RUNS.keys() - {"steps-signal"}, 1)
+
+
+def _asked_again(found: dict, *, back: bool = False) -> None:
+    """The two waiting calls whose approval has another name in 0.1.x were approved under the
+    old name and asked once more under the new one (the other way round going ``back``): an
+    answer to one name never lets the call run under the other."""
+
+    names = {
+        "digits": ["review.send.7", "review.send.id-7"],
+        "steps-id": ["review.send.send", "review.send.id-send"],
+    }
+    assert found["digits"].pop("raised") == "RunSuspended"
+    assert found["steps-id"]["status"] == "waiting"
+    assert found["steps-id-again"]["status"] == "done"
+    for run, asked in names.items():
+        got = [found[name].pop("step") for name in (run, f"{run}-again")]
+        assert got == (asked[::-1] if back else asked), run
+
+
+@_needs_pypi
+def test_known_limit_a_run_asked_under_the_old_name_of_an_all_digit_id_reads_waiting(
+    old: Case,
+) -> None:
+    """0.1.x named the approval of call id ``7`` ``review.send.7``, the name of the tool's
+    eighth call with no id. 0.2.0 names it ``review.send.id-7`` and asks again. It does not
+    close the old request: the row is the same for both calls, so the store cannot tell whose
+    it is, and closing it could drop a request that another call still waits on. The run
+    finishes its work, reads ``waiting`` and costs nothing more. ``keel runs cancel`` ends it.
+    The compatibility page and the 0.2.0 upgrade notes say so."""
+
+    proceeded = CHECKOUT.act("proceed", old)
+    assert proceeded["digits-again"]["text"] == "Sent."
+    assert old.sent()["digits"] == 1
+
+    def shown() -> str:
+        said = CHECKOUT.run("-m", "keel", "runs", "show", "digits", "--store", old.store)
+        return said.stdout.splitlines()[1]
+
+    def health() -> subprocess.CompletedProcess[str]:
+        return CHECKOUT.run("-m", "keel", "runs", "health", "--store", old.store)
+
+    assert shown() == "status waiting (ready to continue)"
+    assert health().returncode == 1 and "2 run(s) are ready" in health().stdout
+    before = CHECKOUT.act("read", old)["digits"]
+    ticked = CHECKOUT.act("ticks", old)["digits"]
+    # tick starts it each time, and each start replays every call it made.
+    assert ticked["rounds"] == [["waiting"]] * 3
+    assert ticked["starts"] == [{"text": "Sent.", "model_calls": 0}] * 3
+    assert CHECKOUT.act("read", old)["digits"] == before
+    assert old.sent()["digits"] == 1
+
+    said = CHECKOUT.run(
+        *("-m", "keel", "runs", "cancel", "digits", "--by", "sam", "--store", old.store)
+    )
+    assert said.returncode == 0, said.stderr
+    assert shown() == "status cancelled"
+    assert CHECKOUT.act("ticks", old)["digits"] == {"rounds": [[], [], []], "starts": []}
+
+
+@_needs_pypi
+def test_known_limit_a_step_named_id_whose_tool_asks_is_asked_again_and_reads_waiting(
+    old: Case,
+) -> None:
+    """0.1.x named the approval of the step ``id-send`` ``review.send.send``, the name the
+    step ``send`` has. 0.2.0 names it ``review.send.id-send``, asks again and leaves the old
+    request open, as for an all-digit call id. The run finishes, so ``keel runs cancel`` has
+    nothing to cancel, and it goes on reading ``waiting``. Cancelled before it is started on
+    0.2.0, it reads ``cancelled``. The compatibility page and the upgrade notes say so."""
+
+    def cancel() -> str:
+        said = CHECKOUT.run(
+            *("-m", "keel", "runs", "cancel", "steps-id", "--by", "sam", "--store", old.store)
+        )
+        return said.stdout + said.stderr
+
+    CHECKOUT.act("proceed", old)
+    before = CHECKOUT.act("read", old)["steps-id"]
+    assert before["status"] == "waiting"
+    ticked = CHECKOUT.act("ticks", old)["steps-id"]
+    # Every start replays the whole run: no model call, no tool run, no spend.
+    assert [start["status"] for start in ticked["starts"]] == ["done"] * 3
+    assert [start["replayed"] for start in ticked["starts"]] == [["draft", "id-send", "note"]] * 3
+    assert {start["charged_usd"] for start in ticked["starts"]} == {before["charged_usd"]}
+    assert "is finished. It was not cancelled" in cancel()
+    assert CHECKOUT.act("read", old)["steps-id"] == before
+    assert old.sent()["steps-id"] == 1
+
+
+@_needs_pypi
+def test_a_run_that_would_be_asked_again_can_be_cancelled_before_it_is_started(old: Case) -> None:
+    for run in ("digits", "steps-id"):
+        said = CHECKOUT.run(
+            *("-m", "keel", "runs", "cancel", run, "--by", "sam", "--store", old.store)
+        )
+        assert said.returncode == 0, said.stderr
+        assert CHECKOUT.act("read", old)[run]["status"] == "cancelled"
+
+
+@_needs_pypi
+def test_known_limit_an_approval_0_1_stored_lets_the_twin_call_run_unasked(
+    old: Case, released
+) -> None:
+    """0.1.x asks for call id ``0`` and for the first call with no id under one name, and so
+    for the steps ``id-a`` and ``a``: one approval let both run when tool and arguments are
+    the same. 0.2.0 asks for each. It cannot tell whose a stored approval is, so one that
+    0.1.x stored still lets the twin run. The upgrade guide says to cancel such a run."""
+
+    asked = released(old.version).act("twins_ask", old)
+    assert asked == {"calls": "review.send.0", **dict.fromkeys(("steps", "steps-other"), _TWIN)}
+    found = CHECKOUT.act("twins_go_on", old)
+    assert found == {
+        "calls": {"asked": ["review.send.id-0"], "end": "done"},
+        "steps": {"asked": ["review.send.id-a"], "end": "done"},
+        # Other arguments than the person saw: refused, never run.
+        "steps-other": {"asked": ["review.send.id-a"], "end": "ApprovedForOtherArguments"},
+    }
+    sent = old.sent()
+    assert [sent[run] for run in ("calls", "steps", "steps-other")] == [2, 2, 1]
+
+
+@_needs_pypi
+def test_a_run_started_on_this_version_asks_for_both_twins(old: Case) -> None:
+    """The bug itself is fixed: only an approval 0.1.x stored is ambiguous."""
+
+    first = CHECKOUT.act("twins_ask", old)
+    assert first == {
+        "calls": "review.send.id-0",
+        **dict.fromkeys(("steps", "steps-other"), "review.send.id-a"),
+    }
+    found = CHECKOUT.act("twins_go_on", old)
+    assert found == {
+        "calls": {"asked": ["review.send.0"], "end": "done"},
+        **dict.fromkeys(("steps", "steps-other"), {"asked": [_TWIN], "end": "done"}),
+    }
+
+
+@_needs_pypi
+def test_an_openai_run_with_no_model_named_goes_on_under_the_new_default(
+    old: Case, released
+) -> None:
+    """0.1.x called ``gpt-5-mini`` when none was named. What it stored replays as it was, and
+    the next call goes to the new default."""
+
+    was, now = "gpt-5-mini", "gpt-6-luna"
+    first = released(old.version).act("openai_start", old)
+    assert first["chat"] == first["responses"] == {"models": [was], "calls": 1}
+    assert (first["steps"]["status"], first["steps"]["asked"]) == ("waiting", [was])
+
+    found = CHECKOUT.act("openai_go_on", old)
+    assert found["chat"] == found["responses"] == {"models": [was, now], "calls": 1}
+    steps = found["steps"]
+    assert (steps["status"], steps["asked"]) == ("done", [now])
+    assert "draft" in steps["replayed"]
+    with SpendLedger(old.store) as ledger:
+        for run in ("openai-chat", "openai-responses", "openai-steps"):
+            paid = [row.model for row in ledger.rows(run) if row.status == "settled"]
+            assert paid == [was, now], run
+
+
+@_needs_pypi
+def test_a_crashed_call_on_the_old_default_is_taken_over_by_the_new_one(
+    old: Case, released
+) -> None:
+    """0.1.x died in a call to ``gpt-5-mini`` that held $0.20. The call that takes its place is
+    to ``gpt-6-luna``, holds $0.05, and is checked against the cap with that amount."""
+
+    asked = 100_000  # output tokens
+    killed = released(old.version).run(_SCENARIO, "kill_openai", old.store, old.mailbox)
+    assert killed.returncode == -9, killed.stderr
+    # 0.1.x takes no lease for an OpenAI loop: end the 30 seconds it holds.
+    with Store(old.store, policy=None) as db, db.transaction() as conn:
+        conn.execute("UPDATE spend SET lease_expires_at = '1.0' WHERE run_id = 'openai-killed'")
+
+    def row():
+        with SpendLedger(old.store) as ledger:
+            (only,) = ledger.rows("openai-killed")
+        return only
+
+    left = row()
+    assert (left.model, left.status, left.output_tokens) == (GPT5_MINI, "reserved", asked)
+    assert left.cost_usd == pytest.approx(cost_usd(GPT5_MINI, left.input_tokens, asked))
+    assert left.cost_usd > 0.2
+
+    found = CHECKOUT.act("openai_take_over", old)
+    # Under $0.05 it is refused before the call, and what the crash left is not changed.
+    small = found["small cap"]
+    assert small["raised"] == "BudgetExceeded" and small["calls"] == 0
+    assert "plus $0.05" in small["detail"] and "spend_cap $0.01" in small["detail"]
+    assert small["row"] == [GPT5_MINI, "reserved", asked, left.cost_usd]
+    # Under $0.10 it fits. The old call's $0.20 would not have.
+    model, status, output, held = found["during"]
+    assert (model, status, output) == (GPT6_LUNA, "reserved", asked)
+    assert held == pytest.approx(0.05, abs=0.001)
+    assert found["reply"] == GPT6_LUNA
+
+    after = row()
+    assert (after.model, after.status, after.claims) == (GPT6_LUNA, "settled", 1)
+    paid = cost_usd(GPT6_LUNA, after.input_tokens, after.output_tokens)
+    assert after.cost_usd == pytest.approx(paid) and after.cost_usd < held
+
+
+@_needs_pypi
+def test_a_tenants_daily_cap_counts_what_the_old_version_spent(old: Case) -> None:
+    assert datetime.now(UTC).date() == _day_written(old), "midnight passed: run it again"
+    found = CHECKOUT.act("caps", old)
+    for run in ("stopped run", "new run", "one call more"):
+        assert found[run]["raised"] == "BudgetExceeded", run
+    assert "$0.03 plus $0.01 exceeds the tenant cap $0.03" in found["new run"]["detail"]
+    assert "$0.04 plus $0.01 exceeds the tenant cap $0.04" in found["one call more"]["detail"]
+    assert found["room"]["status"] == "done"
+
+
+def _day_written(case: Case):
+    rows = store_rows(case.store)["schema_migrations"]
+    (stamp,) = [cell for row in rows for cell in row if "T" in str(cell)]
+    return datetime.fromisoformat(stamp.strip("'")).date()
+
+
+@_needs_pypi
+def test_keel_runs_report_prints_every_run(old: Case) -> None:
+    for run in old.read:
+        said = CHECKOUT.run("-m", "keel", "runs", "report", run, "--store", old.store)
+        assert said.returncode == 0, said.stderr
+        assert run in said.stdout and "$" in said.stdout, run
+
+
+_ADDED = "added spend totals: a cap no longer reads the whole ledger\n"
+_SLOW = "this store has no spend totals this process can read"
+
+
+def _keel(keel: Keel, *command: str) -> str:
+    said = keel.run("-m", "keel", *command)
+    assert said.returncode == 0, said.stderr
+    return said.stdout
+
+
+def _holds_an_account_cap(case: Case) -> float:
+    """What the store has spent, which an account cap just over it counted in full."""
+
+    found = CHECKOUT.act("account", case)
+    spent = found["spent"]
+    assert found["over"]["raised"] == "BudgetExceeded", found
+    said, _added, _cap = usd_over_cap(spent, CALL_COST, spent + CALL_COST / 2)
+    assert f"account spend {said} plus" in found["over"]["detail"]
+    assert found["room"]["status"] == "done", found
+    return spent
+
+
+@_needs_pypi
+def test_keel_migrate_adds_the_totals_once_and_changes_no_row_however_often_it_runs(
+    old: Case,
+) -> None:
+    before = store_rows(old.store)
+    # The totals are missing until ``create`` adds them, and ``verify`` says so.
+    early = CHECKOUT.run("-m", "keel", "migrate", "--store", old.store, "--mode", "verify")
+    assert (early.returncode, early.stdout) == (1, "")
+    assert "the spend totals are missing" in early.stderr
+    said = [
+        _keel(CHECKOUT, "migrate", "--store", old.store, "--mode", mode)
+        for mode in ("create", "create", "verify")
+    ]
+    assert said[0].startswith(_ADDED)
+    assert said[1:] == [
+        f"catalog {LATEST}, nothing to do\n",
+        f"catalog {LATEST} verified, nothing changed\n",
+    ]
+    assert store_rows(old.store) == before
+    assert CHECKOUT.act("read", old) == old.read
+
+
+@_needs_pypi
+@pytest.mark.parametrize("migrated", [True, False], ids=["migrated", "opened"])
+def test_an_account_cap_counts_what_the_old_version_spent(old: Case, migrated: bool) -> None:
+    if migrated:
+        assert _keel(CHECKOUT, "migrate", "--store", old.store).startswith(_ADDED)
+    spent = _holds_an_account_cap(old)
+    assert spent == pytest.approx(sum(run["settled_usd"] for run in old.read.values()))
+    assert spent > 0.1
+
+
+@_needs_pypi
+def test_the_old_version_goes_on_in_an_upgraded_store_and_its_spend_counts(
+    old: Case, released
+) -> None:
+    assert _keel(CHECKOUT, "migrate", "--store", old.store).startswith(_ADDED)
+    before = sum(run["settled_usd"] for run in CHECKOUT.act("read", old).values())
+    keel = released(old.version)
+    assert keel.act("read", old) == old.read
+    assert keel.act("spend", old)["later"]["status"] == "done"
+    assert _holds_an_account_cap(old) == pytest.approx(before + 2 * CALL_COST)
+
+
+@pytest.fixture
+def owned(tmp_path: Path, _postgres_session_database):
+    """An empty database: the role and the store URL of its owner, a writer and a reader."""
+
+    if not os.environ.get("KEEL_TEST_POSTGRES", "").strip():
+        pytest.skip("KEEL_TEST_POSTGRES is not set")
+    tag = uuid.uuid4().hex[:10]
+    names = {kind: f"keel_up_{kind}_{tag}" for kind in ("owner", "writer", "reader")}
+    database = f"keel_test_upgrade_{tag}"
+    for name in names.values():
+        _databases("CREATE ROLE {} LOGIN PASSWORD 'upgrade-test'", name)
+    _databases("CREATE DATABASE {} OWNER {}", database, names["owner"])
+    place = os.environ["KEEL_TEST_POSTGRES"].rsplit("/", 1)[0].rsplit("@", 1)[-1]
+    place = place.removeprefix("postgresql://").removeprefix("postgres://")
+    try:
+        yield {
+            kind: (name, f"postgresql://{name}:upgrade-test@{place}/{database}")
+            for kind, name in names.items()
+        }
+    finally:
+        _databases("DROP DATABASE IF EXISTS {} WITH (FORCE)", database)
+        for name in names.values():
+            _databases("DROP ROLE {}", name)
+
+
+@_needs_pypi
+@pytest.mark.parametrize("version", RELEASED)
+def test_on_postgres_the_owner_migrates_and_grants_while_writers_go_on(
+    version: str, owned: dict, released, tmp_path: Path
+) -> None:
+    """The upgrade guide's order. Before, between and after its two commands, a writer that may
+    not change tables is held to the right cap, on this version and on the old one."""
+
+    old_keel = released(version)
+    owner = owned["owner"][1]
+    grants = ["grants", "--store", owner, "--apply"]
+    for flag, kind in (("--reader", "reader"), ("--writer", "writer"), ("--migrator", "owner")):
+        grants += [flag, owned[kind][0]]
+    case = Case(version, owned["writer"][1], tmp_path / "mailbox", {})
+
+    def starts(run: str) -> str:
+        """The writer's next run, on this version: what the log said."""
+
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import scenario; "
+            "scenario.STORE, scenario.MAILBOX = sys.argv[2:4]; "
+            "assert scenario.app(sys.argv[4]).run(sys.argv[4]).status == 'done'"
+        )
+        ran = CHECKOUT.run("-c", code, _SCENARIO.parent, case.store, case.mailbox, run)
+        assert ran.returncode == 0, ran.stderr
+        return ran.stderr
+
+    _keel(old_keel, "migrate", "--store", owner)
+    _keel(old_keel, *grants)
+    assert old_keel.act("spend", case)["later"]["status"] == "done"
+
+    # Before: every row is read, and the log names both commands.
+    slow = starts("before")
+    assert _SLOW in slow and "`keel migrate` as the store's owner and then" in slow
+    assert "`keel grants --apply`" in slow
+
+    # Between: the totals are kept, and the writer may not read them yet.
+    said = _keel(CHECKOUT, "migrate", "--store", owner)
+    assert said.startswith(_ADDED) and "Run `keel grants --apply`" in said
+    slow = starts("between")
+    assert _SLOW in slow and "`keel migrate`" not in slow and "`keel grants --apply`" in slow
+    spent = _holds_an_account_cap(case)
+    assert spent == pytest.approx(3 * 2 * CALL_COST)
+
+    # After: the writer reads the totals, which hold what every version charged.
+    _keel(CHECKOUT, *grants)
+    assert _SLOW not in starts("after")
+    assert old_keel.act("spend", case)["later"]["status"] == "done"
+    # Three more runs of two calls: this one, "after", and the one the cap had room for.
+    assert _holds_an_account_cap(case) == pytest.approx(spent + 3 * 2 * CALL_COST)
+
+
+@_needs_pypi
+def test_an_older_keel_refuses_a_newer_store_in_one_line_and_changes_nothing(
+    old: Case, released
+) -> None:
+    """The next catalog, met by each released version: refused at every way in."""
+
+    at_catalog(old.store, None, LATEST + 1)
+    before = store_rows(old.store)
+    keel = released(old.version)
+    found = keel.act("refused", old)
+    newer = f"written by a newer version of Keel (catalog {LATEST + 1};"
+    for way, got in found.items():
+        assert got.get("raised") == "SchemaMismatch", f"{way}: {got}"
+        assert newer in got["detail"], way
+    for command in (("migrate",), ("runs", "list"), ("runs", "health")):
+        said = keel.run("-m", "keel", *command, "--store", old.store)
+        assert said.returncode == 1, command
+        assert newer in said.stderr and said.stderr.count("\n") == 1, said.stderr
+    assert store_rows(old.store) == before
+
+
+@_needs_pypi
+def test_an_older_keel_goes_on_with_a_store_of_the_same_catalog(
+    written: Case, released, tmp_path: Path
+) -> None:
+    """Going back to the old version after an upgrade that kept the catalog."""
+
+    backend = "postgres" if written.store.startswith("postgres") else "sqlite"
+    case = _write(CHECKOUT, __version__, backend, tmp_path)
+    try:
+        keel = released(written.version)
+        assert keel.act("read", case) == case.read
+        found = keel.act("proceed", case)
+        _asked_again(found, back=True)
+        assert [run for run, got in found.items() if "raised" in got] == []
+        assert set(case.sent().values()) == {1}
+    finally:
+        _drop(case.store)
+
+
+_ONE_CALL = Path(__file__).with_name("one_call.py")
+_BACKENDS = pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+_KINDS = pytest.mark.parametrize("kind", ["tool", "turn", "step"])
+_FROM = pytest.mark.parametrize("version", RELEASED)
+
+
+@pytest.fixture
+def one(backend: str, tmp_path: Path, _postgres_session_database):
+    """A new store for one run of ``one_call.py``."""
+
+    if backend == "postgres" and not os.environ.get("KEEL_TEST_POSTGRES", "").strip():
+        pytest.skip("KEEL_TEST_POSTGRES is not set")
+    store = _new_store(backend, tmp_path)
+    yield store
+    _drop(store)
+
+
+def _charges(store: str) -> list[tuple[str, str]]:
+    """Each row that counts, by what follows its step's key, and its status."""
+
+    with SpendLedger(store) as ledger:
+        rows = [row for row in ledger.rows("one") if row.status != "released"]
+    assert all(row.cost_usd > 0 for row in rows)
+    return sorted((str(row.step_key).partition("#")[2], row.status) for row in rows)
+
+
+@_needs_pypi
+@_BACKENDS
+@_FROM
+@_KINDS
+@pytest.mark.parametrize("lease", ["live", "run out"])
+def test_a_call_the_old_version_stored_and_did_not_settle_is_charged_once(
+    released, one: str, tmp_path: Path, version: str, kind: str, lease: str
+) -> None:
+    ran = released(version).run(_ONE_CALL, kind, "unsettled", one, tmp_path)
+    assert ran.returncode == -9, ran.stderr
+    assert _charges(one) == [("", "reserved")]
+    if lease == "run out":
+        _run_out(one, "one")
+    for _ in range(2):
+        ran = CHECKOUT.run(_ONE_CALL, kind, "plain", one, tmp_path)
+        assert json.loads(ran.stdout) == {"said": "by unsettled"}, ran.stderr
+        assert _charges(one) == [("", "settled")]
+    assert (tmp_path / "calls").read_text().split() == ["unsettled"]
+
+
+@_needs_pypi
+@_BACKENDS
+@_FROM
+@_KINDS
+@pytest.mark.parametrize("first", ["old", "new"])
+def test_workers_of_both_versions_that_call_for_one_step_are_each_billed_once(
+    released, one: str, tmp_path: Path, version: str, kind: str, first: str
+) -> None:
+    """The first worker's lease runs out in its call, and one of the other version takes over."""
+
+    keels = {"old": released(version), "new": CHECKOUT}
+    names = ("old", "new") if first == "old" else ("new", "old")
+    workers: list[subprocess.Popen[str]] = []
+    try:
+        for name in names:
+            if workers:
+                _run_out(one, "one")
+            keel = keels[name]
+            command = [str(keel.python), *map(str, (_ONE_CALL, kind, name, one, tmp_path))]
+            pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+            worker = subprocess.Popen(command, env=keel.env, cwd=keel.python.anchor, **pipes)
+            workers.append(worker)
+            until = time.monotonic() + 60
+            while not (tmp_path / f"in-{name}").exists():
+                assert worker.poll() is None and time.monotonic() < until, worker.communicate()
+                time.sleep(0.02)
+        for name, worker in zip(names, workers, strict=True):
+            (tmp_path / f"go-{name}").touch()
+            worker.said, error = worker.communicate(timeout=60)
+            assert worker.returncode == 0, error
+    finally:
+        for worker in workers:
+            worker.kill()
+            worker.wait()
+    # Two calls were made and paid for, and both count.
+    assert _charges(one) == [("", "settled"), ("late", "settled")]
+    said = [json.loads(worker.said) for worker in workers]
+    ran = CHECKOUT.run(_ONE_CALL, kind, "plain", one, tmp_path)
+    kept = json.loads(ran.stdout)
+    assert kept["said"] in ("by old", "by new"), ran.stderr
+    # No worker returned a result that is not the one the store holds.
+    assert all(found == kept or found["raised"] in ("HoldLost", "Fenced") for found in said)
+    assert sorted((tmp_path / "calls").read_text().split()) == ["new", "old"]
+    assert _charges(one) == [("", "settled"), ("late", "settled")]

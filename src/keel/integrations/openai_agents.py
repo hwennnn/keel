@@ -49,7 +49,7 @@ except ModuleNotFoundError as error:
 from keel.errors import KeelError
 from keel.policy import Policy
 from keel.spend.pricing import PRICED_AS_HINT, require_price
-from keel.wrappers.byo import quiet_copy, retry_count
+from keel.wrappers.byo import ADDED, quiet_copy, retry_count
 from keel.wrappers.openai_loop import wrap_async_openai
 
 __all__ = ["KeelModel", "guarded_model", "guarded_tool", "run_agent"]
@@ -93,7 +93,7 @@ class KeelModel(Model):
     ) -> None:
         name = priced_as or getattr(inner, "model", None)
         if not isinstance(name, str) or not name.strip():
-            raise unnamed("gpt-5-mini")
+            raise unnamed("gpt-6-luna")
         # A name the price table lacks is refused here, not billed at the fallback rate.
         require_price(name, PRICED_AS_HINT)
         # The SDK model's own client retries are turned off and Keel makes them, charging each
@@ -154,6 +154,11 @@ class KeelModel(Model):
         if model_settings.max_tokens:
             # What Keel reserves for the turn before it runs.
             request["max_tokens"] = model_settings.max_tokens
+        extra_body = getattr(model_settings, "extra_body", None)
+        added = {"extra_body": extra_body, **(getattr(model_settings, "extra_args", None) or {})}
+        if any(value is not None for value in added.values()):
+            # The SDK sends these too, so the estimate counts them.
+            request[ADDED] = added
         token = self._call.set(
             lambda: self._inner.get_response(
                 system_instructions,

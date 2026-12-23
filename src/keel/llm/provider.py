@@ -17,11 +17,13 @@ import os
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from keel.errors import KeelError, MissingExtra
+from keel.errors import MissingExtra
+from keel.errors import MissingProviderConfig as MissingProviderConfig
 from keel.errors import NetworkDisabled as NetworkDisabled
+from keel.llm.openai_models import GPT6_LUNA
 from keel.llm.types import Completion, CompletionRequest, Message, ToolSpec, call_model
 from keel.runtime.credentials import remember_key
-from keel.spend.pricing import GPT5_MINI, HAIKU
+from keel.spend.pricing import HAIKU
 
 _ALLOW = "KEEL_ALLOW_NETWORK"
 # A stuck socket must end.
@@ -35,14 +37,6 @@ COMPATIBLE_BASES = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
     "anthropic-compatible": "https://api.anthropic.com/v1",
 }
-
-
-class MissingProviderConfig(KeelError, RuntimeError):
-    """One or more of the provider environment variables is unset."""
-
-    def __init__(self, missing: list[str]) -> None:
-        self.missing = missing
-        super().__init__("Missing provider settings: " + ", ".join(missing))
 
 
 def network_allowed(env: Mapping[str, str] | None = None) -> bool:
@@ -70,9 +64,16 @@ class SdkClient:
     Constructing it does not connect or reserve; ``run()`` and ``keel.wrap`` reserve.
     """
 
-    def __init__(self, model: Any, body: Callable[[CompletionRequest], dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        model: Any,
+        body: Callable[[CompletionRequest], dict[str, Any]],
+        max_output_tokens: int,
+    ) -> None:
         self._model = model
         self._body = body
+        # What a call that sets no limit of its own reserves (``CapLayer``).
+        self.max_output_tokens = max_output_tokens
         self.provider: str = model.provider
         self.model: str = model.model
 
@@ -93,7 +94,7 @@ def build_provider_client(source: Mapping[str, str], max_output_tokens: int) -> 
     - ``ANTHROPIC_API_KEY`` or ``KEEL_PROVIDER=anthropic``: the Messages API, on Haiku unless
       ``KEEL_MODEL`` names another model. ``KEEL_API_KEY`` and ``KEEL_BASE_URL`` stand in for
       an unset ``ANTHROPIC_API_KEY`` and ``ANTHROPIC_BASE_URL``.
-    - ``KEEL_PROVIDER=openai``: Chat Completions on ``gpt-5-mini`` unless a model is set. It
+    - ``KEEL_PROVIDER=openai``: Chat Completions on ``gpt-6-luna`` unless a model is set. It
       reads only ``OPENAI_API_KEY`` and ``OPENAI_BASE_URL``.
     - ``KEEL_PROVIDER=gemini`` or ``anthropic-compatible``: the compatible endpoint, which
       requires ``KEEL_API_KEY`` and a model.
@@ -110,7 +111,13 @@ def build_provider_client(source: Mapping[str, str], max_output_tokens: int) -> 
     if provider == "openai" or (openai_key and not provider and not read("ANTHROPIC_API_KEY")):
         if not openai_key:
             raise MissingProviderConfig(["OPENAI_API_KEY"])
-        return _chat(openai_key, read("OPENAI_BASE_URL") or None, model or GPT5_MINI, "openai")
+        return _chat(
+            openai_key,
+            read("OPENAI_BASE_URL") or None,
+            model or GPT6_LUNA,
+            "openai",
+            max_output_tokens,
+        )
     if provider in COMPATIBLE_BASES or (provider != "anthropic" and not read("ANTHROPIC_API_KEY")):
         base = read("KEEL_BASE_URL") or COMPATIBLE_BASES.get(provider, "")
         found = {"KEEL_API_KEY": read("KEEL_API_KEY"), "KEEL_BASE_URL": base, "KEEL_MODEL": model}
@@ -118,7 +125,9 @@ def build_provider_client(source: Mapping[str, str], max_output_tokens: int) -> 
         if missing:
             raise MissingProviderConfig(missing)
         headers = {"anthropic-version": "2023-06-01"} if provider == "anthropic-compatible" else {}
-        return _chat(found["KEEL_API_KEY"], base, model, "openai-compatible", headers)
+        return _chat(
+            found["KEEL_API_KEY"], base, model, "openai-compatible", max_output_tokens, headers
+        )
     key = read("ANTHROPIC_API_KEY") or read("KEEL_API_KEY")
     if not key:
         raise MissingProviderConfig(["ANTHROPIC_API_KEY"])
@@ -131,17 +140,26 @@ def build_provider_client(source: Mapping[str, str], max_output_tokens: int) -> 
         max_retries=0,
         timeout=HTTP_TIMEOUT_SECONDS,
     )
+    from keel.wrappers.byo import positive_int
     from keel.wrappers.messages import MessagesModel
 
     named = model or HAIKU
     return SdkClient(
         MessagesModel(client, model=named),
-        lambda request: build_messages_body(request, named, max_output_tokens),
+        lambda request: build_messages_body(
+            request, named, positive_int(request.max_output_tokens) or max_output_tokens
+        ),
+        max_output_tokens,
     )
 
 
 def _chat(
-    key: str, base: str | None, model: str, provider: str, headers: dict[str, str] | None = None
+    key: str,
+    base: str | None,
+    model: str,
+    provider: str,
+    max_output_tokens: int,
+    headers: dict[str, str] | None = None,
 ) -> SdkClient:
     sdk = _sdk("openai", "provider_client() for an OpenAI or compatible endpoint")
     remember_key(key)
@@ -158,7 +176,16 @@ def _chat(
         client.chat.completions.create, model=model, rates=None, kind="chat", client=client
     )
     chat.provider = provider
-    return SdkClient(chat, lambda request: build_chat_request(request, model))
+
+    def body(request: CompletionRequest) -> dict[str, Any]:
+        made = build_chat_request(request, model)
+        if request.max_output_tokens:
+            # OpenAI's newer models take the first name only, other servers the second.
+            name = "max_completion_tokens" if provider == "openai" else "max_tokens"
+            made[name] = request.max_output_tokens
+        return made
+
+    return SdkClient(chat, body, max_output_tokens)
 
 
 def _sdk(name: str, what: str) -> Any:

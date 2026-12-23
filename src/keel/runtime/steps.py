@@ -22,6 +22,8 @@ from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from keel._aio import awaited
+from keel._checks import signature_of
 from keel.api import (
     JSON,
     RunResult,
@@ -45,7 +47,9 @@ from keel.errors import (
     PermissionDenied,
     RunCancelled,
     RunSuspended,
+    StoreUnavailable,
     ToolResultError,
+    UnknownPrice,
     WaitTimedOut,
 )
 from keel.llm.step_bind import LateTry, bind_late_try, reset_late_try
@@ -79,8 +83,8 @@ from keel.runtime.credentials import (
     tool_credential,
 )
 from keel.runtime.drain import Drained, draining, grace_expired, stop_requested
-from keel.runtime.keys import approval_label, wait_key, when_key
 from keel.runtime.keys import body as row_body
+from keel.runtime.keys import step_approval_label, wait_key, when_key
 from keel.runtime.model_step import run_model_step, settle_orphan
 from keel.runtime.pause_marks import run_pause_key, tenant_pause_key
 from keel.runtime.permissions import (
@@ -114,6 +118,7 @@ from keel.store.idempotency import (
     completed_result,
     renewing,
 )
+from keel.store.patience import rerun
 from keel.store.traces import TraceLog
 from keel.store.types import Conn
 from keel.telemetry import hooks as telemetry
@@ -144,6 +149,7 @@ class _Claimed:
         if row is None:
             raise Fenced(self.key)
 
+    @rerun
     def drop(self, store: Store) -> None:
         with store.transaction() as conn:
             conn.execute(
@@ -350,6 +356,7 @@ def run_steps(app: RunConfig, store: Store, ledger: SpendLedger, start: Start) -
     )
 
 
+@rerun
 def _record_outcome(
     store: Store,
     traces: TraceLog,
@@ -507,6 +514,7 @@ def _closing_checks(steps: tuple[Step, ...]) -> tuple[str, ...]:
     return tuple(reversed(names))
 
 
+@rerun
 def _forget_passes(store: Store, run_id: str, checks: tuple[str, ...], claimed: _Claimed) -> None:
     """Drop the stored passes of ``checks``, so the next start reads each system again.
 
@@ -527,6 +535,7 @@ def _forget_passes(store: Store, run_id: str, checks: tuple[str, ...], claimed: 
             )
 
 
+@rerun
 def _passed_since(
     store: Store, run_id: str, failed: list[dict[str, Any]], closing: tuple[str, ...]
 ) -> bool:
@@ -560,6 +569,7 @@ def _passes_stored(conn: Conn, *, run_id: str, closing: tuple[str, ...]) -> bool
     )
 
 
+@rerun
 def _record_check_failure(
     store: Store, run_id: str, failed: list[dict[str, Any]], claimed: _Claimed
 ) -> None:
@@ -675,21 +685,26 @@ def _wanted(
         mark = {"kind": "when", "run": said, "step_kind": _kind(step), "at": now}
         if step.tool is not None:
             mark["tool"] = step.tool
-        with store.transaction() as conn:
-            stored = conn.execute(
-                "INSERT OR IGNORE INTO idempotency(key, token, status, result, lease_expires_at) "
-                "VALUES (?, 'control', 'completed', ?, ?)",
-                (when_key(run_id, step.name), json.dumps(mark), now),
-            ).rowcount
-            if stored:
-                # A first answer is a decision; one another worker stored first is only read.
-                fence_done_run(conn, run_id)
+        _keep_answer(store, run_id, step, mark, now)
         answer = _decided(store, run_id, step)
         if answer:
             _when_span(traces, run_id, step, "ok")
     if not answer:
         tries.skipped(step, traces)
     return bool(answer)
+
+
+@rerun
+def _keep_answer(store: Store, run_id: str, step: Step, mark: dict[str, Any], now: str) -> None:
+    with store.transaction() as conn:
+        stored = conn.execute(
+            "INSERT OR IGNORE INTO idempotency(key, token, status, result, lease_expires_at) "
+            "VALUES (?, 'control', 'completed', ?, ?)",
+            (when_key(run_id, step.name), json.dumps(mark), now),
+        ).rowcount
+        if stored:
+            # A first answer is a decision; one another worker stored first is only read.
+            fence_done_run(conn, run_id)
 
 
 def _when_span(traces: TraceLog, run_id: str, step: Step, status: str) -> None:
@@ -909,7 +924,7 @@ def _tool_approval(
         step=step.name,
         reads=_as_stored(_reads(tool.fn, prior, given)),
     )
-    ask_approval(store, run_id, approval_label(name, tool.name, step.name), asked)
+    ask_approval(store, run_id, step_approval_label(name, tool.name, step.name), asked)
 
 
 def _tool_step(
@@ -996,7 +1011,9 @@ def _tool_step(
     if not keep:
         _drop_claim(idem, key, claim.token)
         return OnceResult(value=value, replayed=False)
-    if lost.is_set() or not idem.renew(key, claim.token, lease):
+    # The tool has run, so only the claim itself says whether another start took the step over. A
+    # renewal that failed meanwhile, as behind a busy write lock, is no reason to drop the result.
+    if not idem.renew(key, claim.token, lease):
         raise Fenced(key)
     try:
         idem.finish(key, claim.token, value)
@@ -1022,7 +1039,7 @@ def _parameters(fn: Callable[..., Any]) -> Mapping[str, inspect.Parameter]:
     built-in and C callables) has none: it is called with its arguments alone."""
 
     try:
-        return inspect.signature(fn).parameters
+        return signature_of(fn).parameters
     except (TypeError, ValueError):
         return {}
 
@@ -1085,6 +1102,7 @@ def _call_tool(
     return _as_dict(raw), found
 
 
+@rerun
 def _drop_claim(idem: Idempotency, key: str, token: str) -> None:
     with idem.store.transaction() as conn:
         conn.execute(
@@ -1183,6 +1201,7 @@ def _mark_queued(
     mark_queued(store_path, run_id, schema=schema, policy=policy)
 
 
+@rerun
 def _hand_off(
     store_path: str,
     run_id: str,
@@ -1207,6 +1226,7 @@ def _hand_off(
         forget_holds(store_path, run_id)
 
 
+@rerun
 def _completed(
     store: Store, key: str, first_try: tuple[TraceLog, str, Step] | None = None
 ) -> Stored | None:
@@ -1337,7 +1357,8 @@ def _invoke(
     if "idempotency_key" in wanted and "idempotency_key" not in kwargs and in_tool_step():
         # The step's stable key, as ``current_step_key()`` gives it, for the external call.
         kwargs["idempotency_key"] = current_step_key()
-    return fn(**kwargs)
+    # An ``async def`` function is awaited under ``async_run`` and refused under ``run()``.
+    return awaited(fn(**kwargs), f"function {getattr(fn, '__name__', 'of a step')!r}")
 
 
 def _as_dict(value: Any) -> Stored:
@@ -1424,7 +1445,17 @@ def _mark_step_failed(
 
 
 # Errors another try of the same step cannot fix; a bad check verdict would only repeat.
-_NEVER_RETRIED = (BudgetExceeded, HoldLost, Fenced, PermissionDenied, CheckVerdictError)
+# A store that stayed away is one too: the tool may have run, and its ``reconcile`` is asked
+# by the next start, when the store is back.
+_NEVER_RETRIED = (
+    BudgetExceeded,
+    HoldLost,
+    Fenced,
+    PermissionDenied,
+    CheckVerdictError,
+    StoreUnavailable,
+    UnknownPrice,
+)
 
 
 ATTEMPT_EVENT = "step_attempt"
@@ -1632,6 +1663,7 @@ class _Tries:
 
         return record
 
+    @rerun
     def _amend(
         self,
         step: Step,
@@ -1791,6 +1823,7 @@ class _Tries:
                 return
             self._append(step, cause, outcome, self._start(), model, key=key)
 
+    @rerun
     def recover(self, step: Step, key: str) -> None:
         """Record the try that wrote ``step``'s checkpoint if the worker died before it could.
 
@@ -1913,6 +1946,7 @@ class _Tries:
             if int(row["id"]) not in taken and self._owner(names, row["step_key"] or "") in mine
         ]
 
+    @rerun
     def _append(
         self,
         step: Step,

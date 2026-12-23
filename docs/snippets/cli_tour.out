@@ -35,5 +35,6 @@ $ keel runs cancel email-ben --by dana
 cancelled email-ben
 $ keel runs signal email-fay reply --payload '{"ok": true}'
 signaled email-fay reply
+The store has no run email-fay yet. The signal is kept for it.
 $ keel runs show email-zed
 no such run: email-zed

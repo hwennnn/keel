@@ -16,6 +16,12 @@ def render_report(report: RunReport) -> str
 
 Render a `run_report` result as plain-language Markdown.
 
+Every line is one Keel wrote. Text the run stored (a model's reply, a tool's arguments and
+result, an error's message, a note) is printed inside its line with each control character
+written out (`\n`, `\u001b`: `keel._printed`), so a reply that holds a newline and
+`## Approvals` cannot add a section to the report, and an escape sequence cannot erase
+or hide a line in a terminal. Letters of every script print as written.
+
 ### `ReportCheck`
 
 ```python
@@ -112,7 +118,11 @@ returned as `result`, or `error`. Each of `attempts` is
 `{at, cause, outcome, charge_usd}` plus what that try stored (`model`, `error` and
 `message`, `reasons`, or `from` and `by`). A try stopped because a provider's bill
 for a failed call passed a cap also has `provider_error`, `{error, message}` of the
-provider's own error with credentials redacted.
+provider's own error with credentials redacted. A try charged at Keel's estimate for a
+failed call that may have been billed has `estimate_rows`, the ids of those spend rows:
+`keel runs void-charge ID` takes one out when the provider did not bill it. A model
+turn that settled at its estimate because the provider's token counts were not usable
+has `usage_problem`, which says what the provider reported.
 
 A settled spend row no try lists is shown on a try too, so the tries add up to the run's settled
 spend. A late bill no try lists is added to the step's last try when that try failed, and

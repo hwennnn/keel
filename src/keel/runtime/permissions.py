@@ -30,6 +30,7 @@ from keel.runtime.keys import denial_key, when_key
 from keel.spend.caps import tightest
 from keel.store.db import Store
 from keel.store.events import Event, EventLog
+from keel.store.patience import rerun
 
 if TYPE_CHECKING:
     from keel.runtime.run import RunConfig
@@ -394,6 +395,7 @@ def _will_not_run(store: Store, run_id: str, step: Step) -> bool:
     return answer is not None and answer.get("run") is False
 
 
+@rerun
 def _record_denial(
     store: Store, run_id: str, step_name: str, system: str, reason: str, access: str
 ) -> None:

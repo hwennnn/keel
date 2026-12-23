@@ -116,7 +116,7 @@ EXTRA = (
 
 # Importable so other keel modules, tests and type checkers can use them, but not for
 # callers: each is plumbing that ``run()``, an operator call or a provider client uses. They
-# are not listed above, and can change in a 0.x release. ``public_names`` refuses a name
+# are not listed above, and can change in any release. ``public_names`` refuses a name
 # that is both here and on the page.
 INTERNAL = frozenset(
     {
@@ -145,7 +145,7 @@ METHODS: dict[str, tuple[str, ...]] = {
 }
 METHODS_NOTE = (
     "Only the methods shown are public. Every other method and attribute is internal and "
-    "can change in a 0.x release."
+    "can change in any release."
 )
 
 # Type names the signatures use that are not documented above, and what each one means. An
@@ -205,7 +205,14 @@ TYPES_TITLE = "Type names"
 # Values a caller imports by name, and what each one is.
 CONSTANTS: tuple[tuple[str, str], ...] = (
     ("spend.pricing.HAIKU", "The model id `wrap_messages` prices a turn with by default."),
-    ("spend.pricing.GPT5_MINI", "The model id `wrap_openai` prices a turn with by default."),
+    (
+        "llm.openai_models.GPT6_LUNA",
+        "The OpenAI model Keel uses when you name none.",
+    ),
+    (
+        "spend.pricing.GPT5_MINI",
+        "The default OpenAI model until 0.2.0. OpenAI shut it down on 2026-12-11: use `GPT6_LUNA`.",
+    ),
     ("temporal.TASK_QUEUE", "The Temporal task queue a worker polls unless you name another."),
 )
 CONSTANTS_TITLE = "Constants"
@@ -261,6 +268,7 @@ GROUPS: tuple[Group, ...] = (
         (
             "ApprovalDenied",
             "ApprovalRefused",
+            "ApprovedForOtherArguments",
             "PendingApproval",
             "StaleApproval",
             "approve",
@@ -293,6 +301,7 @@ GROUPS: tuple[Group, ...] = (
         "Use this page to look up how to start a step list with `run()` and read what it "
         "returns: the result and what it waits on.",
         (
+            "AsyncFunctionError",
             "RunResult",
             "Waiting",
             "async_run",
@@ -391,6 +400,7 @@ GROUPS: tuple[Group, ...] = (
             "PermissionDenied",
             "Policy",
             "PolicyError",
+            "UnknownPrice",
             "spend.ledger.SpendLedger",
             "spend.ledger.SpendRow",
             "spend.pricing.cost_usd",
@@ -403,8 +413,10 @@ GROUPS: tuple[Group, ...] = (
         "Use this page to look up how to call a live model without an SDK, and the request, "
         "reply and retry types a model call uses.",
         (
+            "MissingProviderConfig",
             "NetworkDisabled",
             "NotSent",
+            "ToolsRefused",
             "llm.adapters.ProviderCompletion",
             "llm.adapters.Usage",
             "llm.adapters.anthropic_completion",
@@ -446,6 +458,10 @@ GROUPS: tuple[Group, ...] = (
         "and prune old runs.",
         (
             "ForkedStore",
+            "StoreUnavailable",
+            "NoCatalog",
+            "RunPruned",
+            "SchemaMismatch",
             "UnknownStore",
             "ops.prune.PruneResult",
             "ops.prune.prune_runs",
@@ -507,6 +523,7 @@ GROUPS: tuple[Group, ...] = (
             "FakeLLM",
             "FakeMessages",
             "FakeOpenAI",
+            "ScriptExhausted",
             "ScriptedTurn",
             "ToolCall",
             "testing.FakeClock",
@@ -526,6 +543,7 @@ GROUPS: tuple[Group, ...] = (
             "InputMismatch",
             "KeelError",
             "MissingExtra",
+            "NotGuarded",
             "PauseRefused",
             "ReplayMissing",
             "ReplayedError",
@@ -533,6 +551,8 @@ GROUPS: tuple[Group, ...] = (
             "RunCancelled",
             "RunSuspended",
             "StepMismatch",
+            "StreamRefused",
+            "TimeoutRequired",
             "ToolResultError",
             "UnknownRun",
             "UnknownStep",
@@ -1094,6 +1114,20 @@ def _integrations_page() -> str:
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
+def _integration_docs() -> dict[tuple[str, str], str]:
+    """Each adapter name's docstring, read from the source as ``_integrations_page`` reads it."""
+
+    found: dict[tuple[str, str], str] = {}
+    for module, members in INTEGRATIONS.items():
+        source = ROOT / "src" / "keel" / Path(*module.split(".")).with_suffix(".py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+                if node.name in members:
+                    found[module, node.name] = ast.get_docstring(node) or ""
+    return found
+
+
 def integration_anchors() -> dict[tuple[str, str], str]:
     """Each ``(module, name)`` of ``INTEGRATIONS`` and its heading id on the page.
 
@@ -1129,10 +1163,12 @@ def _index(placed: dict[str, str]) -> str:
         href = where[name]
         label = f"`{short}` (`keel.{module_name}`)"
         entries.append((short, label, f"[{types_title}]({href})", _first_sentence(text)))
+    docs = _integration_docs()
     for (module, name), anchor in integration_anchors().items():
         href = f"{_page_path(INTEGRATIONS_PAGE[0])}#{anchor}"
         label = f"`{name}` (`keel.{module}`)"
-        entries.append((name, label, f"[{INTEGRATIONS_PAGE[1]}]({href})", ""))
+        what = _first_sentence(docs[module, name])
+        entries.append((name, label, f"[{INTEGRATIONS_PAGE[1]}]({href})", what))
     lines = [
         *_frontmatter(
             "Python API",
@@ -1141,8 +1177,9 @@ def _index(placed: dict[str, str]) -> str:
         "Use this page to look up a public name's import line, signature and docstring: find "
         "the name below and follow its page.",
         "",
-        "Public means a name listed here. Any other name or module path is internal and can "
-        "change in a 0.x release. Most names come from `keel`; the rest show their module.",
+        "Public means a name listed here, and [Compatibility](/docs/reference/compatibility) says "
+        "what a release may change about it. Any other name or module path is internal and can "
+        "change in any release. Most names come from `keel`; the rest show their module.",
         "",
         "| Name | Page | What it is |",
         "| --- | --- | --- |",

@@ -1,11 +1,11 @@
 """Test a three-day approval wait in milliseconds by moving the clock."""
 
+# region clock
 from datetime import UTC, datetime
 
 from keel import App, Step, approve
 from keel.testing import fake_clock
 
-# region clock
 access = App(
     name="access",
     goal="Grant repo access",

@@ -18,13 +18,17 @@ was granted more ends with only the grants above.
 from __future__ import annotations
 
 from keel.store.catalog import TABLES as CATALOG_TABLES
+from keel.store.catalog import TOTALS_FUNCTION, TOTALS_TABLE
 from keel.store.names import check_ident, quote_ident
 
 # Table names. Indexes are not granted.
-TABLES: tuple[str, ...] = tuple(sorted(("schema_migrations", *CATALOG_TABLES)))
+TABLES: tuple[str, ...] = tuple(sorted(("schema_migrations", TOTALS_TABLE, *CATALOG_TABLES)))
 
 # Only a migration writes this table. The writer reads it to check the catalog version.
 VERSIONS_TABLE = "schema_migrations"
+
+# Tables the writer only reads. The triggers on ``spend`` keep the totals, as their owner.
+WRITER_READS: tuple[str, ...] = (VERSIONS_TABLE, TOTALS_TABLE)
 
 # Tables the runtime deletes from. The writer gets DELETE on these only.
 WRITER_DELETE: tuple[str, ...] = ("idempotency", "spend")
@@ -45,12 +49,13 @@ def grant_statements(
     """Build GRANT statements for the requested roles, without trailing semicolons.
 
     The reader gets ``SELECT``. The writer gets ``SELECT``, ``INSERT`` and ``UPDATE`` on every
-    catalog table but ``schema_migrations``, which it only reads, and ``DELETE`` on the tables
-    the runtime deletes from, but no ``CREATE``. The migrator gets ``CREATE`` on the schema, all
-    four on the tables (it records ``schema_migrations``), and ownership of each catalog
-    table, which ``ALTER`` requires. No statement sets default privileges. ``REVOKE``
-    statements take back what releases before catalog 19 granted more widely; they change
-    nothing on a store that never had those grants.
+    catalog table but ``schema_migrations`` and ``spend_total``, which it only reads, and
+    ``DELETE`` on the tables the runtime deletes from, but no ``CREATE``. The
+    migrator gets ``CREATE`` on the schema, all four on the tables (it records
+    ``schema_migrations``), and ownership of each catalog table, which ``ALTER`` requires. No
+    statement sets default privileges. ``REVOKE`` statements take back what releases before
+    catalog 19 granted more widely; they change nothing on a store that never had those
+    grants.
 
     Args:
         roles: Any of ``reader``, ``writer`` and ``migrator``; ``None`` means all three.
@@ -76,15 +81,15 @@ def grant_statements(
         lines.append(f"GRANT SELECT ON TABLE {tables} TO {who}")
     if "writer" in wanted:
         who = quote_ident(check_ident(writer, "role"), "role")
-        versions = _tables(schema_sql, (VERSIONS_TABLE,))
-        written = tuple(name for name in TABLES if name != VERSIONS_TABLE)
+        read = _tables(schema_sql, WRITER_READS)
+        written = tuple(name for name in TABLES if name not in WRITER_READS)
         lines.append(f"GRANT USAGE ON SCHEMA {schema_sql} TO {who}")
         lines.append(
             f"GRANT SELECT, INSERT, UPDATE ON TABLE {_tables(schema_sql, written)} TO {who}"
         )
         lines.append(f"GRANT DELETE ON TABLE {_tables(schema_sql, WRITER_DELETE)} TO {who}")
-        lines.append(f"GRANT SELECT ON TABLE {versions} TO {who}")
-        lines.append(f"REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE {versions} FROM {who}")
+        lines.append(f"GRANT SELECT ON TABLE {read} TO {who}")
+        lines.append(f"REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE {read} FROM {who}")
     if "migrator" in wanted:
         who = quote_ident(check_ident(migrator, "role"), "role")
         lines.append(f"GRANT USAGE, CREATE ON SCHEMA {schema_sql} TO {who}")
@@ -92,6 +97,7 @@ def grant_statements(
         for name in TABLES:
             table = f"{schema_sql}.{quote_ident(name, 'table')}"
             lines.append(f"ALTER TABLE {table} OWNER TO {who}")
+        lines.append(f"ALTER FUNCTION {schema_sql}.{TOTALS_FUNCTION}() OWNER TO {who}")
         # Default privileges set for every table the migrator would create in the schema.
         # Taking them back twice is not an error.
         for role, label in ((reader, "reader"), (writer, "writer")):

@@ -6,11 +6,44 @@ serializes them as JSON, so they stay dataclasses of strings, lists,
 and dicts.
 """
 
+import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Protocol, TypeAlias
+
+# Fields the SDKs' reply objects have that are ``None`` on an ordinary turn, such as a chat
+# message's ``refusal`` or a text block's ``citations``. A ``Reply`` reads each as ``None``
+# without holding it, so a loop that checks one reads the same against a fake as against the
+# real client, and what a reply prints as, dumps to and costs when it is sent back stays as
+# it was.
+_NULL_FIELDS = frozenset(
+    {
+        "annotations",
+        "audio",
+        "caller",
+        "citations",
+        "container",
+        "error",
+        "function_call",
+        "logprobs",
+        "metadata",
+        "refusal",
+        "service_tier",
+        "stop_details",
+        "stop_sequence",
+        "system_fingerprint",
+    }
+)
+
+
+def reply_id(prefix: str, *parts: object) -> str:
+    """An id for a reply Keel builds itself: ``prefix`` and a hash of ``parts``, so the same
+    turn has the same id on the live call and on every replay."""
+
+    text = json.dumps(parts, sort_keys=True, default=str)
+    return f"{prefix}_keel_{hashlib.sha256(text.encode('utf-8')).hexdigest()[:24]}"
 
 
 class Reply(SimpleNamespace):
@@ -22,9 +55,17 @@ class Reply(SimpleNamespace):
     ``exclude_none=``, ``include=`` and ``exclude=`` of top-level names), ``model_dump_json()``,
     ``to_dict()`` and ``to_json()``. So ``messages.append(message.model_dump(exclude_none=True))``
     reads the same against a fake and against the real client. It is not the SDK's class: it
-    has the fields a loop reads (role, content, tool calls, the stop reason, token counts),
-    not every field the provider sends, and ``isinstance`` against an SDK type is False.
+    has the fields a loop reads (the id, role, content, tool calls, the stop reason, token
+    counts), not every field the provider sends, and ``isinstance`` against an SDK type is
+    False. A field the SDKs leave ``None`` on an ordinary turn (``refusal``, ``stop_sequence``,
+    ``citations``, ``logprobs`` and the like) reads as ``None`` here too; ``model_dump()``
+    leaves those out, as ``model_dump(exclude_none=True)`` does on the SDK's object.
     """
+
+    def __getattr__(self, name: str) -> Any:
+        if name in _NULL_FIELDS:
+            return None
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     # As ``SimpleNamespace`` prints it. A fake counts a request's tokens from its text, and a
     # loop puts these objects back into the request, so the name is part of what a script
@@ -149,6 +190,30 @@ class CompletionRequest:
     # Unset means the checkpoint does not check that a later call is the
     # same request.
     request_hash: str | None = None
+    # Digests an earlier Keel version stored for this same request. A checkpoint stored
+    # under one of them is this request's too.
+    earlier_hashes: tuple[str, ...] = ()
+    # The caller's own count of the input tokens in everything the call sends, when that is
+    # more than ``messages`` and ``tools`` hold (a client wrapper's ``system=``, documents,
+    # pictures). The spend guard reserves for the larger of this and its own count.
+    input_estimate: int | None = None
+    # How many replies the call asks for (``n``). Each may be ``max_output_tokens`` long.
+    choices: int = 1
+    # The setting that makes the call cost more than the price table's standard rates, such as
+    # ``service_tier='fast'``. It is refused unless the caller gave a price of their own.
+    premium: str = ""
+
+
+def same_request(stored_hash: str | None, request: CompletionRequest) -> bool:
+    """Whether a checkpoint stored under ``stored_hash`` is ``request``'s.
+
+    True for the request's own digest, and for one an earlier Keel version stored for the
+    same request (``earlier_hashes``).
+    """
+
+    if stored_hash == getattr(request, "request_hash", None):
+        return True
+    return stored_hash is not None and stored_hash in getattr(request, "earlier_hashes", ())
 
 
 def call_model(request: CompletionRequest, fallback: str) -> str:
@@ -180,6 +245,9 @@ class Completion:
     # Provider response id, so a Responses chain can pass previous_response_id
     # on the next turn and on a replay.
     response_id: str | None = None
+    # Why the provider's token counts were not used to price this turn (they were counts no
+    # call can have), so it settled at its estimate; None when they were used or missing.
+    usage_problem: str | None = None
     # The provider SDK's own response, as ``{"type": "module:Class", "body": {...}}``, when a
     # client wrapper made this turn. The wrapper hands the SDK's object back from it, on the
     # live call and on a replay.

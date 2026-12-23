@@ -30,6 +30,7 @@ from keel.serve.ui.parts import (
     _stamp,
     tokens,
     took,
+    usd_cell,
 )
 
 # The dashboard's pages. ``/runs/<id>`` is the JSON status route, not a page.
@@ -56,6 +57,7 @@ _ENV = Environment(
 )
 _ENV.filters.update(
     usd=usd,
+    usd_cell=usd_cell,
     stamp=_stamp,
     relative=_relative,
     clip=_clip,

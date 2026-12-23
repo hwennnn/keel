@@ -22,7 +22,7 @@ class Noted(FakeLLM):
     """A scripted reply with token counts the ledger can settle."""
 
     provider = "openai"
-    model = "gpt-5-mini"
+    model = "gpt-6-luna"
 
     def __init__(self) -> None:
         super().__init__([ScriptedTurn(content="Noted: hello")])

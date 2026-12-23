@@ -4,6 +4,154 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.2.0 - 2026-12-24
+
+Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.
+
+The store keeps catalog 19 and gets a table of spend totals, and on SQLite a helper table for it. On Postgres, run `keel migrate` as the owner, then `keel grants --apply`. [Upgrade from 0.1](https://hwennnn.github.io/keel/docs/guides/upgrade) says what to check first and what to do about each change below. The three that matter most:
+
+- **Set an account cap if the store may spend more than $10 a day,** such as `KEEL_ACCOUNT_CAP`. With none given, all the runs of a store together may be charged $10 per UTC day, model calls included.
+- **Cancel any unfinished run where one approval could cover two calls** (the first item under Fixed), and start the work under a new run id. An approval 0.1.x stored still lets the second call run without being asked. Tools the old run already ran would run again.
+- **Finish, on 0.1.x, any run that waits on the approval of a tool call whose id is only digits, or of a step whose name starts with `id-`.** `keel runs list --status waiting --store PATH` lists what waits, such as `review.send.7`. After the upgrade such a run is asked again and finishes, but goes on reading `waiting`. `keel runs cancel RUN --by NAME` clears the first kind. Nothing clears the second once it has run on 0.2.0.
+
+### Changed
+
+Spend:
+
+- **Breaking.** The account cap holds every wrapped model call and every `run()`, not only priced tools. With none given, a store may be charged $10 per UTC day. Give your own if it spends more.
+- The built-in account cap, $10 per UTC day, holds only when no account cap is given. In 0.1.x it was $10 in total and held priced tools only. One given in the environment, a policy, `account_cap=` or `keel serve --account-cap` replaces it, and the smallest given cap refuses. A cap you give without a window counts all spend, as before. A refusal names the cap, where it was given and how to change it; for the built-in one it also says when it resets.
+- **Breaking.** `KEEL_ACCOUNT_CAP` replaces the amount of `account_cap` in the `KEEL_POLICY` file, larger or smaller, and keeps the file's window. Unset the variable to use the file's amount.
+- **Breaking.** A model id is priced only when the price table lists it, with or without its snapshot date. An id that only starts like a listed one raises `UnknownPrice` before the call. Give its price with `rates=`, `priced_as=` or `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK`.
+- **Breaking.** `run()`, `wrap` and `live_complete` raise `UnknownPrice` before the call for a client whose `model` is an id with no price, as `wrap_messages` does. They held it at $15 and $75 per million tokens, less than some models cost. Set the two `KEEL_PRICE_*` variables. A function, a fake and a replayed step need no price.
+- **Breaking.** `SpendGuard.authorize` and `authorized` raise `UnknownPrice` for a model id with no price. They held it at $15 and $75 per million tokens.
+- **Breaking.** `BudgetExceeded` from a priced `durable_tool` stops the wrapped block, as one from a model call does. Do not catch it to go on in the same block.
+- **Breaking.** A cap that is `nan`, `inf`, negative or not a number is refused wherever it is given. Fix the value.
+- **Breaking.** The default OpenAI model of `provider_client()`, `wrap_openai` and `FakeOpenAI` is `gpt-6-luna`. OpenAI shut down the old default, `gpt-5-mini`, on 2026-12-11. A turn stored with it replays as it was, and new turns use the new default. `GPT5_MINI` can still be imported, and Keel logs one line when a call to it goes to OpenAI.
+- A Chat Completions request with tools on `gpt-6-luna` or `gpt-6-sol` is sent with `reasoning_effort="none"` unless you set one, because OpenAI takes tools there no other way. On `gpt-6.1-terra` and `gpt-6.1-sol` it raises `ToolsRefused` before it is sent: use the Responses API. Both rules are for OpenAI's own host. A request to another `OPENAI_BASE_URL` or `base_url` is sent as you made it.
+- Prices for OpenAI text models and current Claude models, with each model's own cached-input price, OpenAI cache writes and long-prompt rates. OpenAI cached input is no longer charged at the full price.
+- Anthropic cache writes are charged at the provider's rates: 1.25 times the input price (5 minutes) or 2 times (1 hour). Nothing to do.
+- The estimate a model call reserves counts the whole request: `system=`, `instructions=`, tool schemas, documents, and 5,000 tokens a picture. Raise a run's cap if a large request is now refused. What a URL, a file id or `previous_response_id` points to is still not counted.
+- The estimate is made from the request that is sent. It counts `n` replies, and `extra_body` as the SDK merges it: the model, the output limit, the prompt and the tools. A policy's `models`, the tool rules and `StreamRefused` read the same request. It held for one reply of the plain arguments, so `n=64` or an `extra_body` could cost many times the cap. The agent SDK adapters do the same for their own settings. Raise a run's cap if such a call is now refused.
+- **Breaking.** A call that asks for a faster mode at a higher price (`speed="fast"`; `service_tier="priority"`, `"fast"` or `"ultrafast"`) raises `UnknownPrice` before it is sent. It was charged at the standard rates, less than it cost. Give the mode's price with `rates=` or the two `KEEL_PRICE_*` variables.
+- **Breaking.** `n` or an output limit that is not a whole number raises `WrapError` before the call.
+- A call that sets no output limit reserves `KEEL_MAX_OUTPUT_TOKENS`, as documented. It reserved 1,024 output tokens whatever the variable said.
+- Fees for a provider's own tools, such as web search, are not charged to a run. [How far a cap can be passed](https://hwennnn.github.io/keel/docs/add-keel/spend#how-far-a-cap-can-be-passed) lists what no cap counts and what to do about it.
+- Caps add up whole billionths of a dollar. Below that, a charge is rounded up and a cap down, so an exact fit passes and nothing over the cap does.
+- An amount or a cap over $9 billion raises `ValueError` before anything is reserved.
+- A cap window counts a charge in its UTC day, whatever offset its time was written with.
+
+Approvals:
+
+- **Breaking.** The approval of a tool call with an all-digit id is named `{approval}.{tool}.id-{id}`, and that of a step keeps an `id-` its name starts with. A request pending under the old name is asked again: finish it on 0.1.x, as above.
+- The approval view shows text 0.1.x masked because it only looked like a credential: a private key block that is cut short or holds other text, and three dotted parts that are no JWT. Every other view masks it as before. Register a real secret with `KEEL_SECRET_ENV`.
+
+Commands and files:
+
+- **Breaking.** An unknown key in the `KEEL_POLICY` file raises `PolicyError` in a wrapped client, `run()` and `keel serve`, which dropped it. Fix the key.
+- **Breaking.** `keel serve --policy FILE` exits 1 when the file is missing, is not JSON or has an unknown key. Fix the file.
+- **Breaking.** `keel runs tick`, `list`, `due` and `health` exit 1 on a store with no Keel tables. Fix `--store` or `--schema`, or run `keel migrate` first. `tick` on a SQLite file that does not exist yet exits 0.
+- **Breaking.** `keel runs tick` skips a run a Temporal workflow hosts. Send the workflow `resume`; the command says how.
+- **Breaking.** `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` in a Keel transaction raise `ValueError` on Postgres. A rollback to one failed there, after the work was done. A failed statement is already undone on its own: catch its error and go on.
+- Your own SQL in `Store.transaction()` or an `Idempotency.once` callback is not made again when the Postgres connection is lost. It raises `StoreUnavailable`, and nothing of the block is stored. Run the block again. A lone `SELECT` may be sent twice, so do not call a function that writes from one.
+- **Breaking.** A task that drives a wrapped loop, a `durable_tool` or a wait outside `run()` is refused with `WrapError` in a named Postgres schema, before anything is sent. Keep it in the default schema.
+- A new SQLite store is readable by its owner only (`0600`). An existing file keeps its mode. `chmod` it if another user reads it.
+- Store: a cap check no longer reads the whole ledger. Triggers keep spend totals in a new table, `spend_total`. On SQLite they also use `spend_total_replaced`. SQLite stores upgrade on open; on Postgres run `keel migrate` as the owner, then `keel grants --apply`. Until then caps are right but slower. Keel 0.1 can keep using an upgraded store.
+- `keel migrate` prints `catalog 19, nothing to do` or `catalog 19 verified, nothing changed` when it changed nothing.
+- `keel migrate --mode verify` exits 1 on a store with no spend totals and says that `keel migrate` adds them.
+- A report prints a result of several lines on one line, with `\n` between them. Read `--json` in a script.
+
+Python:
+
+- **Breaking.** `run()` refuses an `async def` model, tool, `reconcile`, `approval_when` or `when` function with `AsyncFunctionError`. It stored the coroutine's repr as the reply. Use `async_run()` for an `async def` model or tool.
+- A client method Keel does not guard raises `NotGuarded`, which names it. It is an `AttributeError` too, so `hasattr` behaves as before.
+- An Anthropic call that could run past 10 minutes raises `TimeoutRequired`, a `ValueError`. Pass `timeout=`.
+- `UnknownPrice`, `SchemaMismatch`, `NoCatalog`, `StreamRefused`, `ScriptExhausted`, `MissingProviderConfig` and `ApprovedForOtherArguments` are defined in `keel.errors`. The old import paths work.
+- The `postgres` extra needs `psycopg` 3.2.4 or newer. Older ones hide the error a timed-out transaction raises.
+
+### Fixed
+
+- **One approval could let a second call run without anyone being asked.** On 0.1.x this happened when a run made two calls with the same tool and the same arguments, and one had an all-digit call id or was a step named `id-X`, while the other had no id or was the step `X`. Each call is now asked for. An approval 0.1.x already stored keeps the fault: see the top of this release.
+
+Spend:
+
+- A reply's token counts that no call can have (negative, a fraction, past a billion, or zero for a real reply) settle at Keel's estimate, and the report says so. A gateway that reported zeros made every call free.
+- A call that took over a crashed one kept the old model name and estimate on its spend row, and caps were checked against the old estimate. The same held for a priced tool whose cost had changed. The row and the caps now follow the call that is made.
+- A `run()` step made cheaper since a crash was refused at its old cost. It is checked at its new one.
+- A claim could pass a cap when another call's reservation ran out during the check. The check and the claim now read one time, under the lock.
+- A worker that stopped past its lease between the reservation and the call could pass a cap: it renewed its reservation although another call had taken the room. The renewal before a call or a new attempt now asks the caps again. With no room it raises `BudgetExceeded`, sends nothing and frees the reservation.
+- A model call that ended before the model was called, because its lease was lost or the store was away, was charged at its estimate. It is not charged.
+- A reply never settles below the price of the model the request named.
+- The LangGraph adapter makes the retries itself, so a provider that times out gets 3 requests, each charged, not 9 with 3 charged. Your model object is not changed.
+- A failed try charged at Keel's estimate shows its spend row id, so `keel runs void-charge` has an id to take.
+
+Runs and tools:
+
+- A finished tool's result survives a store that is briefly away. Every write waits and is sent again for up to `KEEL_STORE_WAIT_SECONDS` (30), then raises `StoreUnavailable`, and the next start asks `reconcile` first.
+- A Postgres connection cut in the middle of a write or its commit no longer loses the result of a finished tool, `run()` step or model call. Keel opens a new connection and asks the server whether the write landed. If not, the whole write is made again, and it decides on what is in the store by then. `KEEL_STORE_WAIT_SECONDS` limits the whole recovery, and a standby that is not promoted yet is waited for. After a failover or a crash of the server it cannot be told whether the last commit landed: `StoreUnavailable` then says that the outcome is not known. A store error is never stored as the tool's own failure.
+- Two workers that reach the same model step at once no longer leave a second charge for its one call.
+- A finished tool or model call no longer loses its result because its lease ran out behind another process that held the store's write lock. If nobody took the call over, the result is stored and the call is charged once.
+- A worker whose call another worker took over stores nothing. It could store its result over the new owner's call and settle the new owner's spend row. Its own call is billed on a `#late` row, and it raises `HoldLost` (`Fenced` in `run()`). The result, the charge and the check of the owner are now one transaction.
+- A model call that timed out after another worker took it over is billed at its estimate. It was not billed at all.
+- On Postgres a lease renewed after a wait for the write lock lasts its full length. It was counted from before the wait.
+- A Postgres write lock that stays busy raises `StoreUnavailable`. It is still the driver's `LockNotAvailable` too.
+- `keel runs retry` on a wrapped loop no longer leaves the run `queued` for good.
+- A wrapped loop drained by `SIGTERM` reads `interrupted`, not `failed`, stops before its next call, and `tick` continues it.
+- A run killed while its `with` block was opening no longer reads `done`.
+- A `durable_tool` call killed after its write is listed as `started`.
+- `wrap_messages(lease_seconds=)` is also the lease of the tools called in the block.
+- `keel runs tick` takes a run it finishes off the queue, so the run reads `done`.
+- Upgrading the `anthropic` SDK no longer makes a stored wrapped run raise `StepMismatch`.
+
+Secrets and output:
+
+- A model can no longer hide text from an approver inside a fake private key, JWT or base64 key. The approval view masks only what decodes to a real one.
+- Stored text can no longer add a section or a line to a report, or print a terminal control character from any `keel` command. Both are written out (`\n`, `\u001b`).
+- A `durable_tool` error no longer keeps the credential reachable through `__context__`, and a `SystemExit` that holds it is cleaned too.
+- A CLI error line no longer prints `sslpassword`, a URL password that holds a space, or the password of a keyword DSN.
+- `keel migrate`, `keel runs signal` and the library refuse a keyword DSN (`host=... password=...`) given as the store. It made a SQLite file whose name held the password.
+- `keel runs`, `keel traces` and `keel migrate` no longer print a copy of the store's password that another part of its URL holds, such as `?options=`.
+- `keel traces` keeps a try's error message on its own line.
+
+Server and commands:
+
+- The dashboard reads every run of the store. Past 2,000 runs it missed waiting approvals and new runs, and showed a tenant's spend too low.
+- A store the CLI cannot use is one line, not a traceback: not a database, read-only, locked, or a Postgres role that may not do it. So are a bad `--port` and a closed pipe.
+- `GET /health` is `503` when the store is gone, has no Keel tables or cannot be written. Other routes answer `503 StoreUnavailable` with `Retry-After: 5`, not `500`.
+- `--lease-seconds` of `keel runs start` and `tick` refuses 0, a negative number, `nan` and `inf`.
+- `keel runs signal` says so when no run waits for that name now. It still stores the signal, which may come first.
+- `--json` prints one `{"error", "detail"}` object when a `keel runs` command fails.
+- Sockets that never finish a request can no longer fill `keel serve`'s connection cap.
+- The banner after an approval names what starts the run: `keel runs tick` or a `POST /runs`.
+
+Testing and docs:
+
+- A new `FakeMessages` or `FakeOpenAI` with the same whole script goes on from the right turn when a loop is started again.
+- A fake's reply has the fields a tool loop reads on the SDK's, such as `id`, `usage.total_tokens` and `refusal`.
+- `ScriptExhausted` says which call had no turn left.
+- LangGraph's `guarded_tool` takes a function with no docstring.
+- `typing.get_type_hints` works on every public name, `wrap`, `Step`, `ReplayResult`, `durable_tool` and `signal` included, so pydantic and FastAPI can read them.
+- On Python 3.14 a bare `durable_tool` works in LangChain and Pydantic AI. It raised `NameError: name 'Callable' is not defined`.
+- `typing.get_type_hints` works on a `durable_tool` whose function is in a module with `from __future__ import annotations`, or is a `functools.partial` or an object with `__call__`.
+- On Python 3.14 a tool or step function may name a type that is imported under `TYPE_CHECKING` only. It raised `NameError`.
+- The production guide's SQLite backup command works while the server runs, and the guide says which Postgres role prunes.
+- The Integrations and Telemetry guides install all that their samples need.
+
+### Added
+
+- `StoreUnavailable`, which is also the driver's `OperationalError`, and `KEEL_STORE_WAIT_SECONDS`.
+- `async_run()` and `App.async_run` await an `async def` model or tool function.
+- `with_options(...)` and `copy(...)` on a wrapped client return a wrapped client of the same run. They take `timeout`, `max_retries`, `default_headers` and `default_query`.
+- `messages.count_tokens`, `responses.input_tokens` and `models` on a wrapped client go to the provider as they are. They are free, so nothing is reserved.
+- An approval request says how many values the view masked, by argument: `masked` in `pending_approvals`, `keel runs show` and `GET /runs/<id>`, and on the run page.
+- `keel runs approve`, `deny`, `signal`, `cancel`, `retry` and `resume` print the `temporal workflow signal` command for a run Temporal hosts.
+- `Completion.usage_problem`, and `usage_problem` and `estimate_rows` on a try in the report.
+- `store_detail` in the `GET /health` body, and the `store` values `no catalog` and `read-only`.
+- `keel.policy.check_operator_policy()` raises `PolicyError` when the `KEEL_POLICY` file cannot be used.
+- `from keel import` has `AsyncFunctionError`, `UnknownPrice`, `StreamRefused`, `SchemaMismatch`, `RunPruned`, `ScriptExhausted`, `NoCatalog`, `MissingProviderConfig`, `ApprovedForOtherArguments`, `NotGuarded`, `TimeoutRequired` and `ToolsRefused`.
+- `keel.testing` has the fakes: `FakeLLM`, `FakeMessages`, `FakeOpenAI`, `ScriptedTurn`, `ToolCall` and `ScriptExhausted`.
+- Second spellings, so one word works everywhere: `pause_run(tenant_id=)`, `resume_run(tenant_id=)`, `list_runs(task=)`, `Cap(...).usd`, and `lease_seconds=` on the OpenAI wrappers.
+- The schema page lists every event `field` Keel writes.
+
 ## 0.1.1 - 2026-12-22
 
 Releases 0.1.0 and 0.1.1 use the same store catalog, so the upgrade needs no migration.

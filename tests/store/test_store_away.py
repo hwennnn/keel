@@ -1,0 +1,413 @@
+"""A store that is briefly away: a locked SQLite file, a Postgres server that restarts.
+
+A step that has run its tool waits for the store and stores the result. Past the wait it
+raises ``StoreUnavailable``, and the next start asks the tool's ``reconcile`` first.
+"""
+
+import os
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from keel import (
+    KeelError,
+    Retry,
+    Step,
+    StoreUnavailable,
+    Tool,
+    durable_tool,
+    run,
+    run_status,
+)
+from keel.store.db import Store
+from keel.store.names import SqliteConnection
+from keel.store.patience import STORE_WAIT_ENV, Patience, store_wait
+
+_INSERT = (
+    "INSERT INTO spend(at, run_id, provider, model, input_tokens, output_tokens, cost_usd, "
+    "status) VALUES ('t', 'r', 'p', 'm', 0, 0, 0, 'settled')"
+)
+
+
+class _OutsideReader:
+    """Another connection that holds a read transaction on the file, as a ``sqlite3`` shell or
+    a database browser does: no writer can commit until it ends."""
+
+    def __init__(self, path: str) -> None:
+        self._conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self._conn.execute("BEGIN")
+        self._conn.execute("SELECT count(*) FROM events").fetchone()
+
+    def release(self) -> None:
+        self._conn.execute("ROLLBACK")
+        self._conn.close()
+
+    def release_after(self, seconds: float) -> threading.Timer:
+        timer = threading.Timer(seconds, self.release)
+        timer.start()
+        return timer
+
+
+@pytest.fixture
+def quick_busy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SQLite's own busy wait is 50 ms, not five seconds (thirty when a store is opened), so
+    a lock of half a second is past it and the test does not sleep through the real one."""
+
+    real = SqliteConnection.execute
+
+    def execute(self: SqliteConnection, sql: str, params: Any = ()) -> Any:
+        for slow in ("busy_timeout = 5000", "busy_timeout = 30000"):
+            sql = sql.replace(slow, "busy_timeout = 50")
+        return real(self, sql, params)
+
+    monkeypatch.setattr(SqliteConnection, "execute", execute)
+
+
+def test_a_write_waits_out_a_lock_longer_than_sqlites_busy_wait(
+    tmp_path: Path, quick_busy: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(STORE_WAIT_ENV, "60")
+    path = str(tmp_path / "store.sqlite")
+    with Store(path, policy=None) as store:
+        reader = _OutsideReader(path)
+        timer = reader.release_after(0.6)
+        try:
+            began = time.monotonic()
+            with store.transaction() as conn:
+                conn.execute(_INSERT)
+            assert time.monotonic() - began >= 0.3
+        finally:
+            timer.join()
+        assert store.fetchone("SELECT COUNT(*) AS n FROM spend")["n"] == 1
+
+
+def test_a_lock_past_the_wait_raises_one_keel_error_and_leaves_no_transaction_open(
+    tmp_path: Path, quick_busy: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(STORE_WAIT_ENV, "0.3")
+    path = str(tmp_path / "store.sqlite")
+    with Store(path, policy=None) as store:
+        reader = _OutsideReader(path)
+        try:
+            with pytest.raises(StoreUnavailable) as caught, store.transaction() as conn:
+                conn.execute(_INSERT)
+        finally:
+            reader.release()
+        error = caught.value
+        # A Keel error, and still the driver's for code that caught that.
+        assert isinstance(error, KeelError) and isinstance(error, sqlite3.OperationalError)
+        assert type(error).__name__ == "StoreUnavailable"
+        assert error.store == path and error.waited >= 0.2
+        said = str(error)
+        assert path in said and "stayed locked" in said and "database is locked" in said
+        assert "start the run again" in said and STORE_WAIT_ENV in said
+        # The failed write holds no lock: the next one goes through.
+        with store.transaction() as conn:
+            conn.execute(_INSERT)
+        assert store.fetchone("SELECT COUNT(*) AS n FROM spend")["n"] == 1
+
+
+def test_the_writes_after_a_wait_ran_out_are_tried_once_each() -> None:
+    """The code that handles the failure writes too; it does not wait as long again."""
+
+    patience = Patience()
+    calls: list[float] = []
+    pauses: list[float] = []
+
+    def away() -> None:
+        calls.append(time.monotonic())
+        raise sqlite3.OperationalError("database is locked")
+
+    def gave_up(err: BaseException, waited: float) -> BaseException:
+        return RuntimeError(f"gave up after {len(calls)}")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(STORE_WAIT_ENV, "0.2")
+        with pytest.raises(RuntimeError, match="gave up"):
+            patience.retry(away, lambda err: True, gave_up, pauses.append)
+        first = len(calls)
+        with pytest.raises(RuntimeError, match="gave up"):
+            patience.retry(away, lambda err: True, gave_up, pauses.append)
+        assert len(calls) == first + 1
+        # A call that works ends that: the next failure is waited out again.
+        assert patience.retry(lambda: 7, lambda err: True, gave_up) == 7
+        with pytest.raises(ValueError, match="other"):
+            patience.retry(_raises(ValueError("other")), lambda err: False, gave_up)
+    assert pauses and pauses == sorted(pauses)
+
+
+def _raises(error: BaseException) -> Any:
+    def call() -> None:
+        raise error
+
+    return call
+
+
+@pytest.mark.parametrize("raw", ["-1", "nan", "soon"])
+def test_a_bad_store_wait_is_refused(raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(STORE_WAIT_ENV, raw)
+    with pytest.raises(ValueError, match=STORE_WAIT_ENV):
+        store_wait()
+
+
+def _write_step(calls: list[str], found: list[str], lock: Any) -> tuple[Step, Tool]:
+    def send(to: str) -> dict[str, str]:
+        calls.append(to)
+        lock()
+        return {"sent": to}
+
+    def find_sent(to: str) -> dict[str, str] | None:
+        found.append(to)
+        return {"sent": to} if calls else None
+
+    step = Step(
+        "send",
+        tool="send",
+        args={"to": "ana"},
+        system="mail",
+        access="write",
+        retry=Retry(max_attempts=3),
+    )
+    return step, Tool("send", send, reconcile=find_sent)
+
+
+def _start(store: str, step: Step, tool: Tool, lease: float = 30.0) -> Any:
+    return run(
+        name="mail",
+        goal="Send it",
+        steps=(step, Step("note")),
+        tools=(tool,),
+        tool_allow=frozenset({"mail"}),
+        model=lambda step: "noted",
+        store=store,
+        run_id="mail-1",
+        lease_seconds=lease,
+    )
+
+
+def test_a_finished_tools_result_is_stored_once_a_locked_store_is_free_again(
+    tmp_path: Path, quick_busy: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tool ran, and another connection holds the file past SQLite's busy wait. The step
+    waits, stores the result and the run goes on: the tool is not called a second time."""
+
+    monkeypatch.setenv(STORE_WAIT_ENV, "60")
+    store = str(tmp_path / "store.sqlite")
+    Store(store, policy=None).close()
+    calls: list[str] = []
+    found: list[str] = []
+    timers: list[threading.Timer] = []
+
+    def lock() -> None:
+        timers.append(_OutsideReader(store).release_after(0.7))
+
+    step, tool = _write_step(calls, found, lock)
+    try:
+        result = _start(store, step, tool)
+    finally:
+        for timer in timers:
+            timer.join()
+    assert result.status == "done"
+    assert calls == ["ana"]
+    assert run_status(store, "mail-1").status == "done"
+
+
+def test_a_store_locked_past_the_wait_fails_the_step_and_the_next_start_reconciles(
+    tmp_path: Path, quick_busy: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the wait the step raises ``StoreUnavailable``. ``Retry`` does not call the tool
+    again in that start, and the next start asks ``reconcile``, which finds the write."""
+
+    monkeypatch.setenv(STORE_WAIT_ENV, "0.3")
+    store = str(tmp_path / "store.sqlite")
+    Store(store, policy=None).close()
+    calls: list[str] = []
+    found: list[str] = []
+    readers: list[_OutsideReader] = []
+    step, tool = _write_step(calls, found, lambda: readers.append(_OutsideReader(store)))
+    try:
+        with pytest.raises(StoreUnavailable, match="stayed locked"):
+            _start(store, step, tool, lease=1.0)
+    finally:
+        for reader in readers:
+            reader.release()
+    assert calls == ["ana"]
+    asked = len(found)
+    # The step has no outcome on record, as after a crash at that point.
+    assert run_status(store, "mail-1").status != "done"
+
+    # The step's lease is its worker's until it runs out, as after a crash.
+    time.sleep(1.2)
+    step, tool = _write_step(calls, found, lambda: None)
+    result = _start(store, step, tool, lease=1.0)
+    assert result.status == "done"
+    # The write was found, so the function did not run a second time.
+    assert calls == ["ana"] and len(found) == asked + 1
+
+
+def test_a_durable_tools_result_is_stored_once_a_locked_store_is_free_again(
+    tmp_path: Path, quick_busy: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same for a ``durable_tool`` in a loop of your own: one call of the function, and
+    the second call of the tool replays the stored result."""
+
+    monkeypatch.setenv(STORE_WAIT_ENV, "60")
+    store = str(tmp_path / "store.sqlite")
+    Store(store, policy=None).close()
+    calls: list[str] = []
+    timers: list[threading.Timer] = []
+
+    def send(to: str) -> dict[str, str]:
+        calls.append(to)
+        timers.append(_OutsideReader(store).release_after(0.7))
+        return {"sent": to}
+
+    try:
+        first = durable_tool(send, store=store, run_id="loop-1", retry=Retry(max_attempts=3))
+        assert first("ana") == {"sent": "ana"}
+    finally:
+        for timer in timers:
+            timer.join()
+    again = durable_tool(send, store=store, run_id="loop-1")
+    assert again("ana") == {"sent": "ana"}
+    assert calls == ["ana"]
+
+
+class _Session:
+    """A Postgres session double: every statement works until ``dead`` is set."""
+
+    def __init__(self, log: list[str]) -> None:
+        self.log = log
+        self.dead = False
+        self.autocommit = True
+
+    def execute(self, statement: Any, params: Any = None, **kwargs: Any) -> Any:
+        if self.dead:
+            raise _psycopg().OperationalError("server closed the connection unexpectedly")
+        self.log.append(str(statement).split()[0])
+        return self
+
+    def nextset(self) -> bool:
+        return False
+
+    def fetchone(self) -> tuple[str]:
+        """The id of the transaction a ``BEGIN`` opened."""
+
+        return ("1",)
+
+    def close(self) -> None:
+        return None
+
+
+def _psycopg() -> Any:
+    """The driver, or a skip without the ``postgres`` extra. No server is needed."""
+
+    return pytest.importorskip("psycopg")
+
+
+def _pg_connection(url: str, connect: Any) -> Any:
+    _psycopg()
+    from keel.store.pgconn import PgConnection
+
+    return PgConnection(url, connect=connect, retry_sleep=0)
+
+
+def _flaky_postgres(refusals: int) -> tuple[Any, list[_Session], list[str]]:
+    """A ``connect`` whose first session works, and whose next ``refusals`` calls are refused
+    as by a server that is restarting."""
+
+    sessions: list[_Session] = []
+    log: list[str] = []
+    left = {"n": refusals}
+
+    def connect(dsn: str, **kwargs: Any) -> _Session:
+        if sessions and left["n"] > 0:
+            left["n"] -= 1
+            raise _psycopg().OperationalError("connection refused")
+        sessions.append(_Session(log))
+        return sessions[-1]
+
+    return connect, sessions, log
+
+
+def test_a_postgres_write_waits_out_a_server_that_is_restarting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The session is found dead as a write begins, and the server refuses connections for
+    a while. Nothing of the write was sent, so it is sent once the server answers again."""
+
+    monkeypatch.setenv(STORE_WAIT_ENV, "60")
+    connect, sessions, log = _flaky_postgres(refusals=7)
+    conn = _pg_connection("postgresql://keel@127.0.0.1:1/nope", connect)
+    sessions[0].dead = True
+    del log[:]
+    conn.execute("BEGIN IMMEDIATE")
+    assert conn._open is True and len(sessions) == 2
+    assert "BEGIN;" in log
+
+
+def test_a_postgres_server_gone_past_the_wait_raises_one_keel_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(STORE_WAIT_ENV, "0.2")
+    connect, sessions, _log = _flaky_postgres(refusals=10**6)
+    url = "postgresql://keel:hunter2@127.0.0.1:1/nope"
+    conn = _pg_connection(url, connect)
+    sessions[0].dead = True
+    with pytest.raises(StoreUnavailable) as caught:
+        conn.execute("BEGIN IMMEDIATE")
+    error = caught.value
+    assert isinstance(error, KeelError) and isinstance(error, _psycopg().OperationalError)
+    assert type(error).__name__ == "StoreUnavailable"
+    said = str(error)
+    assert "could not be reached" in said and "connection refused" in said
+    assert "hunter2" not in said and "start the run again" in said
+    assert conn._open is False
+
+
+def test_a_borrowed_postgres_session_that_is_lost_raises_one_keel_error_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keel cannot open the caller's session again, so it does not wait for one."""
+
+    from postgres_dsn import require_postgres
+
+    monkeypatch.setenv(STORE_WAIT_ENV, "60")
+    dsn = require_postgres()
+    Store(dsn, policy=None).close()
+    mine = _psycopg().connect(dsn, autocommit=True)
+    with Store(dsn, connection=mine, policy=None) as store:
+        with pytest.raises(StoreUnavailable) as caught, store.transaction() as conn:
+            mine.close()
+            conn.execute(_INSERT)
+        assert isinstance(caught.value, _psycopg().OperationalError)
+        assert caught.value.waited == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_a_new_sqlite_store_is_for_its_owner_only_and_an_old_one_keeps_its_mode(tmp_path) -> None:
+    import stat
+
+    from keel.store.db import Store
+
+    old_mask = os.umask(0o022)
+    try:
+        new = tmp_path / "new.sqlite"
+        with Store(str(new)) as db, db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
+                "VALUES ('k', 't', 'completed', NULL, 'x')"
+            )
+        assert stat.S_IMODE(new.stat().st_mode) == 0o600
+        # A file that was there, shared with a group on purpose, is left as it is.
+        shared = tmp_path / "shared.sqlite"
+        shared.touch(mode=0o640)
+        os.chmod(shared, 0o640)
+        Store(str(shared)).close()
+        assert stat.S_IMODE(shared.stat().st_mode) == 0o640
+    finally:
+        os.umask(old_mask)

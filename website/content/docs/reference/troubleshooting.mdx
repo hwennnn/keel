@@ -5,7 +5,7 @@ description: The errors and statuses you are most likely to see, by their exact 
 
 Use this page when a run stopped or a command printed an error. Search the page for the first words of your message: each entry's heading is the text Keel prints, then its cause and the fix. `<run>`, `<step>` and the like stand for your own names.
 
-The page covers Keel's own errors and statuses. An exception your tool or your model raised keeps its own type and message: the run reads `failed`, and starting it again tries the step again.
+The page covers Keel's own errors and statuses. An exception your tool or your model raised keeps its own type and message: the run reads `failed`. Starting it again tries a step of `run()` or a failed model call again. A tool that raised in a wrapped loop is not called again: its stored error is replayed to the model, until you `retry_from` its step, such as `tool:send_email:0`.
 
 | Section | What is in it |
 | --- | --- |
@@ -16,7 +16,7 @@ The page covers Keel's own errors and statuses. An exception your tool or your m
 | [Waits and approvals](#waits-and-approvals) | `RunSuspended`, `SignalConflict`, `StaleApproval`, `ApprovalRefused` |
 | [Starting a run again](#starting-a-run-again) | `StepMismatch`, `RetryRefused`, `UnknownRun`, `RunPruned` |
 | [Building a task](#building-a-task) | `ValueError`, `MissingExtra`, `unknown task` |
-| [The store](#the-store) | `SchemaMismatch`, `UnknownStore`, connection errors |
+| [The store](#the-store) | `SchemaMismatch`, `UnknownStore`, `StoreUnavailable` (`database is locked`), connection errors |
 
 ## A status that is not `done`
 
@@ -41,6 +41,12 @@ A wrapped or SDK run whose process was killed reads `running` until its lease ru
 
 **Fix.** Raise that cap or lower `call_cost`, then start the run again. See [Spend](/docs/add-keel/spend).
 
+### `BudgetExceeded: account spend a day (UTC) <x> plus <y> exceeds the built-in account cap $10.00 per day`
+
+**Cause.** No account cap is given, so all the runs in the store together may be charged $10 per UTC day: model calls and priced tools alike. The call was not sent.
+
+**Fix.** Set `KEEL_ACCOUNT_CAP`, `account_cap` in the policy or `account_cap=` to the dollars the store may spend. Then start the run again or let `keel runs tick` do it. Or wait: the built-in cap starts again at 00:00 UTC, and the message names the time.
+
 ### `BudgetExceeded: tenant <tenant> spend a day (UTC) <x> plus <y> exceeds the tenant cap <cap>`
 
 **Cause.** A cap with a window (`Cap(usd, per="day")` or `"month"`) is spent for the current window.
@@ -55,9 +61,21 @@ A wrapped or SDK run whose process was killed reads `running` until its lease ru
 
 ### `UnknownPrice: Keel has no price for model '<model>'`
 
-**Cause.** The wrapped client's model id is not in Keel's price table, so the call cannot be capped. Nothing was sent.
+**Cause.** The client's model id is not in Keel's price table, so the call cannot be capped. Nothing was sent. Only an exact id, or one with a snapshot date after it, has a price: a newer model whose name starts like a listed one does not.
 
-**Fix.** Pass `rates=(input, output)` per million tokens, or `priced_as=` on an agent SDK. Or set `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK`.
+**Fix.** Pass `rates=(input, output)` per million tokens to a client wrapper, or `priced_as=` on an agent SDK. For a client you pass to `run()` or `wrap`, set `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK`.
+
+### `UnknownPrice: service_tier='fast' costs more than the standard rates`
+
+**Cause.** The request asks for a faster mode that costs more than the price table says: `speed="fast"` on Claude, or `service_tier="priority"`, `"fast"` or `"ultrafast"` on OpenAI. Nothing was sent.
+
+**Fix.** Leave the setting out, or give the mode's price with `rates=(input, output)` on the client wrapper. Under an agent SDK, set `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK`.
+
+### `WrapError: n='4' is not a whole number`
+
+**Cause.** `n` or an output limit is text or a fraction, so Keel cannot tell what the call may cost. Nothing was sent.
+
+**Fix.** Pass it as an int.
 
 ### `LoopLimit: run <run> has made <n> model calls, and max_turns=<n> allows no more.`
 
@@ -81,7 +99,7 @@ A wrapped or SDK run whose process was killed reads `running` until its lease ru
 
 **Cause.** Each try that failed after it may have been sent (a timeout, a dropped connection) is charged at Keel's estimate, on a row whose key ends in `#est#billed`. A try that sent no request is not charged, and neither is a refused connection. An error from an HTTP library that Keel does not recognise is counted as sent.
 
-**Fix.** Check the provider's usage for those calls. Then void each estimate it did not bill: `keel runs void-charge ID --by NAME --note WHY`. `GET /runs/<id>/trace` lists the rows as `spend:<id>`.
+**Fix.** Check the provider's usage for those calls. Then void each estimate it did not bill: `keel runs void-charge ID --by NAME --note WHY`. The run's report shows each such charge on the try that failed, with its row id and this command. `keel traces` and `GET /runs/<id>/trace` list the rows as `spend:<id>`.
 
 ### A model step called the model again after a crash
 
@@ -248,6 +266,24 @@ See [Permissions](/docs/add-keel/permissions).
 
 **Fix.** Use `agent.run()` or `agent.run_sync()` on Pydantic AI, and `Runner.run` or `run_agent` on the OpenAI Agents SDK.
 
+### `NotGuarded: wrap_messages does not guard client.<method>`
+
+**Cause.** The wrapped client has only the calls Keel caps and records. `parse`, `with_raw_response`, `beta`, `batches`, `embeddings` and the like are not among them, so nothing was sent. The same holds for `wrap_openai`.
+
+**Fix.** Use `create`. To make the other call anyway, make it on the client you passed to the wrapper: it is then outside the run's cap and record. See [What the wrapped client has](/docs/add-keel#what-the-wrapped-client-has).
+
+### `TimeoutRequired: wrap_messages: the anthropic SDK refuses a call that could run longer than 10 minutes`
+
+**Cause.** A large `max_tokens` with no `timeout`. The `anthropic` SDK asks for streaming there (its own error reads `Streaming is required for operations that may take longer than 10 minutes`), and Keel does not stream. Nothing was sent.
+
+**Fix.** Pass `timeout=` in seconds: `create(..., timeout=900)`, or `wrapped.with_options(timeout=900)` for every call. Under LangGraph, set it on the model: `ChatAnthropic(..., timeout=900)`.
+
+### `StreamRefused: wrap_messages does not stream`
+
+**Cause.** `stream=True` or `.stream()` on a wrapped client. A streamed turn would not be capped, billed or replayed, so it is refused before anything is sent.
+
+**Fix.** Call `create()` without `stream=True`. For a long reply, see `TimeoutRequired` above.
+
 ### `ResourceWarning: unclosed Store('<path>'): call close() or open it in a with block`
 
 **Cause.** Your code dropped a `Store`, `SpendLedger` or wrapper without closing it.
@@ -279,6 +315,21 @@ See [Permissions](/docs/add-keel/permissions).
 **Cause.** The server refused the connection, did not answer, or rejected the user or database.
 
 **Fix.** Check the host, the port and that the server is up. A code after `OperationalError` is the SQLSTATE.
+
+### `StoreUnavailable: store <path> stayed locked for <n> seconds (database is locked)`
+
+**Cause.** Another connection held the SQLite file for longer than Keel waits: a `sqlite3` shell with an open transaction, a database browser, a backup or a long read. With the rollback journal Keel uses, one open reader stops every commit. Keel tries the write again for `KEEL_STORE_WAIT_SECONDS` (30 unset), so a lock of a few seconds costs a run nothing. Past that, the step fails with this error. If its tool had already run, the result was not stored and the step has no outcome on record, as after a crash at that point.
+
+**Fix.** Close the other connection and start the run again. The next start asks the tool's [`reconcile`](/docs/add-keel/retries) first, and calls the function again only when the tool has none or it finds nothing. Until the step's lease runs out the start gets `LeaseHeld`. For a backup, use the command in [Production](/docs/guides/production#back-up-and-restore), which does not hold the file. Under many workers, use Postgres.
+
+### `StoreUnavailable: store postgresql://... could not be reached for <n> seconds`
+
+**Cause.** The Postgres server restarted, failed over or dropped off the network while a run was writing. Keel opens a new session, asks whether the write landed, and makes it again only if it did not, for `KEEL_STORE_WAIT_SECONDS` (30 unset), so a restart of a few seconds costs a run nothing: the result of a tool that finished meanwhile is stored when the server answers. This error means the server stayed away longer. Two others have the same name:
+
+- "the connection was lost inside a transaction, and nothing of it was stored": the lost transaction was your own, in `Store.transaction()` or an `Idempotency.once` callback. Keel does not make your SQL again.
+- "Whether the write landed is not known": a commit was lost and the server that answers now is another one, as after a failover, or has crashed since, or did not answer in time. The last commits may be missing there, and Keel cannot tell.
+
+**Fix.** Run your own transaction again. Otherwise start the run again when the database is back, or let `keel runs tick` do it once the step's lease has run out. A tool that had run without its result being stored is asked through its `reconcile` first. Over HTTP the answer is `503` with `Retry-After`. Raise `KEEL_STORE_WAIT_SECONDS` if your failovers take longer than 30 seconds.
 
 ### `SchemaMismatch: This store records catalog versions 1, 18, and this Keel opens only catalog 19`
 

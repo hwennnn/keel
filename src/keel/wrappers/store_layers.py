@@ -10,12 +10,13 @@ from __future__ import annotations
 import copy
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 from keel.api import JSON
 from keel.errors import StepMismatch, WrapError
-from keel.llm.types import Completion, CompletionRequest, Next, ToolCall
+from keel.llm.types import Completion, CompletionRequest, Next, ToolCall, same_request
 from keel.policy import Policy
 from keel.runtime.credentials import (
     REDACTED,
@@ -26,20 +27,72 @@ from keel.runtime.credentials import (
     scrub_result,
     store_text,
 )
-from keel.spend.ledger import SpendLedger
+from keel.spend.ledger import HoldLost, SpendLedger
 from keel.store.db import Store, open_store
 from keel.store.idempotency import COMPLETED, completed_result, put_completed
+from keel.store.patience import rerun
 from keel.store.traces import TraceLog
+from keel.store.types import Conn
 
 replayed: ContextVar[bool] = ContextVar("keel_replayed", default=False)
 # Set when this call's reply was not stored: another worker's checkpoint for the step was first.
 superseded: ContextVar[bool] = ContextVar("keel_superseded", default=False)
-# The owner token of the spend row the cap layer holds for this call, stored with its
-# checkpoint so a replay settles that row only while the token holds it or its lease ran out.
-turn_token: ContextVar[str | None] = ContextVar("keel_turn_token", default=None)
 
 
 LEASE_SECONDS = 30.0
+
+
+@dataclass
+class TurnHold:
+    """The spend row the cap layer holds for this call, settled as the reply is stored.
+
+    ``usage`` gives what a reply settles at: input tokens, output tokens and dollars.
+    ``settled`` is set once the reply is stored and the row settled, in one transaction;
+    ``stored`` once it is stored alone, with spend in a second database; and ``lost`` once
+    another worker was found to hold the row: then nothing was stored.
+    """
+
+    ledger: SpendLedger
+    row_id: int
+    token: str = field(repr=False)
+    step_key: str
+    lease_seconds: float
+    usage: Callable[[Completion], tuple[int, int, float]]
+    settled: bool = False
+    stored: bool = False
+    lost: bool = False
+
+    def store(self, db: Store, completion: Completion, put: Callable[[Conn], bool]) -> bool:
+        """Store the reply with ``put`` if the row is still this call's; False when the step
+        has a reply already, or the row is another worker's.
+
+        With spend in a second database (``Policy.ledger``) no transaction covers both. The row
+        is checked just before the reply is stored, and the cap layer settles it after.
+        """
+
+        try:
+            if (self.ledger.path, self.ledger.schema) == (str(db.path), db.schema):
+                incoming, outgoing, price = self.usage(completion)
+                self.settled = self.ledger.finish(
+                    self.row_id,
+                    owner_token=self.token,
+                    lease_seconds=self.lease_seconds,
+                    store=put,
+                    cost_usd=price,
+                    tokens=(incoming, outgoing),
+                )
+                return self.settled
+            if self.ledger.still_held(self.row_id, self.token, self.lease_seconds):
+                self.stored = _put(db, put)
+                return self.stored
+        except HoldLost:
+            pass
+        self.lost = True
+        return False
+
+
+# What the cap layer holds for this call; None for a call with no step, or with no cap layer.
+turn_hold: ContextVar[TurnHold | None] = ContextVar("keel_turn_hold", default=None)
 
 
 class StoredForAnotherRequest(StepMismatch):
@@ -127,7 +180,7 @@ class CheckpointLayer(_StoreLayer):
         found = read_checkpoint(self._db, key)
         if found is not None:
             saved, stored_hash = found
-            if stored_hash != getattr(request, "request_hash", None):
+            if not same_request(stored_hash, request):
                 # Another worker stored this turn for another request after the caller looked.
                 raise StoredForAnotherRequest(str(self.run_id), str(request.step).strip(), saved)
             replayed.set(True)
@@ -143,7 +196,8 @@ class CheckpointLayer(_StoreLayer):
             request_hash=getattr(request, "request_hash", None),
             started_at=started,
         )
-        superseded.set(not stored)
+        hold = turn_hold.get()
+        superseded.set(not stored and not (hold is not None and hold.lost))
         return completion
 
 
@@ -255,6 +309,9 @@ def read_checkpoint(store: Store, key: str) -> tuple[Completion, str | None] | N
     raw = payload.get("raw")
     if isinstance(raw, dict):
         completion.raw = raw
+    problem = payload.get("usage_problem")
+    if isinstance(problem, str) and problem:
+        completion.usage_problem = problem
     stored = payload.get("request_hash")
     request_hash = stored if isinstance(stored, str) and stored else None
     return completion, request_hash
@@ -266,6 +323,7 @@ TRIES_SUFFIX = ":tries"
 TRIES_KEPT = 20
 
 
+@rerun
 def note_failed_try(
     store: Store, key: str, exc: BaseException, secrets: list[str] | None = None
 ) -> None:
@@ -429,6 +487,12 @@ def _scrub_arguments(arguments: str, seen: list[str]) -> str:
 _MAX_ARGUMENT_DEPTH = 100
 
 
+@rerun
+def _put(store: Store, put: Callable[[Conn], bool]) -> bool:
+    with store.transaction() as conn:
+        return put(conn)
+
+
 def _save_checkpoint(
     store: Store,
     key: str,
@@ -437,7 +501,8 @@ def _save_checkpoint(
     request_hash: str | None = None,
     started_at: str | None = None,
 ) -> bool:
-    """Store ``completion`` as ``key``'s checkpoint; False when an earlier one stands.
+    """Store ``completion`` as ``key``'s checkpoint; False when an earlier one stands, or when
+    the call no longer holds the step (``TurnHold.store``, which settles the call's row too).
 
     ``started_at`` is when the call that wrote the reply began; the row's time is its end.
     """
@@ -460,6 +525,10 @@ def _save_checkpoint(
     response_id = getattr(completion, "response_id", None)
     if isinstance(response_id, str) and response_id.strip():
         payload_dict["response_id"] = response_id.strip()
+    problem = getattr(completion, "usage_problem", None)
+    if isinstance(problem, str) and problem.strip():
+        # Why the turn settled at its estimate, for the run's report.
+        payload_dict["usage_problem"] = problem.strip()
     if isinstance(request_hash, str) and request_hash:
         payload_dict["request_hash"] = request_hash
     if started_at:
@@ -467,10 +536,15 @@ def _save_checkpoint(
     raw = getattr(completion, "raw", None)
     if isinstance(raw, dict):
         payload_dict["raw"] = raw
-    owner = turn_token.get()
-    if owner:
-        payload_dict["owner_token"] = owner
-    with store.transaction() as conn:
-        return put_completed(
-            conn, key, payload_dict, token="wrap", at=store.clock().isoformat(), keep=True
-        )
+    hold = turn_hold.get()
+    if hold is not None:
+        # A replay settles the row only while this token holds it or its lease ran out.
+        payload_dict["owner_token"] = hold.token
+
+    def put(conn: Conn) -> bool:
+        at = store.clock().isoformat()
+        return put_completed(conn, key, payload_dict, token="wrap", at=at, keep=True)
+
+    if hold is None or hold.step_key != key:
+        return _put(store, put)
+    return hold.settled or hold.store(store, completion, put)

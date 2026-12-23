@@ -25,7 +25,7 @@ The model proposes; your code decides. Keel is that code, and the store is the p
 
 ## When not to use Keel
 
-- You need a stable API. Keel is alpha (0.1.1).
+- You need an API that never changes. Keel is beta (0.2.0): a minor release can still change it, as [Compatibility](/docs/reference/compatibility) says.
 - You stream model output to users. A streamed call is refused before anything is sent: `stream=True` and the `stream()` methods on `wrap_messages` and `wrap_openai`, and the SDK adapters' stream methods.
 - You need per-caller access control over HTTP. `keel serve` has one shared token.
 - You need a language other than Python.
@@ -42,7 +42,7 @@ Check [Temporal](https://docs.temporal.io), [DBOS](https://docs.dbos.dev) and [L
 | A write repeated after a crash | `reconcile` asks first, when you give the tool one | Yours to make safe to repeat |
 | What the model may touch | Allow list per system and tenant | Yours to write |
 | Approvals with who, when and a deadline | Built in | Signals, messages or interrupts you build on |
-| Maturity | Alpha, Python only | In production use |
+| Maturity | Beta, Python only | In production use |
 
 **If you run Temporal, keep it.** Temporal keeps the run going; Keel decides what the run may do and what it may spend. See [Run on Temporal](/docs/guides/temporal).
 

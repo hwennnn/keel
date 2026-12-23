@@ -69,10 +69,14 @@ def list_runs(
     label: Literal['hit', 'miss'] | None = None,
     stopped_by_cap: bool | None = None,
     schema: str | None = None,
+    task: str | None = None,
 ) -> list[RunRow]
 ```
 
 Return every run in `store` that matches the filters, read only.
+
+`task=` is another spelling of `name=`: the task name, as the wrappers, `start_run`
+and `keel runs list --task` call it.
 
 Each row is `{"run_id", "name", "tenant_id", "status", "labels", "stopped_by_cap"}`:
 the task name and tenant the run started with, its `run_status` word, its latest labels

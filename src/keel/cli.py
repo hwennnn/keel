@@ -22,6 +22,7 @@ import traceback
 from collections.abc import Callable
 
 from keel._cli import TEMPORAL_TASK_QUEUE, named_store
+from keel._printed import printable
 from keel.errors import MissingExtra, install_hint
 
 
@@ -142,23 +143,42 @@ def main(argv: list[str] | None = None) -> int:
     command = _parser().parse_args(args[:1]).command
     try:
         code = COMMANDS[command][0](args[1:])
+        # Inside the try, so a reader that left (``keel runs list | head``) is met here and
+        # not when the interpreter flushes at exit.
+        sys.stdout.flush()
+    except BrokenPipeError:
+        return _reader_left()
     except MissingExtra as exc:
         # A Postgres URL without the postgres extra: the install line, not a traceback.
-        print(f"keel {command}: {exc}", file=sys.stderr)
+        print(printable(f"keel {command}: {exc}"), file=sys.stderr)
         return 1
     except Exception as exc:
-        # A Postgres server that refuses, is not there, or drops the session. Any other
-        # error keeps its traceback.
+        # The store's own failure, in one line: a Postgres server that refuses, is not there
+        # or drops the session, a role that may not do this, a SQLite file that is not a
+        # database, is read-only or stayed locked. Any other error keeps its traceback.
         from keel.store.dialect import connect_failure, hide_store_password, store_failure
 
         store = named_store(args[1:])
         message = store_failure(store, exc)
         if message is None:
             raise
-        print(f"keel {command}: {message}", file=sys.stderr)
+        print(printable(f"keel {command}: {message}"), file=sys.stderr)
         # An error inside a running command may be Keel's own bug: KEEL_DEBUG=1 shows where.
         if os.environ.get("KEEL_DEBUG") == "1" and not connect_failure(exc):
             shown = "".join(traceback.format_exception(exc))
             print(hide_store_password(store, shown), file=sys.stderr, end="")
         return 1
     return 0 if code is None else code
+
+
+def _reader_left() -> int:
+    """The command's output went to a pipe whose reader closed it, as ``head`` does once it
+    has its lines. Nothing more can be printed there, and that is not an error to report:
+    stdout is pointed at the null device so that the flush at exit raises nothing, and the
+    exit code is the one a shell gives a command ended by ``SIGPIPE``."""
+
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except (OSError, ValueError):
+        pass
+    return 141

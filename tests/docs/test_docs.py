@@ -55,7 +55,7 @@ import keel
 from examples import note_agent
 from keel import App, approve
 from keel.spend.ledger import SpendLedger
-from keel.store.catalog import TABLES
+from keel.store.catalog import LATEST, TABLES, TOTALS_TABLE, totals_ddl
 
 _ROOT = Path(__file__).resolve().parents[2]
 _SITE = _ROOT / "website" / "content" / "docs"
@@ -63,6 +63,8 @@ _REFERENCE = _SITE / "reference"
 _CI = _ROOT / ".github" / "workflows" / "ci.yml"
 _DOCS_CI = _ROOT / ".github" / "workflows" / "docs.yml"
 _RELEASE = _ROOT / ".github" / "workflows" / "release.yml"
+_UPGRADE = _ROOT / ".github" / "workflows" / "upgrade.yml"
+_LOWEST = _ROOT / ".github" / "workflows" / "lowest.yml"
 _SITE_URL = "https://hwennnn.github.io/keel/docs"
 _FRONT_PAGES = ("README.md", "PACKAGE.md")
 
@@ -312,7 +314,7 @@ def _head(path: Path) -> str:
 
 
 def test_every_job_has_a_time_limit_and_runs_on_linux() -> None:
-    for workflow in (_CI, _DOCS_CI, _RELEASE):
+    for workflow in (_CI, _DOCS_CI, _RELEASE, _UPGRADE, _LOWEST):
         jobs = _jobs(workflow)
         assert jobs, workflow.name
         for name, block in jobs.items():
@@ -349,7 +351,7 @@ def test_the_test_job_runs_every_claimed_python_and_postgres_on_one() -> None:
 
 
 def test_workflows_cancel_a_superseded_pull_request_run_only_and_tests_only_read() -> None:
-    for workflow in (_CI, _DOCS_CI):
+    for workflow in (_CI, _DOCS_CI, _UPGRADE, _LOWEST):
         assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in _head(workflow)
         assert "github.event.pull_request.number || github.sha" in _head(workflow)
     assert "\npermissions:\n  contents: read\n" in _head(_CI)
@@ -367,6 +369,38 @@ def test_lint_runs_once_and_the_other_jobs_wait_for_it() -> None:
     for name, block in jobs.items():
         draft = "if: github.event_name != 'pull_request' || !github.event.pull_request.draft"
         assert draft in block, f"{name} runs on a draft"
+
+
+@pytest.mark.parametrize(
+    "workflow, job, python, needs",
+    [
+        (
+            _UPGRADE,
+            "upgrade",
+            "3.12",
+            ["pytest -m upgrade tests/upgrade", 'KEEL_TEST_UPGRADE: "1"'],
+        ),
+        (_LOWEST, "lowest", "3.11", ["--resolution lowest-direct", "tests/docs"]),
+    ],
+    ids=["upgrade", "lowest"],
+)
+def test_a_side_workflow_is_one_job_that_runs_only_for_the_paths_it_checks(
+    workflow: Path, job: str, python: str, needs: list[str]
+) -> None:
+    push, pull = _read(workflow).split("\n  pull_request:\n", 1)
+    paths = re.compile(r'^      - "(.+)"$', re.MULTILINE)
+    listed = paths.findall(push)
+    assert listed == paths.findall(pull.split("\njobs:\n", 1)[0])
+    assert "pyproject.toml" in listed and "**" not in listed
+    for path in listed:
+        assert (_ROOT / path.removesuffix("/**")).exists(), path
+    (block,) = _jobs(workflow).values()
+    assert list(_jobs(workflow)) == [job]
+    assert "!github.event.pull_request.draft" in block
+    assert f'python-version: "{python}"' in block
+    assert "cache: pip" in block or "actions/cache@" in block
+    for text in needs:
+        assert text in block, text
 
 
 def test_the_adapters_job_installs_the_sdks_and_checks_their_types() -> None:
@@ -780,6 +814,40 @@ def test_every_snippet_the_site_includes_is_scanned() -> None:
             assert str(path) in scanned, f"{page.name} includes {path}, which is not scanned"
 
 
+def test_the_title_of_an_included_file_is_its_path_and_a_part_says_which() -> None:
+    """The site links a title to the file, so a reader who sees one part can open the whole."""
+
+    include = re.compile(
+        r"""<include cwd lang="(?:python|json)" meta='title="([^"]*)"[^']*'>"""
+        r"\.\./([^<#]+)(#[\w-]+)?</include>"
+    )
+    wrong, seen = [], 0
+    for page in sorted(_SITE.rglob("*.mdx")):
+        text = page.read_text(encoding="utf-8")
+        seen += len(include.findall(text))
+        for title, path, region in include.findall(text):
+            named = rf"{re.escape(path)} \(.+\)" if region else re.escape(path)
+            if not re.fullmatch(named, title):
+                wrong.append(f"{page.name}: {title!r} shows {path}{region}")
+    assert seen == sum(
+        len(re.findall(r'<include cwd lang="(?:python|json)"', page.read_text(encoding="utf-8")))
+        for page in _SITE.rglob("*.mdx")
+    )
+    assert wrong == []
+
+
+def test_the_compatibility_page_lists_the_versions_pyproject_allows() -> None:
+    page = _read(_REFERENCE / "compatibility.mdx")
+    project = tomllib.loads(_read("pyproject.toml"))["project"]
+    extras = {k: v for k, v in project["optional-dependencies"].items() if k != "dev"}
+    rows = {"Core": project["dependencies"], **{f"`{k}`": v for k, v in extras.items()}}
+    for name, needs in rows.items():
+        assert f"| {name} | " + ", ".join(f"`{need}`" for need in needs) + " |" in page, name
+    pythons = re.findall(r"Python :: (3\.\d+)", "\n".join(project["classifiers"]))
+    assert f"Python {', '.join(pythons[:-1])} and {pythons[-1]}." in page
+    assert f"catalog {LATEST}." in page
+
+
 def test_the_scan_sees_a_private_import() -> None:
     assert _keel_imports("from keel._clock import override_clock\nimport keel.store.db\n") == {
         ("keel._clock", "override_clock"),
@@ -1165,10 +1233,46 @@ def test_the_svg_and_the_landing_animation_tell_the_same_story_in_the_same_words
     assert "const [t, setT] = useState(FINAL);" in component
 
 
+def test_the_schema_page_names_every_event_field_the_source_writes() -> None:
+    # An ``Event(field=...)`` in the source is a literal or a module constant.
+    written: set[str] = set()
+    for path in (_ROOT / "src" / "keel").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        constants = {
+            node.targets[0].id: node.value.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        }
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and getattr(node.func, "id", "") == "Event"):
+                continue
+            for keyword in node.keywords:
+                if keyword.arg != "field":
+                    continue
+                if isinstance(keyword.value, ast.Constant):
+                    written.add(keyword.value.value)
+                elif isinstance(keyword.value, ast.Name) and keyword.value.id in constants:
+                    written.add(constants[keyword.value.id])
+    # A late bill's event is renamed in place, not appended under this name.
+    written.add("step_attempt_folded")
+    assert {"retry_started", "run_reopened", "start_refused", "approval_asked_again"} <= written
+    table = SCHEMA_DOC.read_text().split("| `field` | `value` holds |", 1)[1].split("\n\n", 1)[0]
+    documented = set(re.findall(r"^\| `(\w+)` \|", table, re.MULTILINE))
+    assert documented == written
+
+
+_CREATED = re.compile(r"^\s*CREATE TABLE (?:IF NOT EXISTS )?(\w+)")
+
+
 def test_the_schema_page_is_generated_with_a_section_for_every_catalog_table() -> None:
     text = SCHEMA_DOC.read_text()
     assert render_schema_docs(text) == text, "run python -m scripts.gen_schema_docs"
-    expected = {"schema_migrations", *TABLES}
+    made = {name for one in totals_ddl(postgres=False) for name in _CREATED.findall(one)}
+    assert TOTALS_TABLE in made
+    expected = {"schema_migrations", *TABLES, *made}
     assert set(re.findall(r"^## `(\w+)`$", text, re.MULTILINE)) == expected
     assert set(re.findall(r"^\[//\]: # \(columns:(\w+)\)$", text, re.MULTILINE)) == expected
 

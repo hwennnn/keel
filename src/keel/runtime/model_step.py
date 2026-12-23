@@ -1,11 +1,10 @@
 """Run a model step: reserve its spend, call the model under a heartbeat, checkpoint, settle.
 
 The reservation is written before the call and carries an owner token and a lease. While the call
-runs, a heartbeat renews the lease and the run's open mark. The reply is checkpointed before its
-row is settled, so the store, not the spend row, is what a resume replays: a crash after the
-checkpoint leaves a row the next start settles without calling the model again. A crash before it
-leaves the reserved row: the next start waits out its lease, then supersedes it under the same step
-key, so a step is charged once.
+runs, a heartbeat renews the lease and the run's open mark. The reply is checkpointed and its row
+settled in one transaction, and only while the row is still this worker's: a step another worker
+took over is that worker's to store. A crash before it leaves the reserved row: the next start
+waits out its lease, then supersedes it under the same step key, so a step is charged once.
 """
 
 from __future__ import annotations
@@ -18,10 +17,11 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
+from keel._aio import awaited
 from keel.api import ReplyText, Step, StepInput
-from keel.errors import BudgetExceeded, Fenced, LeaseHeld
+from keel.errors import BudgetExceeded, Fenced, LeaseHeld, StoreUnavailable
 from keel.llm.step_bind import CLIENT_REPLY, LiveStep, current_late_try, late_recorder
 from keel.llm.step_bind import bind as bind_live
 from keel.llm.step_bind import reset as reset_live
@@ -35,6 +35,7 @@ from keel.store.db import Store
 from keel.store.idempotency import Idempotency, OnceResult, WriteGuard
 from keel.store.renewal import lock_wait_until
 from keel.store.traces import TraceLog
+from keel.store.types import Conn
 
 if TYPE_CHECKING:
     from keel.runtime.run import PromptModel, RunConfig
@@ -98,12 +99,10 @@ def run_model_step(
     text, settled_live = _reply_held(
         app, ledger, traces, idem, run_id, key, step, row_id, token, cost, inp
     )
-    if settled_live:
-        live_result = idem.once(key, lambda conn: {"text": str(text)})
-        _stop_past_grace(run_id)
-        return live_result
-    result = _store_then_settle(
-        app, ledger, traces, idem, run_id, key, step, row_id, token, cost, str(text)
+    # The live calls settled real usage, so the flat estimate is not the charge.
+    charge = None if settled_live else cost
+    result = _store_and_settle(
+        app, ledger, traces, idem, run_id, key, step, row_id, token, charge, str(text)
     )
     _stop_past_grace(run_id)
     if _dying(step.name, "after_settle", False):
@@ -113,7 +112,7 @@ def run_model_step(
     return result
 
 
-def _store_then_settle(
+def _store_and_settle(
     app: RunConfig,
     ledger: SpendLedger,
     traces: TraceLog,
@@ -123,59 +122,51 @@ def _store_then_settle(
     step: Step,
     row_id: int,
     token: str,
-    cost: float,
+    cost: float | None,
     text: str,
-    *,
-    first: bool = True,
 ) -> OnceResult:
-    """Checkpoint a paid call's reply, then settle its row.
+    """Checkpoint a call's reply and settle its row at ``cost``, or release it for None, in one
+    transaction (``SpendLedger.finish``).
 
-    The stored reply proves the call was made, so a worker that dies between the two leaves a
-    row the next start settles (``settle_orphan``) and replays the reply without calling the
-    model again. ``once`` inserts only an absent key, so the first stored reply wins. A
-    checkpoint the run's fence refuses still bills the call.
+    A call whose step another worker took over stores nothing, is billed on a row of its own
+    and raises ``Fenced``. A call whose reply the run's fence refuses is billed the same way.
     """
+
+    if _dying(step.name, "before_settle", False):
+        raise RunCrash("before_settle")
+    kept: list[OnceResult] = []
+
+    def store(conn: Conn) -> bool:
+        kept.append(idem.once_in(conn, key, lambda conn: {"text": text}))
+        return not kept[-1].replayed
 
     try:
-        result = idem.once(key, lambda conn: {"text": text})
-    except BaseException:
-        _settle(app, ledger, run_id, step, cost, row_id, token, stored=False)
+        if ledger.finish(
+            row_id,
+            owner_token=token,
+            lease_seconds=app.lease_seconds,
+            store=store,
+            cost_usd=cost,
+        ):
+            return kept[-1]
+        # A reply another call stored first stands, and this call is charged all the same.
+        if cost is None:
+            _release(ledger, row_id, token)
+        else:
+            ledger.settle(row_id, input_tokens=0, output_tokens=0, cost_usd=cost, owner_token=token)
+        return kept[-1]
+    except StoreUnavailable:
+        # Whether it was stored and settled may not be known, so nothing more is charged.
         raise
-    if first and _dying(step.name, "before_settle", False):
-        raise RunCrash("before_settle")
-    if not _settle(app, ledger, run_id, step, cost, row_id, token, stored=True):
+    except HoldLost:
+        if cost is not None:
+            _bill_lost_call(ledger, app, run_id, step, cost, row_id, token)
         _fenced(traces, run_id, key, step)
-        raise Fenced(key)
-    return result
-
-
-def _store_lost(
-    app: RunConfig,
-    ledger: SpendLedger,
-    traces: TraceLog,
-    idem: Idempotency,
-    run_id: str,
-    key: str,
-    step: Step,
-    row_id: int,
-    token: str,
-    cost: float,
-    text: Any,
-) -> NoReturn:
-    """A call that returned after its lease ran out: bill it late, then fence.
-
-    A row this worker still holds becomes the late bill, and the reply is stored after it (the
-    first stored wins), so a resume replays the reply the bill paid for instead of calling the
-    model again. A row another worker took is that worker's: the call is billed on a ``#late``
-    row and stores nothing, so the worker that holds the step stores its own reply.
-    """
-
-    if ledger.settle_late(row_id, cost_usd=cost, owner_token=token):
-        idem.once(key, lambda conn: {"text": str(text)})
-    else:
-        _count_lost_call(ledger, app, run_id, step, cost, row_id=row_id, owner_token=token)
-    _fenced(traces, run_id, key, step)
-    raise Fenced(key)
+        raise Fenced(key) from None
+    except BaseException:
+        if cost is not None:
+            _bill_lost_call(ledger, app, run_id, step, cost, row_id, token)
+        raise
 
 
 def _replay_stored(
@@ -253,7 +244,7 @@ def _reply_held(
     live_token = bind_live(live, install=not getattr(reply, CLIENT_REPLY, False))
     try:
         try:
-            text, lost = _call(
+            text = _call(
                 app,
                 ledger,
                 row_id,
@@ -270,15 +261,9 @@ def _reply_held(
             _release(ledger, row_id, token)
             raise
         text = _clean_reply(app, text)
-        if lost or not ledger.renew_hold(row_id, token, app.lease_seconds):
-            _store_lost(app, ledger, traces, idem, run_id, key, step, row_id, token, cost, text)
-        used = live.used
-        if used:
-            # The live calls settled real usage, so the flat estimate is not the charge.
-            _release(ledger, row_id, token)
+        return text, live.used
     finally:
         reset_live(live_token)
-    return text, used
 
 
 def _metered_model_step(
@@ -305,7 +290,7 @@ def _metered_model_step(
         text = _clean_reply(app, _reply(app, step, inp))
     finally:
         _MODEL.reset(token)
-    return idem.once(key, lambda conn: _reply_checkpoint(text))
+    return idem.keep(key, _reply_checkpoint(text))
 
 
 class _StepModel:
@@ -313,8 +298,8 @@ class _StepModel:
 
     It keeps that start's fence, so a call from a thread, a pool or an event loop the step
     started renews the run's open mark and reserves under the done fence as the step would.
-    Each call is checkpointed under ``{step}:call:{n}`` before it is settled, so a resume
-    replays the calls already made.
+    Each call is checkpointed under ``{step}:call:{n}`` as it is settled, so a resume replays
+    the calls already made.
     """
 
     def __init__(
@@ -348,11 +333,18 @@ class _StepModel:
         call_key = f"{self._step_key}:call:{n}"
         stored = _replay_stored(self._idem, ledger, run_id, call_key)
         if stored is None:
-            row_id, claimed, cost, token = _reserve(
-                app, ledger, run_id, call_key, step, self._guard
-            )
-            fresh = None if claimed else (row_id, token)
-            stored = _replay_stored(self._idem, ledger, run_id, call_key, fresh=fresh)
+            try:
+                row_id, claimed, cost, token = _reserve(
+                    app, ledger, run_id, call_key, step, self._guard
+                )
+            except (LeaseHeld, BudgetExceeded):
+                # Another worker stored the call after the check above: replay it.
+                stored = _replay_stored(self._idem, ledger, run_id, call_key)
+                if stored is None:
+                    raise
+            else:
+                fresh = None if claimed else (row_id, token)
+                stored = _replay_stored(self._idem, ledger, run_id, call_key, fresh=fresh)
         if stored is not None:
             return str(stored.get("text") or "")
         if claimed:
@@ -360,7 +352,7 @@ class _StepModel:
                 app, ledger, run_id, call_key, step, row_id, token, self._guard
             )
         try:
-            text, lost = _call(
+            text = _call(
                 app,
                 ledger,
                 row_id,
@@ -377,21 +369,7 @@ class _StepModel:
             _release(ledger, row_id, token)
             raise
         full = str(_clean_reply(app, str(text)))
-        if lost or not ledger.renew_hold(row_id, token, app.lease_seconds):
-            _store_lost(
-                app,
-                ledger,
-                self._traces,
-                self._idem,
-                run_id,
-                call_key,
-                step,
-                row_id,
-                token,
-                cost,
-                full,
-            )
-        _store_then_settle(
+        _store_and_settle(
             app,
             ledger,
             self._traces,
@@ -403,7 +381,6 @@ class _StepModel:
             token,
             cost,
             full,
-            first=n == 1,
         )
         if n == 1 and _dying(step.name, "settle_raises", False):
             raise RuntimeError("settle")
@@ -494,7 +471,10 @@ def _clean_reply(app: RunConfig, text: Any) -> Any:
 def _reply(app: RunConfig, step: Step, inp: StepInput) -> str:
     reply = app.model_for(step).reply
     if reply is not None:
-        return reply(inp)
+        # An ``async def`` model function is awaited under ``async_run`` and refused under
+        # ``run()``: its coroutine must never be stored as the reply.
+        said: str = awaited(reply(inp), f"the model function of step {step.name!r}")
+        return said
     return inp.goal
 
 
@@ -508,7 +488,7 @@ def _call(
     run_id: str,
     fence: tuple[str, int] | None,
     db: Store,
-) -> tuple[T, bool]:
+) -> T:
     """Run ``fn`` while the spend hold is renewed and a heartbeat notes a SIGTERM/SIGINT drain
     once. ``fence`` is the start's (owner, fence) for the open mark, which the heartbeat renews
     on ``db``, the run's open store.
@@ -564,58 +544,26 @@ def _call(
         finally:
             stop.set()
             thread.join(timeout=1)
-    return value, lost.is_set()
+    return value
 
 
-def _settle(
-    app: RunConfig,
-    ledger: SpendLedger,
-    run_id: str,
-    step: Step,
-    cost: float,
-    row_id: int,
-    token: str,
-    *,
-    stored: bool,
-) -> bool:
-    """Settle this worker's row at ``cost``; False when it lost the row and billed the call late."""
-
-    try:
-        ledger.settle(row_id, input_tokens=0, output_tokens=0, cost_usd=cost, owner_token=token)
-    except HoldLost:
-        _count_lost_call(
-            ledger, app, run_id, step, cost, row_id=row_id, owner_token=token, stored=stored
-        )
-        return False
-    return True
-
-
-def _count_lost_call(
+def _bill_lost_call(
     ledger: SpendLedger,
     app: RunConfig,
     run_id: str,
     step: Step,
     cost: float,
-    *,
     row_id: int,
     owner_token: str,
-    stored: bool = False,
 ) -> None:
-    """Bill once for a model call that ran after its token was lost.
+    """Bill once for a model call that was made and whose reply was not stored.
 
-    A row we still own becomes the late bill, so a resume cannot settle it again. When this
-    call's reply is stored (``stored``), a worker that claimed the row since can only be
-    replaying it: the row is taken as this call's late bill and the claimer's settle finds it
-    settled, and a row another worker settled already (``settle_orphan``) is this call's
-    charge. Otherwise the call adds its own late row, keyed ``{run}:{step}#late``, so only a
-    try of this step charges it and the step's own key stays with the worker that took over.
+    A row we still own becomes the late bill, so a resume cannot settle it again. A row another
+    worker took is that worker's: the call adds its own late row, keyed ``{run}:{step}#late``, so
+    only a try of this step charges it and the step's own key stays with the worker that took over.
     """
 
     if ledger.settle_late(row_id, cost_usd=cost, owner_token=owner_token):
-        return
-    if stored and (
-        ledger.settle_late(row_id, cost_usd=cost) or ledger.row_state(row_id)[0] == "settled"
-    ):
         return
     # One insert, already settled, committed with this try's event: a process that dies here
     # leaves neither a reservation nor a bill no try lists.
@@ -735,7 +683,8 @@ def _reserve(
 
     Returns ``(row_id, claimed, cost, token)``. A new reservation raises ``Fenced`` and
     reserves nothing when a later start overtook this one and finished the run (``guard``,
-    the start's ``done_guard``), so a stale start sends no further paid call.
+    the start's ``done_guard``), so a stale start sends no further paid call. A call whose
+    reply is stored already raises ``LeaseHeld``.
     """
 
     token = uuid.uuid4().hex
@@ -750,6 +699,7 @@ def _reserve(
             account_cap=account,
             spend_cap=_spend_cap(app),
             run_id=run_id,
+            replaced_at=app.call_cost_for(step),
         ):
             return held.id, True, held.cost_usd, token
         raise LeaseHeld(step_key)
@@ -781,6 +731,7 @@ def _reserve_new(
             step_key=step_key,
             owner_token=token,
             lease_seconds=app.lease_seconds,
+            unless_stored=True,
             guard=guard,
             replacing=replacing,
         )

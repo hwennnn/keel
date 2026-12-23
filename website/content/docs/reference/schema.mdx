@@ -1,13 +1,13 @@
 ---
 title: Store schema
-description: The seven tables Keel writes, on SQLite and Postgres, how to check or repair a store, and how to prune it.
+description: The tables Keel writes, on SQLite and Postgres, how to check or repair a store, and how to prune it.
 ---
 
 {/* The column tables are generated from the catalog DDL by scripts/gen_schema_docs.py, and tests/docs/test_docs.py fails when they drift. The prose is written by hand. */}
 
 Use this page to read a store with SQL, to check or repair one, or to keep one small. It lists every table and column Keel writes. What a run writes at each step is on [How a run works](/docs/reference/how-a-run-works).
 
-Keel writes seven tables:
+Keel writes these tables. SQLite has all nine, and Postgres has all but `spend_total_replaced`:
 
 | Table | Holds |
 | --- | --- |
@@ -15,6 +15,8 @@ Keel writes seven tables:
 | [`idempotency`](#idempotency) | Step checkpoints, leased claims, queued HTTP jobs and control marks. |
 | [`spans`](#spans) | The span tree of each run. |
 | [`spend`](#spend) | The spend ledger: one row per model call and priced tool call. |
+| [`spend_total`](#spend_total) | What the `spend` rows add up to, for each provider and day. Triggers keep it. |
+| [`spend_total_replaced`](#spend_total_replaced) | A scratch table of those triggers, on SQLite only. |
 | [`run_parent`](#run_parent) | Which run is a child of which. |
 | [`run_fence`](#run_fence) | The owner and fence counter of a run's current attempt. |
 | [`schema_migrations`](#schema_migrations) | The catalog version the store was created at. |
@@ -51,9 +53,17 @@ Index: `CREATE INDEX IF NOT EXISTS events_field_seq ON events(field, seq)`
 | `permission_denied` | `step`, `system`, `access` and `reason`. |
 | `approval` | `step`, `decision`, `by`, `at` and `note`. A tool call's approval also stores `call`, the tool and the arguments the approver was shown, and `call_hash`, the hash the decision is bound to. |
 | `check_failed` | `step` and `reasons`. |
-| `operator_action` | `action`, `by`, `at`, `step` and `note`. |
+| `operator_action` | `action`, `by`, `at`, `step` and `note`. A retry also stores `was`, why the run had stopped. |
 | `label` | `verdict`, `step`, `by`, `at` and `note`. |
-| `step_attempt` | One try of a step: its cause, outcome, error and charge. |
+| `step_attempt` | One try of a step: `step`, `kind` (`model` or `tool`), `model` for a model step, `cause` (`first`, `retry`, `run_again` or `retry_from`), `outcome`, `charge_usd`, `spend_rows` (the ids of the settled `spend` rows the charge adds up) and `started_at`. A failed try also has `error` and `message`. |
+| `step_attempt_folded` | `step` and `folded_into`: a late bill's try that was joined to the `step_attempt` event named. It is no longer a try, and the row stays because events are never deleted. |
+| `retry_started` | `step`, `by` and `steps`: a `retry_from` dropped the checkpoints of `steps`, from `step` on. |
+| `run_reopened` | `step`: a start ran this step anew in a run that was done. |
+| `start_refused` | `error`, `message` and `fence`: a queued start the run refused, which changed nothing. |
+| `approval_asked_again` | `step`, `call_hash` and `reason`: an approval request was voided, so the next start asks again. `call_hash` is the hash the old request was bound to. |
+| `prune` | What one `keel runs prune` deleted: `by`, `at`, `cutoff`, `statuses`, `runs`, `rows`, `rolled_up_usd` and `run_ids`. Its `entity` is not a run. |
+
+These are all the `field` names Keel writes. Read them with `SELECT field, value FROM events WHERE entity = '<run id>' ORDER BY seq`.
 
 ## `idempotency`
 
@@ -128,12 +138,45 @@ Index: `CREATE UNIQUE INDEX IF NOT EXISTS one_reserved_step ON spend (run_id, st
 
 Index: `CREATE INDEX IF NOT EXISTS spend_run_step ON spend(run_id, step_key)`
 
+Index: `CREATE INDEX IF NOT EXISTS spend_reserved ON spend(id) WHERE status = 'reserved'`
+
 [//]: # (/columns:spend)
 
 - `step_key`, `owner_token` and `lease_expires_at` are the lease on a step's call. A takeover adds one to `claims` and `fence` and writes a new owner. The `one_reserved_step` index allows one `reserved` row per `(run_id, step_key)`.
 - `late_billed` is 1 on a call that returned after its lease was lost. A model reply is kept in its step's checkpoint (`idempotency`), not here.
 - An unpriced `durable_tool` call holds its lease on a row under provider `hold` at a cost of 0; a priced one uses provider `tool`.
 - A `step_key` ending in `#late` is a call billed after another worker took the row. One ending in `#billed` is a provider's bill for a failed call, and one ending in `#est#billed` is Keel's estimate for a failed call that may have been billed (`keel runs void-charge` voids only these).
+
+## `spend_total`
+
+What the settled `spend` rows add up to, one row for each provider and UTC day, so an account or provider cap does not read the whole ledger. Triggers on `spend` keep it, in the same transaction as each charge. `units` is whole billionths of a dollar. Do not write to it. Rows of `spend` changed while its triggers are off are not counted, and Keel does not notice: [how to rebuild the totals](/docs/reference/spend-accounting#what-a-cap-check-reads). A store 0.1.x made has it once [it is upgraded](/docs/guides/upgrade#upgrade).
+
+[//]: # (columns:spend_total)
+
+| Column | SQLite | Postgres |
+| --- | --- | --- |
+| `provider` | `TEXT NOT NULL` | same |
+| `day` | `TEXT NOT NULL` | same |
+| `units` | `INTEGER NOT NULL` | `NUMERIC NOT NULL` |
+
+Key: `PRIMARY KEY (provider, day)`
+
+[//]: # (/columns:spend_total)
+
+## `spend_total_replaced`
+
+On SQLite only. The triggers note here the row that an `INSERT OR REPLACE` or a changed `id` is about to replace, so that it is taken out of the totals. Do not write to it.
+
+[//]: # (columns:spend_total_replaced)
+
+| Column | SQLite | Postgres |
+| --- | --- | --- |
+| `id` | `INTEGER PRIMARY KEY` | no such table |
+| `provider` | `TEXT NOT NULL` | no such table |
+| `day` | `TEXT NOT NULL` | no such table |
+| `units` | `INTEGER NOT NULL` | no such table |
+
+[//]: # (/columns:spend_total_replaced)
 
 ## `run_parent`
 
@@ -166,7 +209,7 @@ The owner and fence counter of a run's current attempt. Each attempt writes a ne
 
 ## `schema_migrations`
 
-The catalog version this store was created at: one row, 19. A store that records a lower version is refused.
+The catalog version this store was created at: one row, 19. A store that records another version is refused. Every release so far writes 19: see [Compatibility](/docs/reference/compatibility#your-store).
 
 [//]: # (columns:schema_migrations)
 
@@ -192,7 +235,7 @@ An open with no policy creates the catalog in a store that has none. With a poli
 
 A repair is one transaction that holds the store's write lock, so writers wait and a failed repair changes nothing. On Postgres the indexes are built first with `CREATE INDEX CONCURRENTLY`, so workers keep writing; a build that is stopped is dropped and built again by the next `keel migrate`. After a restore, run `keel migrate --mode verify`.
 
-A SQLite store uses the rollback journal, and Keel never changes a file's journal mode: one process commits at a time, and a writer waits up to five seconds for the lock. WAL mode is not tested. For many workers, use Postgres.
+A SQLite store uses the rollback journal, and Keel never changes a file's journal mode: one process commits at a time, and an open read transaction on another connection (a `sqlite3` shell, a database browser) stops every commit until it ends. A writer waits for the lock and asks again for up to `KEEL_STORE_WAIT_SECONDS` (30 unset), then raises [`StoreUnavailable`](/docs/reference/troubleshooting#the-store). WAL mode is not tested. For many workers, use Postgres.
 
 ## Store size and retention
 

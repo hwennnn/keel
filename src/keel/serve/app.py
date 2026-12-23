@@ -106,7 +106,9 @@ class Service:
         self.host = host
         self.port = port
         self.schema = schema
-        self.spend_cap = spend_cap
+        self.spend_cap = dollars(
+            spend_cap, "spend_cap", zero_ok=True, hint="Use a value such as 1 or 0.50."
+        )
         if account_cap is not None:
             dollars(account_cap, "account_cap", hint="Pass None for no account cap.")
         self.account_cap = account_cap
@@ -136,6 +138,9 @@ class Service:
         self._held_elsewhere: dict[str, float] = {}
         # When this server last stamped the store as served (``stamp_served``), monotonic.
         self._stamped: float | None = None
+        # True once this server has read its store's catalog, so a store that then goes
+        # missing is told from one that the first run has yet to create.
+        self._store_seen = False
         self.tasks = tasks
         self._guards = threading.Lock()
         self._runs: dict[str, threading.Lock] = {}

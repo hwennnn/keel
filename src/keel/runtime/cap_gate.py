@@ -23,11 +23,13 @@ without a word.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from keel._units import Spent, cap_units
 from keel.errors import BudgetExceeded
 from keel.runtime.control import FailedView, stopped_by_cap, view_run
 from keel.runtime.status import expired_reservation
@@ -42,7 +44,7 @@ from keel.spend.caps import (
     window_words,
 )
 from keel.spend.ledger import HOLD_PROVIDER, subtree_sql
-from keel.store.dialect import KEY_STARTS, counted_since, is_postgres, prefix_range
+from keel.store.dialect import KEY_STARTS, counted_since, is_postgres, prefix_range, units_sql
 from keel.store.readonly import ReadStore, open_readonly
 
 
@@ -149,7 +151,7 @@ def _check(
             )
             raise StillOverCap(probe.refused)
         amount = refused_amount(failed)
-        caps: tuple[tuple[str, float | None, Callable[[str | None], float]], ...] = (
+        caps: tuple[tuple[str, float | None, Callable[[str | None], Spent]], ...] = (
             ("the account", account_cap, lambda since: _account_spend(reader, since)),
             (f"run {run_id}", run_cap, lambda _since: _run_spend(reader, run_id)),
             (
@@ -166,7 +168,9 @@ def _check(
             for cap in cap_parts(held):
                 spent = spent_of(window_since(cap))
                 # With no amount to go by, any room at all lets the run try its call.
-                full = exceeds_cap(spent, amount, cap) if amount is not None else spent >= cap
+                full = (
+                    exceeds_cap(spent, amount, cap) if amount is not None else _is_full(spent, cap)
+                )
                 if full:
                     needs = f" plus {usd(amount)}" if amount is not None else ""
                     words = window_words(cap)
@@ -180,6 +184,10 @@ def _check(
         probe.note = _raised_note(
             run_id, failed, {"run": run_cap, "tenant": tenant_cap, "account": account_cap}
         )
+
+
+def _is_full(spent: Spent, cap: float) -> bool:
+    return math.isfinite(cap) and spent.units >= cap_units(cap)
 
 
 def _raised_note(run_id: str, failed: FailedView, now: dict[str, float | None]) -> str:
@@ -213,7 +221,7 @@ def _sum(
     *,
     head: str = "",
     head_params: tuple[object, ...] = (),
-) -> float:
+) -> Spent:
     """Reserved plus settled dollars of the rows ``where`` picks, as ``SpendLedger`` sums them.
 
     A released row and a reservation whose lease ran out are not counted. ``head`` is a
@@ -222,15 +230,16 @@ def _sum(
 
     expired, clock = expired_reservation("?")
     row = reader.fetchone(
-        f"{head}SELECT COALESCE(SUM(cost_usd), 0) AS n FROM spend "
+        f"{head}SELECT COALESCE(SUM({units_sql('cost_usd', is_postgres(reader.path))}), 0) AS n "
+        "FROM spend "
         "WHERE status NOT IN ('released', 'abandoned') "
         f"AND NOT ({expired}) AND provider <> ?{where}",
         (*head_params, *clock, HOLD_PROVIDER, *params),
     )
-    return float(row["n"]) if row is not None else 0.0
+    return Spent(int(row["n"]) if row is not None else 0)
 
 
-def _account_spend(reader: ReadStore, since: str | None = None) -> float:
+def _account_spend(reader: ReadStore, since: str | None = None) -> Spent:
     return _sum(reader, *_since(reader, since))
 
 
@@ -242,7 +251,7 @@ def _since(reader: ReadStore, since: str | None) -> tuple[str, tuple[object, ...
     return " AND " + counted_since(is_postgres(reader.path)), window_params(since)
 
 
-def _run_spend(reader: ReadStore, run_id: str) -> float:
+def _run_spend(reader: ReadStore, run_id: str) -> Spent:
     """What the run's cap is checked against: its root run and every run below that."""
 
     row = reader.fetchone(
@@ -262,7 +271,7 @@ def _run_spend(reader: ReadStore, run_id: str) -> float:
     )
 
 
-def _tenant_spend(reader: ReadStore, tenant: str, since: str | None = None) -> float:
+def _tenant_spend(reader: ReadStore, tenant: str, since: str | None = None) -> Spent:
     head = TENANT_HEAD + tenant + "|"
     extra, extra_params = _since(reader, since)
     return _sum(

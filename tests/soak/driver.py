@@ -221,6 +221,7 @@ class Soak:
         self.catch_rng = random.Random(f"{options.seed}/catch")
         self.caught: dict[subprocess.Popen[Any], _Caught] = {}  # only the catcher wakes these
         self.lock_watch: Any = None
+        self.lock_log = LockLog(self.store)
         self.spared: dict[subprocess.Popen[Any], float] = {}  # left alone until
         self.actions: list[Action] = []
         self.counts: Counter[str] = Counter()
@@ -305,6 +306,7 @@ class Soak:
             self._thread("soak-poll", self._poll_loop),
             self._thread("soak-schedule", self._schedule_loop),
             self._thread("soak-catch", self._catch_loop),
+            self._thread("soak-locks", self._lock_loop),
         ]
         try:
             for worker in self.workers:
@@ -319,6 +321,7 @@ class Soak:
                 thread.join(timeout=10)
             self.pool.shutdown(wait=True)
             self._stop_workers()
+        self.actions.extend(self.lock_log.held())
         # Every lease a dead worker left has to run out before the store is judged.
         time.sleep(options.lease_seconds + 1.5)
         self._poll_once()
@@ -934,6 +937,15 @@ class Soak:
             self.lock_watch = None
             return False
 
+    def _lock_loop(self) -> None:
+        """Log who holds the write lock on Postgres; SQLite does not say who holds its file."""
+
+        try:
+            while self.postgres and not self.stop.wait(0.1):
+                self.lock_log.look()
+        finally:
+            self.lock_log.close()
+
     def _wake_caught(self, reader: ReadStore) -> None:
         """Wake each caught worker a while after another changed its step's spend rows, or at
         its limit."""
@@ -1036,6 +1048,51 @@ class Soak:
         if run.status == "waiting":
             return run.record.leave_waiting and run.wait_name == WAIT_STEP
         return run.status == "failed" and run.gave_up
+
+
+class LockLog:
+    """The transactions seen to hold the write lock of the Postgres store ``url``."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.conn: Any = None
+        # (session, start of its transaction) to when it was first and last seen holding.
+        self.seen: dict[tuple[int, Any], tuple[float, float]] = {}
+
+    def look(self) -> None:
+        try:
+            if self.conn is None:
+                with Store(self.url, migrate="off", policy=None) as db:
+                    self.keys = [key % 2**32 for key in write_lock_args(db.schema or "keel")]
+                self.conn = _connect(self.url)
+            before = time.time()
+            rows = self.conn.execute(
+                "SELECT l.pid, a.xact_start FROM pg_locks l JOIN pg_stat_activity a USING (pid) "
+                "WHERE l.locktype = 'advisory' AND l.granted AND a.xact_start IS NOT NULL "
+                "AND a.datname = current_database() "
+                "AND l.classid::bigint = %s AND l.objid::bigint = %s",
+                self.keys,
+            ).fetchall()
+        except Exception:  # not made yet, or the chaos dropped this connection
+            self.close()
+            return
+        for pid, started in rows:
+            first, _last = self.seen.get((pid, started), (before, before))
+            self.seen[(pid, started)] = (first, before)
+
+    def held(self) -> list[Action]:
+        """One ``lock_held`` for each transaction seen twice or more."""
+
+        return [
+            Action("lock_held", "", first, last, True, detail=f"session {pid}")
+            for (pid, _started), (first, last) in self.seen.items()
+            if last > first
+        ]
+
+    def close(self) -> None:
+        if self.conn is not None:
+            self.conn.close()
+        self.conn = None
 
 
 def _spend_rows(reader: ReadStore, key: str) -> list[tuple[Any, ...]]:

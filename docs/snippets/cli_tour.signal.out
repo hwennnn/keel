@@ -1,2 +1,3 @@
 $ keel runs signal email-fay reply --payload '{"ok": true}'
 signaled email-fay reply
+The store has no run email-fay yet. The signal is kept for it.

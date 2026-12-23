@@ -12,7 +12,9 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from keel.store.renewal import lock_deadline
+from keel.errors import StoreUnavailable
+from keel.store.patience import STORE_WAIT_ENV, Patience
+from keel.store.renewal import lock_busy, lock_deadline
 from keel.store.types import Conn, Cursor, Params
 
 DEFAULT_SCHEMA = "keel"
@@ -80,6 +82,26 @@ def take_connection(connection: Any) -> tuple[Callable[[], Any] | None, Any, boo
     return None, connection, False
 
 
+class SqliteUnavailable(StoreUnavailable, sqlite3.OperationalError):
+    """``StoreUnavailable`` for a SQLite file that stayed locked: also the driver's error."""
+
+    def __init__(self, store: str, waited: float, cause: BaseException) -> None:
+        self.store = store
+        self.waited = waited
+        super().__init__(
+            f"store {store or '(SQLite)'} stayed locked for {waited:.0f} seconds ({cause}): "
+            "another connection holds the file, such as a sqlite3 shell, a database browser, "
+            "a backup or a long read. Nothing more was stored. Close that connection and "
+            "start the run again: a step that ran without storing its result has no outcome "
+            "on record, and is run again after its tool's reconcile, when it has one. "
+            f"{STORE_WAIT_ENV} sets how long Keel waits."
+        )
+
+
+# Shown, stored and matched by the name every caller knows.
+SqliteUnavailable.__name__ = SqliteUnavailable.__qualname__ = "StoreUnavailable"
+
+
 class SqliteConnection:
     """A SQLite connection whose ``close`` acts only on an owned handle, and whose write lock
     wait inside a lease renewal is the time the renewal has left."""
@@ -88,19 +110,41 @@ class SqliteConnection:
         self._raw = raw
         self.schema = None
         self._owned = owned
+        self._patience = Patience()
+
+    def _locked(self, err: BaseException, waited: float) -> BaseException:
+        return SqliteUnavailable(self._path(), waited, err)
+
+    def _path(self) -> str:
+        try:
+            row = self._raw.execute("PRAGMA database_list").fetchone()
+        except sqlite3.Error:
+            return ""
+        return str(row[2] or ":memory:") if row is not None else ""
 
     def execute(self, sql: str, params: Params = ()) -> Cursor:
         deadline = lock_deadline()
-        if deadline is None or sql.lstrip()[:6].upper() == "PRAGMA":
+        if sql.lstrip()[:6].upper() == "PRAGMA":
             return self._raw.execute(sql, params)
+        if deadline is None:
+            # A statement SQLite refused as busy changed nothing, a ``COMMIT`` included (its
+            # transaction stays open), so it is sent again while the store's wait lasts.
+            return self._patience.retry(
+                lambda: self._raw.execute(sql, params), lock_busy, self._locked
+            )
         # Inside a lease renewal the wait for SQLite's write lock is the time the renewal has
         # left, not the flat busy timeout, so ``renew_within`` can ask again while the lease
         # it holds lasts.
         before = self._raw.execute("PRAGMA busy_timeout").fetchone()[0]
-        left = max(1, int((deadline - time.monotonic()) * 1000))
+        began = time.monotonic()
+        left = max(1, int((deadline - began) * 1000))
         self._raw.execute(f"PRAGMA busy_timeout = {left}")
         try:
             return self._raw.execute(sql, params)
+        except sqlite3.OperationalError as err:
+            if lock_busy(err):
+                raise self._locked(err, time.monotonic() - began) from err
+            raise
         finally:
             self._raw.execute(f"PRAGMA busy_timeout = {int(before)}")
 

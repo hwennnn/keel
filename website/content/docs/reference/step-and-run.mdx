@@ -36,7 +36,7 @@ A step may not be named `attempts`, `cancel`, `denied`, `done`, `drain`, `draini
 
 `Step(when=fn)` skips a step when `fn` returns `False`:
 
-<include cwd lang="python" meta='title="docs/snippets/step_when.py" {3}'>../docs/snippets/step_when.py#when</include>
+<include cwd lang="python" meta='title="docs/snippets/step_when.py (when)" {3}'>../docs/snippets/step_when.py#when</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/step_when.out</include>
 
@@ -48,7 +48,7 @@ A step may not be named `attempts`, `cancel`, `denied`, `done`, `drain`, `draini
 
 `Step(model=...)` gives one model step its own model: a function, a client, or a name from `run(models={...})`:
 
-<include cwd lang="python" meta='title="docs/snippets/step_models.py" {5,8-9}'>../docs/snippets/step_models.py#models</include>
+<include cwd lang="python" meta='title="docs/snippets/step_models.py (models)" {5,8-9}'>../docs/snippets/step_models.py#models</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/step_models.out</include>
 
@@ -106,7 +106,7 @@ For tests, `FakeLLM` and `keel.testing.fake_clock()` call no provider and move n
 | `model`, `models` | `None` | A `StepInput -> str` function, a client such as `provider_client()` or `FakeLLM`, or a name from `models`, a dict of name to model. |
 | `spend_cap` | `1.0` | Dollars this run may be charged. `None` leaves only the tenant and account caps. |
 | `call_cost` | `0.0` | Dollars each model call reserves before it is sent. A function model settles at this amount. |
-| `account_cap` | `None` | A cap across every run in the store. With a policy, the smaller of the two applies. |
+| `account_cap` | `None` | A cap across every run in the store. When several are given, the smallest refuses. With none given anywhere, $10 per UTC day holds. |
 | `policy` | `None` | Caps, grants and role. A writer does not create the store: run `keel migrate` once first. See [Configuration](/docs/reference/configuration). |
 | `tool_allow` | `None` | Systems this call may use. It can only narrow the operator list and the policy. Omitted, with no policy, it refuses every system. |
 | `tenant_id`, `credentials` | `""`, `None` | The tenant the run belongs to, and `resolve(tenant_id, system) -> str`, read by `current_credential()` in a tool. |
@@ -132,7 +132,7 @@ A decision holds only for the arguments shown.
 
 A later start reads the stored `input`, so it passes only the run id. A different `input` or `tenant_id` raises `InputMismatch`. A tool, its `reconcile`, a check and a `when` receive the input through a parameter named `input`:
 
-<include cwd lang="python" meta='title="run_input.py"'>../docs/snippets/run_input.py</include>
+<include cwd lang="python" meta='title="docs/snippets/run_input.py"'>../docs/snippets/run_input.py</include>
 
 ### What `run()` returns
 
@@ -178,7 +178,7 @@ A start whose step list leaves out a step with stored work raises `TaskChanged` 
 
 `App` takes `run()`'s arguments without `run_id`, checks them once, and runs the task by id with `app.run(run_id)` or `await app.async_run(run_id)`. Build one to start many runs of a task, to fail on a bad step list at import, or for `keel serve`, `keel runs tick` and `keel temporal worker`.
 
-<include cwd lang="python" meta='title="app.py"'>../docs/snippets/app.py#app</include>
+<include cwd lang="python" meta='title="docs/snippets/app.py (the app)"'>../docs/snippets/app.py#app</include>
 
 ## Next
 

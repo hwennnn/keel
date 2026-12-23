@@ -29,7 +29,7 @@ from functools import update_wrapper
 from typing import TYPE_CHECKING, Any, NoReturn, ParamSpec, TypeVar, cast, overload
 
 from keel._aio import off_loop
-from keel._checks import dollars
+from keel._checks import dollars, signature_of
 from keel._clock import tool_lease_seconds
 from keel.api import Clock, CostEstimate, Stored, ToolArgs, ToolKwargs
 from keel.api import Decode as Decode
@@ -45,6 +45,7 @@ from keel.errors import (
     RunCancelled,
     RunSuspended,
     StepMismatch,
+    StoreUnavailable,
     ToolResultError,
 )
 from keel.runtime.arguments import (
@@ -63,6 +64,7 @@ from keel.runtime.control import (
     mark_queued,
     record_cap,
     record_loop_run,
+    refuse_other_schema,
     reset_fence,
 )
 from keel.runtime.credentials import (
@@ -114,9 +116,9 @@ from keel.runtime.tool_hold import (
     retry_clock,
     settle_orphan_tool,
     settle_replay,
-    settle_tool,
     settled,
     step_is_held,
+    store_outcome,
     wait_owned,
     wait_owned_async,
 )
@@ -132,6 +134,8 @@ from keel.spend.caps import bind_tenant_cap, no_window, reset_tenant_cap
 from keel.spend.ledger import HoldLost
 from keel.store.db import Store
 from keel.store.idempotency import COMPLETED, completed_result, put_completed
+from keel.store.patience import rerun
+from keel.store.types import Conn
 from keel.telemetry import hooks as telemetry
 
 if TYPE_CHECKING:
@@ -268,6 +272,8 @@ _NOT_RETRIED = (
     StepMismatch,
     ToolResultError,
     PermissionDenied,
+    # The function may have run: its ``reconcile`` is asked by the next call, with the store back.
+    StoreUnavailable,
 )
 
 
@@ -279,7 +285,13 @@ def _progress(store: Store, key: str) -> tuple[int, float]:
 
 
 def _remember(
-    store: Store, key: str, name: str, policy: Retry, done: int, exc: BaseException
+    store: Store,
+    key: str,
+    name: str,
+    policy: Retry,
+    done: int,
+    exc: BaseException,
+    bill: Bill | None,
 ) -> None:
     fields = _error_fields(exc)
     # Each failed try keeps its own error, so the report shows what each one raised: the
@@ -288,18 +300,23 @@ def _remember(
     kept = [one for one in earlier if isinstance(one, dict)] if isinstance(earlier, list) else []
     message = cut_head(str(fields["error_message"]), MESSAGE_LIMIT)
     kept.append({"try": done, "error": fields["error_type"], "message": message})
-    _upsert(
-        store,
-        attempts_key(key),
-        {
-            "kind": "tool_attempts",
-            "name": name,
-            "attempts": done,
-            "max_attempts": policy.max_attempts,
-            "not_before": retry_clock(policy).time() + policy.delay_for(done),
-            **fields,
-            "tries": kept[-_TRIES_KEPT:],
-        },
+    record: Stored = {
+        "kind": "tool_attempts",
+        "name": name,
+        "attempts": done,
+        "max_attempts": policy.max_attempts,
+        "not_before": retry_clock(policy).time() + policy.delay_for(done),
+        **fields,
+        "tries": kept[-_TRIES_KEPT:],
+    }
+    if bill is None or bill.row_id is None:
+        _save(store, attempts_key(key), record, keep=False)
+        return
+    bill.ledger.write_held(
+        bill.row_id,
+        bill.token,
+        bill.lease,
+        lambda conn: _put(store, conn, attempts_key(key), record),
     )
 
 
@@ -316,24 +333,21 @@ def _stamp_count(store: Store, key: str, name: str, count: int, *, status: str) 
     record["attempts"] = count
     record["not_before"] = 0
     record["status"] = status
-    _upsert(store, attempts_key(key), record)
+    _save(store, attempts_key(key), record, keep=False)
 
 
 def _terminal(
     store: Store, key: str, digest: str, exc: BaseException, done: int, bill: Bill | None
 ) -> None:
-    _save(
-        store,
-        key,
-        {
-            "ok": False,
-            "args_hash": digest,
-            "attempts": done,
-            **_error_fields(exc),
-            # The replay releases the row only while this token holds it (``release_failed``).
-            "owner_token": None if bill is None else bill.token,
-        },
-    )
+    failure = {
+        "ok": False,
+        "args_hash": digest,
+        "attempts": done,
+        **_error_fields(exc),
+        "owner_token": None if bill is None else bill.token,
+    }
+    if not _finish(store, key, failure, bill, None):
+        release_tool(bill)
     _stamp_count(store, key, "", done, status="error")
 
 
@@ -726,7 +740,7 @@ def _wants_key(fn: Callable[..., Any]) -> bool:
     """True when ``fn`` has a parameter named ``idempotency_key``."""
 
     try:
-        return "idempotency_key" in inspect.signature(fn).parameters
+        return "idempotency_key" in signature_of(fn).parameters
     except (TypeError, ValueError):
         # A builtin with no signature to read takes only what the caller passes.
         return False
@@ -738,6 +752,20 @@ def _with_key(fn: Callable[..., Any], kwargs: ToolKwargs) -> ToolKwargs:
     if "idempotency_key" in kwargs or not _wants_key(fn):
         return kwargs
     return {**kwargs, "idempotency_key": current_step_key()}
+
+
+def _open_scope(state: ToolRun) -> RunScope:
+    """The scope of the open block that drives ``state``'s run, else ``state``'s own."""
+
+    current = tool_run.get()
+    if (
+        current is not None
+        and current is not state
+        and current.store == state.store
+        and current.run_id == state.run_id
+    ):
+        return current.scope
+    return state.scope
 
 
 def _merged(own: RunScope, outer: RunScope, run_id: str, tool: str) -> RunScope:
@@ -786,9 +814,34 @@ def _settle_found(state: ToolRun, key: str, saved: Stored, bill: Bill | None) ->
 _INJECTED = ("idempotency_key",)
 
 
+# What the wrapper takes from the function. Its annotations are read from the signature: from
+# Python 3.14 ``update_wrapper`` copies only the function that makes them.
+_COPIED = tuple(
+    name
+    for name in functools.WRAPPER_ASSIGNMENTS
+    if name not in ("__annotations__", "__annotate__")
+)
+
+
+def _annotations(signature: inspect.Signature) -> dict[str, Any]:
+    """The annotations of ``signature``, as a function with it holds them."""
+
+    empty = inspect.Signature.empty
+    found = {
+        name: param.annotation
+        for name, param in signature.parameters.items()
+        if param.annotation is not empty
+    }
+    if signature.return_annotation is not empty:
+        found["return"] = signature.return_annotation
+    return found
+
+
 class _ToolBase:
-    # The wrapper stands in for any tool, so it is called with that tool's own arguments.
-    __call__: Callable[..., Any]
+    if TYPE_CHECKING:
+        # The wrapper stands in for any tool, so it is called with that tool's own arguments.
+        # Not a real annotation of the class: Python 3.14 would read it as the tool's.
+        __call__: Callable[..., Any]
 
     def __init__(
         self,
@@ -818,14 +871,27 @@ class _ToolBase:
         self._cost = cost
         # A pinned run keeps its own call counter, not the first ambient run's.
         self._pinned: dict[tuple[str, str], ToolRun] = {}
-        update_wrapper(self, fn)
+        update_wrapper(self, fn, assigned=_COPIED)
         # ``__wrapped__`` would hand out the bare function, and ``inspect.unwrap`` with it: a
         # call through it skips the checks, the checkpoint and the spend. The signature stays.
         delattr(self, "__wrapped__")
+        self.__annotations__ = {}
         try:
-            self.__signature__ = inspect.signature(fn)
+            self.__signature__ = signature_of(fn)
         except (TypeError, ValueError):
-            pass
+            return
+        self.__annotations__ = _annotations(self.__signature__)
+
+    @property
+    def __globals__(self) -> dict[str, Any]:
+        """Where the names in the tool's annotations are looked up: the function's module."""
+
+        fn: Any = inspect.unwrap(self._fn)
+        while isinstance(fn, functools.partial):
+            fn = inspect.unwrap(fn.func)
+        if not hasattr(fn, "__globals__"):
+            fn = inspect.unwrap(type(fn).__call__)
+        return cast("dict[str, Any]", getattr(fn, "__globals__", {}))
 
     def _state(self) -> ToolRun:
         current = tool_run.get()
@@ -851,9 +917,24 @@ class _ToolBase:
             return current
         pinned = self._pinned.get((path, run))
         if pinned is None:
+            refuse_other_schema("a durable_tool outside run()")
             pinned = ToolRun(path, run)
             self._pinned[(path, run)] = pinned
         return pinned
+
+    def _lease(self, state: ToolRun) -> float | None:
+        """How long this call's step stays held after its worker dies: the tool's own
+        ``lease_seconds``, else that of the ``with`` block driving the run, else None for the
+        default."""
+
+        if self._more.lease is not None:
+            return self._more.lease
+        if state.lease is not None:
+            return state.lease
+        current = tool_run.get()
+        if current is not None and current.store == state.store and current.run_id == state.run_id:
+            return current.lease
+        return None
 
     def _scope(self, state: ToolRun) -> RunScope:
         """Who this call is for: the tool's own arguments over those of the run it is in.
@@ -862,16 +943,7 @@ class _ToolBase:
         for a run records the tenant, the task name and the tool's own cap with the run.
         """
 
-        current = tool_run.get()
-        outer = state.scope
-        if (
-            current is not None
-            and current is not state
-            and current.store == state.store
-            and current.run_id == state.run_id
-        ):
-            outer = current.scope
-        scope = _merged(self._more.scope, outer, state.run_id, self._name)
+        scope = _merged(self._more.scope, _open_scope(state), state.run_id, self._name)
         where = (state.store, state.run_id)
         if not state.parent and not scope.tenant_id:
             # A tool that names no tenant, on a run a plain ``wrap`` or an earlier call
@@ -967,7 +1039,7 @@ class _ToolBase:
             try:
                 yield
             except LeaseHeld as held:
-                _explain(held, state, self._more.lease)
+                _explain(held, state, self._lease(state))
                 raise
         finally:
             if credential_token is not None:
@@ -1118,8 +1190,9 @@ class _ToolBase:
             key,
             self._name,
             estimate_cost(self._cost, args, kwargs),
-            lease=self._more.lease,
+            lease=self._lease(state),
             spend_cap=self._more.spend_cap,
+            policy=self._more.scope.policy or _open_scope(state).policy,
         )
 
     def _body(self, bill: Bill | None, args: ToolArgs, kwargs: ToolKwargs) -> object:
@@ -1143,8 +1216,13 @@ class _ToolBase:
             return self._fn(*args, **_with_key(self._fn, kwargs))
         except HoldLost:
             raise
-        except Exception as exc:
-            _raise_clean(exc, seen, self._name)
+        except BaseException as exc:
+            clean = _cleaned(exc, seen, self._name)
+            if clean is exc:
+                raise
+        # Raised once the handler has ended: the unscrubbed original is then neither printed
+        # with it nor reachable from it (``__context__``).
+        raise clean from None
 
     async def _body_async(self, bill: Bill | None, args: ToolArgs, kwargs: ToolKwargs) -> object:
         """``_body`` for an ``async def`` tool. ``reconcile`` may be sync or async."""
@@ -1167,8 +1245,13 @@ class _ToolBase:
             return await self._fn(*args, **_with_key(self._fn, kwargs))
         except HoldLost:
             raise
-        except Exception as exc:
-            _raise_clean(exc, seen, self._name)
+        except BaseException as exc:
+            clean = _cleaned(exc, seen, self._name)
+            if clean is exc:
+                raise
+        # Raised once the handler has ended: the unscrubbed original is then neither printed
+        # with it nor reachable from it (``__context__``).
+        raise clean from None
 
     def _take(
         self, state: ToolRun, args: ToolArgs, kwargs: ToolKwargs
@@ -1234,7 +1317,7 @@ class _ToolBase:
             "args_hash": digest,
             "value": stored,
             "cost_usd": actual,
-            # A replay settles the row only while this token holds it (``settle_stored``).
+            # Whose call it was, for a store another version left between the two writes.
             "owner_token": None if bill is None else bill.token,
         }
         if attempts:
@@ -1248,9 +1331,9 @@ class _ToolBase:
             # An earlier call stopped inside this step and stored nothing, and no
             # ``reconcile`` found its write: the function ran again. The record says so.
             payload["ran_again"] = True
-        # Store the result before settle, so a second worker replays it instead of entering the
-        # function once this reservation is released.
-        first = _save(state.db(), key, payload)
+        # The result and its charge are one write, and only while the step is still this
+        # worker's: ``encode`` above is the caller's and can outlast the lease.
+        first = _finish(state.db(), key, payload, bill, actual)
         _after_tool_checkpoint()
         outrun = None if first else _load(state.db(), key)
         if outrun is not None:
@@ -1259,10 +1342,6 @@ class _ToolBase:
             if bill is not None:
                 bill_outrun(bill, outrun, actual)
             return self._replay(outrun)
-        if bill is not None and bill.hold:
-            release_hold(bill)
-        else:
-            settle_tool(bill, actual)
         if attempts:
             _stamp_count(state.db(), key, self._name, attempts, status="done")
         # A call that outlived the drain grace is stored and billed like any other, since the
@@ -1280,10 +1359,9 @@ class _ToolBase:
         bill: Bill,
         started: str | None = None,
     ) -> None:
-        """Store the failure, then release ``bill``, as a ``Retry`` step's last failure does.
+        """Store the failure and release ``bill`` in one write, as a ``Retry`` step's last
+        failure does; ``HoldLost`` when another worker took the step over, which stores nothing.
 
-        A worker killed between the two leaves a failure the next call replays, and that replay
-        releases the row. A row released first would let the next call run the function again.
         A store that raises releases nothing: the row stays reserved until its lease runs out,
         as a worker that died in the call leaves it. ``retry=True`` stores nothing: this process
         calls again. In a child ``os.fork`` made in the function nothing is written: the row
@@ -1306,18 +1384,15 @@ class _ToolBase:
             if isinstance(index, int):
                 state.note_retry(self._name, index)
             return
-        _save(
-            state.db(),
-            key,
-            {
-                "ok": False,
-                "args_hash": digest,
-                **_error_fields(exc),
-                "owner_token": bill.token,
-                **({"started_at": started} if started else {}),
-            },
-        )
-        release_tool(bill)
+        failure = {
+            "ok": False,
+            "args_hash": digest,
+            **_error_fields(exc),
+            "owner_token": bill.token,
+            **({"started_at": started} if started else {}),
+        }
+        if not _finish(state.db(), key, failure, bill, None):
+            release_tool(bill)
 
     def _hit(self, state: ToolRun, key: str, saved: Stored, bill: Bill | None = None) -> _Hit:
         """Free the step's row for a stored outcome, and replay it.
@@ -1529,18 +1604,23 @@ class _ToolBase:
         ready = self._replay_saved(state, key, bill)
         if ready is not None:
             return ready.value
-        note = noted_cost.set(None)
         started = state.db().clock().isoformat()
+
+        def commit(value: object) -> object:
+            return self._commit(state, key, digest, value, bill, done + 1, started)
+
+        def failed(exc: Exception) -> object:
+            return self._failed_attempt(state, key, digest, bill, policy, done, exc)
+
+        note = noted_cost.set(None)
         try:
-            try:
-                with calling(key, done + 1):
-                    value = call_held(bill, lambda: self._body(bill, args, kwargs), _price(bill))
-            except HoldLost:
-                raise
-            except Exception as exc:
-                return self._failed_attempt(state, key, digest, bill, policy, done, exc)
-            else:
-                return self._commit(state, key, digest, value, bill, done + 1, started)
+            with calling(key, done + 1):
+                return call_held(
+                    bill,
+                    lambda: self._body(bill, args, kwargs),
+                    commit,
+                    failed,
+                )
         finally:
             noted_cost.reset(note)
 
@@ -1574,7 +1654,6 @@ class _ToolBase:
                 return await call_held_async(
                     bill,
                     functools.partial(self._body_async, bill, args, kwargs),
-                    _price(bill),
                     commit,
                     failed,
                 )
@@ -1593,8 +1672,9 @@ class _ToolBase:
     ) -> object:
         """Record a failed attempt without letting go of the step.
 
-        Releasing before the step is stored would let a second worker run the same attempt, so a
-        terminal failure is stored, then released, and a retryable one keeps the renewed row.
+        A terminal failure is stored and the row released in one write, and a retryable one
+        renews the row with the write that counts it. Either raises ``HoldLost``, and stores
+        nothing, when another worker took the step over.
         In a child ``os.fork`` made in the function, ``exc`` is raised and nothing is written.
         """
 
@@ -1606,19 +1686,10 @@ class _ToolBase:
             raise exc
         bill_noted_failure(bill)
         done += 1
-        if not renew_bill(bill):
-            assert bill is not None and bill.row_id is not None
-            saved = _load(state.db(), key)
-            taken = bill.ledger.row_state(bill.row_id) == ("settled", bill.token, True)
-            if saved is not None and bill.token and taken:
-                # A stalled call stored the step's result and took this row back as its bill.
-                return self._hit(state, key, saved).value
-            raise HoldLost(bill.row_id)
         if not policy.retries(exc) or done >= policy.max_attempts:
             _terminal(state.db(), key, digest, exc, done, bill)
-            release_tool(bill)
             raise exc
-        _remember(state.db(), key, self._name, policy, done, exc)
+        _remember(state.db(), key, self._name, policy, done, exc, bill)
         return _CONTINUE
 
     def _exhausted(self, state: ToolRun, key: str, digest: str, done: int) -> object:
@@ -1683,19 +1754,24 @@ class _SyncTool(_ToolBase):
         if ready is not None:
             close_bill(bill)
             return ready.value
-        note = noted_cost.set(None)
         started = state.db().clock().isoformat()
+
+        def commit(value: object) -> object:
+            return self._commit(state, key, digest, value, bill, started=started)
+
+        def failed(exc: Exception) -> NoReturn:
+            self._fail(state, index, key, digest, exc, bill, started)
+            raise exc
+
+        note = noted_cost.set(None)
         try:
-            try:
-                with calling(key, 1):
-                    value = call_held(bill, lambda: self._body(bill, args, kwargs), _price(bill))
-            except HoldLost:
-                raise
-            except Exception as exc:
-                self._fail(state, index, key, digest, exc, bill, started)
-                raise
-            else:
-                return self._commit(state, key, digest, value, bill, started=started)
+            with calling(key, 1):
+                return call_held(
+                    bill,
+                    lambda: self._body(bill, args, kwargs),
+                    commit,
+                    failed,
+                )
         except STOPS:
             release_stopped(bill)
             raise
@@ -1706,10 +1782,11 @@ class _SyncTool(_ToolBase):
 
 class _AsyncTool(_ToolBase):
     async def __call__(self, *args: Any, **kwargs: Any) -> object:
-        with self._state().in_use() as state, stopping(state.store, state.run_id):
+        with self._state().in_use(begin=False) as state, stopping(state.store, state.run_id):
             _refuse_after_block(state, self._name)
             # Store calls run off the loop: opening the store or waiting for its write lock
             # would stall every task on it.
+            await off_loop(state.begin)
             scope = await off_loop(self._scope, state)
             key, index, saved, digest = await off_loop(self._take, state, args, kwargs)
             fenced = (
@@ -1787,7 +1864,6 @@ class _AsyncTool(_ToolBase):
                 return await call_held_async(
                     bill,
                     functools.partial(self._body_async, bill, args, kwargs),
-                    _price(bill),
                     commit,
                     failed,
                 )
@@ -1827,19 +1903,16 @@ class _Found:
         telemetry.event("tool.found")
 
 
-def _raise_clean(exc: Exception, seen: list[str], name: str) -> NoReturn:
-    """Raise ``exc`` with exact known secrets redacted in place, as a tool step's error is: the
-    tenant's (``seen``) and the provider keys. The stored copy loses the same values and no
-    more (``_error_fields``), so the live call and a replay raise the same text."""
+def _cleaned(exc: BaseException, seen: list[str], name: str) -> BaseException:
+    """``exc`` with exact known secrets redacted in place, as a tool step's error is: the
+    tenant's (``seen``) and the provider keys. An ``Exception`` that still shows one is
+    replaced (``CredentialInError``). The stored copy loses the same values and no more
+    (``_error_fields``), so the live call and a replay raise the same text."""
 
     known = exact_secrets(seen)
     if not known:
-        raise exc
-    clean = scrub_error(exc, known, name)
-    if clean is exc:
-        raise exc
-    # Raised with no context, so the unscrubbed original is not printed with it.
-    raise clean from None
+        return exc
+    return scrub_error(exc, known, name)
 
 
 def _explain(held: LeaseHeld, state: ToolRun, lease: float | None) -> None:
@@ -1866,12 +1939,6 @@ def _priced(value: object, bill: Bill | None) -> tuple[object, float]:
     if bill is None:
         return value, 0.0
     return value, bill.estimate
-
-
-def _price(bill: Bill) -> Callable[[object], float]:
-    """What a call that returned costs, read as ``_commit`` reads it, for a lost hold's bill."""
-
-    return lambda value: _priced(value, bill)[1]
 
 
 async def _reserve_off_loop(reserve_bill: Callable[[], Bill]) -> Bill:
@@ -1959,7 +2026,11 @@ def _release_for_drain(state: ToolRun, key: str, bill: Bill | None) -> bool:
     record = _load(state.db(), attempts_key(key))
     if record is not None:
         record["not_before"] = 0
-        _upsert(state.db(), attempts_key(key), record)
+        try:
+            _finish(state.db(), attempts_key(key), record, bill, None, keep=False)
+        except HoldLost:
+            # The step is another worker's, and so is its count.
+            return True
     release_tool(bill)
 
     mark_queued(state.store, state.run_id, schema=state.schema)
@@ -1967,7 +2038,7 @@ def _release_for_drain(state: ToolRun, key: str, bill: Bill | None) -> bool:
 
 
 def _after_tool_checkpoint() -> None:
-    """Test seam: runs after a tool result is stored and before its spend settles."""
+    """Test seam: runs once a tool's result is stored and its row settled."""
 
 
 def _load(store: Store, key: str) -> Stored | None:
@@ -1975,15 +2046,31 @@ def _load(store: Store, key: str) -> Stored | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _upsert(store: Store, key: str, payload: Stored) -> None:
+def _put(store: Store, conn: Conn, key: str, payload: Stored, *, keep: bool = False) -> bool:
+    at = store.clock().isoformat()
+    return put_completed(conn, key, payload, token=_TOKEN, at=at, keep=keep)
+
+
+@rerun
+def _save(store: Store, key: str, payload: Stored, *, keep: bool = True) -> bool:
+    """Store ``payload`` under ``key``; with ``keep``, False when an outcome is there already."""
+
     with store.transaction() as conn:
-        put_completed(conn, key, payload, token=_TOKEN, at=store.clock().isoformat())
+        return _put(store, conn, key, payload, keep=keep)
 
 
-def _save(store: Store, key: str, payload: Stored) -> bool:
-    """Store ``payload`` as ``key``'s outcome; False when another call's outcome is there."""
+def _finish(
+    store: Store,
+    key: str,
+    payload: Stored,
+    bill: Bill | None,
+    cost: float | None,
+    *,
+    keep: bool = True,
+) -> bool:
+    """``_save`` with the settle of the row ``bill`` holds at ``cost``, or its release for None,
+    in the same transaction (``store_outcome``). ``keep=False`` writes over what is there."""
 
-    with store.transaction() as conn:
-        return put_completed(
-            conn, key, payload, token=_TOKEN, at=store.clock().isoformat(), keep=True
-        )
+    if bill is None or bill.row_id is None:
+        return _save(store, key, payload, keep=keep)
+    return store_outcome(bill, lambda conn: _put(store, conn, key, payload, keep=keep), cost)

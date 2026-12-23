@@ -21,7 +21,7 @@ The example uses five kinds of piece. The code for each follows. A policy holds 
 | --- | --- |
 | `Step("contact", tool=, system="crm", access="read")` | A tool step. It names the system it touches, and the policy's allow list decides before any step runs. See [permissions](/docs/add-keel/permissions). |
 | `Step("draft", prompt=)` | A model step. Its `call_cost` is checked against every cap before the call. See [spend](/docs/add-keel/spend). |
-| `Step("review", approval=True, when=first_contact, timeout=)` | Waits for a person, for two days at most. A deny stops the run before the send. Skipped when `first_contact` returns `False`. It has no tool, so give it `shows=` to show the approver what is decided. See [approval steps](#approval-steps). |
+| `Step("review", approval=True, when=first_contact, timeout=)` | Waits for a person, for two days at most. A deny stops the run before the send. Skipped when `first_contact` returns `False`. It has no tool, so the approver sees no arguments. The example leaves it so; in your own list, give it `shows=` as in [approval steps](#approval-steps). |
 | `Tool("send", send, reconcile=find_sent)` | Before `send` runs again after a crash, `find_sent` asks the mail server whether the email went out. See [safe retries](/docs/add-keel/retries) and [crash](/docs/add-keel/crash). |
 | `Step("verify", check=True)` | Returns a list of problems. An empty list passes; anything else ends the run `failed`, and the [report](/docs/add-keel/record) says why. |
 
@@ -29,19 +29,19 @@ The example uses five kinds of piece. The code for each follows. A policy holds 
 
 A tool is a plain function. One that takes `input` gets the run's input; one that takes `prior` gets every earlier step's output, by step name. `SYSTEMS` is the example's mock CRM, inbox, search, mail and chat.
 
-<include cwd lang="python" meta='title="examples/email_agent/agent.py"'>../examples/email_agent/agent.py#tools</include>
+<include cwd lang="python" meta='title="examples/email_agent/agent.py (tools)"'>../examples/email_agent/agent.py#tools</include>
 
 ## The model
 
 `model=` takes a function from a `StepInput` to text, or a provider client. Here a function stands in for the model, so the example runs offline:
 
-<include cwd lang="python" meta='title="examples/email_agent/agent.py"'>../examples/email_agent/agent.py#model</include>
+<include cwd lang="python" meta='title="examples/email_agent/agent.py (model)"'>../examples/email_agent/agent.py#model</include>
 
 ## The steps
 
 The steps say what runs and in what order. The model drafts; the list decides what happens to the draft.
 
-<include cwd lang="python" meta='title="examples/email_agent/agent.py"'>../examples/email_agent/agent.py#steps</include>
+<include cwd lang="python" meta='title="examples/email_agent/agent.py (steps)"'>../examples/email_agent/agent.py#steps</include>
 
 ## Approval steps
 
@@ -59,7 +59,7 @@ The policy file holds the run's cap, the allow list, and each tenant's grants an
 
 <include cwd lang="json" meta='title="examples/email_agent/policy.json"'>../examples/email_agent/policy.json</include>
 
-<include cwd lang="python" meta='title="examples/email_agent/agent.py"'>../examples/email_agent/agent.py#run</include>
+<include cwd lang="python" meta='title="examples/email_agent/agent.py (run)"'>../examples/email_agent/agent.py#run</include>
 
 `run()` returns a `RunResult`. Its `status` is `done`, `waiting`, `denied`, `failed`, `cancelled` or `interrupted`.
 

@@ -6,7 +6,7 @@ wrapper (every argument except transport knobs; ``None``, ``NotGiven`` and ``Omi
 omitted), so a start whose first request at a step differs from the stored one raises
 ``StepMismatch``; a later, different request at the step is a turn of its own
 (``WrappedModel.placed``). ``max_completion_tokens``, ``max_tokens`` or ``max_output_tokens``
-is what the cap reserves.
+is what the cap reserves, times ``n``.
 """
 
 from __future__ import annotations
@@ -15,35 +15,40 @@ import inspect
 import os
 from collections.abc import Callable, Mapping
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import Any, NoReturn
 
 from keel.llm.adapters import openai_completion, openai_responses_completion
-from keel.llm.types import Completion, CompletionRequest, Message, Reply, ToolCall, ToolSpec
+from keel.llm.fake import chat_reply, responses_reply
+from keel.llm.openai_models import GPT6_LUNA, chat_body, goes_to_openai, say_if_shut_down
+from keel.llm.retry_policy import RetryPolicy
+from keel.llm.types import Completion, CompletionRequest, Message, ToolCall, ToolSpec
 from keel.policy import Policy
 from keel.runtime.credentials import CredentialResolver
 from keel.runtime.loop_limits import loop_limits
 from keel.runtime.tool_run import NO_SCOPE, RunScope, ToolRunScope, run_scope
 from keel.spend.pricing import GPT5_MINI
 from keel.wrappers.byo import (
+    ADDED,
     DurableStep,
     SdkValue,
+    call_hashes,
     call_kwargs_var,
     check_no_stream,
-    hash_call,
+    cost_fields,
     is_unset,
+    named_model,
     open_wrapped,
-    positive_int,
+    payload_tokens,
     refuse_stream,
     sdk_raw,
+    sent_request,
     without_sdk_retries,
 )
 from keel.wrappers.client_keys import remember_client_keys
 from keel.wrappers.sends import count_requests, sending
+from keel.wrappers.surface import FREE, OPENAI_GUARDED, CallOptions, OpenAIView, Resource, absent
 
-if TYPE_CHECKING:
-    from keel.llm.retry import RetryPolicy
-
-_IGNORED = frozenset({"extra_headers", "timeout", "extra_query", "idempotency_key"})
+_IGNORED = frozenset({"extra_headers", "timeout", "extra_query", "idempotency_key", ADDED})
 
 
 class OpenAIModel:
@@ -78,6 +83,12 @@ class OpenAIModel:
         # At every call, not once at the wrap: the key may have been rotated since, or be in
         # this call's ``extra_headers``. A provider can echo it in an error, which Keel stores.
         remember_client_keys(self._client, body, resource=self._resource)
+        # The model really asked for: ``extra_body`` can name another than ``model=``.
+        named = named_model(sent_request(body), str(body["model"]))
+        if goes_to_openai(self._client):
+            if self._kind == "chat":
+                body = chat_body(body)
+            say_if_shut_down(named)
         try:
             # The cap layer releases the reservation only when no request left, or each one
             # got an error answer the provider does not bill (``sending``).
@@ -90,19 +101,14 @@ class OpenAIModel:
             raise
         remember_client_keys(self._client, resource=self._resource)
         if self._kind == "responses":
-            mapped = openai_responses_completion(response, rates=self._rates)
+            mapped = openai_responses_completion(response, rates=self._rates, model=named)
             stop = _responses_stop(response)
         else:
-            mapped = openai_completion(response, rates=self._rates)
+            mapped = openai_completion(response, rates=self._rates, model=named)
             stop = _chat_stop(response)
         completion = mapped.as_completion()
-        completion.input_tokens = mapped.usage.input_tokens
-        completion.output_tokens = mapped.usage.output_tokens
         if isinstance(stop, str) and stop.strip():
             completion.stop_reason = stop.strip()
-        if mapped.usage.cost_usd is not None:
-            completion.priced_usd = mapped.usage.cost_usd
-            completion.price_measured = True
         if self._kind == "responses":
             response_id = getattr(response, "id", None)
             if isinstance(response_id, str) and response_id.strip():
@@ -134,6 +140,7 @@ class DurableOpenAI(ToolRunScope):
         awaitable: bool,
         store: str,
         run_id: str,
+        client: object = None,
     ) -> None:
         self._tool_store = store
         self._tool_run_id = run_id
@@ -141,21 +148,49 @@ class DurableOpenAI(ToolRunScope):
         self._steps = [step for step in (chat, responses) if step is not None]
         self.chat = None
         name = "wrap_async_openai" if awaitable else "wrap_openai"
+        self._wrapper = name
+        self._awaitable = awaitable
+        self._client = client
         if chat is not None:
-            self.chat = SimpleNamespace(
-                completions=_Create(
-                    chat, awaitable=awaitable, wrapper=name, path="chat.completions"
-                )
+            completions = _Create(chat, awaitable=awaitable, wrapper=name, path="chat.completions")
+            self.chat = Resource(
+                name, "chat", OPENAI_GUARDED, children={"completions": completions}
             )
-        self.responses = (
-            None
-            if responses is None
-            else _Create(responses, awaitable=awaitable, wrapper=name, path="responses")
-        )
+        self.responses = None
+        if responses is not None:
+            # Counting a request's input tokens costs nothing and sends no turn.
+            free = {"input_tokens": lambda: client.responses.input_tokens}  # type: ignore[attr-defined]
+            self.responses = _Create(
+                responses, awaitable=awaitable, wrapper=name, path="responses", passed=free
+            )
 
     def close(self) -> None:
         for step in self._steps:
             step.close()
+
+    def with_options(self, **options: Any) -> Any:
+        """A wrapped client of the same run whose calls carry ``options``, as
+        ``client.with_options(timeout=60).chat.completions.create(...)`` does on the SDK's.
+
+        ``timeout``, ``default_headers`` and ``default_query`` go on each call, and
+        ``max_retries`` sets the tries Keel makes (``max_retries + 1``). Any other option
+        raises ``WrapError``: make the SDK client with it and wrap that.
+        """
+
+        return OpenAIView(self, CallOptions(self._wrapper, options, None))
+
+    def copy(self, **options: Any) -> Any:
+        """``with_options`` under the SDK's other name for it."""
+
+        return self.with_options(**options)
+
+    # Every other name of the SDK's client: ``embeddings``, ``beta``, ``batches``,
+    # ``with_raw_response`` and the rest (``keel.wrappers.surface``).
+    def __getattr__(self, name: str) -> Any:
+        held = self.__dict__
+        if name in FREE and held.get("_client") is not None:
+            return getattr(held["_client"], name)
+        raise absent(held.get("_wrapper", "wrap_openai"), name, OPENAI_GUARDED)
 
 
 class _Create:
@@ -166,11 +201,14 @@ class _Create:
         awaitable: bool,
         wrapper: str = "wrap_openai",
         path: str = "chat.completions",
+        passed: Mapping[str, Callable[[], Any]] | None = None,
     ) -> None:
         self._step = step
         self._awaitable = awaitable
         self._wrapper = wrapper
         self._path = path
+        # The free calls of this resource that go to the client as they are.
+        self._passed = dict(passed or {})
 
     # A response from ``wrap_openai``, an awaitable of one from ``wrap_async_openai``; the two
     # share this class, so the return cannot say which. It is the SDK's own ``ChatCompletion``
@@ -187,6 +225,15 @@ class _Create:
 
         raise refuse_stream(self._wrapper, f"{self._path}.stream()")
 
+    # ``parse``, ``with_raw_response``, ``retrieve`` and the rest (``keel.wrappers.surface``).
+    def __getattr__(self, name: str) -> Any:
+        held = self.__dict__
+        read = held.get("_passed", {}).get(name)
+        if read is not None:
+            return read()
+        path = f"{held.get('_path', 'chat.completions')}.{name}"
+        raise absent(held.get("_wrapper", "wrap_openai"), path, OPENAI_GUARDED)
+
 
 def wrap_openai(
     client: object,
@@ -194,9 +241,10 @@ def wrap_openai(
     store: str | os.PathLike[str],
     spend_cap: float,
     run_id: str,
-    model: str = GPT5_MINI,
+    model: str | None = None,
     rates: tuple[float, float] | None = None,
     after_turn: Callable[[int], None] | None = None,
+    lease_seconds: float | None = None,
     tenant_id: str | None = None,
     policy: Policy | None = None,
     credentials: CredentialResolver | None = None,
@@ -208,15 +256,36 @@ def wrap_openai(
 ) -> DurableOpenAI:
     """Wrap ``client`` so each Chat or Responses turn is a durable, capped step.
 
-    ``spend_cap``, ``rates``, ``after_turn``, ``tenant_id``, ``policy``, ``credentials``,
-    ``task``, ``input``, ``max_turns``, ``max_tool_calls`` and ``max_repeats`` mean what they
-    do in ``wrap_messages``. ``create`` returns the SDK's own
+    ``spend_cap``, ``rates``, ``after_turn``, ``lease_seconds``, ``tenant_id``, ``policy``,
+    ``credentials``, ``task``, ``input``, ``max_turns``, ``max_tool_calls`` and ``max_repeats``
+    mean what they do in ``wrap_messages``. ``create`` returns the SDK's own
     ``ChatCompletion`` or ``Response``, live and on a replay; from a client that is not the
     SDK's, such as ``FakeOpenAI``, a ``keel.llm.types.Reply`` with the same fields a loop
-    reads and ``model_dump()``. ``stream=True`` and ``.stream()``
-    raise ``NotImplementedError`` (also a ``ValueError``) before anything is sent, and a model
-    with no price raises ``UnknownPrice`` unless ``rates`` is given. ``FakeOpenAI`` is a
-    scripted client for offline use.
+    reads and ``model_dump()``. A model with no price raises ``UnknownPrice`` unless
+    ``rates`` is given. ``FakeOpenAI`` is a scripted client for offline use.
+
+    ``model`` is the model of a call that names none; None is ``gpt-6-luna``. It was
+    ``gpt-5-mini`` in 0.1, and a turn stored then is replayed as it was. A Chat Completions
+    call with ``tools`` on ``gpt-6-luna`` or ``gpt-6-sol`` is sent with
+    ``reasoning_effort="none"`` unless you set one, since OpenAI takes tools there no other
+    way. On ``gpt-6.1-terra`` and ``gpt-6.1-sol`` it raises ``ToolsRefused``: use
+    ``responses.create``. Both rules are for a client on OpenAI's own host. With another
+    ``base_url`` the call is sent as you made it.
+
+    The wrapped client has the calls Keel guards and no others:
+
+    - ``chat.completions.create`` and ``responses.create`` are capped, recorded and replayed.
+    - ``with_options(...)`` and ``copy(...)`` return a wrapped client of the same run:
+      ``timeout``, ``default_headers`` and ``default_query`` go on each call and
+      ``max_retries`` sets the tries Keel makes. Another option raises ``WrapError``.
+    - ``responses.input_tokens`` and ``models`` go to your client as they are: they cost
+      nothing, send no turn and are not recorded.
+    - ``stream=True`` and ``.stream()`` raise ``StreamRefused`` (a ``NotImplementedError``
+      and a ``ValueError``) before anything is sent.
+    - Every other method (``parse``, ``with_raw_response``, ``with_streaming_response``,
+      ``responses.retrieve``, ``embeddings``, ``beta``, ``batches``, ``images``, ``audio``,
+      ``files``, ``moderations``) raises ``NotGuarded``, which names it. To make that call
+      anyway, outside the cap and the record, make it on the client you passed in.
     """
 
     return _build(
@@ -227,6 +296,7 @@ def wrap_openai(
         model=model,
         rates=rates,
         after_turn=after_turn,
+        lease_seconds=lease_seconds,
         awaitable=False,
         scope=run_scope(
             tenant_id,
@@ -245,9 +315,10 @@ def wrap_async_openai(
     store: str | os.PathLike[str],
     spend_cap: float,
     run_id: str,
-    model: str = GPT5_MINI,
+    model: str | None = None,
     rates: tuple[float, float] | None = None,
     after_turn: Callable[[int], None] | None = None,
+    lease_seconds: float | None = None,
     tenant_id: str | None = None,
     policy: Policy | None = None,
     credentials: CredentialResolver | None = None,
@@ -267,6 +338,7 @@ def wrap_async_openai(
         model=model,
         rates=rates,
         after_turn=after_turn,
+        lease_seconds=lease_seconds,
         awaitable=True,
         scope=run_scope(
             tenant_id,
@@ -285,13 +357,16 @@ def _build(
     store: str | os.PathLike[str],
     spend_cap: float,
     run_id: str,
-    model: str,
+    model: str | None,
     rates: tuple[float, float] | None,
     after_turn: Callable[[int], None] | None,
     awaitable: bool,
     scope: RunScope = NO_SCOPE,
+    lease_seconds: float | None = None,
 ) -> DurableOpenAI:
     store = os.fspath(store)
+    # A turn 0.1 stored for a call that named no model was hashed with its default.
+    model, earlier_model = (GPT6_LUNA, GPT5_MINI) if model is None else (model, None)
     # The SDK client's keys: a provider can echo one in an error body, which Keel stores.
     # ``OpenAIModel.complete`` reads them again at every call.
     remember_client_keys(client)
@@ -307,14 +382,16 @@ def _build(
             spend_cap=spend_cap,
             run_id=run_id,
             model=model,
+            earlier_model=earlier_model,
             rates=rates,
             after_turn=after_turn,
             kind="chat",
             client=sdk,
             retry_policy=retries,
             scope=scope,
+            lease_seconds=lease_seconds,
             request_from=_chat_request,
-            to_response=_chat_response,
+            to_response=chat_reply,
             wrapper="wrap_async_openai" if awaitable else "wrap_openai",
         )
     if responses is not None:
@@ -325,14 +402,16 @@ def _build(
                 spend_cap=spend_cap,
                 run_id=run_id,
                 model=model,
+                earlier_model=earlier_model,
                 rates=rates,
                 after_turn=after_turn,
                 kind="responses",
                 client=sdk,
                 retry_policy=retries,
                 scope=scope,
+                lease_seconds=lease_seconds,
                 request_from=_responses_request,
-                to_response=_responses_response,
+                to_response=responses_reply,
                 wrapper="wrap_async_openai" if awaitable else "wrap_openai",
             )
         except BaseException:
@@ -345,9 +424,12 @@ def _build(
         awaitable=awaitable,
         store=store,
         run_id=run_id.strip(),
+        client=client,
     )
     made._tool_spend_cap = float(spend_cap)
     made._tool_scope = scope
+    if lease_seconds is not None:
+        made._tool_lease_seconds = made._tool_lease_given = float(lease_seconds)
     return made
 
 
@@ -367,6 +449,8 @@ def _step(
     scope: RunScope = NO_SCOPE,
     wrapper: str = "wrap_openai",
     retry_policy: RetryPolicy | None = None,
+    lease_seconds: float | None = None,
+    earlier_model: str | None = None,
 ) -> DurableStep:
     create = getattr(resource, "create", None)
     if not callable(create):
@@ -377,6 +461,7 @@ def _step(
         store=store,
         spend_cap=spend_cap,
         run_id=run_id,
+        lease_seconds=lease_seconds,
         scope=scope,
         retry_policy=retry_policy,
     )
@@ -391,6 +476,7 @@ def _step(
         to_response=to_response,
         wrapper=wrapper,
         priced=rates is not None,
+        earlier_model=earlier_model,
     )
 
 
@@ -405,47 +491,43 @@ def _resources(client: object) -> tuple[object | None, object | None]:
     return completions, responses
 
 
-def _named(kwargs: Mapping[str, SdkValue], model: str) -> str:
-    named = kwargs.get("model")
-    if isinstance(named, str) and named.strip():
-        return named.strip()
-    return model
+def _chat_messages(kwargs: Mapping[str, SdkValue]) -> list[Message]:
+    raw = kwargs.get("messages")
+    return [] if is_unset(raw) else [_chat_message(item) for item in raw or ()]
 
 
 def _chat_request(kwargs: Mapping[str, SdkValue], model: str) -> CompletionRequest:
-    raw_messages = kwargs.get("messages")
-    raw_tools = kwargs.get("tools")
-    if is_unset(raw_messages):
-        messages = []
-    else:
-        messages = [_chat_message(item) for item in raw_messages or ()]
+    sent = sent_request(kwargs)
+    messages = _chat_messages(sent)
+    raw_tools = sent.get("tools")
     tools = [] if is_unset(raw_tools) else [_openai_tool(spec) for spec in raw_tools or ()]
-    assistants = sum(1 for message in messages if message.role == "assistant")
-    reserve = positive_int(kwargs.get("max_completion_tokens"))
-    if reserve is None:
-        reserve = positive_int(kwargs.get("max_tokens"))
+    assistants = sum(1 for message in _chat_messages(kwargs) if message.role == "assistant")
     return CompletionRequest(
         messages=messages,
         tools=tools,
-        model=_named(kwargs, model),
+        model=named_model(sent, model),
         step=f"chat:{assistants}",
-        max_output_tokens=reserve,
-        request_hash=hash_call(kwargs, model, ignored=_IGNORED),
+        **cost_fields(sent, "max_completion_tokens", "max_tokens"),
+        **call_hashes(kwargs, model, ignored=_IGNORED),
+        # ``instructions=``, tool schemas, files and pictures are not in the messages.
+        input_estimate=payload_tokens(kwargs, ignored=_IGNORED),
     )
 
 
 def _responses_request(kwargs: Mapping[str, SdkValue], model: str) -> CompletionRequest:
-    raw_input = kwargs.get("input")
-    raw_tools = kwargs.get("tools")
-    messages = _responses_messages(raw_input)
+    sent = sent_request(kwargs)
+    raw_tools = sent.get("tools")
+    messages = _responses_messages(sent.get("input"))
     tools = [] if is_unset(raw_tools) else [_openai_tool(spec) for spec in raw_tools or ()]
     return CompletionRequest(
         messages=messages,
         tools=tools,
-        model=_named(kwargs, model),
+        model=named_model(sent, model),
         step=_responses_step(kwargs),
-        max_output_tokens=positive_int(kwargs.get("max_output_tokens")),
-        request_hash=hash_call(kwargs, model, ignored=_IGNORED),
+        **cost_fields(sent, "max_output_tokens"),
+        **call_hashes(kwargs, model, ignored=_IGNORED),
+        # ``instructions=``, tool schemas, files and pictures are not in the messages.
+        input_estimate=payload_tokens(kwargs, ignored=_IGNORED),
     )
 
 
@@ -618,76 +700,3 @@ def _text_of(content: object) -> str:
                     parts.append(str(raw))
         return "".join(parts)
     return str(content)
-
-
-def _chat_response(completion: Completion, model: str) -> Reply:
-    tool_calls = [
-        Reply(
-            id=call.call_id,
-            type="function",
-            function=Reply(name=call.name, arguments=call.arguments or ""),
-        )
-        for call in completion.tool_calls
-    ]
-    if isinstance(completion.stop_reason, str) and completion.stop_reason.strip():
-        finish = completion.stop_reason.strip()
-    elif tool_calls:
-        finish = "tool_calls"
-    else:
-        finish = "stop"
-    message = Reply(
-        role="assistant",
-        content=completion.content or None,
-        tool_calls=tool_calls or None,
-    )
-    return Reply(
-        model=model,
-        choices=[Reply(finish_reason=finish, message=message)],
-        usage=Reply(
-            prompt_tokens=completion.input_tokens,
-            completion_tokens=completion.output_tokens,
-            total_tokens=(completion.input_tokens or 0) + (completion.output_tokens or 0),
-        ),
-    )
-
-
-def _responses_response(completion: Completion, model: str) -> Reply:
-    output: list[Reply] = []
-    for call in completion.tool_calls:
-        output.append(
-            Reply(
-                type="function_call",
-                call_id=call.call_id,
-                name=call.name,
-                arguments=call.arguments or "",
-            )
-        )
-    if completion.content:
-        output.append(
-            Reply(
-                type="message",
-                role="assistant",
-                content=[Reply(type="output_text", text=completion.content)],
-            )
-        )
-    stop = completion.stop_reason if isinstance(completion.stop_reason, str) else ""
-    details = None
-    if stop == "max_output_tokens":
-        status = "incomplete"
-        details = Reply(reason="max_output_tokens")
-    elif stop.strip():
-        status = stop.strip()
-    else:
-        status = "completed"
-    return Reply(
-        id=completion.response_id,
-        model=model,
-        status=status,
-        incomplete_details=details,
-        output=output,
-        output_text=completion.content or "",
-        usage=Reply(
-            input_tokens=completion.input_tokens,
-            output_tokens=completion.output_tokens,
-        ),
-    )

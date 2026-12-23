@@ -32,6 +32,13 @@ every way out. Each way out masks what it shows, with the masker its purpose nee
 
 A value the approval view masked is marked (``ApprovalView``): ``mask_secrets`` keeps it as it
 is, so one page or payload can hold the approver's view and broad masking side by side.
+
+The approval view hides a token only when the whole of what it hides is the token's own
+alphabet and shape (``token_spans``): a PEM block whose body is base64 lines, a JWT whose
+header and payload decode to JSON objects. Anything else between a BEGIN and an END line is
+shown. And it counts what it hid (``mask_call_for_approval``), so every view of a request says
+next to an argument that part of it is masked: a decision is never taken on hidden text that
+nothing marks.
 """
 
 import base64
@@ -179,6 +186,27 @@ def mask_for_approval(value: Any, mask: str = MASK, *, secrets: Sequence[str] | 
     return _approval_walk(value, mask, _exact(secrets), 0)
 
 
+def mask_call_for_approval(
+    call: Mapping[str, Any], mask: str = MASK, *, secrets: Sequence[str] | None = None
+) -> tuple[Any, dict[str, int]]:
+    """An approval request's ``call`` as ``mask_for_approval`` shows it, and how many values
+    that hid, by where: ``{"statement": 1, "reads.report": 2}``.
+
+    A place is an argument's name, or ``reads.<name>`` and ``shows.<name>`` for an earlier
+    output and a ``shows=`` field, as ``cut`` names a value too long to show. Its number is
+    the masked spans in everything under it: each whole known token, each run an exact
+    registered secret was replaced in, and each dict key that was one. Empty when the view
+    hid nothing, so a ``***`` the approver reads then is the text itself. Called only through
+    ``keel.ops.approval_view.approval_call``.
+    """
+
+    found: dict[str, int] = {}
+    shown = _approval_walk(call, mask, _exact(secrets), 0, "", found)
+    return shown, {
+        where.removeprefix("arguments."): count for where, count in found.items() if count
+    }
+
+
 class ApprovalView:
     """Marks a value ``mask_for_approval`` returned: ``mask_secrets`` leaves it as it is."""
 
@@ -214,10 +242,23 @@ def _exact(secrets: Sequence[str] | None) -> tuple[str, ...]:
     return tuple(registered_secrets())
 
 
-def _approval_walk(value: Any, mask: str, secrets: tuple[str, ...], depth: int) -> Any:
+# How deep a place is named when masked values are counted: ``arguments.<name>``.
+_NAMED_DEPTH = 2
+
+
+def _approval_walk(
+    value: Any,
+    mask: str,
+    secrets: tuple[str, ...],
+    depth: int,
+    where: str = "",
+    found: dict[str, int] | None = None,
+) -> Any:
     """``value`` masked for the approver, each dict, list and text in it marked
     (``ApprovalView``), so a part taken out of it (``call["arguments"]``) is still the
-    approver's view where a page shows it."""
+    approver's view where a page shows it. With ``found``, each masked span is counted there
+    under the place it is in (``mask_call_for_approval``): ``where``, which names the first
+    two levels of dict keys."""
 
     if isinstance(value, ApprovalView):
         return value
@@ -227,19 +268,23 @@ def _approval_walk(value: Any, mask: str, secrets: tuple[str, ...], depth: int) 
             text = json.dumps(value, default=str)
         except (TypeError, ValueError, RecursionError):
             text = repr(value)
-        return ApprovalText(_approval_text(text, mask, secrets))
+        return ApprovalText(_approval_text(text, mask, secrets, where, found))
     if isinstance(value, Mapping):
         shown = ApprovalDict()
         for key, item in value.items():
-            shown[_shown_key(key, mask, secrets, shown)] = _approval_walk(
-                item, mask, secrets, depth + 1
-            )
+            name = _shown_key(key, mask, secrets, shown)
+            at = where
+            if found is not None and depth < _NAMED_DEPTH:
+                at = f"{where}.{name}"[:200] if where else str(name)[:200]
+            if found is not None and isinstance(key, str) and not name.startswith(key):
+                found[at] = found.get(at, 0) + 1
+            shown[name] = _approval_walk(item, mask, secrets, depth + 1, at, found)
         return shown
     if isinstance(value, list | tuple):
-        walked = (_approval_walk(item, mask, secrets, depth + 1) for item in value)
+        walked = (_approval_walk(item, mask, secrets, depth + 1, where, found) for item in value)
         return ApprovalList(walked) if isinstance(value, list) else ApprovalTuple(walked)
     if isinstance(value, str):
-        return ApprovalText(_approval_text(value, mask, secrets))
+        return ApprovalText(_approval_text(value, mask, secrets, where, found))
     return value
 
 
@@ -291,10 +336,27 @@ def _json_document(text: str) -> Any:
         return None
 
 
-def _approval_text(text: str, mask: str, secrets: tuple[str, ...]) -> str:
-    """``text`` with exact secrets and whole known tokens masked, and nothing else."""
+def _approval_text(
+    text: str,
+    mask: str,
+    secrets: tuple[str, ...],
+    where: str = "",
+    found: dict[str, int] | None = None,
+) -> str:
+    """``text`` with exact secrets and whole known tokens masked, and nothing else. With
+    ``found``, the spans masked are added to ``found[where]``."""
 
-    return known_tokens(_exact_text(text, mask, secrets), mask)
+    exact = _exact_text(text, mask, secrets)
+    spans = token_spans(exact)
+    if found is not None:
+        hidden = len(spans)
+        if exact != text:
+            # One for each mask the exact pass wrote: a mask the text held already is not one.
+            wrote = sum(exact.count(mark) - text.count(mark) for mark in {mask, "[redacted]"})
+            hidden += max(1, wrote)
+        if hidden:
+            found[where] = found.get(where, 0) + hidden
+    return masked_spans(exact, spans, mask)
 
 
 def _exact_text(text: str, mask: str, secrets: tuple[str, ...]) -> str:
@@ -1008,24 +1070,146 @@ def known_tokens(text: str, mask: str = MASK) -> str:
     other text (``/ghp_...``, ``%0Aghp_...``, ``ghp_....``) is shown. Each format is read in
     one pass."""
 
+    return masked_spans(text, token_spans(text), mask) if text else text
+
+
+def token_spans(text: str) -> list[tuple[int, int]]:
+    """Where each whole token of a known credential format is in ``text``, in order and apart:
+    what ``known_tokens`` masks, and what the approval view counts as masked.
+
+    A span is a token only when all of it is the token's own alphabet and shape, so no other
+    text can ride inside one: a format of ``KNOWN_FORMATS`` matches letters, digits and the few
+    marks its vendor writes; a JWT's header and payload must decode to JSON objects
+    (``_jwt_token``); a PEM block's body must be base64 lines (``_pem_token``), and base64 that
+    starts as a PEM block must decode to one whole (``_pem_base64_token``)."""
+
     if not text:
-        return text
+        return []
     spans = _pem_spans(text, whole=True)
     for known, pattern, url in _TOKEN_PATTERNS:
         if not any(needle in text for needle in known.needles):
             continue
+        whole = _WHOLE_CHECKS.get(known.vendor)
         for found in pattern.finditer(text):
-            if known.check is None or known.check(found["body"]):
-                spans.append((found.start("body") if url else found.start(), found.end()))
+            if known.check is not None and not known.check(found["body"]):
+                continue
+            if whole is not None and not whole(found["body"]):
+                continue
+            spans.append((found.start("body") if url else found.start(), found.end()))
     if "eyJ" in text:
-        spans += [found.span() for found in _JWT_TOKEN.finditer(text)]
+        spans += [found.span() for found in _JWT_TOKEN.finditer(text) if _jwt_token(found[0])]
     joined: list[tuple[int, int]] = []
     for start, end in sorted(spans):
         if joined and start < joined[-1][1]:
             joined[-1] = (joined[-1][0], max(end, joined[-1][1]))
         else:
             joined.append((start, end))
-    return masked_spans(text, joined, mask)
+    return joined
+
+
+def _base64url_object(part: str) -> Any:
+    """The JSON object ``part`` holds as unpadded base64url, or None."""
+
+    if len(part) % 4 == 1:
+        return None
+    try:
+        raw = base64.b64decode(part + "=" * (-len(part) % 4), altchars=b"-_", validate=True)
+        found = json.loads(raw)
+    except (ValueError, binascii.Error, RecursionError):
+        return None
+    return found if isinstance(found, dict) else None
+
+
+def _jwt_token(token: str) -> bool:
+    """True when ``token``, three base64url parts, is a JWT: its header decodes to a JSON
+    object that names an ``alg``, and its payload to a JSON object. ``eyJ...`` followed by two
+    dotted words (``eyJhIjoiYiJ9.drop_table.now``) is none, and the approval view shows it."""
+
+    header, payload, _signature = token.split(".")
+    head = _base64url_object(header)
+    return (
+        head is not None
+        and isinstance(head.get("alg"), str)
+        and _base64url_object(payload) is not None
+    )
+
+
+# What a PEM block holds between its BEGIN and END lines, as the approval view reads it
+# (``_pem_token``). A line ends with a newline, real or as JSON or a ``repr`` writes one, once
+# or inside text that was itself written so (one backslash or more, then ``n``); a gap is that
+# or a space, so a key pasted on one line is read too.
+_PEM_NL = r"(?:\r?\n|(?:\\+r)?\\+n)"
+_PEM_GAP = rf"(?:[ \t]|{_PEM_NL})"
+# RFC 1421 headers of an encrypted key, the only ones with a set form.
+_PEM_ENCRYPTED = (
+    rf"Proc-Type:[ \t]?4,ENCRYPTED{_PEM_NL}"
+    rf"DEK-Info:[ \t]?[A-Z0-9-]{{3,24}}(?:,[0-9A-Fa-f]{{8,64}})?{_PEM_NL}[ \t]*{_PEM_NL}"
+)
+# Any other header line (a PGP block's ``Version:`` and ``Comment:``) is free text: it is
+# shown, and the body after the blank line that ends the headers is the token.
+_PEM_HEADERS = rf"(?:[A-Za-z][A-Za-z0-9-]{{0,30}}:[^\r\n\\]*+{_PEM_NL})++[ \t]*{_PEM_NL}"
+_PEM_BLOCK = re.compile(
+    rf"{_PEM_GAP}*+(?:(?P<strict>{_PEM_ENCRYPTED})|(?P<free>{_PEM_HEADERS}))?+{_PEM_GAP}*+"
+    rf"(?P<body>[A-Za-z0-9+/]++(?:{_PEM_GAP}++[A-Za-z0-9+/]++)*+={{0,2}})"
+    rf"(?:{_PEM_GAP}++=[A-Za-z0-9+/]{{4}})?+{_PEM_GAP}*+"
+)
+_PEM_GAPS = re.compile(rf"{_PEM_GAP}+")
+# A full line of a PEM body: 64 characters (RFC 7468), 70 (OpenSSH) or up to 76 (MIME, PGP).
+_PEM_LINE_WIDTHS = range(64, 77)
+# The shortest private key there is, an Ed25519 key in PKCS#8, is 64 base64 characters.
+_PEM_SHORTEST = 64
+
+
+def _pem_token(text: str, start: int, end: int) -> int | None:
+    """Where the token of the PEM block whose BEGIN line ends at ``start`` and whose END line
+    starts at ``end`` begins, counted from ``start``: 0 when everything between the two lines
+    is a PEM body, a later place when free-text headers come first (they are shown), and None
+    when what is between the lines is not a PEM body, so the approval view shows all of it.
+
+    A PEM body is base64 and nothing else: an encrypted key's ``Proc-Type`` and ``DEK-Info``
+    headers, then lines of ``A-Z a-z 0-9 + /`` that are all as long as the first (64 to 76
+    characters) but the last, which may be shorter and end in ``=``; a PGP block's checksum
+    line (``=XXXX``) may follow. It is at least 64 characters, and may stand on one line. A
+    sentence, a SQL statement or a shell command is none of that."""
+
+    found = _PEM_BLOCK.fullmatch(text, start, end)
+    if found is None:
+        return None
+    lines = _PEM_GAPS.split(found["body"])
+    width = len(lines[0])
+    if len(lines) > 1 and not (
+        width in _PEM_LINE_WIDTHS
+        and all(len(line) == width for line in lines[:-1])
+        and len(lines[-1]) <= width
+    ):
+        return None
+    if sum(len(line) for line in lines) < _PEM_SHORTEST:
+        return None
+    return found.start("body") - start if found["free"] else 0
+
+
+def _pem_base64_token(body: str) -> bool:
+    """True when ``LS0tLS1CRUdJTi`` and ``body`` are base64 of one PEM private key block and
+    nothing else (a kubeconfig's ``client-key-data``), read as ``_pem_token`` reads a block."""
+
+    try:
+        raw = base64.b64decode("LS0tLS1CRUdJTi" + body, validate=True)
+        text = raw.decode("ascii")
+    except (ValueError, binascii.Error):
+        return False
+    begin = _PEM_BEGIN.match(text)
+    end = _PEM_END.search(text, begin.end()) if begin is not None else None
+    return (
+        begin is not None
+        and end is not None
+        and not text[end.end() :].strip()
+        and _pem_token(text, begin.end(), end.start()) == 0
+    )
+
+
+# Formats whose alphabet could spell other text: the approval view takes one for a token only
+# when the whole of it passes, by ``KnownFormat.vendor``.
+_WHOLE_CHECKS = {"pem-base64": _pem_base64_token}
 
 
 def known_formats(text: str, mask: str = MASK) -> str:
@@ -1055,8 +1239,11 @@ def _masked_key(found: re.Match[str], known: KnownFormat, mask: str) -> str:
 
 def _pem_spans(text: str, *, whole: bool) -> list[tuple[int, int]]:
     """Where each PEM private key block is: from a BEGIN line to the first END line after it.
-    With ``whole``, both lines must stand as whole tokens and a block with no END line is
-    none; without it, such a block runs to the end of the base64 after its BEGIN line. The END
+    With ``whole``, the approval view's reading, both lines must stand as whole tokens, a
+    block with no END line is none, and what is between the lines must be a PEM body
+    (``_pem_token``): a block that holds anything else is shown, all of it. Without ``whole``,
+    broad masking's reading, a closed block goes whatever it holds, and one with no END line
+    runs to the end of the base64 after its BEGIN line. The END
     line is looked for once per block, from where the last search left off, so many BEGIN
     lines and no END are read in one pass."""
 
@@ -1076,7 +1263,15 @@ def _pem_spans(text: str, *, whole: bool) -> list[tuple[int, int]]:
         if whole:
             if not closed or end is None or _TOKEN_AFTER.match(text, end.end()) is None:
                 continue
+            token = _pem_token(text, begin.end(), end.start())
+            if token is None:
+                continue
             stop = end.end()
+            if token:
+                # Free-text headers are shown: the token is the body and the END line.
+                spans.append((begin.end() + token, stop))
+                done = stop
+                continue
         elif closed and end is not None:
             stop = end.end()
         else:

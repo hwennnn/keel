@@ -65,14 +65,51 @@ aside h2 { padding: 0 8px; }
 .s-replayed, .s-reconciled { color: var(--violet); background: var(--violet-bg); }
 .s-interrupted, .s-paused, .s-cap { color: var(--orange); background: var(--orange-bg); }
 .s-queued, .s-running, .s-reserved { color: var(--blue); background: var(--blue-bg); }
-.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
-  gap: 12px; margin-bottom: 18px; }
-.tile { display: block; background: var(--surface); border: 1px solid var(--line);
-  border-radius: 12px; padding: 14px 16px; color: var(--text); box-shadow: var(--shadow); }
-.tile:hover { border-color: var(--accent); text-decoration: none; }
-.tile strong { display: block; font-size: 26px; line-height: 1.15; font-weight: 680; }
-.tile .badge { margin-top: 6px; }
-.tile .of { display: block; margin-top: 4px; }
+/* The overview: the head with the tick's health, one strip of counts, then two rows of cards. */
+.head.over { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
+  gap: 8px 24px; margin-bottom: 16px; }
+.health { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0; }
+.tiles { display: flex; flex-wrap: wrap; gap: 1px; margin-bottom: 18px; overflow: hidden;
+  background: var(--line); border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: var(--shadow); }
+.tile { display: flex; flex: 1 1 auto; align-items: center; gap: 8px; padding: 9px 16px;
+  background: var(--surface); color: var(--text); white-space: nowrap; }
+.tile:hover { background: var(--sunk); text-decoration: none; }
+.tile strong { font-size: 19px; line-height: 1.3; font-weight: 680;
+  font-variant-numeric: tabular-nums; }
+.cols.over > .card { margin-bottom: 0; }
+/* Each column packs its own cards: the latest runs start under the spend, whatever the height
+   of the approvals beside them, and both columns end on one line. */
+@media (min-width: 901px) { .cols.over { grid-template-rows: auto auto 1fr; }
+  .cols.over > :nth-child(1) { grid-column: 1; grid-row: 1 / span 2; }
+  .cols.over > :nth-child(2) { grid-column: 2; grid-row: 1; }
+  .cols.over > :nth-child(3) { grid-column: 1; grid-row: 3; }
+  .cols.over > :nth-child(4) { grid-column: 2; grid-row: 2 / span 2; } }
+/* A narrow window: a row of approvals or of stopped runs is a block, its words under the run. */
+@media (max-width: 600px) { table.asks thead, table.stops thead { display: none; }
+  table.asks, table.stops, table.asks tbody, table.stops tbody { display: block; }
+  table.asks tr, table.stops tr { display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  table.asks tr:last-child, table.stops tr:last-child { border-bottom: 0; }
+  table.asks td, table.stops td { padding: 0; border: 0; }
+  table.asks td:nth-child(2), table.stops td.why { grid-column: 1 / -1; grid-row: 2; }
+  table.asks td:nth-child(3) { text-align: right; }
+  table.stops tr { grid-template-columns: auto minmax(0, 1fr) auto; }
+  table.latest .small { display: block; } }
+.card .lead { margin: -4px 0 12px; }
+.card .foot { margin: 12px 0 0; }
+.ask code { font-weight: 600; }
+.ask .badge { margin-left: 4px; }
+.args { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 1px 10px;
+  margin: 4px 0 0; font-size: 12.5px; }
+.args dt { color: var(--muted); }
+.args dd { margin: 0; }
+.args dd, .clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1;
+  line-clamp: 1; overflow: hidden; overflow-wrap: anywhere; }
+.clamp { -webkit-line-clamp: 3; line-clamp: 3; }
+table.stops .why { font-size: 13px; }
+table.latest th, table.latest td { padding-right: 12px; }
+table.latest td { padding-top: 8px; padding-bottom: 8px; }
 table { width: 100%; border-collapse: collapse; }
 th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted);
   padding: 0 18px 8px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }

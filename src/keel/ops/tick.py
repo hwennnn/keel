@@ -19,8 +19,11 @@ from keel.ops.pause import is_paused
 from keel.ops.readmodel import all_run_ids
 from keel.runtime.cap_gate import probing
 from keel.runtime.control import (
+    HOST_TEMPORAL,
+    TaskView,
     fence_number,
     mark_failed,
+    recorded_task,
     recorded_tenant,
     stopped_by_cap,
     stored_task,
@@ -29,7 +32,7 @@ from keel.runtime.control import (
 from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained
 from keel.runtime.keys import check_run_id
-from keel.runtime.queue import REFUSALS, Job, store_refusal, unserved
+from keel.runtime.queue import REFUSALS, Job, job_view, store_refusal, unserved
 from keel.runtime.queue import drop as drop_job
 from keel.runtime.run import App
 from keel.runtime.tasks import (
@@ -82,13 +85,22 @@ def ready_runs(
     return found
 
 
+# Why ``tick`` leaves a run a Temporal workflow drives: a start here would finish the run in
+# this process, outside Temporal's retries and timeouts, and the workflow would stay RUNNING.
+_TEMPORAL_OWNS = (
+    "a Temporal workflow runs this run, so tick does not start it. Send the workflow its "
+    "resume signal (temporal workflow signal --workflow-id {run} --name resume) and its "
+    "worker continues the run."
+)
+
+
 def _startable(
     store: str | os.PathLike[str], schema: str | None
 ) -> list[tuple[str, str, bool, str]]:
-    """``(run_id, task name, capped, paused)`` for each run ``tick`` starts, in one read.
+    """``(run_id, task name, capped, held)`` for each run ``tick`` starts, in one read.
 
-    ``paused`` is set, and the run is not started, when a pause holds a run that would
-    otherwise be ready.
+    ``held`` is set, and the run is not started, when a run that would otherwise be ready is
+    held by a pause, or is one a Temporal workflow drives (``TaskView.host``): it says which.
 
     ``capped`` is False for a ready run. It is True for a run that is not ready and that a
     spend cap stopped: ``tick`` starts it only if the cap has room now.
@@ -104,8 +116,14 @@ def _startable(
                 continue
             capped = view.status == "failed" and stopped_by_cap(view.failed) and not view.paused
             if view.ready or capped:
-                found.append((run_id, stored_task(reader, run_id)["name"], not view.ready, ""))
+                task = stored_task(reader, run_id)
+                owned = _TEMPORAL_OWNS.format(run=run_id) if _temporal(task) else ""
+                found.append((run_id, task["name"], not view.ready, owned))
     return found
+
+
+def _temporal(task: TaskView | None) -> bool:
+    return task is not None and task.get("host") == HOST_TEMPORAL
 
 
 def start_run(
@@ -185,7 +203,10 @@ def tick(
 
     Safe to call from cron and from two places at once. A run another process holds, owns
     or has finished (``LeaseHeld`` or ``Fenced``) is ``skipped``, and a run that raises
-    anything else is ``error`` and does not stop the others. A store that does not exist
+    anything else is ``error`` and does not stop the others. A run a Temporal workflow
+    drives is ``skipped`` too, and ``detail`` says to send the workflow its ``resume``
+    signal: its worker starts every attempt, and a start here would leave the workflow
+    ``RUNNING``. A store that does not exist
     yet has no ready runs. Each store read is stamped with the time, for ``keel runs
     health`` and the dashboard to tell a stalled ``tick``.
     """
@@ -202,6 +223,10 @@ def tick(
         with open_readonly(where, schema=where_schema) as reader:
             orphans = unserved(reader)
         for job in orphans:
+            if _temporal(recorded_task(where, job.run_id, schema=where_schema)):
+                said = _TEMPORAL_OWNS.format(run=job.run_id)
+                done.append(Ticked(job.run_id, job.task, "skipped", said))
+                continue
             done.append(_start_queued(tasks, job, where, where_schema, spend_cap, lease_seconds))
         taken = {job.run_id for job in orphans}
         for run_id, name, capped, paused in _startable(where, where_schema):
@@ -264,6 +289,10 @@ def _start_ready(
         schema=schema,
         lease_seconds=lease_seconds,
     )
+    # A queue server accepted this run and died in it, under a minute ago: the run is ready
+    # (``interrupted``) while its job is not yet one ``unserved`` lists. This start is that
+    # job's, so the job goes with it once the run has stopped for good, as a worker drops it.
+    job = job_view(store, run_id, schema=schema)
     note = ""
     try:
         if capped:
@@ -296,6 +325,10 @@ def _start_ready(
             tenant = recorded_tenant(store, run_id, schema=schema)
         said = public_message(f"{type(exc).__name__}: {exc}", tenant, echoed=(run_id,))
         return Ticked(run_id, name, "error", said.splitlines()[0])
+    if job is not None and (
+        result.status != "interrupted" or is_paused(store, run_id, schema=schema)
+    ):
+        drop_job(store, job, schema=schema)
     said = " ".join(part for part in (note, result.reason) if part)
     return Ticked(run_id, name, result.status, said)
 

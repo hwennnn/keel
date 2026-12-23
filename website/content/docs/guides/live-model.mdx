@@ -17,7 +17,7 @@ There are two ways in:
 
 In a loop, `client` is `anthropic.Anthropic()` or `openai.OpenAI()`, and nothing else changes. Install the SDK yourself (`pip install anthropic`); Keel's core does not ship one. This program uses the real client when `ANTHROPIC_API_KEY` is set, and a stand-in otherwise:
 
-<include cwd lang="python" meta='title="docs/snippets/live_model.py"'>../docs/snippets/live_model.py#wrap</include>
+<include cwd lang="python" meta='title="docs/snippets/live_model.py (wrap the client)"'>../docs/snippets/live_model.py#wrap</include>
 
 <include cwd lang="text" meta='title="Output (offline)"'>../docs/snippets/live_model.wrap.out</include>
 
@@ -27,6 +27,11 @@ For OpenAI, wrap `openai.OpenAI()` with `wrap_openai`; the call is `wrapped.chat
 
 Each call is reserved against the caps before it is sent, and settled at the usage the provider reports.
 
+Two things to know before the first live call:
+
+- **Only `create` is guarded.** `parse`, `with_raw_response`, `beta`, `batches` and `embeddings` raise `NotGuarded` on the wrapped client. [What the wrapped client has](/docs/add-keel#what-the-wrapped-client-has) lists each method.
+- **A long Anthropic call needs `timeout=`.** With a large `max_tokens` the `anthropic` SDK asks for streaming, which Keel refuses, so the call raises `TimeoutRequired`. Pass `timeout=900` (seconds) to `create`, or use `wrapped.with_options(timeout=900)`.
+
 ## Let Keel build the client
 
 `provider_client()` returns a client for Anthropic, OpenAI or a compatible endpoint, chosen from the environment, to pass as `run(model=...)`.
@@ -35,7 +40,7 @@ Each call is reserved against the caps before it is sent, and settled at the usa
 - **It builds nothing unless `KEEL_ALLOW_NETWORK=1`,** so a key in the environment alone never reaches a provider.
 - **The SDK's own retries are off,** so Keel's retry stops at the cap.
 
-<include cwd lang="python" meta='title="docs/snippets/live_model.py"'>../docs/snippets/live_model.py#provider</include>
+<include cwd lang="python" meta='title="docs/snippets/live_model.py (provider_client)"'>../docs/snippets/live_model.py#provider</include>
 
 <include cwd lang="text" meta='title="Output (without KEEL_ALLOW_NETWORK)"'>../docs/snippets/live_model.provider.out</include>
 
@@ -43,19 +48,34 @@ That is the refusal you get with `KEEL_ALLOW_NETWORK` unset: no client is built 
 
 To go live, start your program with `ANTHROPIC_API_KEY` and `KEEL_ALLOW_NETWORK=1` set for that process only. `KEEL_PROVIDER`, `KEEL_MODEL` and the base URLs are in [Configuration](/docs/reference/configuration).
 
+## Tools on an OpenAI model
+
+`provider_client()` and `wrap_openai` use `gpt-6-luna` unless you name a model. On Chat Completions, OpenAI limits tools on four models:
+
+| Model | A request with tools |
+| --- | --- |
+| [`gpt-6-luna`](https://developers.openai.com/api/docs/models/gpt-6-luna), [`gpt-6-sol`](https://developers.openai.com/api/docs/models/gpt-6-sol) | Keel sends `reasoning_effort="none"`, unless you set one yourself. |
+| [`gpt-6.1-terra`](https://developers.openai.com/api/docs/models/gpt-6.1-terra), [`gpt-6.1-sol`](https://developers.openai.com/api/docs/models/gpt-6.1-sol) | Raises `ToolsRefused`, and nothing is sent. Use `responses.create` on the wrapped client, or another model. |
+
+Both rules are for OpenAI's own host. With another `OPENAI_BASE_URL`, `KEEL_BASE_URL` or client `base_url`, Keel sends the request as you made it: a gateway has its own rules, also for a model of the same name.
+
+OpenAI shut down `gpt-5-mini`, the default before 0.2.0, on 2026-12-11. A new call to it fails, and Keel logs a line that says so. Its stored turns replay as before.
+
 ## Give a price to a model Keel does not know
 
-Keel needs a price to hold a call against a spend cap. What happens for a model id that is not in Keel's price table depends on how the agent runs:
+Keel needs a price to hold a call against a spend cap. A model id has a price when the table lists it, or lists it without its snapshot date (`-20250929`, `-2025-08-07`, `-latest`). No id is priced by the start of its name. The table has the Claude models and OpenAI's text models. What happens for a model id that is not in Keel's price table depends on how the agent runs:
 
 | Your agent | An unknown model id | Give it a price with |
 | --- | --- | --- |
 | A wrapped client | Raises `UnknownPrice` before the call, and nothing is sent. Keel does not guess. | `rates=(input, output)`, in dollars per million tokens |
 | An agent SDK adapter | Raises `UnknownPrice`, and the model is not called. | `priced_as=`, the model id to price the token counts as |
-| A step list | `run()` bills it at the highest rate in the table, so it cannot slip under a cap. | `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK` |
+| A step list | `run()` raises `UnknownPrice` for a client whose `model` is that id, and nothing is sent. A function or a fake needs no price. | `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK` |
+
+**A client you pass to `run()` or `wrap` with no `model` attribute, or a function you pass to `wrap`, names no model.** Keel then holds each call at a guess, $15 per million input tokens and $75 per million output tokens. **The guess can be lower than the real price:** some listed models cost twice as much. Such a call can pass a cap before its real charge is known. Give the client a `model` attribute, or set the two variables.
 
 A wrapped client, first without a price and then with one:
 
-<include cwd lang="python" meta='title="docs/snippets/wrapped_runs.py"'>../docs/snippets/wrapped_runs.py#price</include>
+<include cwd lang="python" meta='title="docs/snippets/wrapped_runs.py (price)"'>../docs/snippets/wrapped_runs.py#price</include>
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/wrapped_runs.price.out</include>
 

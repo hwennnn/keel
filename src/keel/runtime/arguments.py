@@ -34,6 +34,7 @@ from pathlib import PurePath
 from types import SimpleNamespace
 from typing import Any
 
+from keel._checks import signature_of
 from keel.errors import KeelError
 
 # Nesting past this depth has no exact form: a cycle or a very deep body ends there.
@@ -83,7 +84,7 @@ def bound_arguments(
     """
 
     try:
-        signature = inspect.signature(fn)
+        signature = signature_of(fn)
         bound = signature.bind_partial(*args, **kwargs)
     except (TypeError, ValueError):
         return None

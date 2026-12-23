@@ -45,6 +45,7 @@ from keel.runtime.task_steps import step_rows
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, existing_store, prefix_range
 from keel.store.events import Event, EventLog
+from keel.store.patience import rerun
 from keel.store.types import Conn
 
 RETRY_MARK: Final = "retry_from"
@@ -69,6 +70,7 @@ class Cancel(TypedDict):
     note: str | None
 
 
+@rerun
 def cancel_run(
     store: str | os.PathLike[str],
     run_id: str,
@@ -168,6 +170,21 @@ def retry_from(
     if isinstance(only, str):
         raise TypeError("only must be a list of step names, not one string")
     others = None if only is None else sorted({require_text(o, "only") for o in only} - {name})
+    return _mark_retry(store, schema, run, name, others, who, note)
+
+
+@rerun
+def _mark_retry(
+    store: str | os.PathLike[str],
+    schema: str | None,
+    run: str,
+    name: str,
+    others: list[str] | None,
+    who: str,
+    note: str | None,
+) -> RetryMark:
+    """``retry_from``'s one transaction, its arguments checked."""
+
     with open_existing(store, schema) as db, db.transaction() as conn:
         word = operator_status(db, run, conn=conn)
         # A stopped run: its last attempt is over, or a person denied it.
@@ -240,6 +257,7 @@ def record_action(
         )
 
 
+@rerun
 def consume_retry(
     store: Store,
     run_id: str,
