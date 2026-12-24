@@ -30,6 +30,7 @@ from keel.runtime.credentials import (
 from keel.spend.ledger import HoldLost, SpendLedger
 from keel.store.db import Store, open_store
 from keel.store.idempotency import COMPLETED, completed_result, put_completed
+from keel.store.identity import StoreName
 from keel.store.patience import rerun
 from keel.store.traces import TraceLog
 from keel.store.types import Conn
@@ -77,12 +78,14 @@ class TurnHold:
         """Store the reply with ``put`` if the row is still this call's; False when the step
         has a reply already, or the row is another worker's.
 
-        With spend in a second database (``Policy.ledger``) no transaction covers both. The row
-        is checked just before the reply is stored, and the cap layer settles it after.
+        With spend in a second database (``Policy.ledger``) no transaction covers both, and
+        the ledger's write lock is not held while the other database is written. The row is
+        renewed just before the reply is stored, so another worker can take it in between only
+        when that write outlasts a whole lease. The cap layer settles the row after.
         """
 
         try:
-            if (self.ledger.path, self.ledger.schema) == (str(db.path), db.schema):
+            if _same_database(self.ledger, db):
                 incoming, outgoing, price = self.usage(completion)
                 self.settled = self.ledger.finish(
                     self.row_id,
@@ -100,6 +103,19 @@ class TurnHold:
             pass
         self.lost = True
         return False
+
+
+def _same_database(ledger: SpendLedger, db: Store) -> bool:
+    """True when the ledger and the store are surely one database, however each was named: a
+    relative path, a link, another spelling of one Postgres URL. Two URLs are one database
+    only when each writes its host, port and database itself and they are equal
+    (``StoreName.surely_same``); the same text twice is one name. Everything else is two
+    databases: the reply then goes to the store's own, never into the ledger's."""
+
+    if (ledger.path, ledger.schema) == (str(db.path), db.schema):
+        return True
+    named = StoreName.of(db.path, db.schema)
+    return StoreName.of(ledger.path, ledger.schema).surely_same(named)
 
 
 # What the cap layer holds for this call; None for a call with no step, or with no cap layer.

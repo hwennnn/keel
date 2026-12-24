@@ -181,7 +181,9 @@ Limits:
   A connection lost there raises `StoreUnavailable` and stores nothing of the block
   (`tests/store/test_lost_transaction.py::test_nothing_after_a_loss_the_caller_caught_is_stored`).
 - With spend in a second database (`Policy(ledger=...)`) no transaction covers a wrapped turn's
-  reply and its charge. One cut between the two may be charged twice, never less than it cost.
+  reply and its charge. A turn whose row another worker takes between the two is charged twice,
+  never less than it cost, and three times for two calls when that worker called too. The row is
+  renewed just before the reply is stored, so this needs that one write to outlast a whole lease.
 - Without a `reconcile`, a tool whose process died after the write and before the checkpoint
   writes again. Send `current_step_key()` to a system that dedupes on it.
 - A lease is a promise about time, and a stopped process does not see time pass. A worker
@@ -227,9 +229,18 @@ Limits:
   without the id, or with the id of another request, run or tenant, is refused and stores
   nothing, from Python, the CLI, HTTP, the dashboard and Temporal
   (`tests/tools/test_approvals.py::test_no_surface_takes_a_decision_without_the_exact_current_id`).
-- An approval holds only for what its approver was shown. A rerun of an earlier step, or a
-  changed earlier output the tool reads, asks again, and a decision on a request asked again
-  meanwhile is refused.
+- An approval holds only for what its approver was shown. A tool step that runs again, or a
+  changed earlier output the tool reads, asks its approval again (`Tool(approval=)`), and a
+  decision on a request asked again meanwhile is refused. An approval step whose `shows=`
+  changed asks again while a step after it is left to run.
+- An approval step that was approved keeps its decision once every step after it is finished
+  and kept, also when what it shows changed since: a decision could stop nothing. After
+  `retry_from` it is asked again when a step after it runs again or never finished. When it
+  keeps its decision, an `approval_kept` event names the earlier steps that ran again since,
+  and naming the step in the retry is refused. One that was denied, timed out or never
+  decided is asked again when the retry names it. An approval that is asked takes a yes or a
+  no, and a no after a retry names the later steps that had already run
+  (`tests/run/test_retry_from.py::test_an_approval_keeps_its_decision_when_every_step_behind_it_is_kept`).
 - `durable_tool(approval=)` and `wait_for_approval` in a loop ask once per call, and bind the
   decision to the exact arguments the call runs with, defaults filled in. A value with no exact
   form is refused before anything is asked. The arguments are stored as the call runs with

@@ -85,6 +85,67 @@ class ProviderCompletion:
         return completion
 
 
+def _not_text(response: object) -> None:
+    """Raise ``ValueError`` for a reply the provider's SDK handed back as plain text.
+
+    The SDKs return the body as it came when the reply does not say it is JSON, as an error
+    page from a gateway does not. Read on, it has no fields and would pass for an empty reply.
+    """
+
+    if isinstance(response, (str, bytes)):
+        text = response.decode(errors="replace") if isinstance(response, bytes) else response
+        shown = text[:200] + ("..." if len(text) > 200 else "")
+        raise ValueError(
+            f"The provider's reply is not JSON, so it holds no message: {shown!r}. The request "
+            "was sent and stays charged at its estimate. Check the base URL, and any gateway "
+            "or proxy between this process and the provider."
+        )
+
+
+def _holds_a_message(response: object, field: str) -> None:
+    """Raise ``ValueError`` for a JSON reply that is an error object, or has no ``field``.
+
+    A gateway can answer ``200`` with ``{"error": ...}``. Read on, it has no message and
+    would pass for an empty reply.
+    """
+
+    error = getattr(response, "error", None)
+    if not error and getattr(response, field, None) is not None:
+        return
+    said = f"it is an error object: {str(error)[:200]!r}" if error else f"it has no {field!r}"
+    raise ValueError(
+        f"The provider's reply holds no message: {said}. The request was sent and stays "
+        "charged at its estimate. Check the base URL, and any gateway or proxy between this "
+        "process and the provider."
+    )
+
+
+# The stop reasons that say the output limit ended the reply: Messages, Chat Completions and
+# Responses.
+CUT_AT_LIMIT = frozenset({"max_tokens", "length", "max_output_tokens"})
+
+
+def refuse_cut_empty(completion: Completion) -> Completion:
+    """Return ``completion``; raise ``ValueError`` when the output limit ended it before any
+    text or tool call.
+
+    Such a reply would read as an empty answer and the step as done. A model that reasons
+    first spends the limit on that. A cut reply that has text is returned as it is.
+    """
+
+    if completion.stop_reason not in CUT_AT_LIMIT or completion.content or completion.tool_calls:
+        return completion
+    made = completion.output_tokens
+    at = f" at {made:,} output tokens" if isinstance(made, int) and made > 0 else ""
+    raise ValueError(
+        f"The model's reply was cut{at} by its output limit, before any text or tool call "
+        f"(stop reason {completion.stop_reason!r}). The call is charged for what it used and "
+        "is not sent again by itself. Raise the limit: KEEL_MAX_OUTPUT_TOKENS, or the call's "
+        "own limit when it sets one. Then run the step again with `keel runs retry RUN STEP` "
+        "or retry_from: started again without that, the run reads this stored reply."
+    )
+
+
 def anthropic_completion(
     response: object,
     *,
@@ -99,8 +160,13 @@ def anthropic_completion(
     input price, and written tokens the reply does not split are priced at the 1-hour rate.
     Cache reads (``cache_read_input_tokens``) cost the model's cached price in the table, or
     ``CACHE_READ`` times the input price for a model it does not list.
+
+    Raises:
+        ValueError: The response is text or an error object, or has no ``content``.
     """
 
+    _not_text(response)
+    _holds_a_message(response, "content")
     texts: list[str] = []
     calls: list[ToolCall] = []
     for block in getattr(response, "content", None) or []:
@@ -149,14 +215,15 @@ def openai_completion(
     and are priced at the model's own cache rates.
 
     Raises:
-        ValueError: The response has no choices.
+        ValueError: The response has no choices, its choice has no message, or it is text.
     """
 
+    _not_text(response)
     choices = getattr(response, "choices", None)
     if not choices:
         raise ValueError("OpenAI response had no choices")
-    choice = choices[0]
-    message = choice.message
+    _holds_a_message(choices[0], "message")
+    message = choices[0].message
     calls: list[ToolCall] = []
     for call in getattr(message, "tool_calls", None) or []:
         function = call.function
@@ -199,8 +266,13 @@ def openai_responses_completion(
     ``input_tokens`` is the input count, and a missing usage block is not ``$0``. Tokens read
     from and written to the cache (``input_tokens_details``) are in that count, and are priced
     at the model's own cache rates.
+
+    Raises:
+        ValueError: The response is text or an error object, or has no ``output``.
     """
 
+    _not_text(response)
+    _holds_a_message(response, "output")
     texts: list[str] = []
     calls: list[ToolCall] = []
     for item in getattr(response, "output", None) or []:

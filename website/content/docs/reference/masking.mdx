@@ -140,7 +140,7 @@ Broad masking masks what the approval view masks, then three more things, and no
 Other details:
 
 - In a header, the masked token runs up to whitespace, a quote, a comma, `;`, `}` or the end of the line.
-- Text inside JSON text (a header after an escaped newline, a value quoted `\"...\"`) is read the same way, and the JSON still parses after masking.
+- Text inside JSON text (a header after an escaped newline, a value quoted `\"...\"`) is read the same way, and the JSON still parses after masking. So is JSON text kept as a string inside JSON text, up to seven times over: a value quoted `\\\"...\\\"` and deeper. Text quoted eight times or more is shown. The quoted parameters of an `Authorization` header are read at each depth too.
 - The rule reads a text in one pass, so its cost grows with the text's length and no more.
 
 ### The URL password rule

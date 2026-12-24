@@ -16,14 +16,14 @@ import hashlib
 import re
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from keel.errors import NoCatalog as NoCatalog
 from keel.errors import SchemaMismatch as SchemaMismatch
-from keel.store.dialect import missing_relation, units_sql, utc_day
+from keel.store.dialect import units_sql, utc_day
 from keel.store.names import check_ident, quote_ident
 from keel.store.types import Conn, Cursor, Params, RawConn
 
@@ -435,7 +435,17 @@ _NEW_STORE = (
 )
 
 
-def _has_catalog(conn: Conn, postgres: bool, schema: str, tables: set[str]) -> bool:
+# One read: the statement and its parameters in, every row out.
+_Fetch = Callable[[str, Params], Sequence[Any]]
+
+
+def _fetch(conn: Conn) -> _Fetch:
+    """``conn`` as the one read the catalog checks make."""
+
+    return lambda sql, params: conn.execute(sql, params).fetchall()
+
+
+def _has_catalog(fetch: _Fetch, postgres: bool, schema: str, tables: set[str]) -> bool:
     """Return whether the store has Keel's ``schema_migrations`` table.
 
     Raises ``SchemaMismatch`` for one that holds a table of the catalog's name that is not
@@ -452,13 +462,13 @@ def _has_catalog(conn: Conn, postgres: bool, schema: str, tables: set[str]) -> b
 
     if "schema_migrations" in tables:
         if postgres:
-            rows = conn.execute(
+            rows = fetch(
                 "SELECT column_name AS name FROM information_schema.columns "
                 "WHERE table_schema = ? AND table_name = 'schema_migrations'",
                 (schema,),
-            ).fetchall()
+            )
         else:
-            rows = conn.execute("PRAGMA table_info(schema_migrations)").fetchall()
+            rows = fetch("PRAGMA table_info(schema_migrations)", ())
         if "applied_at" in {str(row["name"]) for row in rows}:
             return True
         taken = ["schema_migrations"]
@@ -612,7 +622,7 @@ def _create_postgres(conn: Conn, schema: str, changes: Changes, *, repair: bool)
         # EXISTS fails for a writer or reader role, which has only USAGE on the schema.
         found = conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = ?", (schema,))
         if found.fetchone() is None:
-            _refuse_catalog_elsewhere(conn, schema)
+            _refuse_catalog_elsewhere(_fetch(conn), schema)
             conn.execute(f"CREATE SCHEMA IF NOT EXISTS {quoted}")
         conn.execute(f"SET search_path TO {quoted}")
         _apply(conn, changes=changes, postgres=True, schema=schema, repair=repair)
@@ -624,8 +634,8 @@ def _create_postgres(conn: Conn, schema: str, changes: Changes, *, repair: bool)
 
 
 def _apply(conn: Conn, *, changes: Changes, postgres: bool, schema: str, repair: bool) -> None:
-    tables = _tables(conn, postgres, schema)
-    if not _has_catalog(conn, postgres, schema, tables):
+    tables = _tables(_fetch(conn), postgres, schema)
+    if not _has_catalog(_fetch(conn), postgres, schema, tables):
         conn.execute(MIGRATIONS_DDL)
     applied = _applied(conn)
     _refuse_unknown(applied)
@@ -808,24 +818,41 @@ def _build_indexes_first(conn: CatalogConn, schema: str) -> list[str]:
 
 
 class _Fetches(Protocol):
-    def fetchall(self, sql: str) -> Any: ...
+    def fetchall(self, sql: str, params: Params = ()) -> Any: ...
 
 
-def refuse_unreadable(reader: _Fetches) -> None:
-    """Refuse to read a store whose catalog this Keel does not know, as a write would.
+def refuse_unreadable(reader: _Fetches, *, postgres: bool, schema: str | None) -> None:
+    """Refuse to read a store this Keel would not write, with the error a write gets.
 
     A read path calls it once after it opens the store. A store at another catalog version
-    may keep its rows in a form this one would misread, so it raises the same
-    ``SchemaMismatch`` a write gets. A database with no catalog table reads as empty.
+    may keep its rows in a form this one would misread, and tables that are not this
+    catalog (the ``keel_`` prefix, a catalog table with no ``schema_migrations``, another
+    tool's ``schema_migrations``) hold nothing this Keel reads: both raise the
+    ``SchemaMismatch`` a write raises. So does the default Postgres schema while it does not
+    exist and ``public`` holds a store. A database with no table of the catalog's names
+    reads as empty.
+
+    On Postgres a role sees only the tables it has a right on. A catalog that is there and
+    hidden from this role is read all the same, so the database's own error names the right
+    that is missing: the store is neither empty nor another tool's.
     """
 
-    try:
-        rows = reader.fetchall("SELECT version FROM schema_migrations")
-    except Exception as err:
-        if missing_relation(err):
-            return
-        raise
-    _refuse_unknown({int(row["version"]) for row in rows})
+    fetch = reader.fetchall
+    where = schema or "keel"
+    tables = _tables(fetch, postgres, where)
+    if postgres and "schema_migrations" not in tables:
+        hidden = fetch(
+            "SELECT 1 FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = ? AND c.relname = 'schema_migrations' AND c.relkind = 'r'",
+            (where,),
+        )
+        if hidden:
+            fetch(f"SELECT version FROM {quote_ident(where, 'schema')}.schema_migrations", ())
+    if _has_catalog(fetch, postgres, where, tables):
+        rows = fetch("SELECT version FROM schema_migrations", ())
+        _refuse_unknown({int(row["version"]) for row in rows})
+    elif postgres and not fetch("SELECT 1 FROM pg_namespace WHERE nspname = ?", (where,)):
+        _refuse_catalog_elsewhere(fetch, where)
 
 
 def _refuse_unknown(applied: set[int]) -> None:
@@ -848,8 +875,8 @@ def _refuse_unknown(applied: set[int]) -> None:
 
 
 def _verify(conn: Conn, postgres: bool, schema: str) -> None:
-    tables = _tables(conn, postgres, schema)
-    if not _has_catalog(conn, postgres, schema, tables):
+    tables = _tables(_fetch(conn), postgres, schema)
+    if not _has_catalog(_fetch(conn), postgres, schema, tables):
         raise NoCatalog(
             "missing table schema_migrations: this store has no catalog yet. "
             "Run `keel migrate --mode create` on it as its migrator to create one."
@@ -874,7 +901,7 @@ def _applied(conn: Conn) -> set[int]:
     return {int(row["version"]) for row in rows}
 
 
-def _refuse_catalog_elsewhere(conn: Conn, schema: str) -> None:
+def _refuse_catalog_elsewhere(fetch: _Fetch, schema: str) -> None:
     """Refuse to create the default ``keel`` catalog while ``public`` holds a Keel store.
 
     A store kept in ``public`` (or under ``keel_`` table names) and opened without
@@ -885,10 +912,11 @@ def _refuse_catalog_elsewhere(conn: Conn, schema: str) -> None:
 
     if schema != "keel":
         return
-    rows = conn.execute(
+    rows = fetch(
         "SELECT DISTINCT table_schema FROM information_schema.tables "
-        "WHERE table_name IN ('run_fence', 'keel_run_fence') AND table_schema = 'public'"
-    ).fetchall()
+        "WHERE table_name IN ('run_fence', 'keel_run_fence') AND table_schema = 'public'",
+        (),
+    )
     found = sorted(str(row["table_schema"]) for row in rows)
     if found:
         raise SchemaMismatch(
@@ -898,13 +926,13 @@ def _refuse_catalog_elsewhere(conn: Conn, schema: str) -> None:
         )
 
 
-def _tables(conn: Conn, postgres: bool, schema: str) -> set[str]:
+def _tables(fetch: _Fetch, postgres: bool, schema: str) -> set[str]:
     if postgres:
-        rows = conn.execute(
+        rows = fetch(
             "SELECT table_name FROM information_schema.tables "
             "WHERE table_schema = ? AND table_type = 'BASE TABLE'",
             (schema,),
-        ).fetchall()
+        )
         return {str(row["table_name"]) for row in rows}
-    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    rows = fetch("SELECT name FROM sqlite_master WHERE type = 'table'", ())
     return {str(row["name"]) for row in rows}

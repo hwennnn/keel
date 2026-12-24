@@ -1,9 +1,59 @@
 ---
-title: Upgrade from 0.1
-description: What to check before you move from Keel 0.1.x to 0.2.0, how to upgrade, and every change you may have to act on.
+title: Upgrade
+description: What to check before you move Keel to a new minor release, how to upgrade, and every change you may have to act on. From 0.2 to 0.3, and from 0.1 to 0.2.
 ---
 
-After this page your 0.1.x agent runs on 0.2.0, with its store and its runs. The store stays at catalog 19 and gets a new table, `spend_total`, with a small helper table on SQLite. SQLite needs nothing from you. Postgres needs [two commands](#upgrade).
+After this page your agent runs on the new release, with its store and its runs. Read the section for the release you leave. From 0.1.x, do [0.1 to 0.2](#from-01-to-02) first, then come back here.
+
+## From 0.2 to 0.3
+
+The store does not change: catalog 19, no new table, nothing to migrate. 0.2.0 continues a store 0.3.0 wrote.
+
+```bash
+pip install --upgrade "keel-runtime>=0.3,<0.4"
+```
+
+Upgrade the package on every worker and restart them. Before you do, look for the rows that name something you use. The [changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md) has every change.
+
+### Model calls
+
+| Change | What to do |
+| --- | --- |
+| A reply that was cut at its output limit and has neither text nor a tool call raises `ValueError`, and the run reads `failed`. It read as an empty answer. The call is charged once and is not sent again by itself. | Set `KEEL_MAX_OUTPUT_TOKENS` higher, or pass a larger `max_output_tokens`, then run the step again with `keel runs retry RUN STEP --by NAME`. A model that reasons at length first needs room for that too. |
+| `provider_client()` sends an output limit on OpenAI and compatible endpoints: the request's `max_output_tokens`, else `KEEL_MAX_OUTPUT_TOKENS`, else 4,096 tokens. It sent none. | Set `KEEL_MAX_OUTPUT_TOKENS` if your replies are longer. A cut reply that has text is returned as it is. |
+| Such a call reserves 4,096 output tokens before it runs, where it reserved 1,024. | Raise a spend cap that only just fit a call, or set `KEEL_MAX_OUTPUT_TOKENS` lower. |
+| A `200` reply whose JSON is an error object, or has no message, raises on Claude, Chat Completions and Responses. It read as an empty answer. | Nothing. Look at the endpoint or proxy that sent it. |
+
+### Reading a store
+
+| Change | What to do |
+| --- | --- |
+| A read of a store that a write refuses raises `SchemaMismatch`. Such a store read as empty: `list_runs` gave `[]`. `keel runs` exits 1 and `keel serve` answers `503`. | Catch `SchemaMismatch` where you read a store another Keel may have written, and fix the `--store` or `--schema`. |
+| On Postgres, a role with no right on the store's schema gets `permission denied for schema`. It read a full store as empty. | Run `keel grants --apply` for the role. |
+
+### Approvals and retries
+
+| Change | What to do |
+| --- | --- |
+| An approval step that was approved keeps its decision while every step after it is finished and kept. It was asked again, and a no then ended the run `denied` beside writes that were done. | Nothing. An `approval_kept` event records it, and the report shows it. |
+| `retry_from` with `only=` that names such an approval raises `RetryRefused`. | To have it decided again, name the steps to run again in `only=`, or omit `only=`. An approval with no step after it is still asked when you name it. |
+| A no after a retry ends the run `denied`, and the reason names the later steps that had already run. | Read `ApprovalDenied.ran_before` if you act on a denial. |
+
+A retry that 0.2.0 itself marked and that has not started yet follows the same rule after the upgrade: an approved approval it names in `only=` is not asked again when every later step is kept.
+
+### Run ids and `keel serve`
+
+| Change | What to do |
+| --- | --- |
+| A new run may not be named `.` or `..`. | Give it another id. A run already stored under such a name has no page a browser can open: read, approve, cancel, retry and prune it with `keel runs` or from Python. |
+| `POST /runs/<id>/label`, `retry`, `cancel`, `pause` and `resume` answer `400` for a field they do not take. A misspelt field was dropped. | Fix the field name in your client. |
+| `keel serve` answers `400` and closes the connection when a request gives `Content-Length` twice or in a folded or misspelt header. | Fix the client or the proxy in front. |
+
+To go back, install 0.2.0 again: it continues the same store.
+
+## From 0.1 to 0.2
+
+After the next three sections your 0.1.x agent runs on 0.2.0, with its store and its runs. The store stays at catalog 19 and gets a new table, `spend_total`, with a small helper table on SQLite. SQLite needs nothing from you. Postgres needs [two commands](#upgrade).
 
 ## Before you upgrade
 
@@ -80,7 +130,7 @@ Decide the request, and start the run again on 0.1.x until it reads `done`. For 
 
 - **Not started on 0.2.0 yet:** `keel runs cancel RUN --by NAME` cancels either kind.
 - **A digit id, already run on 0.2.0:** the same command clears it. It reads `cancelled`, though its work was done.
-- **An `id-` step, already run on 0.2.0:** nothing clears it. The run is finished, so cancel refuses it, and it reads `waiting` for good. `keel runs tick` starts it each time, which repeats no call and costs nothing.
+- **An `id-` step, already run on 0.2.0:** the same command clears it too, and it reads `cancelled`. Keel 0.2.0 itself refuses this cancel, because the run is finished: there it reads `waiting` for good, and `keel runs tick` starts it each time, which repeats no call and costs nothing.
 
 </Step>
 <Step title="Check your model ids">

@@ -1,6 +1,6 @@
 $ keel runs list
-email-ana  done  reserved $0.00  settled $0.02  cap $0.10
-email-ben  done  reserved $0.00  settled $0.02  cap $0.10
-email-cy  denied  reserved $0.00  settled $0.02  cap $0.10
-email-di  denied  reserved $0.00  settled $0.00  cap $0.10
-email-ed  failed (stopped by a spend cap)  reserved $0.00  settled $0.00  cap $0.10
+email-ana  done  reserved $0.00  settled $0.02  cap $0.10  last under a minute ago
+email-ben  done  reserved $0.00  settled $0.02  cap $0.10  last under a minute ago
+email-cy  denied  reserved $0.00  settled $0.02  cap $0.10  last under a minute ago
+email-di  denied  reserved $0.00  settled $0.00  cap $0.10  last under a minute ago
+email-ed  failed (stopped by a spend cap)  reserved $0.00  settled $0.00  cap $0.10  last under a minute ago

@@ -33,6 +33,7 @@ from keel.errors import (
 from keel.runtime.control import (
     ConnReader,
     fence_done_run,
+    refuse_new_dots,
     refuse_other_schema,
     stored_task,
     view_run,
@@ -41,7 +42,7 @@ from keel.runtime.control import (
 from keel.runtime.keys import check_name, check_run_id, packed, signal_key, wait_key
 from keel.runtime.tool_run import ToolRun, stopping, tool_run
 from keel.store.db import Store
-from keel.store.dialect import KEY_STARTS, prefix_range, store_path
+from keel.store.dialect import KEY_STARTS, missing_relation, prefix_range, store_path
 from keel.store.idempotency import put_completed
 from keel.store.patience import rerun
 from keel.store.readonly import open_readonly
@@ -522,16 +523,22 @@ def due_waits(
 
     Nothing else wakes a waiting run: start each one again to take the signal or the timeout.
     A paused run is not due. A
-    cancelled run is never due, and a missing SQLite file raises ``UnknownStore``. ``now``
+    cancelled run is never due, a store with no Keel tables yet has none, and a missing
+    SQLite file raises ``UnknownStore``. ``now``
     defaults to the UTC wall clock; ``schema`` names the Postgres schema, as in ``run()``.
     """
 
     with open_readonly(store, schema=schema) as reader:
-        rows = reader.fetchall(
-            "SELECT key, status, result, lease_expires_at FROM idempotency "
-            "WHERE key LIKE ? OR key LIKE ? OR key LIKE ?",
-            ("%:wait:%", "%:signal:%", "%:cancel"),
-        )
+        try:
+            rows = reader.fetchall(
+                "SELECT key, status, result, lease_expires_at FROM idempotency "
+                "WHERE key LIKE ? OR key LIKE ? OR key LIKE ?",
+                ("%:wait:%", "%:signal:%", "%:cancel"),
+            )
+        except Exception as err:
+            if not missing_relation(err):
+                raise
+            return []
     bodies = {row["key"]: _parse_quietly(row) for row in rows}
     now = now or utcnow()
     due: set[str] = set()
@@ -579,6 +586,7 @@ def resolve_run(
     # Not remembered: the next call starts at the index a new process would, so a resume finds
     # the stored row.
     refuse_other_schema("a wait outside run()")
+    refuse_new_dots(path, run)
     return ToolRun(path, run)
 
 

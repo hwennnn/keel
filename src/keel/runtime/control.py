@@ -23,19 +23,21 @@ from keel._checks import as_utc
 from keel._clock import utcnow
 from keel._scope import local_table
 from keel.api import OperatorState, Stored
-from keel.errors import Fenced, InputMismatch, RunCancelled, RunPruned, WrapError
+from keel.errors import Fenced, InputMismatch, RunCancelled, RunPruned, UnknownStore, WrapError
 from keel.llm.step_bind import current as current_live_step
 from keel.policy import Policy
 from keel.runtime.credentials import scrub_result, store_text
-from keel.runtime.keys import body as _row_body
 from keel.runtime.keys import (
+    DOT_IDS,
     check_run_id,
     is_tool_call,
     pruned_key,
+    refuse_dots,
     wait_key,
     wait_name,
     when_key,
 )
+from keel.runtime.keys import body as _row_body
 from keel.runtime.pause_marks import Pause, as_pause, pause_words, run_pause_key, tenant_pause_key
 from keel.runtime.task_steps import admit_steps
 from keel.spend.caps import TENANT_HEAD, cap_window, tenant_key
@@ -111,7 +113,9 @@ class TaskView(TypedDict):
     """A run's ``{run}:task`` mark; see ``task_view``.
 
     ``steps`` is the step list of the run's last start, in order, and ``waits`` names its
-    ``Step(wait=True)`` steps. ``host`` is what starts the run's attempts: ``HOST_TEMPORAL``
+    ``Step(wait=True)`` steps. ``checks`` and ``approvals`` name its check and approval
+    steps, or are None in a mark that 0.2.0 or an earlier version stored, which kept neither.
+    ``host`` is what starts the run's attempts: ``HOST_TEMPORAL``
     once a Temporal worker has started one, else ``""`` (the caller's own process, ``tick``
     or ``keel serve``). ``task_view`` always gives it; the stored mark has it only when set.
     """
@@ -121,6 +125,8 @@ class TaskView(TypedDict):
     input: Stored
     steps: list[str]
     waits: list[str]
+    checks: NotRequired[list[str] | None]
+    approvals: NotRequired[list[str] | None]
     host: NotRequired[str]
 
 
@@ -950,6 +956,9 @@ def _admit_task(conn: Conn, run: str, task: TaskView, now: datetime) -> None:
     if tenant is not None:
         admit_steps(conn, run, stored["steps"], task["steps"])
     listed: dict[str, Any] = {"steps": list(task["steps"]), "waits": task["waits"]}
+    for kind in ("checks", "approvals"):
+        if task.get(kind) is not None:
+            listed[kind] = task[kind]
     if task.get("host"):
         # Kept from then on: a later start from another host does not take the run back.
         listed["host"] = task["host"]
@@ -1029,6 +1038,31 @@ def admit_input(conn: Conn, run: str, given: Stored) -> Stored | None:
 # a step: a run refused when it opened did nothing, so a start with another input or tenant
 # replaces it (``_admit_task``) instead of being refused with ``InputMismatch``.
 UNTOUCHED = "untouched"
+
+
+def refuse_new_dots(store: object, run: str, *, schema: str | None = None) -> None:
+    """Raise ``ValueError`` when ``run`` is ``.`` or ``..`` and the store holds no such run.
+
+    Every start asks: ``run()``, ``wrap``, and a ``durable_tool`` or a wait outside both. A
+    run stored under such a name before the rule starts again, so a retry of it still runs.
+    ``store`` is a path or a URL, read without creating it; anything else holds no run.
+    """
+
+    if run not in DOT_IDS:
+        return
+    known = False
+    if isinstance(store, (str, os.PathLike)) and store not in ("", ":memory:"):
+        try:
+            reader = open_readonly(existing_store(store, "run"), schema=schema)
+        except UnknownStore:
+            reader = None
+        if reader is not None:
+            try:
+                known = run_known(reader, run)
+            finally:
+                reader.close()
+    if not known:
+        refuse_dots(run)
 
 
 def untouched(store: Reader, run_id: str) -> bool:
@@ -1403,13 +1437,15 @@ def task_view(mark: object) -> TaskView:
     if not isinstance(mark, dict) or mark.get("kind") != "task":
         return {"name": "", "tenant": "", "input": {}, "steps": [], "waits": [], "host": ""}
     given, steps = mark.get("input"), mark.get("steps")
-    waits = mark.get("waits")
+    waits, checks, approvals = mark.get("waits"), mark.get("checks"), mark.get("approvals")
     return {
         "name": str(mark.get("name") or ""),
         "tenant": str(mark.get("tenant") or ""),
         "input": given if isinstance(given, dict) else {},
         "steps": [str(step) for step in steps] if isinstance(steps, list) else [],
         "waits": [str(step) for step in waits] if isinstance(waits, list) else [],
+        "checks": [str(step) for step in checks] if isinstance(checks, list) else None,
+        "approvals": [str(step) for step in approvals] if isinstance(approvals, list) else None,
         "host": str(mark.get("host") or ""),
     }
 

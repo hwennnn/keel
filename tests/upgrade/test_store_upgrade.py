@@ -38,7 +38,16 @@ _ROOT = Path(__file__).resolve().parents[2]
 _SCENARIO = Path(__file__).with_name("scenario.py")
 
 # Every version on PyPI. The release checklist adds each one here once it is released.
-RELEASED = ("0.1.0", "0.1.1")
+RELEASED = ("0.1.0", "0.1.1", "0.2.0")
+
+
+def _from_0_1(version: str) -> bool:
+    """True for the versions whose stores differ from this checkout's in what only they did:
+    0.1.x kept no spend totals, gave two approvals another name, called another OpenAI model
+    when none was named, and settled a call in a transaction after its outcome."""
+
+    return version.startswith("0.1.")
+
 
 # The leases the killed runs held are over after this many seconds.
 _LEASE_OVER = 3.0
@@ -229,6 +238,15 @@ def old(written: Case, tmp_path: Path):
     _drop(case.store)
 
 
+@pytest.fixture
+def old_0_1(old: Case) -> Case:
+    """``old``, for a test of what only a store 0.1.x wrote shows (``_from_0_1``)."""
+
+    if not _from_0_1(old.version):
+        pytest.skip(f"{old.version} does here what this checkout does")
+    return old
+
+
 @_needs_pypi
 def test_every_run_reads_the_same_status_spend_and_waits(old: Case) -> None:
     assert {run: found["status"] for run, found in old.read.items()} == _RUNS
@@ -240,14 +258,18 @@ def test_every_run_reads_the_same_status_spend_and_waits(old: Case) -> None:
 @_needs_pypi
 def test_every_run_goes_on_and_no_mail_is_sent_twice(old: Case) -> None:
     found = CHECKOUT.act("proceed", old)
-    _asked_again(found)
+    renamed = _from_0_1(old.version)
+    if renamed:
+        _asked_again(found)
+    else:
+        _asked_once(found)
     assert [name for name, got in found.items() if "raised" in got] == []
     # A finished model call is read from the old store, not made again.
     calls = {name: got["model_calls"] for name, got in found.items() if "model_calls" in got}
     assert calls == {
         "done": 0,
         "approval": 1,
-        "digits-again": 1,
+        "digits-again" if renamed else "digits": 1,
         "failed": 1,
         "killed": 1,
         "killed-call": 2,
@@ -255,7 +277,7 @@ def test_every_run_goes_on_and_no_mail_is_sent_twice(old: Case) -> None:
     after = CHECKOUT.act("read", old)
     # north-2 is still over its tenant's cap. digits and steps-id: the known limits below.
     not_done = {run for run, got in after.items() if got["status"] != "done"}
-    assert not_done == {"north-2", "digits", "steps-id"}
+    assert not_done == {"north-2", *(("digits", "steps-id") if renamed else ())}
     for run in ("steps-approval", "steps-tool-approval", "steps-signal", "steps-failed"):
         assert after[run]["charged_usd"] == pytest.approx(0.02), run
     for run in ("steps-id", "steps-killed"):
@@ -282,9 +304,18 @@ def _asked_again(found: dict, *, back: bool = False) -> None:
         assert got == (asked[::-1] if back else asked), run
 
 
+def _asked_once(found: dict) -> None:
+    """Both versions give the two calls one name, so one answer lets each run."""
+
+    assert "digits-again" not in found and "steps-id-again" not in found
+    assert found["digits"].pop("step") == "review.send.id-7"
+    assert found["steps-id"].pop("step") == "review.send.id-send"
+    assert found["steps-id"]["status"] == "done"
+
+
 @_needs_pypi
 def test_known_limit_a_run_asked_under_the_old_name_of_an_all_digit_id_reads_waiting(
-    old: Case,
+    old_0_1: Case,
 ) -> None:
     """0.1.x named the approval of call id ``7`` ``review.send.7``, the name of the tool's
     eighth call with no id. 0.2.0 names it ``review.send.id-7`` and asks again. It does not
@@ -293,6 +324,7 @@ def test_known_limit_a_run_asked_under_the_old_name_of_an_all_digit_id_reads_wai
     finishes its work, reads ``waiting`` and costs nothing more. ``keel runs cancel`` ends it.
     The compatibility page and the 0.2.0 upgrade notes say so."""
 
+    old = old_0_1
     proceeded = CHECKOUT.act("proceed", old)
     assert proceeded["digits-again"]["text"] == "Sent."
     assert old.sent()["digits"] == 1
@@ -324,13 +356,15 @@ def test_known_limit_a_run_asked_under_the_old_name_of_an_all_digit_id_reads_wai
 
 @_needs_pypi
 def test_known_limit_a_step_named_id_whose_tool_asks_is_asked_again_and_reads_waiting(
-    old: Case,
+    old_0_1: Case,
 ) -> None:
     """0.1.x named the approval of the step ``id-send`` ``review.send.send``, the name the
     step ``send`` has. 0.2.0 names it ``review.send.id-send``, asks again and leaves the old
-    request open, as for an all-digit call id. The run finishes, so ``keel runs cancel`` has
-    nothing to cancel, and it goes on reading ``waiting``. Cancelled before it is started on
-    0.2.0, it reads ``cancelled``. The compatibility page and the upgrade notes say so."""
+    request open, as for an all-digit call id. The run finishes and goes on reading
+    ``waiting`` until ``keel runs cancel`` ends it, as it does before the run is started on
+    0.2.0. The compatibility page and the upgrade notes say so."""
+
+    old = old_0_1
 
     def cancel() -> str:
         said = CHECKOUT.run(
@@ -346,8 +380,9 @@ def test_known_limit_a_step_named_id_whose_tool_asks_is_asked_again_and_reads_wa
     assert [start["status"] for start in ticked["starts"]] == ["done"] * 3
     assert [start["replayed"] for start in ticked["starts"]] == [["draft", "id-send", "note"]] * 3
     assert {start["charged_usd"] for start in ticked["starts"]} == {before["charged_usd"]}
-    assert "is finished. It was not cancelled" in cancel()
-    assert CHECKOUT.act("read", old)["steps-id"] == before
+    assert "is finished. It was not cancelled" not in cancel()
+    assert CHECKOUT.act("read", old)["steps-id"]["status"] == "cancelled"
+    assert CHECKOUT.act("ticks", old)["steps-id"] == {"rounds": [[], [], []], "starts": []}
     assert old.sent()["steps-id"] == 1
 
 
@@ -363,13 +398,14 @@ def test_a_run_that_would_be_asked_again_can_be_cancelled_before_it_is_started(o
 
 @_needs_pypi
 def test_known_limit_an_approval_0_1_stored_lets_the_twin_call_run_unasked(
-    old: Case, released
+    old_0_1: Case, released
 ) -> None:
     """0.1.x asks for call id ``0`` and for the first call with no id under one name, and so
     for the steps ``id-a`` and ``a``: one approval let both run when tool and arguments are
     the same. 0.2.0 asks for each. It cannot tell whose a stored approval is, so one that
     0.1.x stored still lets the twin run. The upgrade guide says to cancel such a run."""
 
+    old = old_0_1
     asked = released(old.version).act("twins_ask", old)
     assert asked == {"calls": "review.send.0", **dict.fromkeys(("steps", "steps-other"), _TWIN)}
     found = CHECKOUT.act("twins_go_on", old)
@@ -401,11 +437,12 @@ def test_a_run_started_on_this_version_asks_for_both_twins(old: Case) -> None:
 
 @_needs_pypi
 def test_an_openai_run_with_no_model_named_goes_on_under_the_new_default(
-    old: Case, released
+    old_0_1: Case, released
 ) -> None:
     """0.1.x called ``gpt-5-mini`` when none was named. What it stored replays as it was, and
     the next call goes to the new default."""
 
+    old = old_0_1
     was, now = "gpt-5-mini", "gpt-6-luna"
     first = released(old.version).act("openai_start", old)
     assert first["chat"] == first["responses"] == {"models": [was], "calls": 1}
@@ -424,11 +461,12 @@ def test_an_openai_run_with_no_model_named_goes_on_under_the_new_default(
 
 @_needs_pypi
 def test_a_crashed_call_on_the_old_default_is_taken_over_by_the_new_one(
-    old: Case, released
+    old_0_1: Case, released
 ) -> None:
     """0.1.x died in a call to ``gpt-5-mini`` that held $0.20. The call that takes its place is
     to ``gpt-6-luna``, holds $0.05, and is checked against the cap with that amount."""
 
+    old = old_0_1
     asked = 100_000  # output tokens
     killed = released(old.version).run(_SCENARIO, "kill_openai", old.store, old.mailbox)
     assert killed.returncode == -9, killed.stderr
@@ -499,6 +537,17 @@ def _keel(keel: Keel, *command: str) -> str:
     return said.stdout
 
 
+def _migrated(case: Case) -> None:
+    """``keel migrate`` on a copy of a released store: it adds the totals 0.1.x did not keep,
+    and changes nothing in a store that has them."""
+
+    said = _keel(CHECKOUT, "migrate", "--store", case.store)
+    if _from_0_1(case.version):
+        assert said.startswith(_ADDED)
+    else:
+        assert said == f"catalog {LATEST}, nothing to do\n"
+
+
 def _holds_an_account_cap(case: Case) -> float:
     """What the store has spent, which an account cap just over it counted in full."""
 
@@ -513,8 +562,9 @@ def _holds_an_account_cap(case: Case) -> float:
 
 @_needs_pypi
 def test_keel_migrate_adds_the_totals_once_and_changes_no_row_however_often_it_runs(
-    old: Case,
+    old_0_1: Case,
 ) -> None:
+    old = old_0_1
     before = store_rows(old.store)
     # The totals are missing until ``create`` adds them, and ``verify`` says so.
     early = CHECKOUT.run("-m", "keel", "migrate", "--store", old.store, "--mode", "verify")
@@ -537,7 +587,7 @@ def test_keel_migrate_adds_the_totals_once_and_changes_no_row_however_often_it_r
 @pytest.mark.parametrize("migrated", [True, False], ids=["migrated", "opened"])
 def test_an_account_cap_counts_what_the_old_version_spent(old: Case, migrated: bool) -> None:
     if migrated:
-        assert _keel(CHECKOUT, "migrate", "--store", old.store).startswith(_ADDED)
+        _migrated(old)
     spent = _holds_an_account_cap(old)
     assert spent == pytest.approx(sum(run["settled_usd"] for run in old.read.values()))
     assert spent > 0.1
@@ -547,7 +597,7 @@ def test_an_account_cap_counts_what_the_old_version_spent(old: Case, migrated: b
 def test_the_old_version_goes_on_in_an_upgraded_store_and_its_spend_counts(
     old: Case, released
 ) -> None:
-    assert _keel(CHECKOUT, "migrate", "--store", old.store).startswith(_ADDED)
+    _migrated(old)
     before = sum(run["settled_usd"] for run in CHECKOUT.act("read", old).values())
     keel = released(old.version)
     assert keel.act("read", old) == old.read
@@ -581,7 +631,7 @@ def owned(tmp_path: Path, _postgres_session_database):
 
 
 @_needs_pypi
-@pytest.mark.parametrize("version", RELEASED)
+@pytest.mark.parametrize("version", [version for version in RELEASED if _from_0_1(version)])
 def test_on_postgres_the_owner_migrates_and_grants_while_writers_go_on(
     version: str, owned: dict, released, tmp_path: Path
 ) -> None:
@@ -665,7 +715,10 @@ def test_an_older_keel_goes_on_with_a_store_of_the_same_catalog(
         keel = released(written.version)
         assert keel.act("read", case) == case.read
         found = keel.act("proceed", case)
-        _asked_again(found, back=True)
+        if _from_0_1(written.version):
+            _asked_again(found, back=True)
+        else:
+            _asked_once(found)
         assert [run for run, got in found.items() if "raised" in got] == []
         assert set(case.sent().values()) == {1}
     finally:
@@ -700,7 +753,7 @@ def _charges(store: str) -> list[tuple[str, str]]:
 
 @_needs_pypi
 @_BACKENDS
-@_FROM
+@pytest.mark.parametrize("version", [version for version in RELEASED if _from_0_1(version)])
 @_KINDS
 @pytest.mark.parametrize("lease", ["live", "run out"])
 def test_a_call_the_old_version_stored_and_did_not_settle_is_charged_once(

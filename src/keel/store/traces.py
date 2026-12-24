@@ -25,7 +25,7 @@ from keel.runtime.keys import CONTROL_SUFFIXES
 from keel.runtime.secret_names import mask_secrets
 from keel.store.catalog import SchemaMismatch, refuse_unreadable
 from keel.store.db import Store
-from keel.store.dialect import existing_store, shown_store
+from keel.store.dialect import existing_store, is_postgres, shown_store
 from keel.store.patience import rerun
 from keel.store.types import Conn, Row
 
@@ -641,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         with Store(store, migrate="off", policy=Policy.dashboard()) as db:
-            refuse_unreadable(db)
+            refuse_unreadable(db, postgres=is_postgres(db.path), schema=db.schema)
             rendered = TraceLog(db).render(args.run_id)
     except SchemaMismatch as err:
         print(printable(err), file=sys.stderr)

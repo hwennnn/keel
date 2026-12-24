@@ -30,6 +30,7 @@ import asyncio
 import logging
 import math
 import os
+import socket
 import time
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
@@ -241,6 +242,44 @@ def _command(statement: str) -> str:
     return "BEGIN" if command == "BEGIN IMMEDIATE" else command
 
 
+# The driver waits this long at least for a host, whatever ``connect_timeout`` asks for.
+_DRIVER_SHORTEST = 2.0
+
+
+def _answers(params: dict[str, Any], seconds: float) -> None:
+    """Raise unless one of the URL's hosts takes a TCP connection within ``seconds``.
+
+    A host that does not answer would be waited for until the driver's own shortest wait is
+    over, past the bound of the wait this attempt is part of. With a list of hosts each gets
+    an even share of the time; when a later one answers, the driver still waits its shortest
+    for each silent host before it. A socket path is left to the driver.
+    """
+
+    host = str(params.get("hostaddr") or params.get("host") or os.environ.get("PGHOST", ""))
+    port = str(params.get("port") or os.environ.get("PGPORT") or "5432")
+    hosts, ports = host.split(","), port.split(",")
+    if len(ports) == 1:
+        ports = ports * len(hosts)
+    if (
+        len(ports) != len(hosts)
+        or not all(name and not name.startswith(("/", "@")) for name in hosts)
+        or not all(number.isdecimal() for number in ports)
+    ):
+        return
+    until = time.monotonic() + max(seconds, 0.05)
+    said: OSError | None = None
+    for at, (name, number) in enumerate(zip(hosts, ports, strict=True)):
+        share = (until - time.monotonic()) / (len(hosts) - at)
+        try:
+            socket.create_connection((name, int(number)), timeout=max(share, 0.05)).close()
+            return
+        except OSError as err:
+            said = err
+    raise psycopg.OperationalError(
+        f"connection failed: {host} port {port} did not answer in the time left: {said}"
+    ) from said
+
+
 def _auth_failed(err: BaseException) -> bool:
     """A bad password is not a transient connection error."""
 
@@ -249,7 +288,7 @@ def _auth_failed(err: BaseException) -> bool:
     return "password authentication failed" in str(err).lower()
 
 
-def _connection_lost(err: BaseException) -> bool:
+def connection_lost(err: BaseException) -> bool:
     """True when the session is gone and a new one can be opened.
 
     That is SQLSTATE class 08, the admin-shutdown codes, a session the server ended for an
@@ -277,14 +316,14 @@ def _away(err: BaseException) -> bool:
     """True when a lost transaction may still be finished: the server is not back yet, or the
     session that was lost still holds the write lock there."""
 
-    return _connection_lost(err) or lock_busy(err)
+    return connection_lost(err) or lock_busy(err)
 
 
 def _catalog_cut(err: BaseException) -> bool:
     """True when a store's opening was cut off, also inside its catalog transaction."""
 
     cause = err.__cause__ if isinstance(err, PgUnavailable) else err
-    return cause is not None and _connection_lost(cause)
+    return cause is not None and connection_lost(cause)
 
 
 class PgUnavailable(StoreUnavailable, psycopg.OperationalError):
@@ -409,6 +448,8 @@ class PgConnection:
     ) -> None:
         self._dsn = dsn
         self._connect = connect or psycopg.connect
+        # A caller's own connect may not go to the URL's host at all.
+        self._dials_url = connect is None
         self._retry_sleep = retry_sleep
         self._owned = owned
         self._factory = factory
@@ -447,15 +488,19 @@ class PgConnection:
     def _open_conn(self) -> psycopg.Connection[Any]:
         """A new session, in three attempts; in one inside a bounded wait
         (``keel.store.renewal``), which asks again itself and gives each host of the URL a
-        share of the time it has left."""
+        share of the time it has left. With less left than the driver's shortest wait, the
+        host is first asked whether it answers at all (``_answers``)."""
 
         delay = self._retry_sleep
         attempts, timeout = _CONNECT_ATTEMPTS, _CONNECT_SECONDS
         until = lock_deadline()
         if until is not None:
-            hosts = str(conninfo_to_dict(self._dsn).get("host") or "").count(",") + 1
-            left = int((until - time.monotonic()) / hosts)
-            attempts, timeout = 1, max(1, min(timeout, left))
+            params = conninfo_to_dict(self._dsn)
+            hosts = str(params.get("host") or "").count(",") + 1
+            left = (until - time.monotonic()) / hosts
+            attempts, timeout = 1, max(1, min(timeout, int(left)))
+            if left < _DRIVER_SHORTEST and self._dials_url:
+                _answers(params, left)
         for attempt in range(1, attempts + 1):
             try:
                 return self._connect(
@@ -600,7 +645,7 @@ class PgConnection:
         try:
             return self._dispatch(statement, params)
         except Exception as err:
-            if not (_connection_lost(err) or self._standby(err)):
+            if not (connection_lost(err) or self._standby(err)):
                 raise
             return self._after_loss(err, statement, params)
 
@@ -744,7 +789,7 @@ class PgConnection:
         try:
             shown = self._conn.execute(_SERVER).fetchone()
         except psycopg.Error as err:
-            if _connection_lost(err):
+            if connection_lost(err):
                 raise
             return ()
         return () if shown is None else tuple(shown)
@@ -765,7 +810,7 @@ class PgConnection:
         try:
             self._begin_locked(schema_lock)
         except Exception as err:
-            if not _connection_lost(err):
+            if not connection_lost(err):
                 raise
             self._reconnect()
             self._begin_locked(schema_lock)
@@ -838,7 +883,7 @@ class PgConnection:
         try:
             cursor = PgCursor(self._conn.execute(adapted, params), identity)
         except Exception as err:
-            if not _connection_lost(err):
+            if not connection_lost(err):
                 self._conn.execute("ROLLBACK TO SAVEPOINT keel_stmt")
                 self._conn.execute("RELEASE SAVEPOINT keel_stmt")
             raise

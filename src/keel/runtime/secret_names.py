@@ -425,10 +425,13 @@ _BEARER = re.compile(
     rf"(?=[^{_BEARER_END}]*[^A-Za-z{_BEARER_END}])[^{_BEARER_END}]{{8,}}"
 )
 # A name before ``=`` or ``:`` in text: bare, quoted as JSON or a ``repr`` writes a key, or
-# quoted inside text that is itself a JSON string (``\"name\"``). After an escaped newline,
-# tab or carriage return in JSON text (``\npassword=``) the letter before it is the escape's.
+# quoted inside text that is itself a JSON string (``\"name\"``), up to seven times over
+# (``\\\"name\\\"`` is JSON text kept as a string inside JSON text kept as a string). After an
+# escaped newline, tab or carriage return in JSON text (``\npassword=``) the letter before it
+# is the escape's.
 _NAME = re.compile(
-    r"""(?:(?<![\w.\\])|(?<=\\[ntr]))((?:\\?["'])?)([A-Za-z_/][\w./-]{0,100})\1[ \t]*[:=][ \t]*"""
+    r"""(?:(?<![\w.\\])|(?<=\\[ntr]))((?:\\{0,63}["'])?)"""
+    r"""([A-Za-z_/][\w./-]{0,100})\1[ \t]*[:=][ \t]*"""
 )
 # The value after it: a JSON, ``repr`` or escaped-JSON string, or one bare token. A comma or a
 # semicolon ends a bare token before a space, the end, or the next ``name=``
@@ -437,8 +440,10 @@ _NAME = re.compile(
 _QUOTED = (
     re.compile(r'"(?:[^"\\\n]|\\.)*"'),
     re.compile(r"'(?:[^'\\\n]|\\.)*'"),
-    re.compile(r'\\"(?:[^"\\]|\\[^"])*\\"'),
 )
+# The quote that opens a string inside text that is itself a quoted string: backslashes, then
+# the quote (``\"`` in JSON text kept as a string, ``\\\"`` one string further in).
+_ESCAPED_QUOTE = re.compile(r"""\\{1,63}["']""")
 _BARE = re.compile(
     r"""(?:[^\s"'&\\,;)\]}]|[,;](?!\s|$|[A-Za-z_][\w.-]*=)|[)\]}](?![\s,;)\]}'"&]|$))+"""
 )
@@ -447,7 +452,7 @@ _BARE = re.compile(
 _SCHEME_WORD = re.compile(r"[A-Za-z]+[0-9]*(?:[-_.][A-Za-z]+[0-9]*){0,4}[ \t]+(?=[^\s\"',;])")
 # An ``Authorization`` value written as ``name=value`` parameters (``Digest username="sam",
 # response="..."``, ``Token token="..."``): it goes whole.
-_PARAM = r"""[A-Za-z_][\w-]{0,31}=(?:"[^"\\\r\n]*"|\\"[^"\\\r\n]*\\"|[^\s",;\\]+)"""
+_PARAM = r"""[A-Za-z_][\w-]{0,31}=(?:\\{0,63}"[^"\\\r\n]*\\{0,63}"|[^\s",;\\]+)"""
 _PARAMS = re.compile(rf"{_PARAM}(?:[ \t]*,[ \t]*{_PARAM})*")
 _UNQUOTED_EMPTY = frozenset({"null", "None", "true", "True", "false", "False"})
 _ERROR_TYPES = ("Error", "Exception", "Warning")
@@ -505,11 +510,12 @@ def _value(text: str, start: int, name: str, quoted: bool, mask: str) -> tuple[i
         found = pattern.match(text, at)
         if found is not None:
             opener = found[0][:2] if found[0][0] == "\\" else found[0][0]
-            inner = found[0][len(opener) : -len(opener)]
-            if not inner.strip() or masked_already(inner):
-                return start, ""
-            head = _SCHEME.match(inner)
-            return found.end(), kept + opener + (head[0] if head else "") + mask + opener
+            return _quoted_value(found[0], opener, found.end(), start, kept, mask)
+    escaped = _ESCAPED_QUOTE.match(text, at)
+    if escaped is not None:
+        end = _escaped_end(text, escaped.end(), escaped[0])
+        if end is not None:
+            return _quoted_value(text[at:end], escaped[0], end, start, kept, mask)
     if name.lower().endswith("authorization"):
         params = _PARAMS.match(text, at)
         if params is not None and '"' in params[0]:
@@ -524,6 +530,43 @@ def _value(text: str, start: int, name: str, quoted: bool, mask: str) -> tuple[i
         if after is not None:
             end = after.end()
     return end, kept + mask
+
+
+def _quoted_value(
+    whole: str, opener: str, end: int, start: int, kept: str, mask: str
+) -> tuple[int, str]:
+    """``_value`` for a quoted string ``whole`` that ends at ``end``: its quotes stay."""
+
+    inner = whole[len(opener) : -len(opener)]
+    if not inner.strip() or masked_already(inner):
+        return start, ""
+    head = _SCHEME.match(inner)
+    return end, kept + opener + (head[0] if head else "") + mask + opener
+
+
+def _escaped_end(text: str, at: int, opener: str) -> int | None:
+    """Where the string that ``opener`` (backslashes and a quote) opened before ``at`` ends.
+
+    Each time text is kept as a string, the backslashes before a quote in it double, and JSON
+    adds one. So the quote that closes the string has as many as the opener, plus a full
+    round for each backslash the value ends with; a quote that is part of the value is half
+    a round off. A quote with fewer closes a string around this one, which then never
+    closed: None.
+    """
+
+    slashes, quote = len(opener) - 1, opener[-1]
+    # A full round: the power of two above twice the opener's backslashes.
+    round_ = 1 << (2 * slashes).bit_length()
+    while (found := text.find(quote, at)) >= 0:
+        run = 0
+        while found - run > at and text[found - run - 1] == "\\":
+            run += 1
+        if run < slashes:
+            return None
+        if run % round_ == slashes:
+            return found + 1
+        at = found + 1
+    return None
 
 
 # ``scheme://user:password@host``: ``_URL_START`` finds where an authority starts, and

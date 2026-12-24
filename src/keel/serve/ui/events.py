@@ -14,6 +14,7 @@ from typing import Any
 from markupsafe import Markup
 
 from keel._money import usd
+from keel.ops.actions import APPROVAL_KEPT
 from keel.ops.approval import ASKED_AGAIN
 from keel.ops.report import RunReport, _event_line
 from keel.serve.ui.layout import render
@@ -23,6 +24,7 @@ from keel.serve.ui.trace import not_a_step
 _KIND = {
     "approval": ("decision", "approved"),
     ASKED_AGAIN: ("asked again", "pending"),
+    APPROVAL_KEPT: ("decision kept", "approved"),
     "operator_action": ("operator", "running"),
     "permission_denied": ("refused", "denied"),
     "check_failed": ("check", "failed"),

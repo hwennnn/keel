@@ -920,6 +920,106 @@ def test_a_secret_name_masks_every_shape_and_keeps_the_rest() -> None:
     assert original == _output()
 
 
+def _quoted(value: Any, times: int) -> str:
+    """``value`` as JSON text, then that text kept as a JSON string ``times - 1`` times over."""
+
+    for _ in range(times):
+        value = json.dumps(value)
+    return value
+
+
+def test_a_key_id_in_a_document_kept_as_text_inside_text_inside_text_is_masked() -> None:
+    # A request body as text, whose note holds a service-account file as text, quoted once
+    # more: what a stored error that quotes the request reads like.
+    key_id = "a1b2c3d4e5f6"
+    account = json.dumps(
+        {
+            "type": "service_account",
+            "private_key_id": key_id,
+            "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEv\n-----END PRIVATE KEY-----\n",
+        }
+    )
+    fields = {"amount": "1", "currency": "USD", "note": account, "private_key_id": key_id}
+    body = json.dumps(fields, separators=(",", ":"))
+    masked = mask_secrets(json.dumps(body))
+    assert key_id not in masked and "MIIEv" not in masked
+    shown = json.loads(json.loads(masked))
+    assert (shown["amount"], shown["currency"], shown["private_key_id"]) == ("1", "USD", "***")
+    note = json.loads(shown["note"])
+    assert (note["type"], note["private_key_id"]) == ("service_account", "***")
+    assert mask_secrets(masked) == masked
+
+
+NESTED_SECRET = "hunter2-Zq9"
+# What the value holds beside the secret: each changes the backslashes before its last quote.
+NESTED_VALUES = {
+    "plain": NESTED_SECRET,
+    "a quote": 'ab"' + NESTED_SECRET,
+    "a quote last": NESTED_SECRET + '"',
+    "a backslash last": NESTED_SECRET + "\\",
+    "two backslashes last": NESTED_SECRET + "\\\\",
+    "a backslash": "a\\" + NESTED_SECRET,
+    "a newline": "a\n" + NESTED_SECRET,
+    "not ascii": "é" + NESTED_SECRET,
+}
+
+
+@pytest.mark.parametrize("times", range(1, 8))
+@pytest.mark.parametrize("kind", sorted(NESTED_VALUES))
+def test_a_value_under_a_secret_name_is_masked_however_often_its_text_is_quoted(
+    kind: str, times: int
+) -> None:
+    fields = {"password": NESTED_VALUES[kind], "amount": "42", "client_secret": NESTED_SECRET}
+    text = _quoted(fields, times)
+    expected = {"password": "***", "amount": "42", "client_secret": "***"}
+
+    def read(masked: str) -> Any:
+        for _ in range(times):
+            masked = json.loads(masked)
+        return masked
+
+    # Alone, in a log line, and as one field of a document.
+    assert read(mask_secrets(text)) == expected
+    line = mask_secrets(f"2026-12-20 ERROR call failed body={text} retrying")
+    assert NESTED_SECRET not in line and line.endswith(" retrying")
+    assert read(line.removeprefix("2026-12-20 ERROR call failed body=").removesuffix(" retrying"))
+    document = mask_secrets({"note": text, "amount": "42"})
+    assert read(document["note"]) == expected and document["amount"] == "42"
+    in_text = mask_secrets(json.dumps({"note": text, "amount": "42"}))
+    assert read(json.loads(in_text)["note"]) == expected
+    for masked in (line, in_text):
+        assert mask_secrets(masked) == masked
+
+
+def test_a_python_repr_of_text_that_holds_a_document_is_masked_too() -> None:
+    # ``repr`` doubles each backslash and adds none, so the quotes carry an even number.
+    for times in (1, 2, 3):
+        text = repr({"note": _quoted({"password": NESTED_SECRET, "amount": "42"}, times)})
+        masked = mask_secrets(text)
+        assert NESTED_SECRET not in masked and "42" in masked, masked
+        assert mask_secrets(masked) == masked
+
+
+@pytest.mark.parametrize("times", range(7))
+def test_a_digest_header_is_masked_however_often_its_text_is_quoted(times: int) -> None:
+    # The case a property run drew: request headers as text, kept as text in text.
+    digest = "$2b$12$abcdefghijklmnopqrstuv"
+    headers = (
+        "Host: harbor.example.com\n"
+        f'Authorization: Digest username="harbor", realm="api", response="{digest}"\n'
+        "X-Amount: 1"
+    )
+    masked = mask_secrets(_quoted(headers, times))
+    assert digest not in masked, masked
+    for _ in range(times):
+        masked = json.loads(masked)
+    assert masked.splitlines() == [
+        "Host: harbor.example.com",
+        "Authorization: Digest ***",
+        "X-Amount: 1",
+    ]
+
+
 def _run_keys(store: str) -> None:
     run(
         name="k",

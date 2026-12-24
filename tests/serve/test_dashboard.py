@@ -1074,7 +1074,7 @@ def test_the_run_list_filters_by_status_tenant_and_text(seeded: tuple[str, str])
     def listed(query: str) -> list[str]:
         status, page, _headers = _fetch(base, "/ui/runs" + query)
         assert status == 200
-        return re.findall(r"<td><a href='/ui/runs/([^']+)'>", page)
+        return re.findall(r"<td><a href='/ui/runs/([^']+)' ", page)
 
     everything = listed("")
     assert len(everything) == 16 and everything[0] == "email-mia"  # newest activity first
@@ -1097,6 +1097,35 @@ def test_the_run_list_filters_by_status_tenant_and_text(seeded: tuple[str, str])
     page = _fetch(base, "/ui/runs?tenant=north")[1]
     assert "<option value='north' selected>" in page
     assert "showing 1–6 of 6 matching runs" in page
+
+
+def test_a_very_long_run_id_is_cut_in_a_table_and_whole_in_its_title() -> None:
+    long = "nightly-" + "x" * 200
+    lines = [RunLine(run_id=long, status="done")]
+    css = (Path(render_runs.__code__.co_filename).parent / "ui/static/app.css").read_text()
+    # The id's cell is as wide as its text, so the text is given a width to end at.
+    assert "td a > b { display: inline-block; max-width: 44ch; overflow: hidden;" in css
+    # Latest runs sits in a narrow card: there the id column shrinks to what the others leave.
+    assert "table.latest td.keep { width: 100%; max-width: 0; overflow: hidden;" in css
+    assert "table.latest td.keep b { max-width: 100%; }" in css
+    for made in (render_runs(Scan(lines, 1)), render_overview(Scan(lines, 1), [])):
+        assert f"title='{long}'><b>{long}</b></a>" in made
+
+
+def test_a_run_no_address_can_name_is_listed_without_a_link() -> None:
+    # ``/ui/runs/..`` is the page above to a browser, so a link to it would open the wrong page.
+    lines = [RunLine(run_id="..", status="waiting"), RunLine(run_id=".", status="done")]
+    lines.append(RunLine(run_id="...", status="done"))
+    overview = render_overview(Scan(lines, 3), [])
+    assert "href='/ui/runs/..'" not in overview and "href='/ui/runs/.'" not in overview
+    assert "<b title='No browser can open this run." in overview and "<b>..</b>" not in overview
+    assert "href='/ui/runs/...' title='...'><b>...</b></a>" in overview
+    listed = render_runs(Scan(lines, 3))
+    assert "href='/ui/runs/..'" not in listed and "href='/ui/runs/...' title='...'" in listed
+    # The list beside a run's page opens a run by its button.
+    beside = render_page(RunPage(tuple(lines), 3, 0), None)
+    assert "data-run='..' disabled title='No browser can open this run." in beside
+    assert "data-run='.' disabled" in beside and "data-run='...' title='...'" in beside
 
 
 def test_the_run_list_pages_and_keeps_its_filters() -> None:
@@ -1816,8 +1845,9 @@ def test_the_pages_sit_behind_the_token_host_and_cross_site_checks(tmp_path: Pat
 def test_an_empty_store_has_pages_too(tmp_path: Path) -> None:
     with _served(tmp_path / "none.sqlite", tasks=TASKS) as (_service, base):
         status, overview, headers = _fetch(base, "/ui")
-        assert status == 200 and "No runs in this store." in overview
-        assert "0 runs in this store" in overview
+        # The store file is not there: the page says that, not that the store has no runs.
+        assert status == 200 and "No store yet: the first run creates it." in overview
+        assert "runs in this store" not in overview and "No runs in this store" not in overview
         _assert_own_policy("/ui", overview, headers)
         status, root, headers = _fetch(base, "/")
         assert status == 200

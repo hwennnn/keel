@@ -193,6 +193,37 @@ def test_provider_client_follows_both_rules_on_openais_host_only(tmp_path: Path)
             assert "reasoning_effort" not in call
 
 
+@pytest.mark.parametrize(
+    ("more", "name"),
+    [
+        ({"KEEL_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"}, "max_completion_tokens"),
+        ({"KEEL_API_KEY": "sk-test", "KEEL_BASE_URL": "https://gateway.example/v1"}, "max_tokens"),
+    ],
+    ids=["openai", "compatible"],
+)
+def test_provider_client_sends_the_output_limit_its_estimate_assumes(
+    tmp_path: Path, more: dict[str, str], name: str
+) -> None:
+    pytest.importorskip("openai")
+    env = {"KEEL_ALLOW_NETWORK": "1", "KEEL_MODEL": GPT6_LUNA, **more}
+    fake = FakeOpenAI([ScriptedTurn(content="ok")] * 3, awaitable=True)
+
+    def ask(run_id: str, env: dict[str, str], limit: int | None = None) -> tuple[int, int]:
+        client = provider_client(env=env)
+        client._model._create = fake.chat.completions.create  # type: ignore[attr-defined]
+        request = CompletionRequest(
+            messages=[Message(role="user", content="hi")], max_output_tokens=limit
+        )
+        with wrap(client, spend_cap=1.0, store=tmp_path / "s.sqlite", run_id=run_id) as wrapped:
+            asyncio.run(wrapped.complete(request))
+        return client.max_output_tokens, fake.calls.pop()[name]
+
+    # What a call reserves for its output is what the provider is told it may write.
+    assert ask("default", env) == (4096, 4096)
+    assert ask("set", {**env, "KEEL_MAX_OUTPUT_TOKENS": "300"}) == (300, 300)
+    assert ask("asked", env, limit=50) == (4096, 50)
+
+
 @pytest.fixture
 def _not_said(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(openai_models, "_said_shut_down", False)

@@ -30,7 +30,7 @@ from tests.support import empty_store, expire_spend, reserve_hold, store_case, w
 from durable_tool_support import _rows as _tool_rows
 from keel import App, Cap, Retry, Step, durable_tool, note_tool_cost, wrap_messages
 from keel._clock import with_retry_clock
-from keel.errors import BudgetExceeded
+from keel.errors import BudgetExceeded, HoldLost
 from keel.llm.factory import live_complete
 from keel.llm.types import Completion
 from keel.ops.cli import main as runs_main
@@ -1896,3 +1896,103 @@ def test_health_lists_a_stuck_hold_and_release_hold_frees_it(
         assert action["hold"]["id"] == hold and action["hold"]["cost_usd"] == pytest.approx(0.9)
         # Released once: a second release finds nothing to release.
         assert runs_main(release) == 1
+
+
+def _priced(ledger: SpendLedger, run_id: str, step: str, token: str, **more: Any) -> int:
+    return ledger.reserve_within(
+        account_cap=math.inf,
+        spend_cap=math.inf,
+        run_id=run_id,
+        provider="openai",
+        model="m",
+        input_tokens=1,
+        output_tokens=1,
+        cost_usd=_COST,
+        step_key=f"{run_id}:{step}",
+        owner_token=token,
+        lease_seconds=60,
+        **more,
+    )
+
+
+def test_a_ledger_keeps_nothing_about_a_row_that_was_settled_or_released(
+    tmp_path: Path, backend: str
+) -> None:
+    """A long process reserves without end, so what a ledger remembers of a row goes with it."""
+
+    store, run_id = store_case(tmp_path, backend, "flat")
+    empty_store(store)
+    tokens = (1, 1)
+    with SpendLedger(store) as ledger:
+
+        def ends(at: int) -> None:
+            step, token = f"s{at}", f"t{at}"
+            row = _priced(ledger, run_id, step, token)
+            way = at % 8
+            if way == 0:
+                ledger.settle(row, input_tokens=1, output_tokens=1, cost_usd=0.1, owner_token=token)
+            elif way == 1:
+                ledger.release(row, owner_token=token)
+            elif way == 2:
+                assert ledger.finish(
+                    row, owner_token=token, lease_seconds=60, store=lambda conn: True, cost_usd=0.1
+                )
+            elif way == 3:
+                assert ledger.finish(
+                    row, owner_token=token, lease_seconds=60, store=lambda conn: True, cost_usd=None
+                )
+            elif way == 4:
+                assert ledger.settle_stored(row, owner_token=token, cost_usd=0.1, tokens=tokens)
+            elif way == 5:
+                assert ledger.release_failed(row, owner_token=token)
+            elif way == 6:
+                assert ledger.bill_unknown(row, owner_token=token)
+            else:
+                # A row whose lease ran out, taken over and renewed, then billed late.
+                expire_spend(store, run_id)
+                assert ledger.claim(row, f"{run_id}:{step}", "next", 60, run_id=run_id)
+                assert ledger.renew_hold(row, "next", 60)
+                assert ledger.settle_late(row, cost_usd=0.1, owner_token="next")
+
+        for at in range(8):
+            ends(at)
+        _priced(ledger, run_id, "billed", "t", settled=True)
+        first = _priced(ledger, run_id, "again", "t")
+        second = _priced(ledger, run_id, "again2", "t", replacing=(first, "t"))
+        ledger.release(second, owner_token="t")
+        kept = len(ledger._fences), len(ledger._caps), len(ledger._revived)
+        assert kept == (0, 0, 0)
+        for at in range(8, 208):
+            ends(at)
+        assert (len(ledger._fences), len(ledger._caps), len(ledger._revived)) == kept
+
+        # A row still reserved keeps its fence and its caps: they are what a renewal asks.
+        live = _priced(ledger, run_id, "live", "t")
+        assert set(ledger._fences) == set(ledger._caps) == {live}
+
+
+def test_a_second_settle_of_a_settled_row_is_still_refused(tmp_path: Path, backend: str) -> None:
+    """The row says it is settled, so a late settle needs nothing the ledger remembered."""
+
+    store, run_id = store_case(tmp_path, backend, "twice")
+    empty_store(store)
+    with SpendLedger(store) as ledger:
+        row = _priced(ledger, run_id, "s", "t")
+        ledger.settle(row, input_tokens=1, output_tokens=1, cost_usd=0.1, owner_token="t")
+        with pytest.raises(HoldLost):
+            ledger.settle(row, input_tokens=9, output_tokens=9, cost_usd=0.9, owner_token="t")
+        # With no token a settle only takes a row an operator released, never a settled one.
+        ledger.settle(row, input_tokens=9, output_tokens=9, cost_usd=0.9)
+        with pytest.raises(HoldLost):
+            ledger.finish(
+                row, owner_token="t", lease_seconds=60, store=lambda conn: True, cost_usd=0.9
+            )
+        assert not ledger.settle_stored(row, owner_token="t", cost_usd=0.9)
+        assert not ledger.bill_unknown(row, owner_token="t")
+        assert not ledger.renew_hold(row, "t", 60)
+        with pytest.raises(HoldLost):
+            ledger.release(row, owner_token="other")
+        ledger.release(row, owner_token="t")
+        [charged] = ledger.rows(row_id=row)
+        assert (charged.status, charged.cost_usd) == ("settled", pytest.approx(0.1))
+        assert ledger.total(run_id) == pytest.approx(0.1)

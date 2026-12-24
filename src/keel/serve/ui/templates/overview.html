@@ -3,7 +3,7 @@
 {% block body %}
 <main class='wrap'>
 {# The head: the runs in the store, and beside them whether keel runs tick is reading it. #}
-<div class='head over'><div><h1>Overview</h1><p class='sub'>{{ scan.total|plural("run") }} in this store{{ counted }}</p></div>
+<div class='head over'><div><h1>Overview</h1><p class='sub'>{% if unread %}{{ unread }}{% else %}{{ scan.total|plural("run") }} in this store{{ counted }}{% endif %}</p></div>
 {% if tick is none %}
   <p class='health' title='keel runs tick is the scheduled command that starts waiting runs again.'>{{ p.badge("pending", "no tick") }}<span class='small tick'>No tick on record: keel runs tick has not read this store.</span></p>
 {% elif not tick.stale %}
@@ -34,7 +34,8 @@ button that sends POST /holds/<id>/release with the name typed here, after the b
 {% if holds|length > 20 %}<p class='small'>{{ holds|length - 20 }} more not shown: keel runs health lists them all.</p>{% endif %}
 <p id='said' role='status'></p></section>
 {% endif %}
-{% if not runs %}
+{% if unread %}
+{% elif not runs %}
   <p class='empty'>No runs in this store.</p>
 {% else %}
   {# One strip of counts, a link per status. They add up to the runs. #}

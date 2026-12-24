@@ -1210,15 +1210,14 @@ def test_after_retry_from_the_report_keeps_task_order(tmp_path: Path, backend: s
     assert len(tries) == 2 and tries == sorted(tries)
 
 
-def test_retry_from_with_only_asks_the_later_approval_again_and_keeps_the_wait(
+def test_retry_from_with_only_keeps_the_later_approval_and_the_wait(
     tmp_path: Path, backend: str
 ) -> None:
     store, run_id = store_case(tmp_path, backend, "only")
     _renewed(store, run_id)
 
+    # The wait got its signal and the last step is finished: nothing is left to approve.
     retry_from(store, run_id, "create_po", by="ops", only=())
-    assert _renewal(store, run_id).status == "waiting"
-    approve(store, run_id, "payment_ok", by="cfo", request=asked_request(store, run_id))
     again = _renewal(store, run_id)
 
     assert again.status == "done"

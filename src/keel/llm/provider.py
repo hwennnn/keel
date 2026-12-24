@@ -28,6 +28,9 @@ from keel.spend.pricing import HAIKU
 _ALLOW = "KEEL_ALLOW_NETWORK"
 # A stuck socket must end.
 HTTP_TIMEOUT_SECONDS = 60.0
+# The output limit a Chat Completions call is sent, and reserves, when neither the request
+# nor ``KEEL_MAX_OUTPUT_TOKENS`` sets one. Reasoning tokens count toward it there.
+CHAT_MAX_OUTPUT_TOKENS = 4096
 
 # OpenAI-compatible bases. Anthropic's own Messages API is the default for an Anthropic key;
 # this map is the compatible route when the provider is named openai, gemini, or
@@ -54,6 +57,11 @@ def ensure_network_allowed(env: Mapping[str, str] | None = None) -> None:
             f"Refusing to call a model provider. Set {_ALLOW}=1 to allow it. "
             "Tests and the default worker leave this unset."
         )
+
+
+# Each call closes its connection. A model step runs in an event loop of its own, and a
+# connection an earlier loop opened fails in the next one, or has the request sent again.
+_ONE_CALL = {"Connection": "close"}
 
 
 class SdkClient:
@@ -100,6 +108,10 @@ def build_provider_client(source: Mapping[str, str], max_output_tokens: int) -> 
       requires ``KEEL_API_KEY`` and a model.
     - A ``KEEL_BASE_URL`` with no provider name: any Chat Completions server, which requires
       ``KEEL_API_KEY`` and ``KEEL_MODEL``.
+
+    Every call carries an output limit, the one its estimate assumes: the request's own, or
+    ``max_output_tokens``. On Chat Completions that is at least ``CHAT_MAX_OUTPUT_TOKENS``
+    unless ``KEEL_MAX_OUTPUT_TOKENS`` is set.
     """
 
     def read(name: str) -> str:
@@ -108,6 +120,9 @@ def build_provider_client(source: Mapping[str, str], max_output_tokens: int) -> 
     provider = read("KEEL_PROVIDER").lower()
     model = read("KEEL_MODEL")
     openai_key = read("OPENAI_API_KEY")
+    chat_limit = max_output_tokens
+    if not read("KEEL_MAX_OUTPUT_TOKENS"):
+        chat_limit = max(max_output_tokens, CHAT_MAX_OUTPUT_TOKENS)
     if provider == "openai" or (openai_key and not provider and not read("ANTHROPIC_API_KEY")):
         if not openai_key:
             raise MissingProviderConfig(["OPENAI_API_KEY"])
@@ -116,7 +131,7 @@ def build_provider_client(source: Mapping[str, str], max_output_tokens: int) -> 
             read("OPENAI_BASE_URL") or None,
             model or GPT6_LUNA,
             "openai",
-            max_output_tokens,
+            chat_limit,
         )
     if provider in COMPATIBLE_BASES or (provider != "anthropic" and not read("ANTHROPIC_API_KEY")):
         base = read("KEEL_BASE_URL") or COMPATIBLE_BASES.get(provider, "")
@@ -125,9 +140,7 @@ def build_provider_client(source: Mapping[str, str], max_output_tokens: int) -> 
         if missing:
             raise MissingProviderConfig(missing)
         headers = {"anthropic-version": "2023-06-01"} if provider == "anthropic-compatible" else {}
-        return _chat(
-            found["KEEL_API_KEY"], base, model, "openai-compatible", max_output_tokens, headers
-        )
+        return _chat(found["KEEL_API_KEY"], base, model, "openai-compatible", chat_limit, headers)
     key = read("ANTHROPIC_API_KEY") or read("KEEL_API_KEY")
     if not key:
         raise MissingProviderConfig(["ANTHROPIC_API_KEY"])
@@ -139,6 +152,7 @@ def build_provider_client(source: Mapping[str, str], max_output_tokens: int) -> 
         base_url=read("ANTHROPIC_BASE_URL") or read("KEEL_BASE_URL") or None,
         max_retries=0,
         timeout=HTTP_TIMEOUT_SECONDS,
+        default_headers=_ONE_CALL,
     )
     from keel.wrappers.byo import positive_int
     from keel.wrappers.messages import MessagesModel
@@ -168,8 +182,9 @@ def _chat(
         base_url=base,
         max_retries=0,
         timeout=HTTP_TIMEOUT_SECONDS,
-        default_headers=headers or None,
+        default_headers={**_ONE_CALL, **(headers or {})},
     )
+    from keel.wrappers.byo import positive_int
     from keel.wrappers.openai_loop import OpenAIModel
 
     chat = OpenAIModel(
@@ -179,10 +194,9 @@ def _chat(
 
     def body(request: CompletionRequest) -> dict[str, Any]:
         made = build_chat_request(request, model)
-        if request.max_output_tokens:
-            # OpenAI's newer models take the first name only, other servers the second.
-            name = "max_completion_tokens" if provider == "openai" else "max_tokens"
-            made[name] = request.max_output_tokens
+        # OpenAI's newer models take the first name only, other servers the second.
+        name = "max_completion_tokens" if provider == "openai" else "max_tokens"
+        made[name] = positive_int(request.max_output_tokens) or max_output_tokens
         return made
 
     return SdkClient(chat, body, max_output_tokens)

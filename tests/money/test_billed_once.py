@@ -10,6 +10,7 @@ import socket
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, closing, contextmanager
@@ -19,6 +20,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import psycopg
@@ -27,6 +29,7 @@ from tests.left_by_0_1 import outcome_alone, store_reply
 from tests.race import (
     WAIT,
     Killed,
+    Pause,
     Worker,
     before,
     off_main,
@@ -55,6 +58,7 @@ from keel import (
     durable_tool,
     note_tool_cost,
     render_report,
+    retry_from,
     run,
     run_report,
     run_status,
@@ -85,11 +89,13 @@ from keel.spend.caps import window_since
 from keel.spend.guard import SpendGuard
 from keel.spend.ledger import ABANDONED, HOLD_PROVIDER, SpendLedger
 from keel.spend.pricing import HAIKU, cost_usd
+from keel.store import identity
 from keel.store.db import Store
+from keel.store.identity import StoreName
 from keel.store.pgconn import PgConnection
 from keel.telemetry import hooks
 from keel.testing import fake_clock
-from keel.wrappers import middleware
+from keel.wrappers import middleware, store_layers
 from keel.wrappers.byo import quiet_copy
 from keel.wrappers.middleware import RetryLayer, cap, retry
 from keel.wrappers.sends import RequestHook, proves_unsent, sending, stop_watching, watch
@@ -1900,6 +1906,54 @@ def test_a_stale_model_step_sends_no_call_after_the_run_is_done(
     seen.assert_stopped(calls)
 
 
+def test_a_replay_that_read_a_reply_since_dropped_leaves_the_new_tries_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """A replay reads the stored reply, then settles the row a dead worker left behind it.
+    Between the two a retry may drop the reply, and the row found then is the new try's."""
+
+    store, run_id = store_case(tmp_path, backend, "stale-replay")
+    calls: list[str] = []
+    called = Pause()
+
+    def model(step: StepInput) -> str:
+        me = threading.current_thread().name
+        calls.append(me)
+        if me == "B":
+            called.inside.set()
+            assert called.go.wait(WAIT)
+        return f"from {me}"
+
+    def start() -> RunResult:
+        return run(
+            name="plan",
+            goal="Plan the first week",
+            steps=(Step("plan"),),
+            store=store,
+            run_id=run_id,
+            model=model,
+            spend_cap=5.0,
+            call_cost=0.01,
+        )
+
+    assert Worker(start, name="A").result().outputs["plan"]["text"] == "from A"
+    replay = pause_at(monkeypatch, steps, "settle_orphan", when=on_thread("C"))
+    third = Worker(start, name="C")
+    replay.wait()
+    retry_from(store, run_id, "plan", by="ops")
+    second = Worker(start, name="B")
+    called.wait()
+    replay.release()
+    assert third.result().outputs["plan"]["text"] == "from A"
+    assert _rows(store, run_id, "status") == [("settled",), ("reserved",)]
+    called.release()
+    # The new try keeps its row, so its reply is stored and paid for once.
+    assert second.result().outputs["plan"]["text"] == "from B"
+    assert start().outputs["plan"]["text"] == "from B"
+    assert calls == ["A", "B"]
+    assert _total(store, run_id) == pytest.approx(0.02)
+
+
 @pytest.fixture
 def pool() -> Iterator[ThreadPoolExecutor]:
     with ThreadPoolExecutor(1) as executor:
@@ -2676,6 +2730,306 @@ def test_a_turn_taken_over_with_spend_in_a_second_database_stores_nothing(
         (key, "reserved", False),
         (f"{key}#late", "settled", True),
     ]
+
+
+@KINDS
+def test_a_reply_whose_store_write_outlasts_the_lease_is_charged_twice_in_a_second_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, kind: str
+) -> None:
+    """The order that is left, and no lock is held across two databases to close it: the row
+    is renewed, the lease runs out before the reply is stored, another worker takes the row,
+    and the reply is stored. The call is billed late, and the row is settled for the stored
+    reply as well. Had the other worker called the model too: three charges for two calls."""
+
+    store, run_id = store_case(tmp_path, backend, f"between-{kind}")
+    client, calls = _client(kind)
+    spend = empty_store(tmp_path / "spend.sqlite")
+    turn = partial(_turn, kind, client, store, run_id, ledger=spend)
+    before(monkeypatch, store_layers, "_put", lambda: _claim_the_row(spend, run_id))
+    with pytest.raises(HoldLost):
+        turn()
+    expire_spend(spend, run_id)
+    assert _text(turn()) == "done"
+    assert calls == [1]
+    key = _step_key(spend, run_id)
+    assert _usage_rows(spend, run_id) == [
+        (key, "settled", True, IN, OUT),
+        (key + "#late", "settled", True, IN, OUT),
+    ]
+
+
+@pytest.mark.parametrize("named", ["relative", "link"])
+def test_a_ledger_that_names_the_store_another_way_is_the_same_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: str
+) -> None:
+    """``Policy(ledger=)`` may name the store itself, by a relative path or through a link.
+    The reply and its charge then go in one transaction, on one connection."""
+
+    monkeypatch.setenv("KEEL_STORE_WAIT_SECONDS", "2")
+    monkeypatch.chdir(tmp_path)
+    store = empty_store(tmp_path / "one.sqlite")
+    spend = "one.sqlite"
+    if named == "link":
+        (tmp_path / "link.sqlite").symlink_to(store)
+        spend = str(tmp_path / "link.sqlite")
+    client, calls = _client("messages")
+    began = time.monotonic()
+    assert _text(_turn("messages", client, store, "r1", ledger=spend)) == "done"
+    assert time.monotonic() - began < 1.5
+    assert calls == [1]
+    assert _rows(store, "r1", "status", "late_billed") == [("settled", False)]
+
+
+# Every ``PG*`` variable libpq reads for a parameter that can change the server or database.
+_TARGET_VARIABLES = (
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGDATABASE",
+    "PGUSER",
+    "PGSERVICE",
+    "PGSERVICEFILE",
+    "PGSYSCONFDIR",
+    "PGOPTIONS",
+    "PGTARGETSESSIONATTRS",
+    "PGLOADBALANCEHOSTS",
+)
+_PLAIN = "postgresql://u@db.example:5432/app"
+
+
+def _named(url: str, schema: str | None = None) -> StoreName:
+    pytest.importorskip("psycopg")
+    return StoreName.of(url, schema)
+
+
+def _surely_one(left: str, right: str) -> bool:
+    forth, back = _named(left).surely_same(_named(right)), _named(right).surely_same(_named(left))
+    assert forth == back, (left, right)
+    return forth
+
+
+def test_two_postgres_urls_are_one_database_only_when_each_writes_its_server_and_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reply is written into the ledger's database only when that is surely the store's:
+    both URLs write host, port and database themselves, and they are equal."""
+
+    for name in _TARGET_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "to-a").symlink_to(tmp_path / "a")
+
+    def socket_url(folder: str) -> str:
+        return f"postgresql:///app?host={tmp_path / folder}&port=5433"
+
+    one = [
+        # Other user, password, options that are not the target, host case, default port.
+        ("postgresql://u@db.example/app", "postgres://o:pw@DB.Example.:5432/app?sslmode=require"),
+        ("postgresql://localhost/app", "postgresql://app@LOCALHOST:5432/app"),
+        ("postgresql://db.example/app", "postgresql://db.example/?dbname=app&connect_timeout=3"),
+        # No database written: it is the user, when the user is written.
+        ("postgresql://app@db.example", "postgresql://db.example/app"),
+        (socket_url("a"), socket_url("to-a")),
+        ("postgresql:///app?hostaddr=10.0.0.5", "postgresql://u@/app?hostaddr=10.0.0.5&port=5432"),
+        (_PLAIN + "?options=-c%20search_path%3Dx", _PLAIN + "?options=-c%20search_path%3Dx"),
+        (_PLAIN + "?target_session_attrs=any", _PLAIN + "?load_balance_hosts=disable"),
+    ]
+    for left, right in one:
+        assert _surely_one(left, right), (left, right)
+    two = [
+        # Two socket directories, a socket and a port, and the names of this machine.
+        (socket_url("a"), socket_url("b")),
+        (socket_url("a"), "postgresql://localhost:5433/app"),
+        ("postgresql://localhost/app", "postgresql://127.0.0.1/app"),
+        ("postgresql://127.0.0.1/app", "postgresql://[::1]/app"),
+        ("postgresql://db.example/app", "postgresql://db.example:5433/app"),
+        ("postgresql://db.example/app", "postgresql://db.example/other"),
+        ("postgresql://db.example/app", "postgresql://db.example/APP"),
+        ("postgresql://db.example/app", "postgresql://db.example/app?options=-c%20search_path%3Dx"),
+    ]
+    for left, right in two:
+        assert not _surely_one(left, right), (left, right)
+    assert not _named(socket_url("a"), "t1").surely_same(_named(socket_url("a"), "t2"))
+    # A cap holds every local name of the server: there the safe side is the other one.
+    for left, right in two[:4]:
+        assert _named(left).same(_named(right)), (left, right)
+
+
+# A URL that does not decide its own server and database. Beside itself in another spelling
+# (the second of each pair is the same target to libpq), and beside a plain URL, it is two.
+_NOT_DECIDED_BY_THE_URL = [
+    # service: the file decides host, port, database and more.
+    ("postgresql://?service=billing", "postgresql://?service=agents"),
+    ("postgresql://?service=billing", "postgresql://u@/?service=billing"),
+    ("postgresql://db.example:5432/app?service=billing", _PLAIN + "?service=billing"),
+    # No host: the default socket directory, or PGHOST.
+    ("postgresql:///app", "postgresql://u@/app"),
+    ("postgresql://:5432/app", "postgresql:///app?port=5432"),
+    # hostaddr beside host: the address is where the connection goes.
+    (
+        "postgresql://db.example/app?hostaddr=10.0.0.5",
+        "postgresql://DB.example/app?hostaddr=10.0.0.5",
+    ),
+    # Several hosts or ports: libpq takes the first that answers and fits.
+    ("postgresql://a.example,b.example/app", "postgresql://a.example,b.example:5432/app"),
+    ("postgresql://a.example:5432,b.example:5433/app", "postgresql://a.example,b.example/app"),
+    (
+        "postgresql:///app?hostaddr=10.0.0.5,10.0.0.6",
+        "postgresql:///app?hostaddr=10.0.0.5,10.0.0.6",
+    ),
+    # target_session_attrs and load_balance_hosts choose among the addresses of a name.
+    (_PLAIN + "?target_session_attrs=read-write", _PLAIN + "?target_session_attrs=standby"),
+    (
+        _PLAIN + "?target_session_attrs=primary",
+        "postgresql://db.example/app?target_session_attrs=primary",
+    ),
+    (
+        _PLAIN + "?load_balance_hosts=random",
+        "postgresql://db.example/app?load_balance_hosts=random",
+    ),
+    # No database and no user: PGDATABASE, PGUSER or the login name.
+    ("postgresql://db.example", "postgresql://db.example:5432"),
+    # A replication connection.
+    (_PLAIN + "?replication=database", "postgresql://db.example/app?replication=database"),
+]
+
+
+@pytest.mark.parametrize(("url", "again"), _NOT_DECIDED_BY_THE_URL)
+def test_a_postgres_url_that_leaves_its_target_to_something_else_is_never_surely_the_same(
+    url: str, again: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in _TARGET_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    assert not _surely_one(url, again)
+    assert not _surely_one(url, _PLAIN)
+    # The text itself, written twice, is still one name.
+    assert _named(url).same(_named(url))
+
+
+@pytest.mark.parametrize(
+    ("variable", "value", "url"),
+    [
+        # A service named outside the URL fills what any URL leaves out, hostaddr included.
+        ("PGSERVICE", "billing", _PLAIN),
+        ("PGHOSTADDR", "10.0.0.5", _PLAIN),
+        ("PGPORT", "5433", "postgresql://u@db.example/app"),
+        ("PGDATABASE", "other", "postgresql://u@db.example:5432"),
+        ("PGTARGETSESSIONATTRS", "standby", _PLAIN),
+        ("PGLOADBALANCEHOSTS", "random", _PLAIN),
+    ],
+)
+def test_a_pg_variable_that_decides_part_of_the_target_makes_the_url_unsure(
+    variable: str, value: str, url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in _TARGET_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    assert _surely_one(url, url)
+    monkeypatch.setenv(variable, value)
+    assert not _surely_one(url, url)
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        # Each is written in the URL, so the variable decides nothing. The service file and
+        # its folder matter only with a service.
+        ("PGHOST", "elsewhere.example"),
+        ("PGPORT", "5433"),
+        ("PGDATABASE", "other"),
+        ("PGUSER", "other"),
+        ("PGSERVICEFILE", "/tmp/pg_service.conf"),
+        ("PGSYSCONFDIR", "/tmp"),
+        ("PGOPTIONS", "-c search_path=x"),
+    ],
+)
+def test_a_pg_variable_for_a_part_the_url_writes_changes_nothing(
+    variable: str, value: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in _TARGET_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(variable, value)
+    assert _surely_one(_PLAIN, "postgresql://o@DB.example:5432/app")
+
+
+def test_every_connection_parameter_of_this_libpq_is_one_the_rule_knows() -> None:
+    """A parameter a later libpq adds is neither read nor listed as harmless, so a URL that
+    writes it is unsure. This says when the two lists need a look."""
+
+    pq = pytest.importorskip("psycopg.pq")
+    known = identity._TARGET | identity._NOT_THE_TARGET | {"service", "replication"}
+    assert {option.keyword.decode() for option in pq.Conninfo.get_defaults()} <= known
+    assert not _surely_one(_PLAIN + "?servicefile=/tmp/s.conf", _PLAIN + "?servicefile=/tmp/s.conf")
+
+
+def test_a_ledger_on_another_local_name_of_the_server_takes_the_two_database_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """``localhost`` and ``127.0.0.1`` may be two servers. Taken for two, the reply goes
+    into the store's own database and the charge is settled after it, with no wait."""
+
+    if backend != "postgres":
+        pytest.skip("two names of one Postgres server")
+    store, run_id = store_case(tmp_path, backend, "two-names")
+    parts = urlsplit(store)
+    swapped = {"localhost": "127.0.0.1", "127.0.0.1": "localhost"}.get(parts.hostname or "")
+    if swapped is None:
+        pytest.skip("the test server is not on localhost or 127.0.0.1")
+    spend = urlunsplit(parts._replace(netloc=parts.netloc.replace(parts.hostname, swapped, 1)))
+    monkeypatch.setenv("KEEL_STORE_WAIT_SECONDS", "2")
+    puts: list[str] = []
+    put = store_layers._put
+    monkeypatch.setattr(
+        store_layers, "_put", lambda db, write: puts.append(str(db.path)) or put(db, write)
+    )
+    client, calls = _client("messages")
+    began = time.monotonic()
+    assert _text(_turn("messages", client, store, run_id, ledger=spend)) == "done"
+    assert time.monotonic() - began < 1.5
+    assert (calls, puts) == ([1], [store])
+    assert _rows(spend, run_id, "status", "late_billed") == [("settled", False)]
+    # A second turn replays the stored reply and calls nothing.
+    assert _text(_turn("messages", client, store, run_id, ledger=spend)) == "done"
+    assert calls == [1]
+
+
+def test_a_ledger_named_by_another_service_gets_no_reply_written_into_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """Two ``service=`` URLs write no host, port or database, so nothing says they are one.
+    The reply goes into the store's own database, and the second turn replays it."""
+
+    if backend != "postgres":
+        pytest.skip("two Postgres databases named by service")
+    store, run_id = store_case(tmp_path, backend, "two-services")
+    parts = urlsplit(store)
+    other = f"keel_ledger_{uuid.uuid4().hex[:10]}"
+    with psycopg.connect(store, autocommit=True) as conn:
+        conn.execute(f'CREATE DATABASE "{other}"')
+    try:
+        lines = []
+        for service, database in (("agents", parts.path.lstrip("/")), ("billing", other)):
+            lines += [f"[{service}]", f"host={parts.hostname}", f"port={parts.port or 5432}"]
+            lines += [f"dbname={database}", f"user={parts.username}"]
+            lines += [f"password={parts.password}"] if parts.password else []
+        (tmp_path / "pg_service.conf").write_text("\n".join(lines) + "\n")
+        monkeypatch.setenv("PGSERVICEFILE", str(tmp_path / "pg_service.conf"))
+        agents, billing = "postgresql://?service=agents", "postgresql://?service=billing"
+        empty_store(billing)
+        puts: list[str] = []
+        put = store_layers._put
+        monkeypatch.setattr(
+            store_layers, "_put", lambda db, write: puts.append(str(db.path)) or put(db, write)
+        )
+        client, calls = _client("messages")
+        assert _text(_turn("messages", client, agents, run_id, ledger=billing)) == "done"
+        assert (calls, puts) == ([1], [agents])
+        assert _rows(billing, run_id, "status", "late_billed") == [("settled", False)]
+        assert _text(_turn("messages", client, agents, run_id, ledger=billing)) == "done"
+        assert calls == [1]
+    finally:
+        with psycopg.connect(store, autocommit=True) as conn:
+            conn.execute(f'DROP DATABASE IF EXISTS "{other}" WITH (FORCE)')
 
 
 def _claim_the_row(store: str, run_id: str) -> Any:

@@ -25,7 +25,7 @@ The page covers Keel's own errors and statuses. An exception your tool or your m
 | Status and reason | Cause | Fix |
 | --- | --- | --- |
 | `waiting` | Not a failure. The run reached a wait or an approval, and `waiting_on` names it. | `signal`, `approve` or `deny`. Then start the run again, or let `keel runs tick` do it. See [Approval](/docs/add-keel/approval). |
-| `denied`, reason `<step> denied by <who>: <note>` | A person denied the approval. Every start returns `denied` again. | To ask again, `retry_from` that step. |
+| `denied`, reason `<step> denied by <who>: <note>` | A person denied the approval. Every start returns `denied` again. After a retry the reason may end `Already run and not undone: <steps>`: those later steps finished before the denial and were not reversed. | To ask again, `retry_from` that step. With `only=()` the steps that finished are kept. |
 | `failed`, reason `<step> failed: <reasons>` | A check found the work not done. | Fix the real system and start the run again. Finished steps replay and the check runs. |
 | `failed`, reason `<step> timed out` | A wait's deadline passed with `on_timeout="stop"`. | `retry_from` the wait step, or use `on_timeout="continue"` for a timer. |
 | `failed`, stopped at a loop limit | A wrapped run reached `max_turns`, `max_tool_calls` or `max_repeats`. `keel runs tick` does not start it again. | Raise the limit and start the run again from your code, or find why the model repeats itself. |
@@ -204,7 +204,7 @@ See [Permissions](/docs/add-keel/permissions).
 
 ### A run you retried waits on an approval it had
 
-**Cause.** `retry_from` drops the approval of each tool step it runs again, and runs every approval step after the earliest step it runs again. The approver saw the old outputs, so the approval is asked again.
+**Cause.** `retry_from` drops the approval of each tool step it runs again, and asks an approval step again when a step after it runs again or never finished. The approver decided about work that is now done again, so the approval is asked again. An approval step whose later steps are all kept is not asked.
 
 **Fix.** Decide the approval again. The request shows what the tool reads under `reads`.
 
@@ -215,6 +215,12 @@ See [Permissions](/docs/add-keel/permissions).
 **Cause.** A start sent the model something other than what the run stored at that place. Either the run id was used again for other work (another input, prompt, model or tool list), or the loop's code changed between starts. Nothing was replayed and the model was not called. A run that had finished stays `done`, and its report lists the refused start.
 
 **Fix.** Give new work a new run id. To continue the run, start it with the input and prompt it was first started with.
+
+### `RetryRefused: run <run>: every step after approval <step> is finished and this retry keeps it`
+
+**Cause.** `retry_from` with `only=` named an approval step that stands approved, and every step after it is finished and kept. A decision there could stop nothing, so the approval is not asked again. One that was denied, timed out or never decided is asked.
+
+**Fix.** Name the steps to run again in `only=`, or omit `only=` to run every later step again. The approval is then asked before them.
 
 ### `RetryRefused: run <run> is <status>; it is not retried`
 
@@ -336,6 +342,12 @@ See [Permissions](/docs/add-keel/permissions).
 **Cause.** The store's `schema_migrations` table records a version other than 19: another build of Keel wrote it, or the table was changed. Nothing was written. Over HTTP it is `503`.
 
 **Fix.** Point Keel at a new store: a new SQLite file, or a new Postgres schema. Keel does not convert the store.
+
+### `SchemaMismatch: This store has a keel_schema_migrations table`
+
+**Cause.** The store's tables carry the `keel_` prefix, or it holds a table of a Keel name (`events`, `spend`, `idempotency`) with no Keel catalog beside it: `This store has tables named ... that are not a Keel catalog`. This Keel reads and writes neither. Every read raises this too, in Python, in `keel runs` and over HTTP (`503`), so such a store never looks empty. Nothing was read or changed.
+
+**Fix.** Point Keel at a new store: a new SQLite file, or a new Postgres schema. Finish the runs in the old one with the Keel that wrote it.
 
 ### `SchemaMismatch: This store was written by a newer version of Keel`
 

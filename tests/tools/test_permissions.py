@@ -1037,6 +1037,7 @@ _PAIR_BUILDERS = frozenset(
     wrappers/middleware.py::_place
     wrappers/store_layers.py::checkpoint_key ops/actions.py::_retire_charge
     ops/actions.py::_step_seen ops/actions.py::send_back ops/actions.py::_mark_retry
+    ops/actions.py::_finished
     runtime/steps.py::_step runtime/steps.py::_forget_passes runtime/steps.py::_passes_stored
     runtime/steps.py::_reached runtime/steps.py::_reached_on
     runtime/permissions.py::_will_not_run runtime/task_steps.py::_key

@@ -66,7 +66,7 @@ Every run, one per row. Look at the filters above the table and the status besid
 <Img src="/img/dashboard/runs-light.png" alt="The run list, with filters for status, tenant and text" className="rounded-lg border dark:hidden" />
 <Img src="/img/dashboard/runs-dark.png" alt="The run list, with filters for status, tenant and text" className="hidden rounded-lg border dark:block" />
 
-`/ui/runs` lists runs with the newest activity first, 50 at a time. Filter by status, by tenant, and by text.
+`/ui/runs` lists runs with the newest activity first, 50 at a time. Filter by status, by tenant, and by text. A run named `.` or `..` is listed without a link, because no browser can open its address: read it with `keel runs show` or from Python.
 
 The text is looked for in the run id, the tenant, the task name and the run's input. It is not looked for in what a tool was called with, so a customer's name finds a run only when the run id, the tenant or the input holds it.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -97,17 +98,35 @@ class ApprovalDenied(KeelError):
 
     ``run()`` does not raise it: the run returns status ``denied``. Code that reads a decision
     itself with ``wait_for`` raises it to stop on a denial. The message ends with the person's
-    note, when they gave one.
+    note, when they gave one. ``ran_before`` names the steps after the approval that had
+    already run when it was denied, as after a ``retry_from`` that asked it again: the denial
+    stops what is left and undoes none of them.
     """
 
-    def __init__(self, run_id: str, step: str, by: str, at: str, note: str | None) -> None:
+    def __init__(
+        self,
+        run_id: str,
+        step: str,
+        by: str,
+        at: str,
+        note: str | None,
+        ran_before: Sequence[str] = (),
+    ) -> None:
         self.run_id = run_id
         self.step = step
         self.by = by
         self.at = at
         self.note = note
+        self.ran_before = tuple(ran_before)
         said = f": {note}" if note else ""
-        super().__init__(f"run {run_id} step {step} was denied by {by} at {at}{said}")
+        ran = not_undone(self.ran_before)
+        super().__init__(f"run {run_id} step {step} was denied by {by} at {at}{said}{ran}")
+
+
+def not_undone(ran_before: Sequence[str]) -> str:
+    """What a denial says of the steps behind its approval that had already run."""
+
+    return f". Already run and not undone: {', '.join(ran_before)}" if ran_before else ""
 
 
 class CheckFailed(KeelError):

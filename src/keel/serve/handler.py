@@ -88,7 +88,7 @@ from keel.runtime.cap_gate import _tenant_spend
 from keel.runtime.control import recorded_tenant, run_known, stored_task, view_run
 from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained, drain_seconds, draining, grace_expired
-from keel.runtime.keys import check_name, check_run_id
+from keel.runtime.keys import check_name, check_run_id, refuse_dots
 from keel.runtime.permissions import resolve_tenant_cap
 from keel.runtime.queue import enqueue, job_view
 from keel.runtime.run import App
@@ -234,6 +234,10 @@ class Handler(BaseHTTPRequestHandler):
         self.service._requests.ready(self.connection)
         try:
             raw = urlparse(self.path).path
+            odd = _odd_framing(self.headers)
+            if odd:
+                self._json(400, {"error": odd})
+                return
             # A health probe needs no Host, origin or token check: a load balancer or a pod
             # probe cannot always name the host, and the reply says nothing but ``ok``: the
             # server answers and its store can be read.
@@ -429,7 +433,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(503, _busy(_QUEUE_FULL.format(size=service.queue_size)), retry_after=1)
 
     def _pause(self, run_id: str, verb: str = "pause") -> None:
-        by, note = _operator_fields(_operator_body(self))
+        body = _operator_body(self)
+        _known(body, ("by", "note"), verb)
+        by, note = _operator_fields(body)
         act = pause_run if verb == "pause" else resume_run
         _require_run(self.service, run_id)
         stored = act(self.service.store, run_id, by=by, note=note, schema=self.service.schema)
@@ -446,7 +452,9 @@ class Handler(BaseHTTPRequestHandler):
         cancelled too, and taken off the queue."""
 
         service = self.service
-        by, note = _operator_fields(_operator_body(self))
+        body = _operator_body(self)
+        _known(body, ("by", "note"), "cancel")
+        by, note = _operator_fields(body)
         queued = job_view(service.store, run_id, schema=service.schema)
         cancel_run(
             service.store,
@@ -494,6 +502,8 @@ class Handler(BaseHTTPRequestHandler):
         decision: bool = False,
     ) -> None:
         body = _operator_body(self)
+        if not decision:
+            _known(body, ("by", "note", "only", "step"), "retry")
         step = check_name(body.get("step"), "step")
         by, note = _operator_fields(body)
         if decision:
@@ -514,6 +524,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _label(self, run_id: str) -> None:
         body = _operator_body(self)
+        _known(body, ("by", "note", "step", "verdict"), "label")
         # ``label`` checks the verdict, ``by``, the step and the note itself: its ValueError is
         # the 400, and a step the run does not have is ``UnknownStep``, the 404.
         verdict: Any = body.get("verdict")
@@ -614,7 +625,9 @@ class Handler(BaseHTTPRequestHandler):
         service = self.service
         trouble = _store_trouble(service)
         if _no_store(service.store) or (trouble is not None and trouble.word == "no catalog"):
-            self._html(render_overview(Scan(), [], store_notice=_notice(trouble)))
+            notice = _notice(trouble)
+            unread = "The store was not read." if notice else _NO_STORE_YET
+            self._html(render_overview(Scan(), [], store_notice=notice, unread=unread))
             return
         with open_readonly(service.store, schema=service.schema) as reader:
             # Every run is read, briefly; the runs the page shows are then read in full.
@@ -983,6 +996,9 @@ def _no_store(store: str) -> bool:
     return not is_postgres(store) and not os.path.isfile(store)
 
 
+# What the overview says in place of a count of runs when there is no store to count in.
+_NO_STORE_YET = "No store yet: the first run creates it."
+
 # Seconds a client waits before it asks again after a store failure.
 _STORE_RETRY_AFTER = 5
 
@@ -1147,6 +1163,19 @@ def _operator_fields(body: Mapping[str, Any]) -> tuple[str, str | None]:
     return by.strip(), note
 
 
+def _known(body: dict[str, Any], fields: tuple[str, ...], verb: str) -> None:
+    """Refuse a field the route does not take. A misspelt ``step`` or ``only`` would
+    otherwise be dropped, and the request would act on more than it meant to."""
+
+    unknown = sorted(set(body) - set(fields))
+    if unknown:
+        raise ServeError(
+            400,
+            f"unknown field {unknown[0]!r}",
+            f"The body of POST /runs/<id>/{verb} takes {', '.join(fields[:-1])} and {fields[-1]}.",
+        )
+
+
 def _operator_body(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
     """An optional JSON object. No body is ``{}``. A non-object is 400."""
 
@@ -1226,6 +1255,8 @@ def _parse_run(body: bytes) -> _Request:
         raise ServeError(400, "task is required")
     try:
         run_id = check_run_id(loaded.get("run_id"))
+        # No route can name such a run, so HTTP starts none, new or stored.
+        refuse_dots(run_id)
     except ValueError as bad:
         raise ServeError(400, str(bad)) from None
     raw_input = loaded.get("input", {})
@@ -1268,6 +1299,35 @@ def _read_body(handler: BaseHTTPRequestHandler) -> bytes:
         raise ServeError(400, "request body ended early")
     handler._body_read = True  # type: ignore[attr-defined]
     return data
+
+
+def _odd_framing(headers: Message) -> str:
+    """Why the headers do not say plainly where this request ends, or ``""`` when they do.
+
+    A proxy in front and this server must agree on that, or bytes one of them takes for a
+    body are read by the other as the next request. So one ``Content-Length`` at most, in
+    digits, under that exact name, no header folded over two lines, and no line the parser
+    could not read as a header.
+    """
+
+    # What follows a line that is no header is kept as the message's payload.
+    if headers.get_payload():
+        return "a header line could not be read"
+    lengths = 0
+    for name, value in headers.items():
+        if "\r" in value or "\n" in value:
+            return f"header {name.strip()} is folded over two lines"
+        plain = name.strip().lower().replace("_", "-")
+        if plain in ("content-length", "transfer-encoding") and plain != name.lower():
+            return f"bad header name {name!r}"
+        if plain == "content-length":
+            digits = value.strip()
+            lengths += 1
+            if lengths > 1:
+                return "Content-Length is given twice"
+            if not (digits.isascii() and digits.isdecimal()):
+                return "Content-Length is not an integer"
+    return ""
 
 
 def _cross_site(headers: Message) -> bool:

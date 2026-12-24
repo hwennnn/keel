@@ -30,5 +30,6 @@
 {% endmacro %}
 
 {% macro run_link(run_id) %}
-  <a href='{{ RUN_PAGE }}{{ run_id|q }}'><b>{{ run_id }}</b></a>
+  {% if run_id in NO_PAGE %}<b title='{{ NO_PAGE_HINT }}'>{{ run_id }}</b>
+  {% else %}<a href='{{ RUN_PAGE }}{{ run_id|q }}' title='{{ run_id }}'><b>{{ run_id }}</b></a>{% endif %}
 {% endmacro %}

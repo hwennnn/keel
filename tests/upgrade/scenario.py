@@ -275,9 +275,10 @@ def proceed() -> dict:
     found: dict = {"done": attempt(lambda: wrapped("done"))}
     _approve("approval")
     found["approval"] = attempt(lambda: wrapped("approval", approval="review"))
-    # Asked again under the name the version that runs this gives it.
+    # Asked again when the version that runs this gives the approval another name.
     found["digits"] = {"step": _approve("digits"), **attempt(digits)}
-    found["digits-again"] = {"step": _approve("digits"), **attempt(digits)}
+    if pending_approvals(STORE, "digits"):
+        found["digits-again"] = {"step": _approve("digits"), **attempt(digits)}
     retry_from(STORE, "failed", "tool:send:0", by="sam")
     found["failed"] = attempt(lambda: wrapped("failed"))
     found["killed"] = attempt(lambda: wrapped("killed"))
@@ -289,7 +290,9 @@ def proceed() -> dict:
     found["steps-tool-approval"] = attempt(step_list("steps-tool-approval"))
     # As for digits: asked again.
     found["steps-id"] = {"step": _approve("steps-id"), **attempt(step_list("steps-id"))}
-    found["steps-id-again"] = {"step": _approve("steps-id"), **attempt(step_list("steps-id"))}
+    if pending_approvals(STORE, "steps-id"):
+        again = {"step": _approve("steps-id"), **attempt(step_list("steps-id"))}
+        found["steps-id-again"] = again
     signal(STORE, "steps-signal", "shipped", {"box": 1})
     found["steps-signal"] = attempt(lambda: app("steps-signal", wait=True).run("steps-signal"))
     retry_from(STORE, "steps-failed", "send", by="sam")

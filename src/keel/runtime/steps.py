@@ -15,7 +15,7 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -51,9 +51,10 @@ from keel.errors import (
     ToolResultError,
     UnknownPrice,
     WaitTimedOut,
+    not_undone,
 )
 from keel.llm.step_bind import LateTry, bind_late_try, reset_late_try
-from keel.ops.actions import RETRY_STARTED
+from keel.ops.actions import RETRY_STARTED, decision_stands
 from keel.ops.approval import ask_approval, record_decision, tool_call_asked
 from keel.ops.pause import paused_reason
 from keel.runtime.control import (
@@ -273,7 +274,7 @@ def run_steps(app: RunConfig, store: Store, ledger: SpendLedger, start: Start) -
         except ApprovalDenied as denied:
             status, detail = "denied", "ApprovalDenied"
             note = f": {denied.note}" if denied.note else ""
-            reason = f"{step.name} denied by {denied.by}{note}"
+            reason = f"{step.name} denied by {denied.by}{note}{not_undone(denied.ran_before)}"
             break
         except _HeldCheckFailed as failed:
             failed_checks.append({"step": step.name, "reasons": failed.reasons})
@@ -458,6 +459,7 @@ def _wait_step(
     prior: Mapping[str, Stored],
     given: Mapping[str, Any],
     tenant: str = "",
+    behind: Sequence[str] = (),
 ) -> tuple[Stored, bool]:
     until = step.until
     call = None
@@ -468,7 +470,10 @@ def _wait_step(
         value = shows if isinstance(shows, Mapping) else _invoke(shows, {}, prior, given)
         call = shows_call(value, tenant, f"step {step.name} shows")
         # What the approver is shown is part of the request: when it changed, ask again.
-        check_asked_arguments(store, run_id, step.name, call["args_hash"])
+        # Not once it is approved and all the work behind it is finished: a no could stop
+        # nothing then, so the decision stands.
+        if not decision_stands(store, run_id, step.name, behind):
+            check_asked_arguments(store, run_id, step.name, call["args_hash"])
     outcome, payload, replayed = step_wait(
         store,
         run_id,
@@ -483,8 +488,33 @@ def _wait_step(
     if outcome == "elapsed":
         return {"timed_out": True}, replayed
     if step.approval:
-        return record_decision(store, run_id, step.name, payload), replayed
+        denied = isinstance(payload, Mapping) and payload.get("decision") == "deny"
+        ran = _ran(store, run_id, behind) if denied else ()
+        return record_decision(store, run_id, step.name, payload, ran_before=ran), replayed
     return _as_dict(payload), replayed
+
+
+def _work_behind(app: RunConfig, step: Step) -> list[str]:
+    """The steps after ``step`` that are neither checks nor approvals: what a no keeps from
+    running."""
+
+    later = app.task.steps[[one.name for one in app.task.steps].index(step.name) + 1 :]
+    return [one.name for one in later if not one.check and not one.approval]
+
+
+def _ran(store: Store, run_id: str, names: Sequence[str]) -> list[str]:
+    """Those of ``names`` with a finished try on record, as after a retry that asked an
+    approval again: they ran on its earlier decision."""
+
+    rows = store.fetchall(
+        "SELECT value FROM events WHERE entity = ? AND field = ?", (run_id, ATTEMPT_EVENT)
+    )
+    done = {
+        found.get("step")
+        for found in (json.loads(row["value"]) for row in rows)
+        if found.get("outcome") == "done"
+    }
+    return [name for name in names if name in done]
 
 
 def _check_reasons(raw: Any, name: str) -> list[str]:
@@ -745,7 +775,9 @@ def _step(
     """Run or replay one step; ``keep=False`` leaves a check's pass out of the store."""
 
     if step.wait or step.approval:
-        return _wait_step(store, run_id, step, prior, given, app.task.tenant_id)
+        return _wait_step(
+            store, run_id, step, prior, given, app.task.tenant_id, _work_behind(app, step)
+        )
     key = f"{run_id}:{step.name}"
     # A recorded denial stays denied even if a later allow list would permit the step.
     if step.tool is not None and denial_stored(store, run_id, step.name):

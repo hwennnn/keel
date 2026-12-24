@@ -47,6 +47,7 @@ from keel.llm.adapters import (
     anthropic_completion,
     openai_completion,
     price_tokens,
+    refuse_cut_empty,
 )
 from keel.llm.counts import counts_missing, reported_count
 from keel.llm.fake import FakeLLM
@@ -68,6 +69,7 @@ from keel.runtime.control import (
     done_guard,
     record_cap,
     record_loop_run,
+    refuse_new_dots,
     refuse_other_schema,
 )
 from keel.runtime.credentials import known_secrets
@@ -115,6 +117,7 @@ from keel.wrappers.store_layers import (
     TurnHold,
     checkpoint,
     checkpoint_key,
+    checkpoint_owner,
     note_failed_try,
     read_checkpoint,
     replayed,
@@ -392,20 +395,27 @@ class CapLayer:
             # Another worker took the row over, and its replay settles the stored call.
             return
 
-    def _settled_by_replay(self, opened: _Opened, hold: _Hold, completion: Completion) -> bool:
-        """True when another worker replayed this turn's checkpoint and settled its row.
+    def _settled_for_this_reply(self, opened: _Opened, hold: _Hold) -> bool:
+        """True when the reply this call stored is the step's checkpoint and its row is settled.
 
-        A replay settles at the checkpoint's usage. The row settled at ``completion``'s usage
-        means the call is billed once, so its reply stands; any other settle does not.
+        The checkpoint holds the token of the call that stored it, so it names this call
+        exactly. A settled row beside it is this reply's charge: a replay of the reply settled
+        it, or a ledger write that ran again after a lost connection finds its own first try
+        committed. A row another worker still holds reserved is not: that worker may yet
+        release it.
         """
 
-        if not hold.step_key or _stored_completion(self.store, hold.step_key) is None:
+        store = self._completions()
+        if not hold.step_key or not isinstance(store, (str, os.PathLike, Store)) or store == "":
             return False
-        row = next((row for row in opened.ledger.rows() if row.id == hold.row_id), None)
-        if row is None or row.status != "settled":
-            return False
-        incoming, outgoing, _price = hold.usage(completion)
-        return (row.input_tokens, row.output_tokens) == (incoming, outgoing)
+        db = store if isinstance(store, Store) else open_store(store, schema=self.schema)
+        try:
+            if checkpoint_owner(db, hold.step_key) != hold.token:
+                return False
+        finally:
+            if db is not store:
+                db.close()
+        return opened.ledger.row_state(hold.row_id)[0] == "settled"
 
     def _lost_during_call(
         self, opened: _Opened, hold: _Hold, completion: Completion, turn: TurnHold | None
@@ -416,8 +426,7 @@ class CapLayer:
         replay of it may have settled the row: then the call is billed, and the reply stands.
         """
 
-        stored = turn is not None and turn.stored
-        if stored and self._settled_by_replay(opened, hold, completion):
+        if turn is not None and turn.stored and self._settled_for_this_reply(opened, hold):
             return completion
         _bill_late(opened, hold, completion)
         raise HoldLost(
@@ -1040,6 +1049,7 @@ def wrap_model(
     """
 
     run_id = _run_id(run_id)
+    refuse_new_dots(store, run_id, schema=schema)
     if model is None:
         raise WrapError(
             "wrap needs a model. Pass an object with complete(), or a callable "
@@ -1265,7 +1275,8 @@ class WrappedModel:
             )
         # Inside a block whose run a call has stopped, the turn is refused with that stop.
         with stopping(None, self.run_id, model=True), self.placed(request) as at:
-            return await self._complete(at)
+            # After the layers: the reply is charged and stored, and nothing sends it again.
+            return refuse_cut_empty(await self._complete(at))
 
     async def _complete(self, request: CompletionRequest) -> Completion:
         replayed.set(False)

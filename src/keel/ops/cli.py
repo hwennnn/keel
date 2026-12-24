@@ -27,6 +27,7 @@ from typing import Any
 
 from keel._checks import as_dollars
 from keel._cli import STORE_ENV, add_store, need_store
+from keel._clock import utcnow
 from keel._money import usd
 from keel._printed import one_line, printable
 from keel.api import RunStatus
@@ -557,6 +558,7 @@ def _list(args: argparse.Namespace) -> Reply:
     # Masked broadly (``mask_secrets``): a pause reason is free text.
     matched = mask_secrets(matched)
     out = []
+    now = utcnow()
     for row in matched:
         on = row["waiting_on"]
         out.append(
@@ -567,7 +569,9 @@ def _list(args: argparse.Namespace) -> Reply:
             + (f"waiting on {on['step']} ({on['kind']}{_request_text(on)})  " if on else "")
             + f"reserved {usd(row['reserved_usd'])}  "
             f"settled {usd(row['settled_usd'])}  "
-            f"{_cap_text(row['spend_cap'])}" + _total_text(row, "  ")
+            f"{_cap_text(row['spend_cap'])}"
+            + _total_text(row, "  ")
+            + (f"  last {_ago(row['last'], now)}" if row["last"] else "")
         )
     if omitted:
         out.append(f"omitted {omitted}")
@@ -595,7 +599,22 @@ def _listed(line: RunLine) -> dict[str, Any]:
         # What a waiting run waits on, masked as a list masks it; ``show`` is the approver's.
         "waiting_on": dict(line.waiting_on) if line.waiting_on is not None else None,
         "paused": line.paused,
+        # When the run last did anything: its newest step, signal, decision or charge.
+        "last": line.last.isoformat() if line.last is not None else None,
     }
+
+
+def _ago(stamp: str, now: datetime) -> str:
+    """How long ago ``stamp`` was, to the minute at best: ``3 h ago``."""
+
+    minutes = max(0.0, (now - datetime.fromisoformat(stamp)).total_seconds() / 60)
+    if minutes < 1:
+        return "under a minute ago"
+    if minutes < 120:
+        return f"{int(minutes)} min ago"
+    if minutes < 48 * 60:
+        return f"{minutes / 60:.0f} h ago"
+    return f"{minutes / 1440:.0f} d ago"
 
 
 def _show(args: argparse.Namespace) -> Reply:

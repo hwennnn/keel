@@ -125,7 +125,7 @@ def test_a_wheel_built_from_the_sdist_contains_the_package(tmp_path: Path) -> No
     assert [name for name, text in sources.items() if "acme" in text.lower()] == []
     assert "Sim" not in meta
     assert "Name: keel-runtime" in meta
-    assert "Version: 0.2.0" in meta
+    assert "Version: 0.3.0" in meta
     assert "Requires-Python: >=3.11" in meta
     assert "psycopg" in meta and "postgres" in meta
     core = [

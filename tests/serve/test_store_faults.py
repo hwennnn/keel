@@ -49,6 +49,7 @@ def test_a_store_that_goes_missing_under_the_server_is_unhealthy(tmp_path: Path)
         assert detail is not None and "is gone" in detail and "keel migrate" in detail
         page = _call(base + "/")[1].decode()
         assert "The store is not usable." in page and "The store file is gone" in page
+        assert "The store was not read." in page and "runs in this store" not in page
         # A file with no Keel tables in its place is no better.
         sqlite3.connect(store).execute("CREATE TABLE other(x)").connection.close()
         status, word, detail = _health(base)

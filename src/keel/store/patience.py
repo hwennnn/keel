@@ -79,8 +79,10 @@ def rerun(write: Callable[_P, _T]) -> Callable[_P, _T]:
     Each run starts from the beginning on a new connection and decides on what the store holds
     then, as if it had begun after the loss: a claim another worker took meanwhile is seen as
     taken, and a result it stored stands. All of them end within one ``store_wait()`` of the
-    first loss. ``write`` must call nothing the caller gave, since that would run twice. One
-    given the caller's own ``conn=`` is only part of a transaction and is not run again.
+    first loss. A run that cannot open its connection yet, since the server is still away, is
+    tried again after a pause within that time. ``write`` must call nothing the caller gave,
+    since that would run twice. One given the caller's own ``conn=`` is only part of a
+    transaction and is not run again.
     """
 
     @wraps(write)
@@ -91,6 +93,7 @@ def rerun(write: Callable[_P, _T]) -> Callable[_P, _T]:
             if lost.final or kwargs.get("conn") is not None:
                 raise
             first = lost
+        delay = _FIRST_PAUSE
         with recovering(first.lost_at):
             while True:
                 try:
@@ -102,8 +105,25 @@ def rerun(write: Callable[_P, _T]) -> Callable[_P, _T]:
                         lost.final = True
                     if lost.final:
                         raise
+                except Exception as err:
+                    until = lock_deadline()
+                    if until is None or not _not_back(err) or time.monotonic() + delay > until:
+                        raise
+                    time.sleep(delay)
+                    delay = min(delay * 2, _LONGEST_PAUSE)
 
     return again
+
+
+def _not_back(err: BaseException) -> bool:
+    """True when a write that is run again could not open its connection: the server it
+    lost is not back yet. Only a Postgres store has a server to lose."""
+
+    try:
+        from keel.store.pgconn import connection_lost
+    except ImportError:
+        return False
+    return connection_lost(err)
 
 
 class Patience:

@@ -8,9 +8,11 @@ name: release
 #
 # publish uploads them to PyPI with trusted publishing: GitHub hands the job a short-lived
 # OIDC token and PyPI trusts this repository, this workflow and the pypi environment. No
-# PyPI token is stored anywhere. The job waits in the pypi environment until a person
-# approves it. It is skipped until the repository variable PYPI_PUBLISH is "true", which
-# the owner sets after creating that environment and the trusted publisher on PyPI.
+# PyPI token is stored anywhere. Nobody approves the upload: the pypi environment has no
+# required reviewer, so the job runs as soon as build passes, and pushing the tag is the
+# decision to publish. Add a required reviewer to that environment to make it wait for one.
+# The job is skipped until the repository variable PYPI_PUBLISH is "true", which the owner
+# sets after creating that environment and the trusted publisher on PyPI.
 # docs/RELEASING.md has the steps.
 on:
   push:

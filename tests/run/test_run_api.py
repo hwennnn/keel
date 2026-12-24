@@ -81,13 +81,14 @@ from keel import (
 from keel._aio import run_sync
 from keel._clock import utcnow
 from keel.api import RUN_STATUSES, RunStatus
-from keel.errors import MissingExtra, PolicyError, UnknownStore
+from keel.errors import MissingExtra, PolicyError, RunSuspended, UnknownStore
 from keel.llm.fake import ScriptExhausted
 from keel.llm.types import Completion, CompletionRequest, Message
 from keel.llm.types import ToolCall as TypesToolCall
 from keel.ops.cli import main as runs_main
 from keel.ops.learning import recording
 from keel.ops.overview import run_lines
+from keel.ops.prune import prune_runs
 from keel.ops.readmodel import load_graph
 from keel.ops.tick import start_run
 from keel.runtime.control import OPERATOR_STATUSES
@@ -1535,6 +1536,9 @@ def test_the_run_id_rule_and_every_entry_point_refuse_a_colon_and_store_nothing(
             check_run_id(bad)
     with pytest.raises(ValueError, match=_COLON):
         check_run_id("a:b")
+    # ``.`` and ``..`` pass the shared rule: only a new run is refused them (the tests below).
+    kept = [".", "..", "...", "a..b"]
+    assert [check_run_id(dots) for dots in (".", " .. ", "...", "a..b")] == kept
     # Python takes them, so HTTP takes them too (``tests/serve/test_serve_api.py``).
     assert check_run_id("team/a b@x") == "team/a b@x"
 
@@ -1549,6 +1553,100 @@ def test_the_run_id_rule_and_every_entry_point_refuse_a_colon_and_store_nothing(
         with pytest.raises(ValueError, match=_COLON):
             call()
     assert not store.exists()
+
+
+_DOTS = "must not be '.' or '..'"
+
+
+def test_a_new_run_may_not_be_named_dot_or_dot_dot_and_nothing_is_stored(tmp_path: Path) -> None:
+    # A browser takes ``/ui/runs/..`` for the page above, so such a run could never be opened.
+    store = tmp_path / "r.sqlite"
+    plan = {"name": "t", "goal": "g", "steps": (Step("plan"),), "store": str(store), "model": str}
+    for dots in (".", "..", " .. "):
+        for call in (
+            lambda dots=dots: _app(store, Step("plan"), model=str).run(dots),
+            lambda dots=dots: asyncio.run(_app(store, Step("plan"), model=str).async_run(dots)),
+            lambda dots=dots: run(**plan, run_id=dots),
+            lambda dots=dots: wrap(FakeLLM([]), spend_cap=1.0, store=str(store), run_id=dots),
+            lambda dots=dots: durable_tool(lambda: "x", store=str(store), run_id=dots)(),
+            lambda dots=dots: wait_for("go", store=str(store), run_id=dots),
+        ):
+            with pytest.raises(ValueError, match=_DOTS):
+                call()
+    assert not store.exists()
+    # The same in a store that holds other runs, and from the command line.
+    assert _app(store, Step("plan"), model=str).run("a").status == "done"
+    with pytest.raises(ValueError, match=_DOTS):
+        _app(store, Step("plan"), model=str).run("..")
+    with pytest.raises(ValueError, match=_DOTS):
+        wrap(FakeLLM([]), spend_cap=1.0, store=str(store), run_id="..")
+    assert [row["run_id"] for row in list_runs(str(store))] == ["a"]
+
+
+def test_a_stored_run_named_dot_dot_is_still_read_and_acted_on(
+    tmp_path: Path, layout: tuple[str, str | None]
+) -> None:
+    store, schema = layout
+    where = ["--store", store, *(["--schema", schema] if schema else [])]
+    steps = (Step("plan"), Step("ok", approval=True, timeout=3600))
+
+    def start(run_id: str) -> RunResult:
+        return _app(store, *steps, model=str, schema=schema).run(run_id)
+
+    # As 0.2.0 stored them: it took both names.
+    with patch("keel.runtime.control.DOT_IDS", ()):
+        assert start("..").status == "waiting" and start(".").status == "waiting"
+
+    # Read and listed.
+    assert run_status(store, "..", schema=schema).status == "waiting"
+    assert run_report(store, "..", schema=schema)["status"] == "waiting"
+    assert {row["run_id"] for row in list_runs(store, schema=schema)} == {".", ".."}
+    assert _cli("show", "..", *where)["status"] == "waiting"
+    assert {row["run_id"] for row in _cli("list", *where)["runs"]} == {".", ".."}
+    # Labelled, approved, started again, retried.
+    assert label(store, "..", "hit", by="hr", schema=schema)["verdict"] == "hit"
+    assert runs_main(["label", ".", "miss", "--by", "hr", *where]) == 0
+    request = request_of(store, "..", "ok", schema=schema)
+    approve(store, "..", "ok", by="lead", request=request, schema=schema)
+    assert start("..").status == "done"
+    assert retry_from(store, "..", "plan", by="ops", schema=schema)["step"] == "plan"
+    assert run_status(store, "..", schema=schema).status == "queued"
+    assert start("..").status == "waiting"
+    request = request_of(store, ".", "ok", schema=schema)
+    approve(store, ".", "ok", by="lead", request=request, schema=schema)
+    assert start(".").status == "done"
+    assert runs_main(["retry", ".", "plan", "--by", "ops", *where]) == 0
+    assert run_status(store, ".", schema=schema).status == "queued"
+    assert start(".").status == "waiting"
+    # Cancelled, from Python and from the command line.
+    cancel_run(store, "..", by="ops", schema=schema)
+    assert runs_main(["cancel", ".", "--by", "ops", *where]) == 0
+    assert start("..").status == "cancelled" and start(".").status == "cancelled"
+    # Pruned, one from each: the names are gone, and a new run may not take them.
+    time.sleep(1.1)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        assert runs_main(["prune", "--older-than", "1s", "--dry-run", *where]) == 0
+        assert runs_main(["prune", "--older-than", "1s", "--limit", "1", *where]) == 0
+    assert "  runs: ., ..\n" in out.getvalue(), out.getvalue()
+    left = [row["run_id"] for row in list_runs(store, schema=schema)]
+    assert left in ([".."], ["."])
+    assert prune_runs(store, older_than=timedelta(seconds=1), schema=schema).runs == left
+    assert list_runs(store, schema=schema) == []
+    with pytest.raises(ValueError, match=_DOTS):
+        start("..")
+
+
+def test_a_stored_loop_run_named_dot_dot_goes_on(tmp_path: Path) -> None:
+    store = str(tmp_path / "loop.sqlite")
+    with patch("keel.runtime.control.DOT_IDS", ()):
+        with wrap(FakeLLM([]), spend_cap=1.0, store=store, run_id="..").as_run():
+            pass
+        assert durable_tool(lambda: "x", name="one", store=store, run_id=".")() == "x"
+    wrap(FakeLLM([]), spend_cap=1.0, store=store, run_id="..").close()
+    assert durable_tool(lambda: "y", name="one", store=store, run_id=".")() == "x"
+    with pytest.raises(RunSuspended):
+        wait_for("go", store=store, run_id=".")
 
 
 def test_operator_read_and_byo_calls_refuse_a_colon(tmp_path: Path) -> None:

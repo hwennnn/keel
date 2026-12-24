@@ -157,7 +157,7 @@ An action that takes `by=` stores who did it and when, and the run's report show
 | Action | What it does |
 | --- | --- |
 | Approve, deny | Decide a waiting approval. |
-| Retry | Reruns the step you name and every step after it; earlier steps replay. Later approvals, and the approval of each tool step it reruns, are asked again. `only=()` reruns that one step and the checks after it, and keeps the rest. |
+| Retry | Reruns the step you name and every step after it; earlier steps replay. Later approvals, and the approval of each tool step it reruns, are asked again. `only=()` reruns that one step and the checks after it, and keeps the rest: an approved approval step whose later steps are all kept keeps its decision, and naming one is refused. |
 | Pause | Stops a run at its next step boundary and is not final: `resume`, then `tick`, goes on from there. Approvals sent meanwhile are kept. |
 | Cancel | Final. It stops the run and takes nothing back. |
 | Label | Records a person's verdict, `hit` or `miss`. `list_runs(store, label="miss")` finds the runs to look at again. |
@@ -247,7 +247,8 @@ A store records the catalog version (the version of its table layout) that creat
 
 - **Every release so far uses catalog 19.** Upgrade the package on every worker, and restart them.
 - **0.2.0 adds the table `spend_total` to it,** and on SQLite a helper table, `spend_total_replaced`. SQLite adds both on open. On Postgres run `keel migrate` as the owner, then `keel grants --apply`. Until then caps are right but slower.
-- **From 0.1.x, read [Upgrade from 0.1](/docs/guides/upgrade) first.** The account cap now holds model calls, and a few kinds of unfinished run need care before you upgrade.
+- **0.3.0 changes nothing in the store.** [Upgrade](/docs/guides/upgrade#from-02-to-03) lists what it changes in your code.
+- **From 0.1.x, read [Upgrade](/docs/guides/upgrade#from-01-to-02) first.** The account cap now holds model calls, and a few kinds of unfinished run need care before you upgrade.
 - **A release that changes the catalog must convert the older store,** and its changelog will say what to run. No release has needed to, so there is no converter today. [Compatibility](/docs/reference/compatibility#your-store) has the whole rule and its exceptions.
 - **An older Keel refuses a newer catalog** with `SchemaMismatch` and changes nothing.
 

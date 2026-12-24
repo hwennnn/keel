@@ -43,9 +43,14 @@ import keel.wrappers.store_layers as store_layers
 from keel import App, FakeLLM, ScriptedTurn, Step, provider_client, run_status, wrap, wrap_model
 from keel._clock import with_retry_clock
 from keel.errors import BudgetExceeded, LeaseHeld, WrapError
-from keel.llm.adapters import anthropic_completion, openai_completion, price_tokens
+from keel.llm.adapters import (
+    anthropic_completion,
+    openai_completion,
+    openai_responses_completion,
+    price_tokens,
+)
 from keel.llm.factory import live_complete
-from keel.llm.fake import ScriptExhausted
+from keel.llm.fake import ScriptExhausted, chat_reply, messages_reply, responses_reply
 from keel.llm.openai_models import GPT6_LUNA
 from keel.llm.provider import MissingProviderConfig, NetworkDisabled, ensure_network_allowed
 from keel.llm.retry import CallError, RetryPolicy, classify_failure
@@ -2371,6 +2376,64 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[_Fake]]:
         thread.join(5)
 
 
+class _KeepsAlive(BaseHTTPRequestHandler):
+    """Both APIs over HTTP/1.1, which leaves the connection open after a reply."""
+
+    protocol_version = "HTTP/1.1"
+    asked: list[str]
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.asked.append(self.path)
+        reply = messages_reply if self.path.endswith("/messages") else chat_reply
+        said = Completion(content="hi", input_tokens=5, output_tokens=1)
+        sent = json.dumps(plain(reply(said, "m"))).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(sent)))
+        self.end_headers()
+        self.wfile.write(sent)
+
+    def log_message(self, *args: object) -> None:
+        del args
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+@pytest.mark.usefixtures("_no_http")
+def test_one_client_sends_each_model_step_once(provider: str, tmp_path: Path) -> None:
+    """Each model step has an event loop of its own. A connection left open by one step
+    failed in the next with ``Event loop is closed``, or was sent again."""
+
+    asked: list[str] = []
+    handler = type("Server", (_KeepsAlive,), {"asked": asked})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    env = {"KEEL_ALLOW_NETWORK": "1", "KEEL_PROVIDER": provider}
+    env |= {"ANTHROPIC_API_KEY": "x", "ANTHROPIC_BASE_URL": url}
+    env |= {"OPENAI_API_KEY": "x", "OPENAI_BASE_URL": f"{url}/v1"}
+    store = str(tmp_path / "s.sqlite")
+    try:
+        done = keel.run(
+            name="p",
+            goal="hi",
+            steps=[Step(f"s{n}") for n in range(5)],
+            model=provider_client(env=env),
+            store=store,
+            spend_cap=1.0,
+            run_id="r",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+    assert done.status == "done"
+    assert len(asked) == 5
+    assert len(_charged(store, "r")) == 5
+
+
 def _open(conn: sqlite3.Connection) -> bool:
     try:
         conn.in_transaction  # noqa: B018 - raises once the connection is closed
@@ -2674,6 +2737,144 @@ def test_missing_usage_has_no_cost_and_a_zero_no_reply_can_have_is_no_measuremen
     for empty in (SimpleNamespace(), SimpleNamespace(choices=[]), SimpleNamespace(choices=None)):
         with pytest.raises(ValueError, match="no choices"):
             openai_completion(empty)
+
+
+@pytest.mark.parametrize("kind", ["messages", "chat", "responses"])
+def test_a_reply_that_is_not_json_is_an_error_that_shows_it(tmp_path: Path, kind: str) -> None:
+    """A provider SDK returns the body as text when the reply does not say it is JSON, as a
+    gateway's error page does not. It read as an empty message, and the run as done."""
+
+    page = "<html><body>502 Bad Gateway</body></html>" + "x" * 500
+    create = SimpleNamespace(create=lambda **kwargs: page)
+    store = str(tmp_path / "s.sqlite")
+    asked: dict[str, Any] = {"messages": [{"role": "user", "content": "hi"}]}
+    with pytest.raises(ValueError) as caught:
+        if kind == "messages":
+            client = SimpleNamespace(messages=create)
+            with keel.wrap_messages(client, store=store, spend_cap=1.0, run_id="r") as wrapped:
+                wrapped.messages.create(model=HAIKU, max_tokens=64, **asked)
+        else:
+            client = SimpleNamespace(chat=SimpleNamespace(completions=create), responses=create)
+            with keel.wrap_openai(client, store=store, spend_cap=1.0, run_id="r") as wrapped:
+                if kind == "chat":
+                    wrapped.chat.completions.create(model=GPT6_LUNA, **asked)
+                else:
+                    wrapped.responses.create(model=GPT6_LUNA, input="hi")
+    said = str(caught.value)
+    assert "not JSON" in said and "502 Bad Gateway" in said and len(said) < 500
+    status = run_status(store, "r")
+    # The request was sent, so it stays charged at its estimate.
+    assert status.status == "failed" and status.charged_usd > 0
+
+
+def test_a_json_reply_with_no_message_is_an_error_on_every_api() -> None:
+    """A gateway can answer 200 with an error object. It has no message field, and on
+    Messages and Responses it read as an empty reply."""
+
+    refused = SimpleNamespace(error={"message": "upstream away"}, usage=None)
+    for read in (anthropic_completion, openai_responses_completion):
+        with pytest.raises(ValueError, match="holds no message: it is an error object") as said:
+            read(refused)
+        assert "upstream away" in str(said.value) and "charged at its estimate" in str(said.value)
+    with pytest.raises(ValueError, match="no choices"):
+        openai_completion(refused)
+    # A choice with no message is no reply either.
+    for choice in (SimpleNamespace(finish_reason="stop"), SimpleNamespace(message=None)):
+        with pytest.raises(ValueError, match="holds no message: it has no 'message'"):
+            openai_completion(SimpleNamespace(choices=[choice], usage=None))
+    with pytest.raises(ValueError, match="holds no message: it has no 'content'"):
+        anthropic_completion(SimpleNamespace(id="m", usage=None))
+    with pytest.raises(ValueError, match="holds no message: it has no 'output'"):
+        openai_responses_completion(SimpleNamespace(id="r", usage=None))
+    # A message with nothing in it is still a message, and so is one with ``error`` unset.
+    assert anthropic_completion(SimpleNamespace(content=[], error=None)).text == ""
+    assert openai_responses_completion(SimpleNamespace(output=[], error=None)).text == ""
+
+
+_CUT = {"messages": "max_tokens", "chat": "length", "responses": "max_output_tokens"}
+
+
+def _cut_reply(kind: str, text: str = "") -> Any:
+    made = Completion(content=text, stop_reason=_CUT[kind], input_tokens=12, output_tokens=64)
+    build = {"messages": messages_reply, "chat": chat_reply, "responses": responses_reply}[kind]
+    return build(made, HAIKU if kind == "messages" else GPT6_LUNA)
+
+
+def _ask(kind: str, reply: Any, store: str, sent: list[int]) -> Any:
+    def answer(**kwargs: Any) -> Any:
+        sent.append(1)
+        return reply
+
+    create = SimpleNamespace(create=answer)
+    asked: dict[str, Any] = {"messages": [{"role": "user", "content": "hi"}]}
+    if kind == "messages":
+        client = SimpleNamespace(messages=create)
+        with keel.wrap_messages(client, store=store, spend_cap=1.0, run_id="r") as wrapped:
+            return wrapped.messages.create(model=HAIKU, max_tokens=64, **asked)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=create), responses=create)
+    with keel.wrap_openai(client, store=store, spend_cap=1.0, run_id="r") as wrapped:
+        if kind == "chat":
+            return wrapped.chat.completions.create(model=GPT6_LUNA, max_tokens=64, **asked)
+        return wrapped.responses.create(model=GPT6_LUNA, max_output_tokens=64, input="hi")
+
+
+@pytest.mark.parametrize("kind", sorted(_CUT))
+def test_a_reply_cut_at_the_output_limit_with_nothing_in_it_is_an_error(
+    tmp_path: Path, kind: str
+) -> None:
+    """A model that reasons first can spend the whole limit on that. The reply then has no
+    text and no tool call, and read as an empty answer."""
+
+    store = str(tmp_path / "s.sqlite")
+    sent: list[int] = []
+    with pytest.raises(ValueError) as caught:
+        _ask(kind, _cut_reply(kind), store, sent)
+    said = str(caught.value)
+    assert "was cut at 64 output tokens by its output limit" in said
+    assert "KEEL_MAX_OUTPUT_TOKENS" in said and repr(_CUT[kind]) in said
+    assert "keel runs retry RUN STEP" in said
+    # Charged for what it used, once: 12 tokens in and 64 out, not the estimate.
+    model = HAIKU if kind == "messages" else GPT6_LUNA
+    status = run_status(store, "r")
+    assert status.status == "failed" and status.settled == 1
+    assert status.charged_usd == pytest.approx(cost_usd(model, 12, 64))
+    # Asked again, the stored reply answers with the same error: no second call or charge.
+    with pytest.raises(ValueError, match="was cut at 64 output tokens"):
+        _ask(kind, _cut_reply(kind), store, sent)
+    assert sent == [1]
+    assert run_status(store, "r").charged_usd == pytest.approx(cost_usd(model, 12, 64))
+
+
+@pytest.mark.parametrize("kind", sorted(_CUT))
+def test_a_cut_reply_that_has_text_is_returned_as_it_is(tmp_path: Path, kind: str) -> None:
+    reply = _ask(kind, _cut_reply(kind, "The first half of"), str(tmp_path / "s.sqlite"), [])
+    assert "The first half of" in json.dumps(plain(reply))
+
+
+def test_a_model_step_whose_reply_was_cut_empty_fails_and_is_not_called_again(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("openai")
+    env = {"KEEL_ALLOW_NETWORK": "1", "KEEL_MODEL": GPT6_LUNA, "KEEL_API_KEY": "sk-test"}
+    client = provider_client(env={**env, "KEEL_BASE_URL": "https://gateway.example/v1"})
+    sent: list[dict[str, Any]] = []
+
+    async def create(**kwargs: Any) -> Any:
+        sent.append(kwargs)
+        made = Completion(content="", stop_reason="length", input_tokens=12, output_tokens=4096)
+        return chat_reply(made, GPT6_LUNA)
+
+    client._model._create = create  # type: ignore[attr-defined]
+    store = str(tmp_path / "s.sqlite")
+    app = App(name="t", goal="g", steps=(Step("answer"),), store=store, model=client, spend_cap=1.0)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="was cut at 4,096 output tokens"):
+            app.run("r")
+    # Keel set the limit that cut it, and a second start sends nothing: the reply is stored.
+    assert [call["max_tokens"] for call in sent] == [4096]
+    status = run_status(store, "r")
+    assert (status.status, status.settled) == ("failed", 1)
+    assert status.charged_usd == pytest.approx(cost_usd(GPT6_LUNA, 12, 4096))
 
 
 class _V1Message:

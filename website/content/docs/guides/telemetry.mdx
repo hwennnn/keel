@@ -136,6 +136,7 @@ Beside the `gen_ai.*` names above and `error.type`:
 
 - A collector that is down or slow does not fail or hold up a run: spans are queued and sent from a background thread, and a failure in telemetry is logged, not raised. A full queue drops spans.
 - Keel knows the tenant, not the end user, and not the model the provider answered with.
+- An event is reported when its row is written, before the transaction is stored. A write that lost its connection is run again and reported again, so an approval decision or an operator action can arrive twice: at least once, not exactly once. The store holds it once.
 - A step-list model that is a function has no token counts: its `chat` span has no token attribute, and the token histograms get no data point for it. It is reported as provider `fake`, model `scripted`, also when the function calls a real model. To name the model, pass it by name: `models={"gpt-6-luna": fn}, model="gpt-6-luna"`. The provider stays `fake`.
 - `keel.run.status` is `denied` both for a person's denial and for a tool the allow list refused. Tell them apart by the span's events: `keel.approval.denied` or `keel.permission.refused`.
 

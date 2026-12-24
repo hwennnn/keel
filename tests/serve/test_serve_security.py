@@ -763,3 +763,56 @@ def test_a_request_that_does_not_parse_is_answered_as_json_with_the_same_headers
     # The stock page quoted the request line back; the JSON names the status only.
     assert set(json.loads(body)) == {"error"}
     assert b"GARBAGE" not in body and b"<html" not in body.lower()
+
+
+def _replies(port: int, sent: bytes) -> bytes:
+    """Everything the server sends for ``sent`` until it closes or falls silent."""
+
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    got = b""
+    try:
+        sock.sendall(sent)
+        sock.settimeout(1.0)
+        while True:
+            try:
+                piece = sock.recv(65536)
+            except OSError:
+                break
+            if not piece:
+                break
+            got += piece
+        return got
+    finally:
+        sock.close()
+
+
+_HIDDEN = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+
+
+@pytest.mark.parametrize(
+    ("length", "said"),
+    [
+        (b"Content-Length : %d\r\n", b"a header line could not be read"),
+        (b"Content_Length: %d\r\n", b"bad header name 'Content_Length'"),
+        (b"X-Note: a\r\n Content-Length: %d\r\n", b"header X-Note is folded over two lines"),
+        (b"Content-Length: 0\r\nContent-Length: %d\r\n", b"Content-Length is given twice"),
+        (b"Content-Length: %d\r\nContent-Length: %d\r\n", b"Content-Length is given twice"),
+        (b"Content-Length: +%d\r\n", b"Content-Length is not an integer"),
+    ],
+    ids=["space", "underscore", "folded", "zero-then-n", "twice", "sign"],
+)
+def test_a_body_whose_length_is_spelled_oddly_is_never_read_as_a_second_request(
+    tmp_path: Path, length: bytes, said: bytes
+) -> None:
+    size = len(_HIDDEN)
+    head = b"GET /pool HTTP/1.1\r\nHost: 127.0.0.1\r\n" + length.replace(b"%d", str(size).encode())
+    with _served(tmp_path / "serve.sqlite") as (_service, base):
+        got = _replies(_port(base), head + b"\r\n" + _HIDDEN)
+        # A folded header that is no length is refused the same way, and named.
+        folded = b"GET /pool HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Note: a\r\n b\r\n\r\n"
+        other = _replies(_port(base), folded)
+    assert got.count(b"HTTP/1.1 ") == 1, got
+    assert got.startswith(b"HTTP/1.1 400 ") and b"Connection: close" in got
+    # The answer names what was wrong with the request.
+    assert said in got, got
+    assert other.startswith(b"HTTP/1.1 400 ") and b"header X-Note is folded" in other, other
