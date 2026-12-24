@@ -113,6 +113,13 @@ class StoreName(NamedTuple):
         same as another.
         """
 
+        if self.path and other.path:
+            # ``same`` folds case where the default file system does. A volume or a folder
+            # can still tell ``runs.db`` from ``Runs.db``, so two files that exist are asked.
+            try:
+                return os.path.samefile(self.path, other.path)
+            except OSError:
+                pass
         if self.path or other.path:
             return self.same(other)
         return bool(self.server) and self.server == other.server and self.target == other.target

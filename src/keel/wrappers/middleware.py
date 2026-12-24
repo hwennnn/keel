@@ -1019,12 +1019,12 @@ def wrap_step(
     layer.account_cap = account_cap
     if spend_cap is None:
         layer.amount = math.inf
-    return wrap_model(
+    return _wrap_model(
         model,
+        _run_id(run_id),
         middleware=[layer, retry(None), checkpoint(db), trace(db)],
         store=store,
         policy=policy,
-        run_id=run_id,
         lease_seconds=lease_seconds,
         schema=schema,
     )
@@ -1050,6 +1050,33 @@ def wrap_model(
 
     run_id = _run_id(run_id)
     refuse_new_dots(store, run_id, schema=schema)
+    return _wrap_model(
+        model,
+        run_id,
+        middleware=middleware,
+        spend_cap=spend_cap,
+        store=store,
+        policy=policy,
+        lease_seconds=lease_seconds,
+        schema=schema,
+    )
+
+
+def _wrap_model(
+    model: Model,
+    run_id: str,
+    *,
+    middleware: Sequence[Middleware] | None,
+    spend_cap: float | None | Required = REQUIRED,
+    store: str | os.PathLike[str] | SpendLedger | None,
+    policy: Policy | None,
+    lease_seconds: float,
+    schema: str | None,
+) -> WrappedModel:
+    """``wrap_model`` for a run id that was already checked. ``run()`` asks whether a run
+    named ``.`` or ``..`` is stored when it starts; its step hands over an open ledger, which
+    cannot be asked again."""
+
     if model is None:
         raise WrapError(
             "wrap needs a model. Pass an object with complete(), or a callable "
