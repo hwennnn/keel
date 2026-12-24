@@ -18,7 +18,7 @@ from keel._money import usd
 from keel._printed import one_line, one_line_each
 from keel.api import OperatorState, Stored
 from keel.errors import UnknownRun
-from keel.ops.actions import RETRY_STARTED
+from keel.ops.actions import APPROVAL_KEPT, RETRY_STARTED
 from keel.ops.approval import ASKED_AGAIN, is_decision
 from keel.ops.readmodel import (
     Outcome,
@@ -918,6 +918,12 @@ def _event_line(event: ReportEvent) -> str:
         return (
             f"- {at}: {value.get('step')} was asked again{why}. The earlier request and any "
             "decision on it no longer hold."
+        )
+    if field == APPROVAL_KEPT:
+        after = ", ".join(str(name) for name in value.get("after") or [])
+        return (
+            f"- {at}: {value.get('step')} kept its decision: every step after it was kept, so "
+            f"it was not asked again. The decision was made before {after} ran again."
         )
     if field == "check_failed":
         reasons = "; ".join(str(r) for r in value.get("reasons") or [])

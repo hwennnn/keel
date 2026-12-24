@@ -4,6 +4,65 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.3.0 - 2026-12-24
+
+Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.
+
+The store does not change: catalog 19, no new table, nothing to migrate, and 0.2.0 continues a store 0.3.0 wrote. [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade#from-02-to-03) says what to check first.
+
+**If you use `provider_client()` for a run of more than one model step, upgrade.** In 0.2.0 such a run stopped at its second step on OpenAI, and on Claude sent and charged requests more than once. The first line under Fixed says more.
+
+The three changes that matter most:
+
+- **A model reply that was cut at its output limit before any text is now an error,** and `provider_client()` now sends a limit of 4,096 output tokens on OpenAI and compatible endpoints. Set `KEEL_MAX_OUTPUT_TOKENS` if your replies are longer, or your model reasons at length first.
+- **Catch `SchemaMismatch` where you read a store another Keel may have written.** Such a store read as empty.
+- **If you retry a run to have an approval decided again, check the two approval lines below.** An approval that was approved now keeps its decision when nothing is left for a no to stop.
+
+### Breaking changes
+
+Model calls:
+
+- **Breaking.** A reply that was cut at its output limit and has neither text nor a tool call raises `ValueError`, and the run reads `failed`. It read as an empty answer and the step as `done`. The message says at how many output tokens it was cut and names `KEEL_MAX_OUTPUT_TOKENS`. This holds for Claude (`stop_reason` `max_tokens`), Chat Completions (`finish_reason` `length`) and Responses (`max_output_tokens`), through `provider_client()`, `wrap`, `wrap_messages`, `wrap_openai` and the agent SDK adapters. The call is charged for what it used, once, and is not sent again by itself: started again, the run fails the same way from the stored reply, with no call. Raise the limit, then run the step again with `keel runs retry`. A cut reply that has text is returned as before: read `stop_reason` or `finish_reason` if a cut answer matters to you.
+- **Breaking.** `provider_client()` sends an output limit on OpenAI and on a compatible endpoint, as it does on Claude, so a call cannot write more than its estimate reserved. It sent none, so a reply could be any length. **A reply can now be cut at 4,096 output tokens**, and reasoning tokens count toward that. The limit is the request's `max_output_tokens`, else `KEEL_MAX_OUTPUT_TOKENS`, else 4,096 tokens (`max_completion_tokens` on OpenAI, `max_tokens` elsewhere). Such a call also reserves 4,096 output tokens where it reserved 1,024, so a spend cap that only just fit a call can now refuse it. Set `KEEL_MAX_OUTPUT_TOKENS` to reserve less, or to let a reply run longer.
+
+Reading a store:
+
+- **Breaking.** A read of a store that a write refuses raises the same `SchemaMismatch`, and reads nothing. Such a store read as empty: `list_runs` and `pending_approvals` gave `[]`, `run_status` a status of `None`, and `due_waits` raised the database's own error. This holds for every read in Python, for `keel runs` (exit 1) and for the routes and pages of `keel serve` (`503`), on SQLite and Postgres. The stores are: one whose tables carry the `keel_` prefix, one that holds a table of a Keel name with no catalog, one with another tool's `schema_migrations`, and the default Postgres schema while it does not exist and `public` holds a store. Catch `SchemaMismatch` where you read a store another Keel may have written. A SQLite file that is not there still raises `UnknownStore`, and an empty file or a database with no Keel table still reads as empty.
+- **Breaking.** On Postgres, a read by a role with no right on the store's schema raises the database's `permission denied for schema`, as a role that may not read `schema_migrations` gets `permission denied for table schema_migrations`. It read a full store as empty. Grant the role its rights with `keel grants --apply`.
+
+Approvals:
+
+- **Breaking.** An approval step that was approved keeps its decision while every step after it is finished and kept: after `retry_from` with `only=`, and also when what it shows (`shows=`) has changed since. Nothing is left for a decision to stop, so the run goes on. It was asked again, and a no then ended the run `denied` beside writes that were done. After `retry_from` it is asked again when a step after it runs again or never finished. A wait step that got its signal counts as finished. The store gets an `approval_kept` event that names the earlier steps that ran again after the decision was made, and the report and the run page show it. `Tool(approval=)` is unchanged.
+- **Breaking.** `retry_from` with `only=` that names an approval step, in the step or in `only=`, raises `RetryRefused` when that approval stands approved and every step after it is finished and kept. **If you name an approval step to have it decided again, name the steps to run again in `only=`, or omit `only=`:** the approval is asked before them. An approval that was denied, timed out or never decided is asked again when the retry names it, and so is one with no step after it. A run started by 0.2.0 does not store which steps are approvals: until its next start, an approval the retry names is asked and never refused.
+
+Run ids and `keel serve`:
+
+- **Breaking.** A new run may not be named `.` or `..`: `ValueError`, as for an id with a `:`. In a URL those name the page above, so a browser cannot reach such a run. A run already stored under such a name is still read, listed, labelled, approved, denied, cancelled, retried, started again and pruned from Python and with `keel runs`. No browser can open it, because a browser folds the dots away: `POST /runs` starts none, and the dashboard lists it without a link. Use Python or `keel runs` for it. A client that sends the path as written, `/runs/%2E%2E`, still reaches it.
+- **Breaking.** `POST /runs/<id>/label`, `retry`, `cancel`, `pause` and `resume` answer `400` `unknown field` for a field they do not take. A misspelt `step` labelled the whole run, a misspelt `only` ran every later step again, and a misspelt `note` was dropped.
+
+### Changed
+
+- An approval that is asked takes a yes or a no. A no after a retry ends the run `denied` with the later steps that had already run in the reason, `<step> denied by <who>: <note>. Already run and not undone: <steps>`, and in the new `ApprovalDenied.ran_before`. Nothing after the approval runs.
+- `due_waits` returns `[]` for a store with no Keel tables yet, as `list_runs` does. It raised `sqlite3.OperationalError`.
+- `keel runs list` ends each line with how long ago the run last did something, such as `last 3 h ago`, and `--json` has it as `last`, a UTC time.
+- `keel runs prune --dry-run` names the runs it would remove, the first 50 of them.
+- `keel serve` answers `400` and closes the connection when a request does not say its body's length plainly: `Content-Length` twice, with a space before the colon, as `Content_Length`, or after a header folded over two lines. The answer names what was wrong. Such a request was answered, and its body was then read as a second request on the same connection.
+
+### Fixed
+
+- **`provider_client()` can serve every model step of a run.** With several steps, a run on OpenAI stopped at its second step with `Event loop is closed`, and on Claude requests were sent and charged more than once. Each call now opens its own connection and closes it. A client you build yourself and wrap is not changed.
+- **A credential under a secret name is masked however often the text around it was turned into text again.** A value such as `private_key_id` or `password` in a JSON document that was kept as text inside text inside text, three levels or more, was shown in the approval view and stored in a record, because its quotes then carry three or more backslashes and only one was read. Up to seven levels are read now, for JSON and for a Python `repr`. The same held from two levels on for an `Authorization` header with quoted parameters, such as `Digest ... response="..."`, and is fixed too.
+- A replay of a model step settles the row a dead worker left only while the reply is still stored. A replay that read the reply just before `retry_from` dropped it settled the new try's row: that try was paid for, lost its row, stored nothing and had to call again.
+- With spend in a second database (`Policy(ledger=...)`), a wrapped call whose row was settled by a replay of its own stored reply is told by the call's mark on that reply. It was told by equal token counts, so another call's reply of the same size passed for it and this call was not billed. The row is still renewed just before the reply is stored and settled after, with no lock held across the two databases. A row another worker takes between the two is charged twice, as before.
+- `Policy(ledger=...)` that names the store itself by another spelling is treated as the one database it is: a relative path, a link, or a Postgres URL that writes the same host, port and database with another user, other TLS options or the default port. Two Postgres URLs count as one database only when each writes its host, port and database itself and they are equal. Everything else is two databases, and the reply goes into the store's own, never into the ledger's: two socket directories, a socket and a port, `localhost` beside `127.0.0.1`, and any URL whose target something else decides, such as `service=`, `PGSERVICE`, `PGHOST` and the other `PG*` variables for a part it leaves out, `hostaddr` beside `host`, several hosts, `target_session_attrs` or `load_balance_hosts`. An account cap still holds every local name of the server.
+- `cancel_run` and `keel runs cancel` take a finished run that still reads `waiting`. Such a run is held open by an approval 0.1 asked under another name. The cancel was refused because the run was finished, so the run read `waiting` for good and `keel runs tick` started it every time.
+- A provider reply with status 200 that holds no message raises `ValueError` with the start of what came back, and the run reads `failed`. That is a body that is not JSON, such as a gateway's error page, and a JSON body that is an error object or lacks the field the message is in. On Claude and Responses each read as an empty message and the run as `done`; on Chat Completions only the first did, and a choice with no message raised `AttributeError`. The call stays charged at its estimate, as before.
+- The overview page of a store that is not there says so: "No store yet: the first run creates it", or "The store was not read" under the fault it shows. It said "0 runs in this store".
+- A run id too long for the dashboard's run tables is cut there with `…`, and whole in its tooltip and on its own page. It widened the table past the window. In the Latest runs card the id column now shrinks to the room the other columns leave.
+- On Postgres, a write that opens its own store, such as `cancel_run`, `approve` or `retry_from`, and loses its connection before the save waits for a server that is restarting, for up to `KEEL_STORE_WAIT_SECONDS` as every other write does. It raised the driver's `OperationalError` at once when its new connection was refused. A write that starts while the server is already down still fails at once, as before.
+- On Postgres, a connection attempt with less than two seconds of its wait left does not pass the end of the wait when the host does not answer. The driver waits two seconds at least, so the attempt ended one to two seconds late; each host of the URL is now first asked whether it takes a connection, within the time that is left. A host that takes the connection and then says nothing can still take the driver's two seconds, and so can each silent host listed before one that answers.
+- A spend ledger forgets a reservation once it settles or releases it. A row another worker took over stays remembered until the ledger closes. It kept two entries for every row it ever reserved, so a process that ran for long grew without end.
+
 ## 0.2.0 - 2026-12-24
 
 Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.

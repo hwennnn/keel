@@ -43,6 +43,9 @@ class EventLog:
 
         Pass ``conn`` to join the caller's transaction (so a business row and its audit event
         commit together); without it the insert commits on its own.
+
+        A telemetry observer hears the event when the row is written, not when it is stored:
+        a transaction that is lost and run again reports it again. At least once.
         """
 
         sql = (

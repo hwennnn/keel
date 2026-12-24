@@ -4,10 +4,13 @@
 run's failed and done marks, then stores ``{run}:retry_from``. Rows are matched by exact key
 shape (``keel.runtime.keys``), so step ``a`` never takes step ``abc``'s rows.
 
-An approval holds only for what its approver was shown, so a rerun asks again for every
-approval it runs past: each step it runs again loses the approval of its own tool call
-(``Tool(approval=)``) with that approval's decision, and every approval step
-(``Step(approval=True)``) after the earliest step it runs again is run again too.
+An approval is asked again when work behind it will run, and only then. Each step a retry
+runs again loses the approval of its own tool call (``Tool(approval=)``) with that approval's
+decision. An approval step (``Step(approval=True)``) from the earliest step the retry runs
+again on is run again when a step after it will run: one the retry runs again, or one that
+never finished. Checks only read and later approvals only ask, so neither counts. When every
+step after it is finished and kept, the approval keeps its decision, and an
+``approval_kept`` event says which steps ran again before it (``_asked``).
 
 The rows a retry drops are the only record of a wrapped loop's failed call, so the retry's
 ``operator_action`` event keeps what the run was: ``was`` is ``{status, step, error,
@@ -39,7 +42,14 @@ from keel.runtime.control import (
     view_run,
     write_cancel,
 )
-from keel.runtime.keys import QUEUED_HEAD, body, check_run_id, wait_name
+from keel.runtime.keys import (
+    QUEUED_HEAD,
+    body,
+    check_run_id,
+    wait_key,
+    wait_name,
+    when_key,
+)
 from keel.runtime.loop_tries import loop_tries
 from keel.runtime.task_steps import step_rows
 from keel.store.db import Store
@@ -91,11 +101,12 @@ def cancel_run(
     transaction, so no worker starts it.
 
     Raises ``CancelRefused`` for a ``done`` run, or for a run the store has no evidence of
-    unless ``allow_unknown``. A run with a pending wait is not done, even if an older process
-    wrote ``{run}:done``. A run is done from the moment its outcome is stored, so a cancel
-    that arrives while the worker is still returning, or while a later start replays the
-    finished run, is refused too. A later start whose step list has a step the run never ran,
-    such as one a new deploy adds, reopens the run when it opens, and a cancel is then taken.
+    unless ``allow_unknown``. A run with a pending wait is not done, even if it finished every
+    step or an older process wrote ``{run}:done``. A run is done from the moment its outcome
+    is stored, so a cancel that arrives while the worker is still returning, or while a later
+    start replays the finished run, is refused too. A later start whose step list has a step
+    the run never ran, such as one a new deploy adds, reopens the run when it opens, and a
+    cancel is then taken.
     """
 
     run = check_run_id(run_id)
@@ -107,7 +118,9 @@ def cancel_run(
         # worker that wrote the span still holds the run open for a moment and reads running.
         # A retry_from waiting for its start has reopened the run, which reads queued.
         word = view_run(db, run, conn=conn).status
-        if word == "done" or (word != "queued" and _recorded_done(conn, run)):
+        # A finished run that reads waiting is held open by a request nothing will answer,
+        # such as one an earlier Keel asked under another name. A cancel is what ends it.
+        if word == "done" or (word not in ("queued", "waiting") and _recorded_done(conn, run)):
             raise CancelRefused(run)
         if not allow_unknown and not run_known(ConnReader(conn), run):
             raise CancelRefused(run, f"run {run} is not in this store. It was not cancelled.")
@@ -145,11 +158,16 @@ def retry_from(
     later step, tool bodies included, so give a tool step a ``reconcile`` when the external
     system cannot dedupe.
 
-    ``only`` narrows that: ``step`` and the steps ``only`` names run again, every check and
-    every approval step after the earliest of them runs again, and the other steps keep their
-    checkpoints. ``only=()`` reruns ``step`` and those. A tool step that runs again asks for
-    its approval again (``Tool(approval=)``): the earlier decision was for what the tool ran
-    with then. A kept step is not rerun even when it used the output of a rerun
+    ``only`` narrows that: ``step`` and the steps ``only`` names run again, every check
+    after the earliest of them runs again, and the other steps keep their checkpoints.
+    ``only=()`` reruns ``step`` and those checks. An approval step after the earliest of them
+    is asked again when a step after it will run: one this retry runs again, or one that
+    never finished. When it was approved and every step after it is finished and kept, it
+    keeps its decision, also when what it shows changed, and an ``approval_kept`` event
+    records that the decision was made before the steps ahead of it ran again. One the
+    retry names that was denied, timed out or never decided is asked. A tool step that runs
+    again asks for its approval again (``Tool(approval=)``): the earlier decision was for
+    what the tool ran with then. A kept step is not rerun even when it used the output of a rerun
     one, so name every step whose output must change. A step that stopped the run with a
     stored decision (a denied approval, a refused tool step, a wait that timed out) keeps that
     decision unless it is rerun, so ``only`` must name it.
@@ -158,8 +176,9 @@ def retry_from(
     ``{status, step, error, message, at}``. The rows that said so are dropped here, so the event
     is where the report, the dashboard and ``keel runs report`` read the earlier failure.
 
-    Raises ``RetryRefused`` when the run is not stopped, has no such step, or ``only`` leaves
-    out the step whose denial or timeout stopped it.
+    Raises ``RetryRefused`` when the run is not stopped, has no such step, ``only`` leaves
+    out the step whose denial or timeout stopped it, or ``only`` names an approval step that
+    stands approved while keeping every finished step after it: a no could then stop nothing.
     """
 
     run = check_run_id(run_id)
@@ -201,8 +220,11 @@ def _mark_retry(
                         f"that outcome and the run would stop there again. Name {stopped} in "
                         "the retry, or omit only= to run every later step again."
                     )
+        asked_now = [] if others is None else _refuse_idle_approval(conn, run, {name, *others})
         # Read before anything is dropped: these rows are what said why the run stopped.
         was = _stopped_as(conn, run, name, word or "")
+        for approval in asked_now:
+            _drop_step_rows(conn, run, approval)
         for key in (f"{run}:failed", f"{run}:done", f"{run}:{name}"):
             conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
         _drop_step_rows(conn, run, name)
@@ -269,8 +291,9 @@ def consume_retry(
 
     ``run()`` calls this at the start of each attempt with its step names in order, the
     names of its check steps and of its approval steps. Without ``only`` the marked step and
-    every later one are dropped; with it, the marked step, the ``only`` steps and each check
-    and approval step after the earliest of them. The returned mark gains ``steps``, the
+    every later one are dropped; with it, the marked step, the ``only`` steps, each check
+    after the earliest of them, and each approval step from there on that has work behind it
+    to run (``_asked``). The returned mark gains ``steps``, the
     names whose checkpoints were dropped. A mark for a step the run does not have is dropped
     and nothing else changes.
     """
@@ -294,18 +317,155 @@ def consume_retry(
         else:
             wanted = {step, *only}
             first = min(names.index(name) for name in wanted if name in names)
-            # A check read before the rerun says nothing about the system after it, and an
-            # approval was for what its approver saw before it.
+            asked = _asked(conn, run_id, names, wanted, checks, approvals)
+            # The marked step's own rows went with the mark. A check read before the rerun
+            # says nothing about the system after it.
             redone = [
                 name
                 for at, name in enumerate(names)
-                if name in wanted or (at > first and (name in checks or name in approvals))
+                if name == step
+                or name in asked
+                or (name in wanted and name not in approvals)
+                or (at > first and name in checks)
             ]
+            for at, name in enumerate(names):
+                if at > first and name in approvals and name not in redone:
+                    ahead = [one for one in names[first:at] if one in redone and one not in checks]
+                    _note_kept(store, conn, run_id, name, ahead, mark.get("by"))
         reopen_run(conn, run_id)
         send_back(
             store, conn, run_id, redone, {"step": step, "by": mark.get("by"), "steps": redone}
         )
         return {**mark, "steps": redone}
+
+
+def _one(source: Conn | Store, sql: str, key: str) -> Any:
+    if isinstance(source, Store):
+        return source.fetchone(sql, (key,))
+    return source.execute(sql, (key,)).fetchone()
+
+
+def _wait_state(source: Conn | Store, run: str, name: str) -> dict[str, Any]:
+    """The stored wait of step ``name``, an approval's request included; ``{}`` with none."""
+
+    row = _one(source, "SELECT result FROM idempotency WHERE key = ?", wait_key(run, name, 0))
+    return (body(row["result"]) or {}) if row is not None else {}
+
+
+def _finished(source: Conn | Store, run: str, name: str) -> bool:
+    """True when a start replays step ``name``: it finished, its ``when`` said not to run, or
+    it is a wait that got its signal or timed out and went on."""
+
+    row = _one(source, "SELECT status FROM idempotency WHERE key = ?", f"{run}:{name}")
+    if row is not None and row["status"] == "completed":
+        return True
+    row = _one(source, "SELECT result FROM idempotency WHERE key = ?", when_key(run, name))
+    if row is not None and (body(row["result"]) or {}).get("run") is False:
+        return True
+    wait = _wait_state(source, run, name)
+    return wait.get("status") == "signaled" or (
+        wait.get("status") == "timed_out" and wait.get("on_timeout") == "continue"
+    )
+
+
+def _stands_approved(source: Conn | Store, run: str, name: str) -> bool:
+    """True when approval ``name`` holds a yes. Denied, timed out or not decided is False."""
+
+    wait = _wait_state(source, run, name)
+    decision = wait.get("payload")
+    return (
+        wait.get("status") == "signaled"
+        and isinstance(decision, dict)
+        and decision.get("decision") == "approve"
+    )
+
+
+def decision_stands(store: Store, run: str, name: str, behind: Collection[str]) -> bool:
+    """True when approval ``name`` stands approved and every step in ``behind``, the work
+    after it, is finished. Nothing is left for the decision to stop, so it holds whatever
+    the request would show now."""
+
+    return _stands_approved(store, run, name) and all(_finished(store, run, one) for one in behind)
+
+
+def _asked(
+    conn: Conn,
+    run: str,
+    names: list[str],
+    wanted: Collection[str],
+    checks: Collection[str],
+    approvals: Collection[str],
+) -> set[str]:
+    """The approval steps a retry of ``wanted`` asks again: those with work behind them to run.
+
+    Work is a step that is neither a check, which only reads, nor an approval, which only
+    asks. It runs when the retry names it or when it never finished. An approval the retry
+    names is asked too when it does not stand approved (denied, timed out, never decided),
+    or when no work is behind it at all: its decision is all there is to redo.
+    Approvals before the earliest named step keep their decisions, as every step there does.
+    """
+
+    first = min(names.index(name) for name in wanted if name in names)
+    asked = set()
+    for at, name in enumerate(names):
+        if at < first or name not in approvals:
+            continue
+        behind = [one for one in names[at + 1 :] if one not in checks and one not in approvals]
+        runs = any(one in wanted or not _finished(conn, run, one) for one in behind)
+        if runs or (name in wanted and not (behind and _stands_approved(conn, run, name))):
+            asked.add(name)
+    return asked
+
+
+def _refuse_idle_approval(conn: Conn, run: str, wanted: set[str]) -> list[str]:
+    """Refuse a retry that names an approval step which stands approved, and keeps every
+    finished step behind it.
+
+    The start would not ask it (``_asked``), so the retry would change nothing. Only the step
+    list the run stored can say so. A run 0.2.0 started stored none: the approvals the retry
+    names there are returned, for the caller to drop their requests, so the next start asks
+    them as 0.2.0 did.
+    """
+
+    task = stored_task(ConnReader(conn), run)
+    names, checks, approvals = task["steps"], task.get("checks"), task.get("approvals")
+    if checks is None or approvals is None:
+        return [name for name in sorted(wanted) if _wait_state(conn, run, name).get("approval")]
+    if not all(name in names for name in wanted):
+        return []
+    asked = _asked(conn, run, names, wanted, checks, approvals)
+    for name in sorted(wanted & set(approvals) - asked, key=names.index):
+        raise RetryRefused(
+            f"run {run}: every step after approval {name} is finished and this retry keeps "
+            f"it, so a decision on {name} could stop nothing and it is not asked again. Name "
+            "the steps to run again in only=, or omit only= to run every later step again."
+        )
+    return []
+
+
+def _note_kept(store: Store, conn: Conn, run: str, name: str, after: list[str], by: object) -> None:
+    """Append ``approval_kept``: approval ``name`` keeps its decision though ``after``, steps
+    ahead of it, run again. The decision was made on what they gave before."""
+
+    if not after or not _stands_approved(conn, run, name):
+        return
+    now = store.clock()
+    EventLog(store).append(
+        Event(
+            event_id=f"{run}:{name}:kept:{now.isoformat()}:{uuid.uuid4().hex[:8]}",
+            entity=run,
+            field=APPROVAL_KEPT,
+            value=json.dumps({"step": name, "after": after, "by": by}),
+            effective_at=now,
+            recorded_at=now,
+            source="run",
+        ),
+        conn=conn,
+    )
+
+
+# The event ``_note_kept`` appends: ``{step, after, by}``.
+APPROVAL_KEPT = "approval_kept"
 
 
 def send_back(

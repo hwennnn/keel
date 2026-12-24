@@ -43,6 +43,7 @@ from keel.runtime.control import (
     outcome_done,
     outcome_stands,
     reads_done,
+    refuse_new_dots,
     reset_fence,
     run_host,
     stored_task,
@@ -822,6 +823,8 @@ def _execute(app: RunConfig, run_id: str, given: Stored) -> RunResult:
     if caller_loop.get() is None:
         # Before anything is stored or charged: a coroutine nobody awaits is not a reply.
         _refuse_async(app)
+    # Before the store is opened, so a refused name creates none.
+    refuse_new_dots(app.store, run_id, schema=app.schema)
     app = _with_account_cap(app)
     # A one-shot stop from an earlier run must not suppress this one; a drain stays set.
     clear_stop()
@@ -848,6 +851,8 @@ def _execute(app: RunConfig, run_id: str, given: Stored) -> RunResult:
         "input": given,
         "steps": [step.name for step in app.task.steps],
         "waits": [step.name for step in app.task.steps if step.wait],
+        "checks": [step.name for step in app.task.steps if step.check],
+        "approvals": [step.name for step in app.task.steps if step.approval],
     }
     if run_host.get():
         # Set by a Temporal worker around its attempt, and stored with the run.

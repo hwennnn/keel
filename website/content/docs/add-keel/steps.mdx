@@ -51,7 +51,7 @@ An approval step has no tool, so it has no arguments to show. `shows=` says what
 Step("review", approval=True, shows=lambda prior: {"draft": prior["draft"]["text"]})
 ```
 
-It is shown wherever the request is, and it is part of the request: when it changes, the approval asks again. Only an approval step takes `shows=`.
+It is shown wherever the request is, and it is part of the request: when it changes, the approval asks again, unless it is approved and every step after it is finished: nothing is left to stop then. Only an approval step takes `shows=`.
 
 ## The run
 

@@ -36,6 +36,7 @@ from keel.ops.cli import main as runs_main
 from keel.ops.report import render_report
 from keel.runtime.drain import clear_drain
 from keel.serve.app import Call
+from keel.store.db import Store
 from keel.testing import fake_clock
 
 
@@ -106,6 +107,30 @@ def test_a_waiting_denied_or_check_failed_run_is_cancelled(tmp_path: Path, backe
     assert _onboard(store, denied, _Directory(), sign_off).status == "denied"
     cancel_run(store, denied, by="ops", note="closed")
     assert run_status(store, denied).status == "cancelled"
+
+
+def test_a_finished_run_that_an_old_request_holds_open_can_be_cancelled(
+    tmp_path: Path, backend: str
+) -> None:
+    """0.1 asked some approvals under another name. 0.2 asks again and leaves the old request
+    open, so the run finishes and still reads ``waiting``. A cancel ends that."""
+
+    store, run_id = store_case(tmp_path, backend, "held-open")
+    assert _onboard(store, run_id, _Directory(), Step("welcome")).status == "done"
+    asking = f"{run_id}-asking"
+    assert _onboard(store, asking, _Directory(), Step("sign_off", approval=True)).status == (
+        "waiting"
+    )
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
+            "SELECT ?, token, status, result, lease_expires_at FROM idempotency WHERE key = ?",
+            (f"{run_id}:wait:review.send.send:0", f"{asking}:wait:sign_off:0"),
+        )
+    assert run_status(store, run_id).status == "waiting"
+
+    cancel_run(store, run_id, by="ops", note="asked under its old name")
+    assert run_status(store, run_id).status == "cancelled"
 
 
 def test_a_done_run_refuses_and_stays_done_and_a_second_cancel_is_a_repeat(

@@ -90,7 +90,8 @@ A decision holds for what its approver was shown, and nothing else:
 | --- | --- |
 | An argument the caller passed changed | `ApprovedForOtherArguments`, a `StepMismatch`. Nothing runs. |
 | A default changed, or an earlier output or the run input the tool reads | Asked again: the old decision is void, an `approval_asked_again` event is stored, and the run waits. |
-| A rerun (`retry_from`) ran a step before the approval | Asked again, even if the output came out the same. |
+| A rerun (`retry_from`) runs a step after an approval step, or the tool step that has the approval | Asked again, even if the output came out the same. |
+| A rerun (`retry_from` with `only=`) keeps every step after an approval step | Not asked again when it was approved, also when what it shows has changed: a decision could stop nothing. An `approval_kept` event names the earlier steps that ran again after the decision was made. |
 | A decision names a request that was asked again since | Refused with `StaleApproval` in Python and the CLI, `409` `{"error": "StaleRequest"}` over HTTP. Nothing is stored. Read the request again. |
 
 ## What the approver is shown
@@ -139,7 +140,7 @@ An approval with no tool has no arguments to show. Give it `shows=`, a dict of J
 wait_for_approval("publish", shows={"title": draft.title, "words": len(draft.text)})
 ```
 
-The dict is shown wherever the call is: `pending_approvals`, `keel runs show`, `waiting_on` in `GET /runs/<id>`, the report and the dashboard. It is part of the request, so a start that shows something else asks again, and a decision on the old request raises `StaleApproval`. Inside a `durable_tool`, `shows=` is shown beside the call's arguments. A step list's approval takes it too: see [step lists](/docs/add-keel/steps#approval-steps).
+The dict is shown wherever the call is: `pending_approvals`, `keel runs show`, `waiting_on` in `GET /runs/<id>`, the report and the dashboard. It is part of the request, so a start that shows something else asks again, and a decision on the old request raises `StaleApproval`. An approval step that is approved, with every step after it finished, is the exception: it keeps its decision. Inside a `durable_tool`, `shows=` is shown beside the call's arguments. A step list's approval takes it too: see [step lists](/docs/add-keel/steps#approval-steps).
 
 ## Limits
 

@@ -3,7 +3,8 @@
 How to cut a release of `keel-runtime`. The steps are in order. The first part
 is one pull request that anyone can prepare. The second part needs the owner's
 accounts. The upload itself is done by `.github/workflows/release.yml` when a
-version tag is pushed, after a person approves it.
+version tag is pushed. Nobody is asked in between: pushing the tag is the
+decision to publish.
 
 The one-time setup is done: the repository is public, GitHub Pages is on, the
 name `keel-runtime` is ours on PyPI and its trusted publisher is registered.
@@ -15,9 +16,10 @@ The distribution name is `keel-runtime` (`keel` is taken on PyPI); the import
 package and the command are `keel`.
 
 **The release workflow publishes only when asked.** Its `publish` job is
-skipped unless the repository variable `PYPI_PUBLISH` is `true`, and it waits
-for a reviewer in the `pypi` environment (step 11). Without the variable a
-pushed tag only builds and checks the files.
+skipped unless the repository variable `PYPI_PUBLISH` is `true`. Without the
+variable a pushed tag only builds and checks the files. With it, the files
+are uploaded as soon as they pass: the `pypi` environment has no required
+reviewer (step 11), so no person approves the upload.
 
 ## Before the tag
 
@@ -285,18 +287,21 @@ One time, done: the name is taken and the publisher is registered (items 1 to
    does: until then anyone can register `keel-runtime`. Do steps 12.1 to
    12.3 soon after this one.
 4. In the GitHub repository, Settings, Environments: create an environment
-   named `pypi`. Add yourself under **Required reviewers**, and under
-   **Deployment branches and tags** allow only tags matching `v*`.
+   named `pypi`, and under **Deployment branches and tags** allow only tags
+   matching `v*`. It has no required reviewer, so the `publish` job does not
+   wait for anyone. To have a person approve each upload, add one under
+   **Required reviewers**, and say so here and in `release.yml`.
 5. Settings, Secrets and variables, Actions, Variables: add the repository
    variable `PYPI_PUBLISH` with the value `true`. Without it the `publish`
    job is skipped.
 
-Step 5 comes last: an environment GitHub creates by itself has no reviewer.
+Step 5 comes last: an environment GitHub creates by itself allows every
+branch and tag.
 
-### 12. Tag, approve and check
+### 12. Tag and check
 
 1. Merge the release commit. Wait for its `ci` and `docs` runs to go
-   green.
+   green. This is the last check a person makes: the tag in item 2 publishes.
 2. Tag that commit and push the tag. The tag must be `v` and the version
    in `pyproject.toml`, or the workflow stops:
 
@@ -307,9 +312,8 @@ Step 5 comes last: an environment GitHub creates by itself has no reviewer.
 
 3. The `release` workflow builds the sdist and the wheel, runs
    `twine check --strict` and the packaging tests on them, and keeps them
-   as the run's `dist` artifact. Its `publish` job then waits for the `pypi`
-   environment. Open the run, read the build log, and approve. The job
-   uploads the same files it checked.
+   as the run's `dist` artifact. Its `publish` job then uploads the same
+   files to PyPI, without waiting for anyone. Watch the run to its end.
 
    Without trusted publishing, build from the tag in a clean checkout and
    upload by hand instead:

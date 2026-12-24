@@ -63,7 +63,7 @@ from keel.ops.cli import COMMANDS as RUNS_COMMANDS
 from keel.ops.cli import main as runs_main
 from keel.ops.health import check_health
 from keel.ops.overview import run_lines, scan
-from keel.ops.prune import PRUNABLE, parse_duration, prune_runs
+from keel.ops.prune import PRUNABLE, PruneResult, parse_duration, prune_runs
 from keel.ops.readmodel import load_graph
 from keel.ops.tick import start_run
 from keel.runtime.control import operator_status, record_cap
@@ -597,8 +597,13 @@ def test_prune_deletes_every_row_of_old_finished_runs_and_nothing_else(mixed) ->
     assert _rows(mixed) == before and _audit(mixed) == []
     assert planned.dry_run and planned.lines()[-1] == "dry run: nothing was deleted"
     assert planned.lines()[0].startswith("would prune 5 runs in 4 trees that finished before ")
+    # It names the runs, so they can be looked at before they go.
+    assert f"  runs: {', '.join(planned.runs)}" in planned.lines()
+    many = PruneResult(planned.cutoff, planned.statuses, True, [f"r{n}" for n in range(60)])
+    assert f"  runs: {', '.join(many.runs[:50])} and 10 more" in many.lines()
 
     result = _prune(mixed, by="ops")
+    assert not any(line.startswith("  runs: ") for line in result.lines())
 
     assert sorted(result.runs) == gone == sorted(planned.runs)
     assert result.trees == 4 and not result.dry_run
@@ -1687,6 +1692,23 @@ def test_tick_stamps_the_store_and_a_late_tick_with_work_waiting_fails(
         assert _health(store, "--json") == 1
         body = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
         assert body["tick_stale"] is True and body["ready_runs"] == 1
+
+
+def test_list_says_when_each_run_last_did_something(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = str(tmp_path / "keel.sqlite")
+    with fake_clock() as clock:
+        _note(store, "old")
+        made = clock.now().isoformat()
+        clock.advance(hours=3)
+        _note(store, "new")
+        assert runs_main(["list", "--store", store]) == 0
+        old, new = sorted(capsys.readouterr().out.splitlines(), key=lambda line: "new" in line)
+        assert old.endswith("  last 3 h ago") and new.endswith("  last under a minute ago")
+        assert runs_main(["list", "--store", store, "--json"]) == 0
+        listed = {run["run_id"]: run["last"] for run in json.loads(capsys.readouterr().out)["runs"]}
+        assert listed["old"][:19] == made[:19] and listed["new"] > listed["old"]
 
 
 @pytest.mark.usefixtures("_defaults")

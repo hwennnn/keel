@@ -1678,3 +1678,37 @@ def test_a_store_kept_in_public_is_not_hidden_behind_a_new_empty_one(pg_db: str)
     with psycopg.connect(pg_db, autocommit=True, connect_timeout=2) as conn:
         conn.execute("CREATE SCHEMA keel")
     Store(pg_db).close()
+
+
+@pytest.mark.parametrize("granted", ["run-tables", "nothing"])
+def test_a_role_that_may_not_read_the_catalog_gets_the_error_that_names_the_right(
+    granted: str,
+) -> None:
+    """A store that is there, read by a role without the right to: not an empty store, and
+    not one to replace."""
+
+    admin_dsn = require_postgres()
+    name = f"keel_few_{uuid.uuid4().hex[:10]}"
+    Store(admin_dsn, schema=name).close()
+    admin = psycopg.connect(admin_dsn, autocommit=True, connect_timeout=2)
+    admin.execute(f"CREATE ROLE \"{name}\" LOGIN PASSWORD '{_ROLE_PASSWORD}'")
+    parts = urlsplit(admin_dsn)
+    netloc = f"{name}:{_ROLE_PASSWORD}@{parts.hostname or '127.0.0.1'}"
+    port = f":{parts.port}" if parts.port else ""
+    store = urlunsplit((parts.scheme, netloc + port, parts.path, "", ""))
+    try:
+        if granted == "run-tables":
+            admin.execute(f'GRANT USAGE ON SCHEMA "{name}" TO "{name}"')
+            for table in ("idempotency", "events", "spend", "run_fence"):
+                admin.execute(f'GRANT SELECT ON "{name}"."{table}" TO "{name}"')
+        missing = "table schema_migrations" if granted == "run-tables" else f"schema {name}"
+        for read in (list_runs, due_waits):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege, match=missing):
+                read(store, schema=name)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match=missing):
+            run_status(store, "r-1", schema=name)
+    finally:
+        admin.execute(f'DROP SCHEMA "{name}" CASCADE')
+        admin.execute(f'DROP OWNED BY "{name}"')
+        admin.execute(f'DROP ROLE "{name}"')
+        admin.close()

@@ -38,7 +38,7 @@ body:
     attributes:
       label: Version
       description: "`pip show keel-runtime`, or the commit you run from."
-      placeholder: 0.2.0
+      placeholder: 0.3.0
     validations:
       required: true
   - type: input

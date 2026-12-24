@@ -203,7 +203,9 @@ in the store, since the history holds 2 MB a payload; read them with `run_report
 starting the finished run again with `App.run`, which replays it.
 
 Raises:
-    ValueError: `run()` refuses `run_id` (empty, `:` in it, or the `keel|` head).
+    ValueError: `run()` refuses `run_id` (empty, `:` in it, or the `keel|` head). A
+        new run named `.` or `..` starts and its workflow fails with `InvalidRunId`:
+        the worker, which has the store, refuses it.
     WorkflowAlreadyStartedError: The workflow for `run_id` is still open.
 
 ### `WaitSignal`

@@ -23,7 +23,8 @@ List run ids waiting on a wait whose signal arrived or deadline passed, reading 
 
 Nothing else wakes a waiting run: start each one again to take the signal or the timeout.
 A paused run is not due. A
-cancelled run is never due, and a missing SQLite file raises `UnknownStore`. `now`
+cancelled run is never due, a store with no Keel tables yet has none, and a missing
+SQLite file raises `UnknownStore`. `now`
 defaults to the UTC wall clock; `schema` names the Postgres schema, as in `run()`.
 
 ### `signal`

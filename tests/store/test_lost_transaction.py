@@ -11,12 +11,14 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from keel import StoreUnavailable
 from keel.spend.ledger import SpendLedger
+from keel.store import pgconn
 from keel.store.db import Store
 from keel.store.events import Event, EventLog
 from keel.store.idempotency import Idempotency
@@ -401,3 +403,140 @@ def test_a_lost_commit_behind_a_held_lock_does_not_say_that_nothing_was_written(
         holders[0].close()
     assert "landed is not known" in str(told.value)
     assert "Nothing" not in str(told.value)
+
+
+def test_a_write_that_opens_its_own_store_waits_for_a_server_that_is_restarting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The connection is cut before the save, and the server takes no connection for a
+    while. The write is run again, and its new connection waits as any other write does."""
+
+    from keel import Step, cancel_run, run, run_status
+
+    dsn, run_id = require_postgres(), f"restart-{time.time_ns()}"
+    started = run(
+        name="ask", goal="Ask", steps=[Step("ok", approval=True)], store=dsn, run_id=run_id
+    )
+    assert started.status == "waiting"
+    cut = _cut_once(monkeypatch, lambda text: "INTO events" in text, False)
+    real, away = PgConnection._open_conn, []
+
+    def restarting(self: PgConnection) -> Any:
+        if cut and not away:
+            away.append(time.monotonic() + 1.5)
+        if away and time.monotonic() < away[0]:
+            raise psycopg.OperationalError("connection refused")
+        return real(self)
+
+    monkeypatch.setattr(PgConnection, "_open_conn", restarting)
+    cancel_run(dsn, run_id, by="ops")
+    assert away and time.monotonic() >= away[0]
+    assert run_status(dsn, run_id).status == "cancelled"
+
+
+def test_an_observer_hears_an_event_again_when_its_write_is_run_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Telemetry is told when the row is written. The store holds the event once; an observer
+    hears it at least once."""
+
+    from keel import Step, cancel_run, run
+    from keel.telemetry import hooks
+
+    class Heard:
+        def __init__(self) -> None:
+            self.actions: list[str] = []
+
+        def start(self, kind: str, fields: dict[str, Any]) -> None:
+            return None
+
+        def event(self, name: str, fields: dict[str, Any]) -> None:
+            if name == "audit" and fields["event"].field == "operator_action":
+                self.actions.append(fields["event"].entity)
+
+    dsn, run_id = require_postgres(), f"heard-{time.time_ns()}"
+    assert run(name="ask", goal="Ask", steps=[Step("ok", approval=True)], store=dsn, run_id=run_id)
+    heard = Heard()
+    monkeypatch.setattr(hooks, "_observer", heard)
+    written: list[str] = []
+
+    def the_commit_of_the_action(text: str) -> bool:
+        if "INTO events" in text:
+            written.append(text)
+        return bool(written) and text.startswith("COMMIT")
+
+    cut = _cut_once(monkeypatch, the_commit_of_the_action, False)
+    cancel_run(dsn, run_id, by="ops")
+    assert cut
+    assert heard.actions == [run_id, run_id]
+    stored = "SELECT count(*) FROM keel.events WHERE entity = %s AND field = 'operator_action'"
+    assert _sql(stored, (run_id,)) == [(1,)]
+
+
+def test_a_host_that_does_not_answer_is_not_waited_for_past_the_bound(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The driver waits two seconds at least for a host, whatever it is told. With less than
+    that left, the host is first asked whether it answers at all, for what is left."""
+
+    import socket
+
+    probes: list[float] = []
+    attempts: list[int] = []
+
+    def silent(address: Any, timeout: float) -> Any:
+        probes.append(timeout)
+        raise TimeoutError("timed out")
+
+    def refused(*args: Any, **options: Any) -> Any:
+        attempts.append(options["connect_timeout"])
+        raise psycopg.OperationalError("connection refused")
+
+    with store.transaction() as conn:
+        pass
+    monkeypatch.setattr(conn, "_connect", refused)
+    _cut(conn)
+    monkeypatch.setattr(socket, "create_connection", silent)
+    began = time.monotonic()
+    with lock_wait_until(began + 1.0), pytest.raises(psycopg.OperationalError):
+        store.fetchall("SELECT 1 AS one")
+    assert time.monotonic() - began < 1.5
+    assert probes and max(probes) <= 1.0
+    # The driver was not given a host it would have waited two seconds for.
+    assert attempts == []
+
+
+def test_a_url_with_several_hosts_asks_each_one_within_the_time_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two hosts that do not answer took the driver's shortest wait each. Each is asked for
+    its share of what is left, and one that answers is enough."""
+
+    import socket
+
+    asked: list[tuple[Any, float]] = []
+    alive: set[str] = set()
+
+    def dial(address: Any, timeout: float) -> Any:
+        asked.append((address, timeout))
+        if address[0] in alive:
+            return SimpleNamespace(close=lambda: None)
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(socket, "create_connection", dial)
+    two = {"host": "db-a.example,db-b.example", "port": "5432,5433"}
+    with pytest.raises(psycopg.OperationalError, match="did not answer in the time left"):
+        pgconn._answers(two, 0.5)
+    assert [address for address, _ in asked] == [("db-a.example", 5432), ("db-b.example", 5433)]
+    # Half of what is left for the first, and then all that is still left for the second.
+    assert asked[0][1] <= 0.26 and asked[1][1] <= 0.51
+    # The second answers; one port stands for both hosts.
+    asked.clear()
+    alive.add("db-b.example")
+    pgconn._answers({"host": "db-a.example,db-b.example", "port": "6432"}, 0.5)
+    assert [address for address, _ in asked] == [("db-a.example", 6432), ("db-b.example", 6432)]
+    # A socket directory among them, or ports that do not pair up, is the driver's to read.
+    asked.clear()
+    pgconn._answers({"host": "db-a.example,/var/run/postgresql"}, 0.5)
+    pgconn._answers({"host": "db-a.example,db-b.example", "port": "1,2,3"}, 0.5)
+    assert asked == []

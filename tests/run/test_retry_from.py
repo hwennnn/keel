@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from tests.fake_systems import FakeChat, FakeTickets
 from tests.serve_support import _bearer, _call, _start
-from tests.support import request_of, store_case
+from tests.support import asked_request, request_of, store_case
 
 from keel import (
     FakeLLM,
@@ -17,7 +17,9 @@ from keel import (
     ScriptedTurn,
     Step,
     Tool,
+    approve,
     deny,
+    pending_approvals,
     render_report,
     retry_from,
     run,
@@ -28,6 +30,7 @@ from keel import (
 from keel.llm.types import Completion, CompletionRequest
 from keel.ops.cli import main as runs_main
 from keel.runtime.drain import clear_drain
+from keel.store.db import Store
 
 
 class _Counting:
@@ -430,3 +433,363 @@ def test_a_run_whose_retried_attempt_died_reads_interrupted(
     mode["raise"] = None
     assert start().status == "done"
     assert run_status(store, run_id).status == "done"
+
+
+class _Offboarding:
+    """``ticket``, the approval ``ok``, then the work it guards: ``disable`` and ``report``,
+    with the check ``verify`` between them."""
+
+    def __init__(self, store: str, run_id: str, *steps: str) -> None:
+        self.store, self.run_id = store, run_id
+        self.names = steps or ("ticket", "ok", "disable", "verify", "report")
+        self.calls: list[str] = []
+        self.fails: set[str] = set()
+        self.ok_timeout: float | None = None
+
+    def _tool(self, name: str) -> Tool:
+        def call() -> object:
+            self.calls.append(name)
+            if name in self.fails:
+                raise ValueError(f"{name} is down")
+            return [] if name == "verify" else {"n": self.calls.count(name)}
+
+        return Tool(name, call)
+
+    def _step(self, name: str) -> Step:
+        if name.startswith("ok"):
+            return Step(name, approval=True, timeout=self.ok_timeout)
+        if name == "pause":
+            return Step(name, wait=True)
+        if name == "verify":
+            return Step(name, tool=name, system="hr", access="read", check=True)
+        return Step(name, tool=name, system="hr")
+
+    def run(self):
+        asks = ("ok", "pause")
+        tools = [self._tool(name) for name in self.names if not name.startswith(asks)]
+        return run(
+            name="offboard",
+            goal="Offboard Sam Lee",
+            steps=[self._step(name) for name in self.names],
+            tools=tools,
+            store=self.store,
+            run_id=self.run_id,
+            tool_allow={"hr"},
+        )
+
+    def decide(self, how, by: str, note: str | None = None, step: str = "ok") -> None:
+        asked = asked_request(self.store, self.run_id)
+        how(self.store, self.run_id, step, by=by, request=asked, note=note)
+
+    def done(self) -> _Offboarding:
+        assert self.run().status == "waiting"
+        self.decide(approve, "ann")
+        assert self.run().status == "done"
+        self.calls.clear()
+        return self
+
+    def kept(self) -> list[dict]:
+        """The ``approval_kept`` events, oldest first."""
+
+        with Store(self.store, policy=None) as db:
+            rows = db.fetchall(
+                "SELECT value FROM events WHERE entity = ? AND field = 'approval_kept' "
+                "ORDER BY seq",
+                (self.run_id,),
+            )
+        return [json.loads(row["value"]) for row in rows]
+
+
+def test_an_approval_keeps_its_decision_when_every_step_behind_it_is_kept(
+    tmp_path: Path, backend: str
+) -> None:
+    case = _Offboarding(*store_case(tmp_path, backend, "kept")).done()
+
+    retry_from(case.store, case.run_id, "ticket", by="ops", only=())
+    result = case.run()
+
+    # The check reads again. Nobody is asked: a no could stop nothing.
+    assert result.status == "done"
+    assert case.calls == ["ticket", "verify"]
+    assert pending_approvals(case.store, case.run_id) == []
+    # The decision was for what ticket gave before, and the record says so.
+    assert case.kept() == [{"step": "ok", "after": ["ticket"], "by": "ops"}]
+    said = render_report(run_report(case.store, case.run_id))
+    assert "ok kept its decision" in said
+    assert "The decision was made before ticket ran again." in said
+
+
+@pytest.mark.parametrize("only", [("report",), None], ids=["only-a-later-step", "every-step"])
+@pytest.mark.parametrize("answer", ["yes", "no"])
+def test_an_approval_is_asked_again_when_a_step_behind_it_runs_again(
+    tmp_path: Path, backend: str, only, answer: str
+) -> None:
+    case = _Offboarding(*store_case(tmp_path, backend, "asked")).done()
+
+    retry_from(case.store, case.run_id, "ticket", by="ops", only=only)
+    assert case.run().status == "waiting"
+    assert case.calls == ["ticket"]
+    assert case.kept() == []
+
+    if answer == "yes":
+        case.decide(approve, "bob")
+        assert case.run().status == "done"
+        again = ["disable"] if only is None else []
+        assert case.calls == ["ticket", *again, "verify", "report"]
+        return
+    case.decide(deny, "bob", "not twice")
+    result = case.run()
+    # The no stops what was left. What ran on the first yes is named, not hidden.
+    assert result.status == "denied"
+    assert result.reason == (
+        "ok denied by bob: not twice. Already run and not undone: disable, report"
+    )
+    assert case.calls == ["ticket"]
+    assert run_status(case.store, case.run_id).status == "denied"
+    steps = {step["name"]: step for step in run_report(case.store, case.run_id)["steps"]}
+    assert steps["ok"]["denied"]["reason"] == (
+        "denied by bob. Already run and not undone: disable, report"
+    )
+    # Every later start reads the same denial.
+    assert case.run().reason == result.reason
+
+
+def test_an_approval_asked_again_before_a_step_that_never_finished_takes_a_no(
+    tmp_path: Path, backend: str
+) -> None:
+    case = _Offboarding(*store_case(tmp_path, backend, "unfinished"))
+    case.fails.add("report")
+    assert case.run().status == "waiting"
+    case.decide(approve, "ann")
+    with pytest.raises(ValueError, match="report is down"):
+        case.run()
+    case.fails.clear()
+    case.calls.clear()
+
+    # report is still to run, so a decision on ok decides something.
+    retry_from(case.store, case.run_id, "ok", by="ops", only=())
+    assert case.run().status == "waiting"
+    case.decide(deny, "bob")
+    result = case.run()
+
+    assert result.status == "denied"
+    assert result.reason == "ok denied by bob. Already run and not undone: disable"
+    assert case.calls == []
+
+
+def test_a_first_denial_names_no_step(tmp_path: Path, backend: str) -> None:
+    case = _Offboarding(*store_case(tmp_path, backend, "first-no"))
+    assert case.run().status == "waiting"
+    case.decide(deny, "bob", "no")
+    result = case.run()
+    assert (result.status, result.reason) == ("denied", "ok denied by bob: no")
+
+
+def test_naming_an_approval_is_refused_when_every_step_behind_it_is_kept(
+    tmp_path: Path, backend: str
+) -> None:
+    case = _Offboarding(*store_case(tmp_path, backend, "idle")).done()
+
+    for only in ((), ("ticket",)):
+        with pytest.raises(RetryRefused) as refused:
+            retry_from(case.store, case.run_id, "ok", by="ops", only=only)
+        said = str(refused.value)
+        assert "every step after approval ok is finished and this retry keeps it" in said
+        assert "Name the steps to run again in only=, or omit only=" in said
+    assert run_status(case.store, case.run_id).status == "done"
+    assert case.run().status == "done"
+    assert case.calls == []
+
+    # With a step behind it named, or without only=, it is asked.
+    retry_from(case.store, case.run_id, "ok", by="ops", only=("disable",))
+    assert case.run().status == "waiting"
+
+
+def test_an_approval_with_no_step_behind_it_is_asked_when_it_is_named(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "last")
+    case = _Offboarding(store, run_id, "ticket", "ok").done()
+
+    # Left to itself it keeps its decision.
+    retry_from(store, run_id, "ticket", by="ops", only=())
+    assert case.run().status == "done"
+    assert case.kept() == [{"step": "ok", "after": ["ticket"], "by": "ops"}]
+
+    # Named, its decision is all there is to do again.
+    retry_from(store, run_id, "ok", by="ops", only=())
+    assert case.run().status == "waiting"
+    case.decide(deny, "bob")
+    result = case.run()
+    assert (result.status, result.reason) == ("denied", "ok denied by bob")
+
+
+def test_each_approval_is_asked_for_the_work_behind_it(tmp_path: Path, backend: str) -> None:
+    store, run_id = store_case(tmp_path, backend, "two")
+    case = _Offboarding(store, run_id, "ticket", "ok", "disable", "ok2", "report")
+    for name in ("ok", "ok2"):
+        assert case.run().status == "waiting"
+        case.decide(approve, "ann", step=name)
+    assert case.run().status == "done"
+    case.calls.clear()
+
+    # ok stands before the step retried and is not touched. ok2 stands after it and report
+    # is kept, so ok2 keeps its decision and the record names disable.
+    retry_from(store, run_id, "disable", by="ops", only=())
+    assert case.run().status == "done"
+    assert case.calls == ["disable"]
+    assert case.kept() == [{"step": "ok2", "after": ["disable"], "by": "ops"}]
+
+    # report runs again and both approvals stand before it, so each is asked.
+    retry_from(store, run_id, "ticket", by="ops", only=("report",))
+    assert case.run().waiting_on.step == "ok"
+    case.decide(approve, "bob", step="ok")
+    assert case.run().waiting_on.step == "ok2"
+
+
+def test_a_run_whose_stored_steps_name_no_approvals_is_asked_as_before(
+    tmp_path: Path, backend: str
+) -> None:
+    """A run 0.2.0 started: its task mark does not say which steps are approvals, so naming
+    one is not refused. It is asked, and a no says what had run."""
+
+    case = _started_by_0_2_0(_Offboarding(*store_case(tmp_path, backend, "older")).done())
+
+    retry_from(case.store, case.run_id, "ok", by="ops", only=())
+    assert run_status(case.store, case.run_id).status == "queued"
+    assert case.run().status == "waiting"
+    case.decide(deny, "bob")
+    assert case.run().reason == "ok denied by bob. Already run and not undone: disable, report"
+
+
+def _started_by_0_2_0(case: _Offboarding) -> _Offboarding:
+    """Take from the run's stored step list what 0.2.0 did not store: which are approvals."""
+
+    with Store(case.store, policy=None) as db, db.transaction() as conn:
+        key = f"{case.run_id}:task"
+        row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
+        mark = json.loads(row["result"])
+        assert mark.pop("approvals") == ["ok"] and mark.pop("checks") == ["verify"]
+        conn.execute("UPDATE idempotency SET result = ? WHERE key = ?", (json.dumps(mark), key))
+    return case
+
+
+def test_an_approval_named_in_only_is_asked_on_a_run_0_2_0_started(
+    tmp_path: Path, backend: str
+) -> None:
+    case = _started_by_0_2_0(_Offboarding(*store_case(tmp_path, backend, "older-only")).done())
+
+    # Nothing can say here that ok would keep its decision, so it is asked, not left out.
+    retry_from(case.store, case.run_id, "ticket", by="ops", only=("ok",))
+    result = case.run()
+    assert (result.status, result.waiting_on.step) == ("waiting", "ok")
+    assert case.kept() == []
+    case.decide(approve, "bob")
+    assert case.run().status == "done"
+    assert case.calls == ["ticket", "verify"]
+
+
+@pytest.mark.parametrize("stopped", ["denied", "timed-out"])
+def test_an_approval_that_does_not_stand_approved_is_asked_again_with_every_step_kept(
+    tmp_path: Path, backend: str, stopped: str
+) -> None:
+    """A no or a timeout beside steps that are all finished: naming the approval asks it
+    again, with ``only=`` too, and no step behind it runs."""
+
+    store, run_id = store_case(tmp_path, backend, f"again-{stopped}")
+    case = _started_by_0_2_0(_Offboarding(store, run_id).done())
+    retry_from(store, run_id, "ok", by="ops", only=())
+
+    def stop() -> None:
+        if stopped == "denied":
+            assert case.run().status == "waiting"
+            case.decide(deny, "bob")
+            assert case.run().status == "denied"
+        else:
+            case.ok_timeout = 0
+            assert case.run().status == "failed"
+            case.ok_timeout = None
+
+    stop()
+    # The step list is stored by now, and the refusal is for an approval that stands.
+    for only in ((), ("ticket",)):
+        retry_from(store, run_id, "ok", by="ops", only=only)
+        stop()
+    retry_from(store, run_id, "ok", by="ops", only=())
+    assert case.run().status == "waiting"
+    case.decide(approve, "ann")
+    assert case.run().status == "done"
+    assert case.calls == ["ticket", "verify"]
+    with pytest.raises(RetryRefused, match="every step after approval ok is finished"):
+        retry_from(store, run_id, "ok", by="ops", only=())
+
+
+def test_a_wait_that_got_its_signal_counts_as_finished_behind_an_approval(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "wait-behind")
+    case = _Offboarding(store, run_id, "ticket", "ok", "pause", "report")
+    assert case.run().status == "waiting"
+    case.decide(approve, "ann")
+    assert case.run().waiting_on.step == "pause"
+    signal(store, run_id, "pause", {"go": True})
+    assert case.run().status == "done"
+    case.calls.clear()
+
+    with pytest.raises(RetryRefused, match="every step after approval ok is finished"):
+        retry_from(store, run_id, "ok", by="ops", only=())
+    retry_from(store, run_id, "ticket", by="ops", only=())
+    assert case.run().status == "done"
+    assert case.calls == ["ticket"]
+    assert case.kept() == [{"step": "ok", "after": ["ticket"], "by": "ops"}]
+
+
+def test_an_approval_keeps_its_decision_when_what_it_shows_changed_and_nothing_is_left(
+    tmp_path: Path, backend: str
+) -> None:
+    """The step it shows runs again and gives another amount. The payment is done and kept,
+    so a no could stop nothing: the decision stands, and the record says what ran since."""
+
+    store, run_id = store_case(tmp_path, backend, "shows")
+    amount, calls = [100], []
+
+    def quote() -> dict:
+        calls.append("quote")
+        return {"amount": amount[0]}
+
+    def pay() -> dict:
+        calls.append("pay")
+        return {"paid": True}
+
+    def start():
+        return run(
+            name="pay",
+            goal="Pay the invoice",
+            store=store,
+            run_id=run_id,
+            tool_allow={"bank"},
+            steps=[
+                Step("quote", tool="quote", system="bank"),
+                Step("ok", approval=True, shows=lambda prior: {"amount": prior["quote"]["amount"]}),
+                Step("pay", tool="pay", system="bank"),
+            ],
+            tools=[Tool("quote", quote), Tool("pay", pay)],
+        )
+
+    assert start().status == "waiting"
+    approve(store, run_id, "ok", by="ann", request=asked_request(store, run_id))
+    assert start().status == "done"
+    amount[0] = 999_999
+    retry_from(store, run_id, "quote", by="ops", only=())
+
+    assert start().status == "done"
+    assert calls == ["quote", "pay", "quote"]
+    assert pending_approvals(store, run_id) == []
+    said = render_report(run_report(store, run_id))
+    assert "ok kept its decision" in said and "ok was asked again" not in said
+
+    # With the payment to run again the approver is asked, and shown the new amount.
+    retry_from(store, run_id, "quote", by="ops", only=("pay",))
+    assert start().status == "waiting"
+    [asked] = pending_approvals(store, run_id)
+    assert asked["shows"] == {"amount": 999_999}

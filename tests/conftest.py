@@ -213,3 +213,24 @@ def _patient_dev_server(monkeypatch: pytest.MonkeyPatch) -> None:
         return await start_local_with_retry(original, **kwargs)
 
     monkeypatch.setattr(WorkflowEnvironment, "start_local", start_local)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Give the session one seed for its property tests, so a failure can name it."""
+
+    if config.getoption("hypothesis_seed", None) is None:
+        import random
+
+        config.option.hypothesis_seed = str(random.SystemRandom().randrange(2**32))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]):
+    """Print the seed under a property test that failed: the next run draws other cases."""
+
+    report = (yield).get_result()
+    if report.failed and getattr(getattr(item, "obj", None), "is_hypothesis_test", False):
+        seed = item.config.getoption("hypothesis_seed")
+        report.sections.append(
+            ("property seed", f"Draw the same cases again: pytest --hypothesis-seed={seed}")
+        )

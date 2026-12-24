@@ -17,7 +17,17 @@ from tests.serve_tasks import DemoService as Service
 from tests.support import at_catalog, store_rows
 
 import keel.store.catalog as catalog
-from keel import Step, UnknownStore, cancel_run, list_runs, run, run_report, signal
+from keel import (
+    Step,
+    UnknownStore,
+    cancel_run,
+    due_waits,
+    list_runs,
+    pending_approvals,
+    run,
+    run_report,
+    signal,
+)
 from keel.errors import PolicyError
 from keel.llm.types import Completion, CompletionRequest, Message
 from keel.ops.cli import main as runs_main
@@ -638,8 +648,12 @@ def _reads(store: str, schema: str | None):
         "run_status": lambda: run_status(store, "r", schema=schema),
         "list_runs": lambda: list_runs(store, schema=schema),
         "run_report": lambda: run_report(store, "r", schema=schema),
+        "pending_approvals": lambda: pending_approvals(store, "r", schema=schema),
+        "due_waits": lambda: due_waits(store, schema=schema),
         "open_readonly": lambda: open_readonly(store, schema=schema).close(),
         "keel runs list": lambda: runs_main(["list", "--store", store, *tables]),
+        "keel runs due": lambda: runs_main(["due", "--store", store, *tables]),
+        "keel runs health": lambda: runs_main(["health", "--store", store, *tables]),
         "keel runs show": lambda: runs_main(["show", "r", "--store", store, *tables]),
         "keel runs report": lambda: runs_main(["report", "r", "--store", store, *tables]),
     }
@@ -679,6 +693,105 @@ def test_a_newer_store_is_refused_by_every_write_and_read_with_one_message(
     with open_readonly(store, schema=schema, any_catalog=True) as reader:
         rows = reader.fetchall("SELECT version FROM schema_migrations")
     assert max(int(row["version"]) for row in rows) == LATEST + 1
+
+
+def _foreign(store: str, schema: str | None, *statements: str) -> None:
+    """Run ``statements`` in a layout Keel has not created: a new file, or a new schema."""
+
+    if schema is None:
+        _sqlite(Path(store), *statements)
+        return
+    _pg(store, f"CREATE SCHEMA {schema}")
+    for statement in statements:
+        _pg(store, f"SET search_path TO {schema}; {statement}")
+
+
+_NOT_OPENED = {
+    "prefixed": (
+        "CREATE TABLE keel_schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT)",
+        "CREATE TABLE keel_idempotency (key TEXT PRIMARY KEY, result TEXT)",
+    ),
+    "no-catalog": ("CREATE TABLE idempotency (key TEXT PRIMARY KEY, result TEXT)",),
+    "another-catalog": ("CREATE TABLE schema_migrations (version TEXT PRIMARY KEY)",),
+}
+
+
+@pytest.mark.parametrize("kind", list(_NOT_OPENED))
+def test_a_store_no_write_opens_is_refused_by_every_read_with_the_same_message(
+    layout, capsys, kind: str
+) -> None:
+    store, schema = layout
+    _foreign(store, schema, *_NOT_OPENED[kind])
+    with pytest.raises(SchemaMismatch) as write:
+        Store(store, policy=None, schema=schema)
+    said = str(write.value)
+    for name, read in _reads(store, schema).items():
+        if name.startswith("keel "):
+            capsys.readouterr()
+            assert read() == 1, name
+            got = capsys.readouterr()
+            assert (got.err.strip(), got.out) == (said, ""), name
+        else:
+            with pytest.raises(SchemaMismatch) as refused:
+                read()
+            assert str(refused.value) == said, name
+    service = Service(store, schema=schema, tasks={})
+    _host, port = service.start()
+    try:
+        answers = [_call(f"http://127.0.0.1:{port}{path}") for path in ("/runs/r", "/ui/runs")]
+    finally:
+        service.stop()
+        clear_drain()
+    for status, body in answers:
+        assert status == 503
+        assert json.loads(body) == {"error": "SchemaMismatch", "detail": said}
+
+
+def test_a_default_layout_beside_a_store_in_public_is_refused_on_read(pg_db) -> None:
+    Store(pg_db, policy=None, schema="public").close()
+    with pytest.raises(SchemaMismatch) as write:
+        Store(pg_db, policy=None)
+    said = str(write.value)
+    assert "schema 'public' holds one" in said
+    for name, read in _reads(pg_db, None).items():
+        if name.startswith("keel "):
+            assert read() == 1, name
+        else:
+            with pytest.raises(SchemaMismatch) as refused:
+                read()
+            assert str(refused.value) == said, name
+    assert not _keel_schema_exists(pg_db)
+
+
+def test_a_file_that_is_not_there_and_an_empty_one_do_not_read_as_another_catalog(
+    tmp_path: Path, capsys
+) -> None:
+    missing = str(tmp_path / "missing.sqlite")
+    for name, read in _reads(missing, None).items():
+        if name.startswith("keel "):
+            capsys.readouterr()
+            assert read() == 1, name
+            assert capsys.readouterr().err.strip() == f"no such store: {missing}", name
+        else:
+            with pytest.raises(UnknownStore, match="no such store"):
+                read()
+    assert not Path(missing).exists()
+
+    empty = tmp_path / "empty.sqlite"
+    empty.touch()
+    store = str(empty)
+    assert list_runs(store) == []
+    assert pending_approvals(store, "r") == []
+    assert due_waits(store) == []
+    assert run_status(store, "r").status is None
+    open_readonly(store).close()
+    for command in ("list", "due", "health"):
+        capsys.readouterr()
+        assert runs_main([command, "--store", store]) == 1
+        assert capsys.readouterr().err.startswith(f"no Keel tables in {store}: nothing was read")
+    assert empty.stat().st_size == 0
+    # Its first run creates the catalog, as in a file that was not there.
+    Store(store).close()
 
 
 def test_keel_traces_refuses_a_newer_store(layout, capsys) -> None:

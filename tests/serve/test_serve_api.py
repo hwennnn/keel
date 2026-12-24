@@ -240,7 +240,7 @@ def test_bad_bodies_and_run_ids_are_refused(tmp_path: Path) -> None:
         code, payload = _call(base + "/runs", huge)
         assert code == 413 and "65536" in json.loads(payload)["error"]
         # The one run-id rule (``keel.runtime.keys.check_run_id``), as Python and the CLI take it.
-        for run_id in ("", "  ", "a:b", "keel|x", 7):
+        for run_id in ("", "  ", "a:b", "keel|x", "..", ".", 7):
             status, body = _post(base, {"task": "note", "run_id": run_id})
             assert status == 400 and "run id" in body["error"], run_id
         code, found = _get(base + "/runs/a%3Ab")
@@ -251,7 +251,7 @@ def test_a_run_id_python_takes_opens_over_http_too(tmp_path: Path) -> None:
     # A run started from code as ``a/b`` or ``ana 1`` is listed on the dashboard, so its page
     # and its status open as well: an id is one path segment, sent quoted.
     with _served(tmp_path / "serve.sqlite") as (service, base):
-        for run_id in ("a/b", "has space", "..", "user@x", "_run1"):
+        for run_id in ("a/b", "has space", "...", "user@x", "_run1"):
             status, body = _post(base, {"task": "note", "run_id": run_id})
             assert (status, body["run_id"]) == (200, run_id), body
             quoted = urllib.parse.quote(run_id, safe="")
@@ -633,6 +633,45 @@ def test_a_label_for_a_step_the_run_does_not_have_is_404(tmp_path: Path) -> None
         assert [item["step"] for item in labels] == ["answer", None]
 
 
+def test_a_misspelt_field_in_a_label_or_a_retry_is_refused(tmp_path: Path) -> None:
+    with _served(tmp_path / "serve.sqlite") as (service, base):
+        assert _send(base, "/runs", _run_body("g1", "{}"))[0] == 200
+        # Taken as it was, the first would label the whole run and the second run every
+        # later step again.
+        label = {"verdict": "miss", "by": "dana", "stpe": "answer"}
+        assert _send(base, "/runs/g1/label", json.dumps(label).encode()) == (
+            400,
+            {
+                "error": "unknown field 'stpe'",
+                "detail": "The body of POST /runs/<id>/label takes by, note, step and verdict.",
+            },
+        )
+        again = {"by": "dana", "step": "answer", "olny": ["answer"]}
+        status, said = _send(base, "/runs/g1/retry", json.dumps(again).encode())
+        assert (status, said["error"]) == (400, "unknown field 'olny'")
+        report = run_report(service.store, "g1")
+        assert report["labels"] == [] and report["status"] == "done"
+
+
+def test_a_misspelt_field_in_a_cancel_a_pause_or_a_resume_is_refused(tmp_path: Path) -> None:
+    with _served(tmp_path / "serve.sqlite") as (service, base):
+        assert _send(base, "/runs", _run_body("g1", "{}"))[0] == 200
+        for verb in ("cancel", "pause", "resume"):
+            body = {"by": "dana", "noet": "wrong run"}
+            assert _send(base, f"/runs/g1/{verb}", json.dumps(body).encode()) == (
+                400,
+                {
+                    "error": "unknown field 'noet'",
+                    "detail": f"The body of POST /runs/<id>/{verb} takes by and note.",
+                },
+            )
+        report = run_report(service.store, "g1")
+        assert report["status"] == "done" and not report["paused"]
+        # Both fields pass the check: a finished run is refused for what it is.
+        both = json.dumps({"by": "dana", "note": "on hold"}).encode()
+        assert _send(base, "/runs/g1/pause", both)[0] == 409
+
+
 def _method(
     port: int, method: str, path: str, headers: dict[str, str] | None = None
 ) -> tuple[int, dict[str, str], bytes]:
@@ -773,8 +812,8 @@ def test_queue_cancel_waiting_running_and_conflict(layout, tmp_path: Path) -> No
     with _queue(store, schema) as (_service, base):
         assert _post(base, gated) == (202, {"run_id": "wait", "status": "queued"})
         assert _until(lambda: _pool(base)[1].get("queued") == 1, 8)
-        dropped = json.dumps({"by": "ops", "note": "drop", "extra": 1}).encode()
-        assert _cancel(base, "wait", dropped) == (200, {"run_id": "wait", "status": "cancelled"})
+        drop = json.dumps({"by": "ops", "note": "drop"}).encode()
+        assert _cancel(base, "wait", drop) == (200, {"run_id": "wait", "status": "cancelled"})
         assert _pool(base)[1].get("queued") == 0
         seen = _post_status(base, "/runs/wait")[1]
         assert (seen["status"], seen["settled"]) == ("cancelled", 0)
@@ -1243,13 +1282,19 @@ def test_every_reply_says_not_to_keep_it(tmp_path: Path) -> None:
 
 def test_an_unknown_run_is_404_on_every_route_and_a_refusal_says_why(tmp_path: Path) -> None:
     said = {"by": "ops", "step": "answer", "request": "abc", "verdict": "hit"}
-    by = json.dumps(said).encode()
     with _served(tmp_path / "serve.sqlite", tasks=all_tasks()) as (_service, base):
         assert _post(base, {"task": "note", "run_id": "n1", "input": {}})[0] == 200
         for verb in ("approve", "deny", "retry", "pause", "resume", "cancel", "label"):
-            status, raw = _call(f"{base}/runs/nope/{verb}", by)
+            # A label, a retry, a pause, a resume and a cancel take their own fields only.
+            mine = ("step", "request", "verdict")
+            drop = {"label": ("request",), "retry": ("request", "verdict")}.get(
+                verb, () if verb in ("approve", "deny") else mine
+            )
+            sent = json.dumps({k: v for k, v in said.items() if k not in drop}).encode()
+            status, raw = _call(f"{base}/runs/nope/{verb}", sent)
             assert (status, json.loads(raw)) == (404, {"error": "not found"}), verb
         # A refusal carries ``detail``, as every other error body does.
+        by = json.dumps({"by": "ops"}).encode()
         status, raw = _call(base + "/runs/n1/pause", by)
         refused = json.loads(raw)
         assert (status, refused["error"]) == (409, "PauseRefused")

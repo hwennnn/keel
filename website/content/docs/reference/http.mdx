@@ -34,6 +34,7 @@ Rules for every request:
 
 - With a token set, every request except `GET /healthz` needs `Authorization: Bearer <token>`. The token is read from that header only: not from the query string, a cookie or the body.
 - A `POST` with a body needs `Content-Type: application/json`.
+- A request says its body's length once, as `Content-Length: <digits>`. A second `Content-Length`, one under another spelling such as `Content_Length`, or a header folded over two lines is `400`, and the connection closes. The `error` names which it was.
 - The operator routes (approve, deny, retry, cancel, pause, resume, label, release) take `"by"`, required, and `"note"`, optional. `by` is the name the caller gives, not a checked identity.
 - An error body is `{"error", "detail"?}`. `detail` says what to do next where there is something to do. It is the error's message, masked broadly ([Masking](/docs/reference/masking)).
 - A run the store does not hold answers `404` `{"error": "not found"}` on every route under `/runs/<id>`. A store that does not exist is `404` too.
@@ -93,7 +94,7 @@ curl -X POST http://127.0.0.1:8000/runs \
 
 The body is the `RunResult`: the run's `status`, each step's output and what it was charged. With `--queue` the answer is `202` `{"run_id", "status": "queued"}` and a worker starts the run: see [Queue and drain](#queue-and-drain).
 
-A run id follows the rule Python and the CLI use: any text that is not blank (spaces around it are dropped), holds no `:`, and does not start with `keel|`. In a path it is one segment, so quote it: `a/b` is `/runs/a%2Fb`. A bad id is `400`.
+A run id follows the rule Python and the CLI use: any text that is not blank (spaces around it are dropped), holds no `:` and does not start with `keel|`. A new run may also not be named `.` or `..`: in a URL those name the page above, so no browser reaches such a run, and `POST /runs` answers `400` for one. A run an earlier version stored under such a name is reached from Python and the command line. In a path a run id is one segment, so quote it: `a/b` is `/runs/a%2Fb`. A bad id is `400`.
 
 ### Status codes on `POST /runs`
 
@@ -222,7 +223,7 @@ curl -X POST http://127.0.0.1:8000/runs/review-1/approve \
 
 ### Retry
 
-`POST /runs/<id>/retry`, with the body `{"step", "by", "note"?, "only"?: [step, ...]}`, marks a stopped run to run again from `step`. It answers `200` with the mark:
+`POST /runs/<id>/retry`, with the body `{"step", "by", "note"?, "only"?: [step, ...]}`, marks a stopped run to run again from `step`. A field it does not take is `400` `unknown field`, so a misspelt `only` does not run every later step again. It answers `200` with the mark:
 
 <include cwd lang="text" meta='title="POST /runs/greet-1/retry"'>../docs/snippets/http_api.retry.out</include>
 
@@ -234,7 +235,7 @@ The retry's event also has `was`, `{status, step, error, message, at}`: why the 
 
 ### Cancel
 
-`POST /runs/<id>/cancel`, with the body `{"by", "note"?}`, cancels as `keel runs cancel` and `cancel_run` do.
+`POST /runs/<id>/cancel`, with the body `{"by", "note"?}`, cancels as `keel runs cancel` and `cancel_run` do. A field it does not take is `400` `unknown field`.
 
 | Code | When |
 | --- | --- |
@@ -246,7 +247,7 @@ The retry's event also has `was`, `{status, step, error, message, at}`: why the 
 
 ### Pause and resume
 
-`POST /runs/<id>/pause` and `POST /runs/<id>/resume`, each with the body `{"by", "note"?}`.
+`POST /runs/<id>/pause` and `POST /runs/<id>/resume`, each with the body `{"by", "note"?}`. A field they do not take is `400` `unknown field`.
 
 | Request | Code | When |
 | --- | --- | --- |
@@ -262,7 +263,7 @@ The retry's event also has `was`, `{status, step, error, message, at}`: why the 
 
 ### Label
 
-`POST /runs/<id>/label`, with the body `{"verdict": "hit" or "miss", "by", "step"?, "note"?}`, answers `200` with the label. A bad verdict is `400`, and a step the run does not have is `404` `{"error": "unknown step"}`.
+`POST /runs/<id>/label`, with the body `{"verdict": "hit" or "miss", "by", "step"?, "note"?}`, answers `200` with the label. A bad verdict is `400`, a field it does not take is `400` `unknown field`, and a step the run does not have is `404` `{"error": "unknown step"}`.
 
 <include cwd lang="text" meta='title="POST /runs/greet-1/label"'>../docs/snippets/http_api.label.out</include>
 

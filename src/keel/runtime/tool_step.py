@@ -64,6 +64,7 @@ from keel.runtime.control import (
     mark_queued,
     record_cap,
     record_loop_run,
+    refuse_new_dots,
     refuse_other_schema,
     reset_fence,
 )
@@ -918,6 +919,7 @@ class _ToolBase:
         pinned = self._pinned.get((path, run))
         if pinned is None:
             refuse_other_schema("a durable_tool outside run()")
+            refuse_new_dots(path, run)
             pinned = ToolRun(path, run)
             self._pinned[(path, run)] = pinned
         return pinned

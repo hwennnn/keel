@@ -1379,6 +1379,9 @@ def test_masking_hides_each_credential_and_nothing_else(
     # Inside JSON text the text still parses and shows and hides the same.
     in_json = mask_secrets(json.dumps(value))
     _check(json.loads(in_json), shown, hidden, "mask_secrets in JSON text")
+    # And kept as a string once more, as an error that quotes a stored result has it.
+    twice = mask_secrets(json.dumps(json.dumps(value)))
+    _check(json.loads(json.loads(twice)), shown, hidden, "mask_secrets in JSON text in text")
 
 
 def _forms(value: str) -> set[str]:

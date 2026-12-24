@@ -38,7 +38,7 @@ from keel.errors import (
 from keel.ops.actions import cancel_run
 from keel.ops.approval import approve, deny, missing_request
 from keel.ops.pause import is_paused
-from keel.runtime.control import HOST_TEMPORAL, run_host, view_run
+from keel.runtime.control import HOST_TEMPORAL, refuse_new_dots, run_host, view_run
 from keel.runtime.credentials import (
     SCRUB_HEAD,
     known_secrets,
@@ -466,7 +466,7 @@ def _attempt(
     abandoned_run.set(stop)
     try:
         # The validator ``run()`` uses: an id it refuses fails the same way on every try.
-        check_run_id(run_id)
+        refuse_new_dots(app.store, check_run_id(run_id), schema=app.schema)
     except ValueError as invalid:
         raise ApplicationError(
             public_message(str(invalid), tenant), type=INVALID_RUN_ID, non_retryable=True
@@ -922,7 +922,9 @@ async def start_task(
     starting the finished run again with ``App.run``, which replays it.
 
     Raises:
-        ValueError: ``run()`` refuses ``run_id`` (empty, ``:`` in it, or the ``keel|`` head).
+        ValueError: ``run()`` refuses ``run_id`` (empty, ``:`` in it, or the ``keel|`` head). A
+            new run named ``.`` or ``..`` starts and its workflow fails with ``InvalidRunId``:
+            the worker, which has the store, refuses it.
         WorkflowAlreadyStartedError: The workflow for ``run_id`` is still open.
     """
 

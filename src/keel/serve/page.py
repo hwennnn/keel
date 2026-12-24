@@ -55,6 +55,7 @@ def render_overview(
     stale_after: float = DEFAULT_STALE_MINUTES,
     why: Mapping[str, str] | None = None,
     store_notice: str | None = None,
+    unread: str = "",
 ) -> str:
     """The overview: counts by status, approvals a person owes, spend per tenant against
     its cap, the runs that were refused or failed lately with the reason, and the latest
@@ -63,7 +64,9 @@ def render_overview(
     The head says when ``keel runs tick`` last read the store. Past ``stale_after`` minutes
     it is a warning, as ``keel runs health`` would fail. ``why`` gives, by run id, the words
     for a stopped run whose ``RunLine.problem`` is only an error's name (``failed_words``).
-    ``store_notice`` is a fault of the store itself, shown above everything else."""
+    ``store_notice`` is a fault of the store itself, shown above everything else. ``unread``
+    says why no store was read, and stands where the count of runs would: a store that is
+    not there has no runs to count."""
 
     moment = now or utcnow()
     waiting, decided = _approvals(scan)
@@ -75,6 +78,7 @@ def render_overview(
         scan=scan,
         now=moment,
         store_notice=store_notice,
+        unread=unread,
         counted=_scan_notice(scan),
         tick=_tick(scan.last_tick, moment, stale_after),
         stale_after=stale_after,

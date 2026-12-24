@@ -61,6 +61,7 @@ Index: `CREATE INDEX IF NOT EXISTS events_field_seq ON events(field, seq)`
 | `run_reopened` | `step`: a start ran this step anew in a run that was done. |
 | `start_refused` | `error`, `message` and `fence`: a queued start the run refused, which changed nothing. |
 | `approval_asked_again` | `step`, `call_hash` and `reason`: an approval request was voided, so the next start asks again. `call_hash` is the hash the old request was bound to. |
+| `approval_kept` | `step`, `after` and `by`: a `retry_from` kept every step after this approved approval step, so its decision was kept and it was not asked again. `after` lists the earlier steps that ran again after the decision was made, so the approver had seen their older output. |
 | `prune` | What one `keel runs prune` deleted: `by`, `at`, `cutoff`, `statuses`, `runs`, `rows`, `rolled_up_usd` and `run_ids`. Its `entity` is not a run. |
 
 These are all the `field` names Keel writes. Read them with `SELECT field, value FROM events WHERE entity = '<run id>' ORDER BY seq`.
@@ -224,10 +225,11 @@ The catalog version this store was created at: one row, 19. A store that records
 
 | The store | What happens | What to do |
 | --- | --- | --- |
-| Holds a table of one of these names that Keel did not make, such as another tool's `schema_migrations` or `events` | Refused and left as it is. | Give Keel its own SQLite file or Postgres schema. |
+| Holds a table of one of these names that Keel did not make, such as another tool's `schema_migrations` or `events` | Refused for reads and writes alike, and left as it is. | Give Keel its own SQLite file or Postgres schema. |
+| Has tables with the `keel_` prefix, such as `keel_schema_migrations` | Refused for reads and writes alike, and left as it is. | Point Keel at a new store. Finish this one's runs with the Keel that wrote it. |
 | Was written by a newer Keel | Refused, for reads too. | Upgrade Keel. Do not recreate the store. |
 | Records any other catalog version | Refused for reads and writes alike, and left as it is. | Point Keel at a new store. |
-| Is in the Postgres schema `public`, while the schema `keel` does not exist yet and no `schema=` is given | `SchemaMismatch`, which asks for `schema="public"`. Keel does not make a new, empty store. | Pass `schema="public"`. |
+| Is in the Postgres schema `public`, while the schema `keel` does not exist yet and no `schema=` is given | `SchemaMismatch`, which asks for `schema="public"`, for reads too. Keel does not make a new, empty store. | Pass `schema="public"`. |
 
 ## Checking and repairing a store
 

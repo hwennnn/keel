@@ -67,11 +67,11 @@ def pruned_key(run: str) -> str:
 
 
 def check_run_id(run_id: object) -> str:
-    """Return ``run_id`` stripped; raise ``ValueError`` when it is empty, not text, has ``:``,
+    """Return ``run_id`` stripped; raise ``ValueError`` when it is empty, not text, has ``:``
     or starts with ``keel|``.
 
     The one rule for a run id: Python, the CLI and every HTTP route take the same ids, so a
-    run the dashboard lists always opens.
+    run the dashboard lists always opens. A new run has one rule more (``refuse_dots``).
     """
 
     if not isinstance(run_id, str) or not run_id.strip():
@@ -88,6 +88,24 @@ def check_run_id(run_id: object) -> str:
             "a ':' in the run id would make one run's rows read as another's."
         )
     return run
+
+
+# In a URL these name the page above, so no browser or HTTP client can ask for such a run.
+DOT_IDS = (".", "..")
+
+
+def refuse_dots(run: str) -> None:
+    """Raise ``ValueError`` for a run named ``.`` or ``..``: the rule for a run that is new.
+
+    A run an earlier version stored under such a name is still read and acted on from Python
+    and the command line, so ``check_run_id`` takes it.
+    """
+
+    if run in DOT_IDS:
+        raise ValueError(
+            f"run id {run!r} must not be '.' or '..'. In a URL those name the page above, so "
+            "the run could not be opened."
+        )
 
 
 def check_name(name: object, what: str = "a wait name") -> str:

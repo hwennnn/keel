@@ -59,7 +59,7 @@ browser shows no tooltip for some disabled controls. #}
   <p class='pager'>{% for label, href in pager %}<a href='{{ href }}'>{{ label }}</a>{% endfor %}</p>
 {% endif %}
 {% for run in runs.lines %}
-  <button class='run' data-run='{{ run.run_id }}'{% if run.run_id == run_id %} aria-current='true'{% endif %} title='{{ run.title or run.run_id }}'>
+  <button class='run' data-run='{{ run.run_id }}'{% if run.run_id == run_id %} aria-current='true'{% endif %}{% if run.run_id in NO_PAGE %} disabled title='{{ NO_PAGE_HINT }}'{% else %} title='{{ run.title or run.run_id }}'{% endif %}>
   <strong>{{ run.run_id }}</strong><em>{{ run.status ~ " (paused)" if run.paused else run.status }} · <span title='{{ run.settled_usd|usd }}'>{{ run.settled_usd|usd_cell(run.spend_cap) }}</span></em></button>
 {% endfor %}
 </aside><main class='wrap run-page' id='run-main'>

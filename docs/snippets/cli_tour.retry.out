@@ -1,6 +1,6 @@
 $ keel runs retry email-ben draft --by dana
 queued email-ben from draft by dana
 $ keel runs list --limit 2
-email-ana  done  reserved $0.00  settled $0.02  cap $0.10
-email-ben  queued (ready)  reserved $0.00  settled $0.02  cap $0.10
+email-ana  done  reserved $0.00  settled $0.02  cap $0.10  last under a minute ago
+email-ben  queued (ready)  reserved $0.00  settled $0.02  cap $0.10  last under a minute ago
 omitted 3

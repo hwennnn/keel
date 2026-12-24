@@ -55,7 +55,7 @@ The examples ran against the store of the repository's step-list example, with `
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/cli_tour.list.out</include>
 
-Each line is the run id, its status, and what it has reserved and settled against its cap.
+Each line is the run id, its status, what it has reserved and settled against its cap, and how long ago it last did something. With `--json` that time is `last`, in UTC.
 
 | Flag | Keeps |
 | --- | --- |
@@ -181,7 +181,7 @@ Marks a stopped run to run again from `STEP`. The run reads `queued` until the n
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/cli_tour.retry.out</include>
 
 - Without `--only`, the step you name and every step after it run again. Earlier steps replay, and later approvals are asked again.
-- With `--only`, that step, the steps you name after it, and the checks and approval steps after them run again. Other steps keep their results.
+- With `--only`, that step, the steps you name after it and the checks after them run again. Other steps keep their results. An approval step is asked again when a step after it runs again or never finished. When it was approved and every step after it is kept, it keeps its decision, and naming it is refused with `RetryRefused`. One that was denied, timed out or never decided is asked when you name it.
 
 ### `runs cancel`
 
@@ -267,7 +267,7 @@ Takes out Keel's estimate for a failed call, once the provider's usage shows the
 
 `keel runs prune --older-than DURATION [--status S,...] [--dry-run] [--limit N] [--by NAME]`
 
-Deletes every row of runs that finished longer ago than `30d`, `12h` and so on. `--dry-run` prints what would be deleted and deletes nothing. See [Store size and retention](/docs/reference/schema#store-size-and-retention).
+Deletes every row of runs that finished longer ago than `30d`, `12h` and so on. `--dry-run` prints what would be deleted, with the ids of the first 50 runs, and deletes nothing. See [Store size and retention](/docs/reference/schema#store-size-and-retention).
 
 ### Operator actions in Python, the CLI and HTTP
 

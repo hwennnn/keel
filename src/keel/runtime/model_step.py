@@ -197,13 +197,20 @@ def settle_orphan(ledger: SpendLedger, run_id: str, key: str) -> None:
     """Settle the reserved row a stored model call left behind, whoever holds it.
 
     The checkpoint is written before the settle, so it proves the call was made and paid for:
-    a worker that died between the two, or whose lease ran out, left the row reserved.
+    a worker that died between the two, or whose lease ran out, left the row reserved. The
+    caller read the checkpoint earlier, and a retry may have dropped it since. The row found
+    now is then the new try's, so it is settled only while the checkpoint is still stored.
     """
 
     held = ledger.reserved(run_id, key)
     if held is not None:
         ledger.settle_stored(
-            held.id, owner_token=None, cost_usd=held.cost_usd, any_owner=True, late=False
+            held.id,
+            owner_token=None,
+            cost_usd=held.cost_usd,
+            any_owner=True,
+            late=False,
+            stored=key,
         )
 
 

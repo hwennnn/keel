@@ -21,12 +21,18 @@ import hashlib
 import json
 import os
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, TypedDict, TypeGuard
 
 from keel._checks import require_text
 from keel.api import JSON, Stored, ToolArgs
-from keel.errors import ApprovalDenied, ApprovalRefused, SignalConflict, StaleApproval
+from keel.errors import (
+    ApprovalDenied,
+    ApprovalRefused,
+    SignalConflict,
+    StaleApproval,
+    not_undone,
+)
 from keel.errors import ApprovedForOtherArguments as ApprovedForOtherArguments
 from keel.ops.actions import append_action
 from keel.runtime.arguments import (
@@ -580,12 +586,15 @@ async def wait_for_approval_async(
 
 
 @rerun
-def record_decision(store: Store, run_id: str, step: str, payload: object) -> Stored:
+def record_decision(
+    store: Store, run_id: str, step: str, payload: object, *, ran_before: Sequence[str] = ()
+) -> Stored:
     """Record the decision once; return an approval as the output, raise on a denial.
 
     ``step`` is the approval's name: a ``Step(approval=True)``, or a ``wait_for_approval``.
-    A start that a later start overtook and finished records no decision
-    (``fence_done_run``).
+    ``ran_before`` names the steps behind it that had already run, which a denial stores and
+    says: it stops the steps left and undoes none. A start that a later start overtook and
+    finished records no decision (``fence_done_run``).
     """
 
     if not is_decision(payload):
@@ -627,20 +636,26 @@ def record_decision(store: Store, run_id: str, step: str, payload: object) -> St
             mark = {
                 "kind": "denied",
                 "step": step,
-                "reason": f"denied by {payload['by']}",
+                "reason": f"denied by {payload['by']}{not_undone(ran_before)}",
                 "by": payload["by"],
                 "at": payload.get("at"),
                 "note": payload.get("note"),
                 "run_id": run_id,
+                **({"ran_before": list(ran_before)} if ran_before else {}),
             }
             conn.execute(
                 "INSERT OR IGNORE INTO idempotency(key, token, status, result, lease_expires_at) "
                 "VALUES (?, 'control', 'completed', ?, ?)",
                 (denial_key(run_id, step), json.dumps(mark), now.isoformat()),
             )
+            # The first denial stored stands, with the steps it found run.
+            kept = conn.execute(
+                "SELECT result FROM idempotency WHERE key = ?", (denial_key(run_id, step),)
+            ).fetchone()
+            ran_before = (json.loads(kept["result"]) if kept else mark).get("ran_before") or ()
     if denied:
         raise ApprovalDenied(
-            run_id, step, payload["by"], str(payload.get("at")), payload.get("note")
+            run_id, step, payload["by"], str(payload.get("at")), payload.get("note"), ran_before
         )
     return dict(payload)
 

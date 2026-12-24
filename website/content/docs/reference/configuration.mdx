@@ -81,7 +81,7 @@ A `Cap` with a window is accepted only as `account_cap` or a tenant cap. It is r
 
 ### What a call reserves and settles
 
-- A provider client reserves an estimate: twice a four-characters-per-token count of the prompt, plus `KEEL_MAX_OUTPUT_TOKENS` at the output price. It settles at the priced usage.
+- A provider client reserves an estimate: twice a four-characters-per-token count of the prompt, plus its output limit (`KEEL_MAX_OUTPUT_TOKENS`) at the output price. It settles at the priced usage.
 - A function model reserves and settles `call_cost`.
 - Settling does not check the cap again. A provider bill above the estimate can pass a cap by that difference, once for each call in flight at the time. `over_cap` says so, and the next reservation is refused.
 - A call that answered after its worker lost the lease is recorded as `late_billed`, once. See [how far a cap can be passed](/docs/add-keel/spend#how-far-a-cap-can-be-passed).
@@ -127,7 +127,7 @@ Each table lists a variable, what an unset one means, and what it sets.
 | `KEEL_MODEL` | the Haiku id for Anthropic, `gpt-6-luna` for OpenAI | Model id. |
 | `KEEL_API_KEY`, `KEEL_BASE_URL` | none | The key and base URL of a provider that is not named by `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. See [Which provider is chosen](#which-provider-is-chosen). |
 | `KEEL_PRICE_IN_PER_MTOK`, `KEEL_PRICE_OUT_PER_MTOK` | Keel's price table | Input and output dollars per million tokens. Set both or neither. |
-| `KEEL_MAX_OUTPUT_TOKENS` | 1024 | Output tokens assumed for a live call that sets no limit, when its cost is estimated. `provider_client()` also sends it to Claude as `max_tokens`. |
+| `KEEL_MAX_OUTPUT_TOKENS` | 1024 | Output tokens assumed for a live call that sets no limit, when its cost is estimated. `provider_client()` also sends it as the call's output limit: `max_tokens` on Claude and on a compatible endpoint, `max_completion_tokens` on OpenAI. Unset, `provider_client()` sends and reserves 4,096 on OpenAI and on a compatible endpoint. A reply the limit cut before any text or tool call raises `ValueError`: raise this. |
 
 **Spend**
 

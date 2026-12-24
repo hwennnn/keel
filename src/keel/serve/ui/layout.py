@@ -20,6 +20,7 @@ from jinja2 import Environment, PackageLoader, StrictUndefined
 from markupsafe import Markup
 
 from keel._money import usd
+from keel.runtime.keys import DOT_IDS
 from keel.serve.ui.parts import (
     _CODE_CAP,
     _NO_CAP,
@@ -72,6 +73,10 @@ _ENV.globals.update(
     OVERVIEW_PAGE=OVERVIEW_PAGE,
     RUNS_PAGE=RUNS_PAGE,
     RUN_PAGE=RUN_PAGE,
+    # A run an earlier version stored as ``.`` or ``..``: no address reaches it, so it is
+    # listed without a link.
+    NO_PAGE=DOT_IDS,
+    NO_PAGE_HINT="No browser can open this run. Read it with keel runs show, or from Python.",
     NO_CAP=_NO_CAP,
     CODE_CAP=_CODE_CAP,
 )

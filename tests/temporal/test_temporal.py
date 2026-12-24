@@ -24,6 +24,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import psycopg
 import pytest
@@ -1209,6 +1210,20 @@ async def test_an_error_another_attempt_would_meet_again_runs_the_step_once(tmp_
         "own-error": ("KeyError", 3, 3),
     }
     assert run_status(str(tmp_path / "unstorable.sqlite"), "r-unstorable").status == "failed"
+
+
+def test_the_attempt_refuses_a_new_run_named_dot_dot_once_and_starts_a_stored_one(
+    tmp_path,
+) -> None:
+    app = make_app(tmp_path / "run.sqlite", (Step("draft"),))
+    with pytest.raises(ApplicationError) as refused:
+        worker._attempt(app, "..", None)
+    assert (refused.value.type, refused.value.non_retryable) == ("InvalidRunId", True)
+    assert not (tmp_path / "run.sqlite").exists()
+    # A run stored under the name before the rule still starts.
+    with patch("keel.runtime.control.DOT_IDS", ()):
+        assert app.run("..").status == "done"
+    assert worker._attempt(app, "..", None).status == "done"
 
 
 @pytest.mark.parametrize("run_id", ["keel|pruned", "a:b"])

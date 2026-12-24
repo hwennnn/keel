@@ -11,14 +11,23 @@ Use this page to look up how to list the approval requests a run waits on and ap
 
 ```python
 from keel import ApprovalDenied
-class ApprovalDenied(run_id: str, step: str, by: str, at: str, note: str | None)
+class ApprovalDenied(
+    run_id: str,
+    step: str,
+    by: str,
+    at: str,
+    note: str | None,
+    ran_before: Sequence[str] = (),
+)
 ```
 
 A person denied this approval step.
 
 `run()` does not raise it: the run returns status `denied`. Code that reads a decision
 itself with `wait_for` raises it to stop on a denial. The message ends with the person's
-note, when they gave one.
+note, when they gave one. `ran_before` names the steps after the approval that had
+already run when it was denied, as after a `retry_from` that asked it again: the denial
+stops what is left and undoes none of them.
 
 ### `ApprovalRefused`
 

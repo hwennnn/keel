@@ -45,11 +45,12 @@ A run `keel serve --queue` holds and has not started is taken off the queue in t
 transaction, so no worker starts it.
 
 Raises `CancelRefused` for a `done` run, or for a run the store has no evidence of
-unless `allow_unknown`. A run with a pending wait is not done, even if an older process
-wrote `{run}:done`. A run is done from the moment its outcome is stored, so a cancel
-that arrives while the worker is still returning, or while a later start replays the
-finished run, is refused too. A later start whose step list has a step the run never ran,
-such as one a new deploy adds, reopens the run when it opens, and a cancel is then taken.
+unless `allow_unknown`. A run with a pending wait is not done, even if it finished every
+step or an older process wrote `{run}:done`. A run is done from the moment its outcome
+is stored, so a cancel that arrives while the worker is still returning, or while a later
+start replays the finished run, is refused too. A later start whose step list has a step
+the run never ran, such as one a new deploy adds, reopens the run when it opens, and a
+cancel is then taken.
 
 ### `pause_run`
 
@@ -125,11 +126,16 @@ The run reads `queued` until started again; `run()` then reruns `step` and every
 later step, tool bodies included, so give a tool step a `reconcile` when the external
 system cannot dedupe.
 
-`only` narrows that: `step` and the steps `only` names run again, every check and
-every approval step after the earliest of them runs again, and the other steps keep their
-checkpoints. `only=()` reruns `step` and those. A tool step that runs again asks for
-its approval again (`Tool(approval=)`): the earlier decision was for what the tool ran
-with then. A kept step is not rerun even when it used the output of a rerun
+`only` narrows that: `step` and the steps `only` names run again, every check
+after the earliest of them runs again, and the other steps keep their checkpoints.
+`only=()` reruns `step` and those checks. An approval step after the earliest of them
+is asked again when a step after it will run: one this retry runs again, or one that
+never finished. When it was approved and every step after it is finished and kept, it
+keeps its decision, also when what it shows changed, and an `approval_kept` event
+records that the decision was made before the steps ahead of it ran again. One the
+retry names that was denied, timed out or never decided is asked. A tool step that runs
+again asks for its approval again (`Tool(approval=)`): the earlier decision was for
+what the tool ran with then. A kept step is not rerun even when it used the output of a rerun
 one, so name every step whose output must change. A step that stopped the run with a
 stored decision (a denied approval, a refused tool step, a wait that timed out) keeps that
 decision unless it is rerun, so `only` must name it.
@@ -138,8 +144,9 @@ The `operator_action` event this appends keeps why the run had stopped, as `was`
 `{status, step, error, message, at}`. The rows that said so are dropped here, so the event
 is where the report, the dashboard and `keel runs report` read the earlier failure.
 
-Raises `RetryRefused` when the run is not stopped, has no such step, or `only` leaves
-out the step whose denial or timeout stopped it.
+Raises `RetryRefused` when the run is not stopped, has no such step, `only` leaves
+out the step whose denial or timeout stopped it, or `only` names an approval step that
+stands approved while keeping every finished step after it: a no could then stop nothing.
 
 ### `RetryMark`
 

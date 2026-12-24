@@ -135,15 +135,16 @@ def open_readonly(
 ) -> ReadStore:
     """Open ``path`` for queries; a missing SQLite file raises ``UnknownStore``.
 
-    A store that records any catalog version but this Keel's raises ``SchemaMismatch``
-    with the message a write gets: its rows may not mean what this version would read.
-    ``any_catalog=True`` skips that check, for a tool that inspects such a store.
+    A store a write would refuse raises the same ``SchemaMismatch`` here: one that records
+    any catalog version but this Keel's, whose rows may not mean what this version would
+    read, and one whose tables are not this catalog. A database with no Keel table reads as
+    empty. ``any_catalog=True`` skips that check, for a tool that inspects such a store.
     """
 
     reader = _open(path, schema)
     if not any_catalog:
         try:
-            refuse_unreadable(reader)
+            refuse_unreadable(reader, postgres=reader._postgres, schema=reader.schema)
         except BaseException:
             reader.close()
             raise

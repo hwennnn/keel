@@ -85,9 +85,6 @@ if TYPE_CHECKING:
     from keel.store.pgconn import PgConnection
 
 
-# UPDATE ... RETURNING arrived in SQLite 3.35.
-
-
 def _unique_step(err: BaseException) -> bool:
     text = str(err).lower()
     return "unique" in text or "duplicate" in text
@@ -362,9 +359,11 @@ class SpendLedger(OwnsConnection):
         self._own_beat_conn = False
         self._conn: SqliteConnection | PgConnection
         self.schema: str | None
+        # What this ledger knows of each row it holds reserved, dropped once the row is
+        # settled or released (``_forget``): the fence it took the row at, the account, run
+        # and provider cap the row was reserved under, and the rows whose lease ran out and
+        # was renewed during a call, which no cap was asked for.
         self._fences: dict[int, int] = {}
-        # The account, run and provider cap each row was reserved under, and the rows whose
-        # lease ran out and was renewed during a call, which no cap was asked for.
         self._caps: dict[int, tuple[float | None, float | None, float | None]] = {}
         self._revived: set[int] = set()
         # Whether the store keeps spend totals (``_kept_totals``), read once.
@@ -611,10 +610,13 @@ class SpendLedger(OwnsConnection):
                 if guard is not None and cursor.rowcount != 1:
                     guard.refuse()
                 row_id = _new_id(cursor)
-                self._fences[row_id] = 0
                 _remember_hold(self.path, run_id, owner_token, 0)
                 self._conn.execute("COMMIT")
-                self._caps[row_id] = account_cap, spend_cap, provider_cap
+                if replacing is not None:
+                    self._forget(replacing[0])
+                if not settled:
+                    self._fences[row_id] = 0
+                    self._caps[row_id] = account_cap, spend_cap, provider_cap
             except BaseException:
                 rollback(self._conn)
                 raise
@@ -674,6 +676,7 @@ class SpendLedger(OwnsConnection):
         late: bool | None = False,
         holds: str = "settle",
         was: str = "reserved",
+        stored: str | None = None,
     ) -> bool:
         """Move one row out of ``was``: settled at ``cost``, or released (zeroed) when None.
 
@@ -686,7 +689,8 @@ class SpendLedger(OwnsConnection):
         reservation made meanwhile may have taken its room. ``holds`` is what a
         ``HOLD_PROVIDER`` row does: ``settle`` (a priced one becomes provider ``tool`` in the
         same update, so the charge cannot hide), ``skip``, or ``drop`` (deleted: a hold carries
-        no charge).
+        no charge). ``stored`` is a checkpoint key: the row moves only while a result is stored
+        under it, read in the same statement.
         """
 
         self._require_write()
@@ -701,10 +705,24 @@ class SpendLedger(OwnsConnection):
                 late=late,
                 holds=holds,
                 was=was,
+                stored=stored,
             )
+            if changed:
+                self._forget(row_id)
         if changed and cost is not None:
             self._tell_settled(row_id, cost, *(tokens or (None, None)), late=late is True)
         return changed
+
+    def _forget(self, row_id: int) -> None:
+        """Drop what is remembered of a row that is no longer reserved. Caller holds the lock.
+
+        Every statement that takes a fence also asks for a reserved row, so a row that was
+        settled or released is refused without one.
+        """
+
+        self._fences.pop(row_id, None)
+        self._caps.pop(row_id, None)
+        self._revived.discard(row_id)
 
     def _change(
         self,
@@ -718,6 +736,7 @@ class SpendLedger(OwnsConnection):
         late: bool | None = False,
         holds: str = "settle",
         was: str = "reserved",
+        stored: str | None = None,
     ) -> bool:
         """``_transition``'s statement. Caller holds the lock."""
 
@@ -734,6 +753,9 @@ class SpendLedger(OwnsConnection):
         if live:
             match += f" AND (lease_expires_at IS NULL OR NOT ({due_sql}))"
             params += due_params
+        if stored is not None:
+            match += " AND EXISTS (" + COMPLETED + " AND status = 'completed')"
+            params.append(stored)
         values: list[object] = []
         if cost is None:
             sets = "cost_usd = 0, status = 'released'"
@@ -816,6 +838,8 @@ class SpendLedger(OwnsConnection):
                     raise HoldLost(row_id)
                 stored = store(self._conn)
                 self._conn.execute("COMMIT" if stored else "ROLLBACK")
+                if stored:
+                    self._forget(row_id)
                 return stored
             except BaseException:
                 rollback(self._conn)
@@ -896,6 +920,7 @@ class SpendLedger(OwnsConnection):
         tokens: tuple[int, int] | None = None,
         any_owner: bool = False,
         late: bool | None = None,
+        stored: str | None = None,
     ) -> bool:
         """Settle a reserved row at ``cost_usd`` once its step stored the outcome; delete a hold.
 
@@ -904,11 +929,13 @@ class SpendLedger(OwnsConnection):
         unless ``any_owner``: then any reserved row of the step is the stored call's, also a
         live one whose worker died after the checkpoint, and a hold is settled, not deleted.
         Of two racing updates, one matches. ``late`` False keeps a row whose lease ran out
-        off the late bills.
+        off the late bills. ``stored`` is the outcome's checkpoint key, for a caller that read
+        the outcome in an earlier transaction: the row is settled only while the outcome is
+        still stored. A retry may have dropped it since, and the row is then the new try's.
         """
 
         if any_owner:
-            return self._transition(row_id, cost=cost_usd, tokens=tokens, late=late)
+            return self._transition(row_id, cost=cost_usd, tokens=tokens, late=late, stored=stored)
         return self._transition(
             row_id,
             cost=cost_usd,
@@ -917,6 +944,7 @@ class SpendLedger(OwnsConnection):
             left_behind=True,
             late=late,
             holds="drop",
+            stored=stored,
         )
 
     def release_failed(self, row_id: int, *, owner_token: str | None) -> bool:
@@ -1058,6 +1086,7 @@ class SpendLedger(OwnsConnection):
                 )
                 settled_id = _new_id(cursor)
                 self._conn.execute("COMMIT")
+                self._forget(row_id)
             except BaseException:
                 rollback(self._conn)
                 raise

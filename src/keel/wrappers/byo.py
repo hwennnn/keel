@@ -21,6 +21,7 @@ from keel._aio import run_sync
 from keel._checks import canon
 from keel.errors import StepMismatch, WrapError
 from keel.errors import StreamRefused as StreamRefused
+from keel.llm.adapters import refuse_cut_empty
 from keel.llm.retry_policy import RetryPolicy
 from keel.llm.types import Completion, CompletionRequest, Model, same_request
 from keel.runtime.control import ensure_running, refuse_other_schema
@@ -496,7 +497,8 @@ class DurableStep:
                 request, completion, owner_token=checkpoint_owner(self._store, key)
             )
             note_replay(self._client)
-            return self._response(completion, request)
+            # As the live call ended: a reply cut before any text is the same error again.
+            return self._response(refuse_cut_empty(completion), request)
         if not self._priced:
             # Before the run is claimed and before anything is reserved or sent.
             require_price(

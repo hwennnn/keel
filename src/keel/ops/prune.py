@@ -76,6 +76,10 @@ _SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 _TABLES: Final = ("events", "spans", "spend", "run_parent", "run_fence", "idempotency")
 
 
+# How many run ids a dry run prints. ``PruneResult.runs`` has them all.
+_NAMED: Final = 50
+
+
 @dataclass
 class PruneResult:
     """What a prune removed, or with ``dry_run`` what it would remove.
@@ -102,6 +106,12 @@ class PruneResult:
             f"{verb} {len(self.runs)} runs in {self.trees} trees that finished before "
             f"{self.cutoff.isoformat()} ({', '.join(self.statuses)})"
         ]
+        if self.dry_run and self.runs:
+            more = len(self.runs) - _NAMED
+            out.append(
+                f"  runs: {', '.join(self.runs[:_NAMED])}"
+                + (f" and {more} more" if more > 0 else "")
+            )
         out += [f"  {table} {self.rows[table]} rows" for table in _TABLES]
         out.append(f"  {usd(self.rolled_up_usd)} of spend kept in the pruned-runs totals")
         for reason in sorted(self.skipped):

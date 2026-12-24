@@ -28,6 +28,9 @@ input price, and written tokens the reply does not split are priced at the 1-hou
 Cache reads (`cache_read_input_tokens`) cost the model's cached price in the table, or
 `CACHE_READ` times the input price for a model it does not list.
 
+Raises:
+    ValueError: The response is text or an error object, or has no `content`.
+
 ### `CallError`
 
 ```python
@@ -185,7 +188,7 @@ Tokens read from and written to the cache (`prompt_tokens_details`) are in that 
 and are priced at the model's own cache rates.
 
 Raises:
-    ValueError: The response has no choices.
+    ValueError: The response has no choices, its choice has no message, or it is text.
 
 ### `provider_client`
 

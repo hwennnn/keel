@@ -1479,7 +1479,7 @@ def test_a_wrapped_run_shows_the_same_steps_and_cap_in_the_report_and_the_cli(
     assert runs_main(["list", "--store", store]) == 0
     listed = capsys.readouterr().out.splitlines()
     (line,) = [line for line in listed if line.startswith(run_id)]
-    assert line.endswith(cli_words)
+    assert line.endswith(cli_words + "  last under a minute ago")
 
 
 @pytest.mark.parametrize(
