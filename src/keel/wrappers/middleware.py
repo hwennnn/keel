@@ -1021,7 +1021,7 @@ def wrap_step(
         layer.amount = math.inf
     return _wrap_model(
         model,
-        run_id,
+        _run_id(run_id),
         middleware=[layer, retry(None), checkpoint(db), trace(db)],
         store=store,
         policy=policy,

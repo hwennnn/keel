@@ -107,7 +107,15 @@ from keel.store.catalog import SchemaMismatch
 from keel.store.db import Store
 from keel.store.readonly import open_readonly
 from keel.testing import FakeClock, fake_clock
-from keel.wrappers.middleware import REQUIRED, Required, cap, checkpoint, retry, trace
+from keel.wrappers.middleware import (
+    REQUIRED,
+    Required,
+    cap,
+    checkpoint,
+    retry,
+    trace,
+    wrap_step,
+)
 
 
 def _model(step) -> str:
@@ -1664,6 +1672,18 @@ def test_a_stored_run_named_dot_dot_goes_on_at_a_model_client_step(tmp_path: Pat
     approve(store, "..", "ok", by="lead", request=request_of(store, "..", "ok"))
     done = start()
     assert done.status == "done" and done.outputs["draft"] == {"text": "x"}
+
+
+def test_a_step_wrapper_reads_a_padded_run_id_as_wrap_does(tmp_path: Path) -> None:
+    """The step's wrapper keys the stored reply and the spend row by the run id. Padded, it
+    would look under another key than the one a paid reply was stored under."""
+
+    store = str(tmp_path / "padded.sqlite")
+    kept = {"spend_cap": 1.0, "store": store, "policy": None, "lease_seconds": 30.0, "schema": None}
+    with wrap_step(FakeLLM([]), run_id=" r ", **kept) as padded:
+        assert padded.run_id == "r"
+    with wrap(FakeLLM([]), spend_cap=1.0, store=store, run_id=" r ") as plain:
+        assert plain.run_id == padded.run_id
 
 
 def test_operator_read_and_byo_calls_refuse_a_colon(tmp_path: Path) -> None:
