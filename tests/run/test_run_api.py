@@ -1649,6 +1649,23 @@ def test_a_stored_loop_run_named_dot_dot_goes_on(tmp_path: Path) -> None:
         wait_for("go", store=store, run_id=".")
 
 
+def test_a_stored_run_named_dot_dot_goes_on_at_a_model_client_step(tmp_path: Path) -> None:
+    """The step wraps the client around the run's open ledger, which holds no run to look up.
+    The start had already found the run, and the step refused its name."""
+
+    store = str(tmp_path / "client.sqlite")
+    steps = (Step("ok", approval=True, timeout=3600), Step("draft"))
+
+    def start() -> RunResult:
+        return _app(store, *steps, model=FakeLLM([ScriptedTurn(content="x")])).run("..")
+
+    with patch("keel.runtime.control.DOT_IDS", ()):
+        assert start().status == "waiting"
+    approve(store, "..", "ok", by="lead", request=request_of(store, "..", "ok"))
+    done = start()
+    assert done.status == "done" and done.outputs["draft"] == {"text": "x"}
+
+
 def test_operator_read_and_byo_calls_refuse_a_colon(tmp_path: Path) -> None:
     store = str(tmp_path / "r.sqlite")
     assert _app(store, Step("plan"), model=str).run("a").status == "done"

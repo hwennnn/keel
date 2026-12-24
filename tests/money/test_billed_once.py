@@ -6,6 +6,7 @@ import gc
 import io
 import json
 import math
+import os
 import socket
 import sqlite3
 import threading
@@ -2806,6 +2807,28 @@ def _surely_one(left: str, right: str) -> bool:
     forth, back = _named(left).surely_same(_named(right)), _named(right).surely_same(_named(left))
     assert forth == back, (left, right)
     return forth
+
+
+def test_two_files_whose_names_differ_only_in_case_are_asked_when_both_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where the default file system ignores case, a cap takes ``runs.db`` and ``Runs.db``
+    for one file. A volume can still keep them apart, and a reply belongs in one of them."""
+
+    monkeypatch.setattr(identity, "_FOLDS_NAMES", True)
+    lower, upper = tmp_path / "runs.db", tmp_path / "Runs.db"
+    # Before either exists the names are all there is to go by.
+    assert StoreName.of(lower, None).surely_same(StoreName.of(upper, None))
+    lower.touch()
+    upper.touch()
+    one_file = os.path.samefile(lower, upper)
+    assert StoreName.of(lower, None).same(StoreName.of(upper, None))
+    assert StoreName.of(lower, None).surely_same(StoreName.of(upper, None)) is one_file
+    assert StoreName.of(upper, None).surely_same(StoreName.of(lower, None)) is one_file
+    # Two files this file system does keep apart, as a volume that tells case apart would.
+    monkeypatch.setattr(os.path, "samefile", lambda left, right: False)
+    assert not StoreName.of(lower, None).surely_same(StoreName.of(upper, None))
+    assert StoreName.of(lower, None).same(StoreName.of(upper, None))
 
 
 def test_two_postgres_urls_are_one_database_only_when_each_writes_its_server_and_database(

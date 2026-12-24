@@ -540,3 +540,17 @@ def test_a_url_with_several_hosts_asks_each_one_within_the_time_left(
     pgconn._answers({"host": "db-a.example,/var/run/postgresql"}, 0.5)
     pgconn._answers({"host": "db-a.example,db-b.example", "port": "1,2,3"}, 0.5)
     assert asked == []
+    # So is a URL whose address a service or PGHOSTADDR can give: its host is not what is
+    # dialled, and asking it could fail beside a server that answers.
+    one = {"host": "db-a.example", "port": "5432"}
+    pgconn._answers({**one, "service": "agents"}, 0.5)
+    monkeypatch.setenv("PGSERVICE", "agents")
+    pgconn._answers(one, 0.5)
+    monkeypatch.delenv("PGSERVICE")
+    monkeypatch.setenv("PGHOSTADDR", "192.0.2.7")
+    pgconn._answers(one, 0.5)
+    assert asked == []
+    # A URL that writes its own address is asked there.
+    with pytest.raises(psycopg.OperationalError, match="did not answer in the time left"):
+        pgconn._answers({**one, "hostaddr": "192.0.2.9"}, 0.2)
+    assert [address for address, _ in asked] == [("192.0.2.9", 5432)]

@@ -252,9 +252,17 @@ def _answers(params: dict[str, Any], seconds: float) -> None:
     A host that does not answer would be waited for until the driver's own shortest wait is
     over, past the bound of the wait this attempt is part of. With a list of hosts each gets
     an even share of the time; when a later one answers, the driver still waits its shortest
-    for each silent host before it. A socket path is left to the driver.
+    for each silent host before it. A socket path is left to the driver, and so is a URL
+    whose address a service or ``PGHOSTADDR`` can give: the URL does not say where it dials.
     """
 
+    env = os.environ.get
+    if (
+        params.get("service")
+        or env("PGSERVICE")
+        or (env("PGHOSTADDR") and not params.get("hostaddr"))
+    ):
+        return
     host = str(params.get("hostaddr") or params.get("host") or os.environ.get("PGHOST", ""))
     port = str(params.get("port") or os.environ.get("PGPORT") or "5432")
     hosts, ports = host.split(","), port.split(",")
