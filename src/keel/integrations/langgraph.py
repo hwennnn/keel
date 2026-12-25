@@ -171,22 +171,16 @@ class KeelModel(BaseChatModel):
         self, messages: list[BaseMessage], stop: list[str] | None, options: Mapping[str, Any]
     ) -> CompletionRequest:
         turn = sum(isinstance(message, AIMessage) for message in messages)
-        settings = _settings(self.inner, options)
-        schemas = [_schema(settings[name]) for name in _SCHEMAS if settings.get(name)]
         request = CompletionRequest(
             messages=[_keel_message(message) for message in messages],
-            # The bound tools and the output schema go out with every turn, so the estimate
-            # counts them.
-            tools=[
-                *(_tool_spec(spec) for spec in self.tool_specs),
-                *(ToolSpec("", "", {"spec": schema}) for schema in schemas),
-            ],
+            # The bound tools go out with every turn, so the estimate counts their schemas.
+            tools=[_tool_spec(spec) for spec in self.tool_specs],
             model=self.wrapped.model,
             step=f"turn-{turn}",
             max_output_tokens=self.max_output_tokens,
             request_hash=_request_hash(messages, self.tool_specs, stop),
         )
-        return as_sent(request, settings)
+        return as_sent(request, _settings(self.inner, options))
 
     def _generate(
         self,
@@ -420,20 +414,6 @@ def _quiet(model: BaseChatModel) -> tuple[BaseChatModel, RetryPolicy | None]:
 
 # The settings of a LangChain chat model that change what a turn costs, by its field's name.
 _COST_FIELDS = ("max_tokens", "max_output_tokens", "n", "service_tier", "speed", "extra_body")
-
-
-# The settings that hold an output schema, by the names LangChain's chat models bind it under.
-_SCHEMAS = (
-    *("response_format", "output_config", "output_format"),
-    *("response_schema", "response_json_schema"),
-)
-
-
-def _schema(value: Any) -> Any:
-    """``value``, or its JSON schema when it is a Pydantic model class (``bind`` keeps it)."""
-
-    made = getattr(value, "model_json_schema", None) if isinstance(value, type) else None
-    return made() if callable(made) else value
 
 
 def _settings(model: Any, options: Mapping[str, Any]) -> dict[str, Any]:

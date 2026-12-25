@@ -8,7 +8,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
-- **A turn under an agent SDK is priced from all it sends.** Under the OpenAI Agents SDK, cached tokens cost what the provider bills: cache writes were charged too little, so a run could pass its cap, and cache reads too much. Under the Agents SDK, Pydantic AI and LangGraph, the reservation counts the output schema, which was left out: a turn that no longer fits its cap is refused before it is sent. No stored turn changes, and nothing is charged again.
+- **Cached tokens under the OpenAI Agents SDK cost what the provider bills.** They were charged as plain input: a cache write too little, so a run could pass its cap, and a cache read too much. This holds for the 30-minute cache, and for the 12-hour cache when the SDK passes on its full details. Two things the SDK drops are still charged too little: which part of a write is for 12 hours, in some versions, and that another model than the one you asked for answered. No stored turn changes, and nothing is charged again.
 
 ## 0.4.0 - 2026-12-25
 
