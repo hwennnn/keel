@@ -57,7 +57,7 @@ Fixes go to the newest minor only. There are no back-ports.
 
 A store is not a copy of your code. Renaming a step that has stored work is refused in any version: see [Change a task](/docs/guides/production#change-a-task-while-runs-are-in-flight).
 
-On Temporal, a parked workflow also replays its history. The workflow code has not changed since 0.1.0. No test replays an old history yet, so try one on a test queue first.
+On Temporal, a parked workflow also replays its history. `tests/temporal/test_temporal.py` replays histories that 0.4.0 wrote in which storing a decision failed. No test replays a history from before 0.4, so try one on a test queue first. You can update workers one by one: see [Upgrade with runs parked](/docs/guides/temporal#upgrade-with-runs-parked).
 
 ## Python and dependencies
 

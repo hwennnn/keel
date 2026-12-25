@@ -155,13 +155,17 @@ The `signal`, `approve` and `deny` signals store the same rows as
 because it can never apply is logged and dropped. A write that fails because the store is
 away is retried with backoff for as long as it takes: a store that is away for a minute
 loses no approval and no cancel. Any other failed write is retried `DELIVERY_TRIES`
-times, moved behind the other deliveries, and dropped after `DEFER_LIMIT` rounds.
+times, moved behind the other deliveries together with the later ones for the same step,
+and logged and dropped after `DEFER_LIMIT` rounds. A decision dropped this way takes the
+decisions already waiting for its step with it: the step stays undecided until a new
+decision arrives. `refused_decisions` lists each decision that was refused or dropped.
 
 An `approve` or `deny` must name the request its person read
 (`Decision.request`); one without it is refused and dropped, also one sent before the run
 reached its step, since no request existed then for anyone to read. One whose id is not
 asked yet is kept, up to `KEPT_LIMIT` of them, and delivered when an attempt returns
-waiting on the step, where it is refused unless that step asks the same request.
+waiting on the step, where it is refused unless that step asks the same request. A kept
+one whose write fails is tried again like any other.
 `resume` only wakes the run, for a decision stored elsewhere (CLI or HTTP).
 Cancelling the workflow stores the runtime's cancel mark, so a running attempt stops at
 its next step boundary.
