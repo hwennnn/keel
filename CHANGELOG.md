@@ -26,6 +26,10 @@ All notable changes to this project are recorded here. The format follows
 - **An `approve`, `deny` or `signal` signal with no payload no longer stops a Temporal workflow.** Every later task of that workflow failed, so nothing could move the run. An `approve` or `deny` is now refused and listed in `refused_decisions`. A `signal` is logged and dropped.
 - **`Decision` refuses an empty `step` or `by`** with a `ValueError` where you build it. The run refused such a decision before, and the sender did not learn of it.
 
+### Changed
+
+- **Opening a Postgres store that is up to date no longer takes the store's write lock.** Every open checked the catalog under that lock, so all other writers of the store waited for it, and a `durable_tool` call opens the store twice. One round trip now asks whether the tables, columns, indexes, constraints, triggers and the version are as this version makes them. Only if they are not does the open take the locks and check, as before: a missing or changed part, another version and a running upgrade get the same answer. An open takes about half the time, and loops that share a store wait less for each other. An index or a column of your own on a Keel table keeps the slower way, and `keel migrate` now says so. SQLite does not change.
+
 ## 0.4.2 - 2026-12-26
 
 Fixes, and long run lists read faster. The store does not change: catalog 19, no new table, nothing to migrate.
