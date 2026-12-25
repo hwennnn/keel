@@ -40,7 +40,8 @@ _Client = TypeVar("_Client")
 # SDK object. No SDK is imported, so it is read with ``isinstance`` and ``getattr``.
 SdkValue: TypeAlias = Any
 
-# The call the loop just made. The model step forwards it unchanged.
+# The call the loop just made, in lists and dicts of its own (``own_containers``). The model
+# step forwards it unchanged.
 call_kwargs_var: contextvars.ContextVar[dict[str, SdkValue] | None] = contextvars.ContextVar(
     "keel_byo_kwargs", default=None
 )
@@ -49,6 +50,30 @@ _UNSET_TYPE_NAMES = frozenset({"NotGiven", "Omit"})
 # The packages whose response classes a stored turn may name. A checkpoint is data: no other
 # module is imported because one says so.
 _SDK_PACKAGES = ("anthropic", "openai")
+
+
+_CONTAINERS = frozenset({dict, list, tuple})
+
+
+def own_containers(value: SdkValue) -> SdkValue:
+    """``value`` with a copy of every dict, list and tuple in it, and the same leaves.
+
+    A call is hashed first and sent once the store has its reservation. A caller that edits
+    its transcript in between would have the reply to one request stored under another. An
+    SDK object, and a dict or list of a class of the caller's own, is not copied.
+    """
+
+    kind = type(value)
+    if kind is tuple:
+        return tuple([own_containers(item) for item in value])
+    if kind not in _CONTAINERS:
+        return value
+    # ``copy`` is one step for another thread, so nothing changes while it is walked.
+    own = value.copy()
+    for key, item in own.items() if kind is dict else enumerate(own):
+        if type(item) in _CONTAINERS:
+            own[key] = own_containers(item)
+    return own
 
 
 def refuse_stream(wrapper: str, call: str) -> StreamRefused:
@@ -366,10 +391,8 @@ class _Reading:
         kind = type(value)
         if kind in _JSON_TYPES:
             return value
-        if kind is dict:
-            return {self._key(key): self.read(item) for key, item in value.items()}
-        if kind is list or kind is tuple:
-            return [self.read(item) for item in value]
+        if kind in _CONTAINERS:
+            return self._within(value)
         # ``json`` writes a subclass of its own types by itself and asks for no dump of it.
         body = _NO_DUMP if isinstance(value, _JSON_OWN) else _dumped(value)
         if body is _NO_DUMP:
@@ -379,10 +402,22 @@ class _Reading:
         self.odd = self.odd or not _is_json(body)
         return _set_fields(body)
 
-    def _key(self, key: Any) -> Any:
-        if type(key) is not str:
-            self.odd = True
-        return key
+    def _within(self, value: Any) -> Any:
+        """``value`` itself, or a copy when something in it reads as another value."""
+
+        named = type(value) is dict
+        read = value
+        for key, item in value.items() if named else enumerate(value):
+            if named and type(key) is not str:
+                self.odd = True
+            if type(item) in _JSON_TYPES:
+                continue
+            new = self.read(item)
+            if new is not item:
+                if read is value:
+                    read = value.copy() if named else list(value)
+                read[key] = new
+        return read
 
 
 def _is_json(body: Any) -> bool:
@@ -406,7 +441,8 @@ def request_fields(
     """``request_hash``, ``earlier_hashes`` and ``input_estimate`` of one ``create`` call.
 
     ``sent`` is ``sent_request(kwargs)``. A transcript grows with every turn, so it is read
-    once here for all three.
+    once here for all three. ``kwargs`` is the call's own copy (``own_containers``): another
+    thread that changed its lists meanwhile would mix up what is read.
 
     The earlier hash is what Keel 0.1 stored: the same digest with each SDK object's None
     fields kept. It is listed only when it differs, which is when the transcript holds an SDK
@@ -421,11 +457,7 @@ def request_fields(
         was = _hash(canon(plain(given, nulls=True)))
     else:
         now = _hash(read)
-        try:
-            was = _hash(given, lambda each: reading.dumps[id(each)]) if reading.dumps else now
-        except (KeyError, TypeError):
-            # The caller's list was changed since it was read, by another thread.
-            was = _hash(canon(plain(given, nulls=True)))
+        was = _hash(given, lambda each: reading.dumps[id(each)]) if reading.dumps else now
     return {
         "request_hash": now,
         "earlier_hashes": () if was == now else (was,),
@@ -577,8 +609,9 @@ class DurableStep:
 
     async def acreate(self, **kwargs: SdkValue) -> Any:
         check_no_stream(self._wrapper, kwargs)
+        kwargs = own_containers(kwargs)
         request = self._requested(kwargs)
-        token = call_kwargs_var.set(dict(kwargs))
+        token = call_kwargs_var.set(kwargs)
         try:
             with (
                 stopping(None, self._run_id, model=True),

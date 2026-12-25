@@ -3444,6 +3444,71 @@ def test_the_blocks_lease_seconds_is_the_lease_of_the_tools_called_in_it(
         own()
 
 
+@pytest.mark.parametrize("api", ["messages", "chat", "responses"])
+def test_a_transcript_edited_during_the_call_is_sent_as_it_was_hashed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api: str
+) -> None:
+    """The reply is stored under the request that was sent, not under what the list held
+    when the call began."""
+
+    pytest.importorskip("anthropic" if api == "messages" else "openai")
+    from keel.wrappers.byo import DurableStep
+
+    store, seen = tmp_path / "s.sqlite", []
+    field = "input" if api == "responses" else "messages"
+
+    def ask(transcript: list[Any]) -> None:
+        if api == "messages":
+            sdk = _anthropic_client(seen)
+            with wrap_messages(sdk, store=store, spend_cap=1, run_id="r") as client:
+                client.messages.create(model="claude-haiku-5-5", max_tokens=9, messages=transcript)
+            return
+        with wrap_openai(_openai_sdk(seen), store=store, spend_cap=1, run_id="r") as client:
+            create = client.responses if api == "responses" else client.chat.completions
+            create.create(model="gpt-5.4-mini", **{field: transcript})
+
+    def transcript(text: str) -> list[Any]:
+        kind = "input_text" if api == "responses" else "text"
+        return [{"role": "user", "content": [{"type": kind, "text": text}]}]
+
+    live = transcript("Refund Ann")
+    real = DurableStep._turn
+
+    async def edited(self: Any, request: Any) -> Any:
+        live[0]["content"][0]["text"] = "Refund Bob"
+        live.append({"role": "user", "content": "And Eve"})
+        return await real(self, request)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(DurableStep, "_turn", edited)
+        ask(live)
+    assert [body[field] for body in seen] == [transcript("Refund Ann")]
+    # The caller's own list is left as the caller made it.
+    assert live[0]["content"][0]["text"] == "Refund Bob" and len(live) == 2
+
+    ask(transcript("Refund Ann"))
+    with pytest.raises(StepMismatch):
+        ask(transcript("Refund Bob"))
+    assert len(seen) == 1
+
+
+def test_a_call_is_copied_in_its_dicts_lists_and_tuples_only() -> None:
+    from keel.wrappers.byo import own_containers
+
+    class History(list[Any]):
+        pass
+
+    block, history = SimpleNamespace(type="text"), History([1])
+    given = {"a": [{"b": (1, [2])}, block, history], "c": ()}
+    own = own_containers(given)
+    assert own == given
+    assert own["a"][1] is block and own["a"][2] is history
+    given["a"][0]["b"][1].append(3)
+    given["a"].append(4)
+    given["d"] = 5
+    assert own == {"a": [{"b": (1, [2])}, block, history], "c": ()}
+
+
 class _DumpingList(list[Any]):
     """A history that can also dump itself, with less in the dump than it holds."""
 
@@ -3481,13 +3546,13 @@ def test_a_transcript_that_can_dump_itself_is_matched_by_its_messages(
         ask("Refund Bob")
 
 
-def test_an_sdk_object_added_while_the_request_is_read_raises_nothing() -> None:
-    """Another thread can put a block into the caller's list between the two hashes. Here the
-    dump of the last block does it, once the list is read."""
-
-    from keel.wrappers.byo import hash_call, request_fields
+def test_an_sdk_object_added_while_the_request_is_read_raises_nothing(tmp_path: Path) -> None:
+    """Another thread can put a block into the caller's list during the call. Here the dump of
+    the last block does it, once the list is read."""
 
     class Block:
+        type, text = "text", "hi"
+
         def __init__(self, then: Callable[[], None] = lambda: None) -> None:
             self.then = then
 
@@ -3496,17 +3561,20 @@ def test_an_sdk_object_added_while_the_request_is_read_raises_nothing() -> None:
             self.then = lambda: None
             return {"type": "text", "text": "hi", "citations": None}
 
-    def request(*then: Callable[[], None]) -> dict[str, Any]:
-        return {"messages": [{"content": first}, {"content": [Block(*then)]}]}
+    def ask(first: list[Any], last: Block) -> int:
+        messages = [{"role": "user", "content": first}, {"role": "user", "content": [last]}]
+        fake = FakeMessages([ScriptedTurn(content="done")])
+        with wrap_messages(fake, store=tmp_path / "s.sqlite", spend_cap=1, run_id="r") as client:
+            client.messages.create(model="claude-haiku-5-5", max_tokens=9, messages=messages)
+        return len(fake.calls)
 
     first: list[Any] = [Block()]
-    before = hash_call(request(), "m", ignored=frozenset())
-    kwargs = request(lambda: first.append(Block()))
-    fields = request_fields(kwargs, kwargs, "m", ignored=frozenset())
+    assert ask(first, Block(lambda: first.append(Block()))) == 1
     assert len(first) == 2
-    assert fields["request_hash"] == before
-    after = hash_call(kwargs, "m", ignored=frozenset(), nulls=True)
-    assert fields["earlier_hashes"] == (after,)
+    # Stored under the request as it was when the call began.
+    assert ask([Block()], Block()) == 0
+    with pytest.raises(StepMismatch):
+        ask(first, Block())
 
 
 def test_reading_a_request_once_gives_the_hashes_and_the_estimate_of_reading_it_each_time() -> None:
