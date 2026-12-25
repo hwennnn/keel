@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import json
 import multiprocessing
 import pickle
 import sqlite3
@@ -16,6 +17,7 @@ import pytest
 import keel
 from keel import BudgetExceeded, KeelError, MissingExtra, ReplayedError, StepMismatch
 from keel.errors import AsyncFunctionError
+from keel.runtime.stored_errors import error_fields, rebuild
 from keel.store.names import SqliteRefused, SqliteUnavailable
 
 _PUBLIC = sorted(
@@ -59,12 +61,16 @@ def _error(name: str, every: bool) -> KeelError:
     return made
 
 
+def _fields(err: BaseException) -> set[str]:
+    # ``hasattr``: an ``OSError`` lists ``characters_written`` and raises when it has none.
+    names = {name for name in dir(err) if not name.startswith("_") and hasattr(err, name)}
+    return {name for name in names if not callable(getattr(err, name))}
+
+
 def _seen(err: BaseException) -> dict[str, Any]:
     """What a caller can read of an error: its type, texts, notes and public attributes."""
 
-    # ``hasattr``: an ``OSError`` lists ``characters_written`` and raises when it has none.
-    names = [name for name in dir(err) if not name.startswith("_") and hasattr(err, name)]
-    found = {name: getattr(err, name) for name in names if not callable(getattr(err, name))}
+    found = {name: getattr(err, name) for name in sorted(_fields(err))}
     return {
         "type": type(err),
         "str": str(err),
@@ -91,6 +97,14 @@ def test_a_public_error_comes_back_the_same(name: str, every: bool) -> None:
         back = pickle.loads(pickle.dumps(err, protocol))
         assert _seen(back) == _seen(err)
     assert _seen(pickle.loads(pickle.dumps(back))) == _seen(err)  # Sent on by a second process.
+
+
+@pytest.mark.parametrize("name", _PUBLIC)
+def test_a_public_error_a_tool_replays_has_every_field_of_the_live_one(name: str) -> None:
+    err = _error(name, True)
+    back = rebuild(json.loads(json.dumps(error_fields(err))))
+    assert (type(back), str(back)) == (type(err), str(err))
+    assert _fields(err) <= _fields(back)
 
 
 def test_a_process_pool_hands_back_the_error_its_worker_raised() -> None:
