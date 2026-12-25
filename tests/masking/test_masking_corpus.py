@@ -20,7 +20,13 @@ from typing import Any
 
 import pytest
 
-from keel.runtime.secret_names import KNOWN_FORMATS, mask_for_approval, mask_secrets
+from keel.runtime import secret_names
+from keel.runtime.secret_names import (
+    KNOWN_FORMATS,
+    known_formats,
+    mask_for_approval,
+    mask_secrets,
+)
 
 CORPUS = Path(__file__).parents[1] / "data" / "masking_corpus.json"
 # "§" splits a made-up key in the file, so a secret scanner does not report it.
@@ -260,7 +266,7 @@ def _contexts(name: str, value: str) -> dict[str, Any]:
 
 
 # The contexts where the key is glued to other text: no token edge stands before it, so the
-# approval view (``known_tokens``) shows it, and broad masking hides it.
+# approval view (``token_spans``) shows it, and broad masking hides it.
 GLUED = {"a percent-escape", "a percent-escaped =", "a colour code"}
 
 
@@ -284,3 +290,30 @@ def test_every_known_format_is_masked_by_both_maskers_wherever_it_sits(
             assert not appears(value, shown) and not appears(value, shown.replace("\\\\", "\\")), (
                 f"{masker} showed the {row['format']} value in {where}: {shown[:300]}"
             )
+
+
+def test_the_quick_look_at_a_short_text_changes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short text is asked at once for the start of most formats, and only the rest are then
+    tried. It reads as it does when every format is tried."""
+
+    every = {known.vendor for known in KNOWN_FORMATS}
+    few = {known.vendor for known, _pattern in secret_names._SHORT_NEEDLES}
+    assert 0 < len(few) < len(every) / 2
+    texts = {"", "price", "a.b", "item 3 for order 34"}
+    for row in KNOWN:
+        value = _value(row)
+        other = _value(KNOWN[len(texts) % len(KNOWN)])
+        texts |= {
+            value,
+            value[:12],
+            value[5:],
+            f"use {value} now",
+            value + other,
+            f"{other} {value}",
+        }
+        # On both sides of the length where the quick look ends.
+        texts |= {value.rjust(size, ".") for size in (199, 200, 201)}
+    quick = {text: known_formats(text) for text in texts}
+    assert sum(text != shown for text, shown in quick.items()) > len(KNOWN)
+    monkeypatch.setattr(secret_names, "_SHORT_TEXT", -1)
+    assert quick == {text: known_formats(text) for text in texts}

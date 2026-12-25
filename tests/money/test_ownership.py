@@ -15,8 +15,8 @@ from tests.support import expire_spend, store_case
 
 from keel import Retry
 from keel.errors import HoldLost
+from keel.runtime.control import expired
 from keel.runtime.tool_hold import Bill, wait_owned_async
-from keel.runtime.waits import expired
 from keel.spend.ledger import SpendLedger
 from keel.store.db import Store
 from keel.store.idempotency import put_completed

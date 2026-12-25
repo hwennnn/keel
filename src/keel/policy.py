@@ -27,25 +27,6 @@ V = TypeVar("V")
 
 _MODES = frozenset({"create", "verify", "off"})
 _ROLES = frozenset({"reader", "writer", "migrator"})
-_FILE_KEYS = frozenset(
-    {
-        "spend_cap",
-        "account_cap",
-        "account_cap_per",
-        "provider_caps",
-        "providers",
-        "models",
-        "migrate",
-        "role",
-        "network",
-        "store",
-        "ledger",
-        "tools",
-        "tenants",
-        "environment",
-        "environments",
-    }
-)
 _ENV_KEYS = frozenset(
     {
         "spend_cap",
@@ -63,6 +44,7 @@ _ENV_KEYS = frozenset(
         "tenants",
     }
 )
+_FILE_KEYS = _ENV_KEYS | {"environment", "environments"}
 
 
 class _FrozenGrants(Mapping[str, frozenset[str] | None]):
@@ -474,14 +456,14 @@ def _read_file(path: str | Path) -> dict[str, object]:
 
 def _overlay_env(base: Mapping[str, object], env: Mapping[str, str]) -> dict[str, object]:
     out = {key: value for key, value in base.items() if key in _ENV_KEYS}
-    if _optional(env, "KEEL_SPEND_CAP") is not None:
-        out["spend_cap"] = _env_money(env, "KEEL_SPEND_CAP")
-    if _optional(env, "KEEL_ACCOUNT_CAP") is not None:
-        out["account_cap"] = _env_money(env, "KEEL_ACCOUNT_CAP")
-    if _optional(env, "KEEL_OPENAI_CAP") is not None:
+    if (raw := _optional(env, "KEEL_SPEND_CAP")) is not None:
+        out["spend_cap"] = _env_money("KEEL_SPEND_CAP", raw)
+    if (raw := _optional(env, "KEEL_ACCOUNT_CAP")) is not None:
+        out["account_cap"] = _env_money("KEEL_ACCOUNT_CAP", raw)
+    if (raw := _optional(env, "KEEL_OPENAI_CAP")) is not None:
         raw_caps = out.get("provider_caps") or {}
         caps = _fold_cap_keys(raw_caps) if isinstance(raw_caps, dict) else {}
-        caps["openai"] = _env_money(env, "KEEL_OPENAI_CAP")
+        caps["openai"] = _env_money("KEEL_OPENAI_CAP", raw)
         out["provider_caps"] = caps
     if _optional(env, "KEEL_PROVIDER") is not None:
         out["providers"] = _split(_optional(env, "KEEL_PROVIDER") or "")
@@ -515,10 +497,7 @@ def _split(raw: str) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
-def _env_money(env: Mapping[str, str], name: str) -> float:
-    raw = _optional(env, name)
-    if raw is None:
-        raise PolicyError(f"{name} is empty. Set it to a number of dollars, or unset it.")
+def _env_money(name: str, raw: str) -> float:
     try:
         amount = float(raw)
     except ValueError as err:
@@ -647,11 +626,7 @@ def operator_tools(env: Mapping[str, str] | None = None) -> frozenset[str] | Non
 
 
 def _tool_ids(value: object, source: str) -> frozenset[str]:
-    if value is None:
-        return frozenset()
-    names = _names(value, "tools", source, lower=False)
-    if names is None:
-        return frozenset()
+    names = _names(value, "tools", source, lower=False) or ()
     return frozenset(_grant(name, f"tools in {source}") for name in names)
 
 
