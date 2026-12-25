@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **An error raised in a process pool's worker reaches you as it was raised.** Of the 49 public error classes, 20 came back from `ProcessPoolExecutor` as a `TypeError` about a constructor, which also broke the pool for every other job, or with another text: `PauseRefused`, `CheckFailed`, `PermissionDenied`, `RunSuspended`, `RunCancelled` and 15 more. The `StoreUnavailable` that a locked or unreachable store raises could not be sent at all. Every one now keeps its type, text and attributes through `pickle` and `copy`. An attribute that cannot be sent, such as a client or a lock, is `None` on the other side.
+- **A pickled `BudgetExceeded` no longer carries your provider's API key.** Its `provider_error` could hold the provider's request, headers included. A provider error that holds more than plain values is now `None` after `pickle`; the message and the cap's fields stay. This concerns you if you pickle that error to a file or a queue.
+
 ## 0.4.1 - 2026-12-25
 
 Fixes only. The store does not change: catalog 19, no new table, nothing to migrate.

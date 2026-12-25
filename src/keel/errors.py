@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import copy
+import importlib
+import pickle
+import sys
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
@@ -17,9 +21,132 @@ class KeelError(Exception):
     ``retryable`` says whether Temporal may retry an attempt that raised it: true only where
     another attempt can end differently with nothing changed (another worker held the step, or
     the call never left the process). A subclass inherits its parent's answer.
+
+    An error of a process pool's worker reaches the caller with its type, text and attributes.
+    An attribute that cannot be sent, or a provider's error that holds its request, is None.
     """
 
     retryable: bool = False
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Not ``(type(self), self.args)``, as exceptions do: ``args`` is the text, and the
+        # constructor of most subclasses takes a run id and a step.
+        args = self.args if all(map(_travels, self.args)) else (str(self),)
+        state = {
+            name: value if _travels(value) else None
+            for name, value in _fields(self).items()
+            if name not in _STAYS
+        }
+        return _sent, (_class_names(type(self)), args, state, str(self))
+
+    def __copy__(self) -> Any:
+        return _made(type(self), self.args, _fields(self))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+        fields = {name: _deep(value, memo) for name, value in _fields(self).items()}
+        return _made(type(self), tuple(_deep(arg, memo) for arg in self.args), fields)
+
+
+# Attributes that mean something in the process that raised the error only. ``_keel_refused``
+# is the call a cap refused, known by the open store it was made on.
+_STAYS = frozenset({"_keel_refused"})
+# What the builtin bases keep outside ``__dict__``. ``AttributeError.obj`` is left out: it is
+# the client the caller asked.
+_BUILTIN_FIELDS = ("msg", "name", "path", "errno", "strerror", "filename", "filename2")
+
+
+def _fields(err: BaseException) -> dict[str, Any]:
+    fields = dict(vars(err))
+    if isinstance(err, ImportError | AttributeError | OSError):
+        for name in _BUILTIN_FIELDS:
+            value = getattr(err, name, None)
+            if value is not None:
+                fields.setdefault(name, value)
+    return fields
+
+
+def _is_data(value: object) -> bool:
+    if isinstance(value, list | tuple | set | frozenset):
+        return all(map(_is_data, value))
+    if isinstance(value, dict):
+        return all(map(_is_data, value)) and all(map(_is_data, value.values()))
+    return value is None or isinstance(value, str | bytes | int | float | datetime)
+
+
+def _travels(value: object) -> bool:
+    """Whether another process can read ``value`` back, and may: a provider's error holds its
+    request, and the request the API key."""
+
+    try:
+        if isinstance(value, BaseException) and not isinstance(value, KeelError):
+            if not _is_data([*value.args, *vars(value).values()]):
+                return False
+        # Read back too: an SDK's error is often written well and then not made again.
+        pickle.loads(pickle.dumps(value))
+    except Exception:
+        return False
+    return True
+
+
+def _deep(value: Any, memo: dict[int, Any]) -> Any:
+    try:
+        return copy.deepcopy(value, memo)
+    except Exception:
+        return value  # A client or a lock: the copy shares it.
+
+
+def _class_names(cls: type) -> list[tuple[str, str]]:
+    """Where ``cls`` is found by name, then each error it extends, for a reader that cannot
+    import the first. A store's error is shown as ``StoreUnavailable``, so not by that name."""
+
+    names = []
+    for kind in cls.__mro__:
+        if not issubclass(kind, KeelError):
+            continue
+        module = kind.__module__
+        found = vars(sys.modules[module]) if module in sys.modules else {}
+        name = next((name for name, value in found.items() if value is kind), kind.__qualname__)
+        if _class_at(module, name) is kind:
+            names.append((module, name))
+    return names
+
+
+def _class_at(module: str, name: str) -> Any:
+    try:
+        found: Any = importlib.import_module(module)
+        for part in name.split("."):
+            found = getattr(found, part)
+    except Exception:
+        return None
+    return found
+
+
+def _sent(
+    names: list[tuple[str, str]], args: tuple[Any, ...], fields: dict[str, Any], text: str
+) -> Any:
+    """The error ``KeelError.__reduce__`` wrote, made without its constructor."""
+
+    kinds = (_class_at(module, name) for module, name in names)
+    kind = next((kind for kind in kinds if kind is not None), KeelError)
+    err = _made(kind, args, fields)
+    try:
+        same = str(err) == text
+    except Exception:
+        same = False
+    if not same:
+        err.args = (text,)
+    return err
+
+
+def _made(kind: Any, args: tuple[Any, ...], fields: dict[str, Any]) -> Any:
+    err = kind.__new__(kind)
+    err.args = args
+    for name, value in fields.items():
+        if name in _BUILTIN_FIELDS and isinstance(err, ImportError | AttributeError | OSError):
+            setattr(err, name, value)
+        else:
+            vars(err)[name] = value
+    return err
 
 
 def install_hint(extra: str) -> str:
@@ -279,9 +406,6 @@ class StaleApproval(ApprovalRefused):
         self.request = request
         self.current = current
         super().__init__(message)
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (type(self), (self.run_id, self.step, self.request, self.current, str(self)))
 
 
 class ReplayMissing(KeelError, LookupError):
