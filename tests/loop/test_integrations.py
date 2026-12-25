@@ -30,6 +30,7 @@ from keel import (
     PermissionDenied,
     RunSuspended,
     StepMismatch,
+    StreamRefused,
     approve,
     deny,
     durable_tool,
@@ -41,7 +42,6 @@ from keel import (
 )
 from keel.ops.report import _flat, _turn_result
 from keel.spend.pricing import UnknownPrice
-from keel.wrappers.byo import StreamRefused
 
 _ROOT = Path(__file__).resolve().parents[2]
 SDKS = ["pydantic_ai", "langgraph", "openai_agents"]

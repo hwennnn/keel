@@ -83,7 +83,6 @@ class OpenAIModel:
 
     async def complete(self, request: CompletionRequest) -> Completion:
         body = dict(call_kwargs_var.get() or {})
-        check_no_stream("wrap_openai", body)
         body.setdefault("model", request.model or self.model)
         # At every call, not once at the wrap: the key may have been rotated since, or be in
         # this call's ``extra_headers``. A provider can echo it in an error, which Keel stores.

@@ -2,33 +2,28 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextvars
 import functools
 import hashlib
 import inspect
 import re
-import threading
-from collections.abc import Callable, Coroutine, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
-from typing import Any, NoReturn, TypeVar
+from typing import Any, NoReturn
 
-from keel.errors import MissingExtra
+from keel.errors import MissingExtra, StreamRefused
 from keel.llm.types import CompletionRequest
 from keel.runtime.tool_step import durable_tool
 from keel.spend.guard import estimate_input_tokens
 from keel.spend.pricing import OPENAI_WRITES, UnknownPrice, cache_factors
 from keel.wrappers.byo import (
-    StreamRefused,
     check_no_stream,
     cost_fields,
     named_model,
     payload_tokens,
     sent_request,
 )
-
-T = TypeVar("T")
 
 # The id the SDK gave the tool call that is running, set by the SDK's tool object around the
 # call. Only a ``guarded_tool`` reads it, so a ``durable_tool`` called inside one is not
@@ -158,8 +153,6 @@ def guard(
 
     if not callable(fn):
         raise ValueError(f"guarded_tool needs a function, not {fn!r}")
-    if approval is not None and (not isinstance(approval, str) or not approval.strip()):
-        raise ValueError("approval must be the approval's name, such as 'review'")
     step = durable_tool(fn, call_id=_call_id.get, approval=approval, **options)
 
     if inspect.iscoroutinefunction(fn):
@@ -175,27 +168,3 @@ def guard(
         return step(*args, **kwargs)
 
     return call
-
-
-def wait(coro: Coroutine[Any, Any, T]) -> T:
-    """Run ``coro`` to its result from sync code, on a new thread when a loop runs here."""
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    box: dict[str, Any] = {}
-    context = contextvars.copy_context()
-
-    def work() -> None:
-        try:
-            box["value"] = context.run(asyncio.run, coro)
-        except BaseException as exc:
-            box["error"] = exc
-
-    thread = threading.Thread(target=work, name="keel-integration-call")
-    thread.start()
-    thread.join()
-    if "error" in box:
-        raise box["error"]
-    return box["value"]  # type: ignore[no-any-return]

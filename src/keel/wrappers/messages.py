@@ -53,7 +53,6 @@ from keel.wrappers.byo import (
     call_hashes,
     call_kwargs_var,
     cost_fields,
-    hash_call,
     is_unset,
     named_model,
     open_wrapped,
@@ -426,8 +425,6 @@ def _wrap(
     cls: type[DurableMessages],
     wrapper: str,
 ) -> DurableMessages:
-    if not run_id or not str(run_id).strip():
-        raise ValueError("wrap_messages needs a run_id. A restart has to find the same steps.")
     # The SDK client's keys: a provider can echo one in an error body, which Keel stores.
     # ``MessagesModel.complete`` reads them again at every call.
     remember_client_keys(client)
@@ -476,12 +473,6 @@ def _request_from_kwargs(kwargs: Mapping[str, SdkValue], model: str) -> Completi
         # ``system=``, tool schemas, documents and pictures are not in ``messages``.
         input_estimate=payload_tokens(kwargs, ignored=_HASH_IGNORED),
     )
-
-
-def _request_hash(kwargs: Mapping[str, SdkValue], model: str) -> str:
-    """The Anthropic digest of a ``create`` call (``hash_call``)."""
-
-    return hash_call(kwargs, model, ignored=_HASH_IGNORED)
 
 
 def _messages(kwargs: Mapping[str, SdkValue]) -> list[Message]:

@@ -26,8 +26,6 @@ from keel.errors import NotGuarded, TimeoutRequired, WrapError
 from keel.wrappers.byo import check_no_stream, refuse_stream, retry_count, sent_request
 from keel.wrappers.middleware import call_attempts
 
-__all__ = ["NotGuarded", "TimeoutRequired"]
-
 # Resources that cost nothing and send no model turn: read from the client as they are.
 FREE = frozenset({"models"})
 MESSAGES_GUARDED = "messages.create, with_options and copy, and passes messages.count_tokens on"
