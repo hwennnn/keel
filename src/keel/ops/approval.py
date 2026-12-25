@@ -48,7 +48,7 @@ from keel.runtime.arguments import (
     filled,
     no_exact_form,
 )
-from keel.runtime.control import fence_done_run
+from keel.runtime.control import expired, fence_done_run
 from keel.runtime.covered import Look, bytes_text, look, seal
 from keel.runtime.credentials import exact_secrets, scope_secrets, scrub, scrub_result, store_text
 from keel.runtime.keys import (
@@ -64,7 +64,6 @@ from keel.runtime.keys import (
 from keel.runtime.stored_errors import ARG_DEPTH, STORED_TEXT_LIMIT, stored_text
 from keel.runtime.tool_run import stopping
 from keel.runtime.waits import (
-    expired,
     load_row,
     request_id,
     resolve_run,
