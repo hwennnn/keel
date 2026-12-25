@@ -541,8 +541,15 @@ def _view(run: str, rows: list[Row], now: datetime) -> RunView:
         return view("denied", max((at for at in denied_at if at is not None), default=None))
     if pending:
         mark = failed_view(_row_body(marks["failed"]["result"])) if "failed" in marks else None
-        if not stopped_by_cap(mark) or not all(
-            wait_due(body, signals.get(_signal_of(run, key)), now) for key, body in pending
+        opened = [as_utc(at) for _key, body, at in waits if body.get("status") == "pending"]
+        stopped = written("failed") if stopped_by_cap(mark) else None
+        # A mark older than a wait is from a start before it: Keel 0.4 and earlier left it there.
+        if (
+            stopped is None
+            or any(at is not None and at > stopped for at in opened)
+            or not all(
+                wait_due(body, signals.get(_signal_of(run, key)), now) for key, body in pending
+            )
         ):
             return view("waiting")
         wait, wait_deadline = "", None  # Answered: nobody is waited for.

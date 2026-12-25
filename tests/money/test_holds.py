@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import gc
 import json
 import math
@@ -47,7 +48,7 @@ from keel import (
     wrap_messages,
 )
 from keel._clock import with_retry_clock
-from keel.errors import BudgetExceeded, HoldLost
+from keel.errors import BudgetExceeded, HoldLost, WaitTimedOut
 from keel.llm.factory import live_complete
 from keel.llm.types import Completion
 from keel.ops.cli import main as runs_main
@@ -1930,6 +1931,112 @@ def test_a_run_a_cap_stops_after_its_wait_was_answered_reads_failed(
     assert (run_status(store, run_id).status, run_status(store, run_id).ready) == ("waiting", True)
     start(5.0)
     assert (run_status(store, run_id).status, _spent(store, run_id)) == ("done", 1.8)
+
+
+def _put_cap_stop(store: str, run_id: str, at: datetime) -> None:
+    """The mark a spend cap's refusal leaves, written at ``at`` beside whatever is there."""
+    body = {"kind": "failed", "error_type": "BudgetExceeded"}
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
+            "VALUES (?, 'test', 'completed', ?, ?)",
+            (f"{run_id}:failed", json.dumps(body), at.isoformat()),
+        )
+
+
+def test_a_cap_stop_from_before_the_wait_does_not_hide_that_the_run_is_ready(
+    tmp_path: Path, backend: str
+) -> None:
+    """Keel 0.4 left the mark of an earlier start beside a wait it opened later."""
+    store, run_id = _tool_case(tmp_path, backend, "old-cap-stop")
+    with pytest.raises(RunSuspended):
+        _tool(store, run_id, lambda: wait_for("go", store=store, run_id=run_id))()
+    signal(store, run_id, "go", {})
+    _put_cap_stop(store, run_id, datetime.now(UTC) - timedelta(minutes=5))
+    now = run_status(store, run_id)
+    assert (now.status, now.ready, now.stopped_by_cap) == ("waiting", True, False)
+
+
+@pytest.mark.parametrize("answered", [[], ["a"], ["b"], ["a", "b"]], ids="-".join)
+def test_a_cap_stop_shows_only_once_every_wait_has_its_answer(
+    tmp_path: Path, backend: str, answered: list[str]
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, f"open-waits-{'-'.join(answered)}")
+    for name in ("a", "b"):
+        ask = functools.partial(wait_for, name, store=store, run_id=run_id)
+        with pytest.raises(RunSuspended):
+            _tool(store, run_id, ask, name)()
+    for name in answered:
+        signal(store, run_id, name, {})
+    _put_cap_stop(store, run_id, datetime.now(UTC) + timedelta(seconds=1))
+    assert run_status(store, run_id).status == ("failed" if len(answered) == 2 else "waiting")
+
+
+def test_a_start_that_got_past_the_cap_clears_the_stop_while_another_wait_is_open(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "two-waits-stop")
+
+    def start(name: str, cap: float) -> object:
+        def look() -> object:
+            note_tool_cost(0.6)
+            return wait_for(name)
+
+        with wrap_messages(FakeMessages([]), store=store, run_id=run_id, spend_cap=cap):
+            return durable_tool(look, name=name, cost=0.6)()
+
+    for name in ("a", "b"):
+        with pytest.raises(RunSuspended):
+            start(name, 5.0)
+        signal(store, run_id, name, {})
+    with pytest.raises(BudgetExceeded):
+        start("a", 1.0)
+    assert run_status(store, run_id).stopped_by_cap
+    start("a", 9.0)
+    now = run_status(store, run_id)
+    assert (now.status, now.ready, now.stopped_by_cap) == ("waiting", True, False)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.parametrize("answer", ["signal", "timeout"])
+def test_a_start_that_took_the_answer_and_died_does_not_read_as_the_old_cap_stop(
+    tmp_path: Path, backend: str, answer: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, f"noted-wait-died-{answer}")
+    limit = None if answer == "signal" else 0.05
+
+    def look() -> object:
+        note_tool_cost(0.6)
+        try:
+            return wait_for("go", timeout=limit)
+        except WaitTimedOut:
+            return "nobody answered"
+
+    def start(cap: float, dies: bool = False) -> None:
+        with wrap_messages(FakeMessages([]), store=store, run_id=run_id, spend_cap=cap):
+            durable_tool(look, name="look", cost=0.6)()
+            if dies:
+                os._exit(0)
+
+    with pytest.raises(RunSuspended):
+        start(1.0)
+    if answer == "signal":
+        signal(store, run_id, "go", {})
+    else:
+        time.sleep(0.1)
+    with pytest.raises(BudgetExceeded):
+        start(1.0)
+    assert run_status(store, run_id).stopped_by_cap
+
+    child = os.fork()
+    if not child:
+        try:
+            start(5.0, dies=True)
+        finally:
+            os._exit(1)
+    assert os.waitpid(child, 0)[1] == 0
+    after = run_status(store, run_id)
+    assert (after.status, after.stopped_by_cap) != ("failed", True), after
 
 
 @_ONCE_OR_RETRY

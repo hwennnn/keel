@@ -359,6 +359,12 @@ def _wait(
         raise RunSuspended(state.run_id, key, label)
 
 
+def _drop_old_stop(conn: Conn, run_id: str) -> None:
+    """Drop why an earlier start stopped: this one got past it, to open or take a wait."""
+
+    conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run_id}:failed",))
+
+
 @rerun
 def _decide(
     db: Store,
@@ -413,10 +419,12 @@ def _decide(
                 signal_seq=index,
                 **kept,
             )
+            _drop_old_stop(conn, run_id)
             put_completed(conn, key, body, token=_TOKEN, at=db.clock().isoformat())
             return "return", arrived.get("payload")
         deadline = None if saved is None else saved.get("deadline")
         if saved is not None and expired(deadline, db.clock()):
+            _drop_old_stop(conn, run_id)
             put_completed(
                 conn,
                 key,
@@ -430,8 +438,7 @@ def _decide(
                 # A new id for each request a person is asked: a decision names the one it
                 # was made on, so it never lands on a request asked again since.
                 kept["request"] = new_request_id()
-            # The run waits now, whatever stopped a start before this one.
-            conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run_id}:failed",))
+            _drop_old_stop(conn, run_id)
             put_completed(
                 conn,
                 key,
