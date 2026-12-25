@@ -39,7 +39,7 @@ def value(raw: object) -> Any:
     secret, then each text is cut (``_clean``)."""
 
     shown = mask_secrets(_plain(raw, 0), REDACTED)
-    return _clean(scrub(shown, all_known_secrets()), 0)
+    return _clean(scrub(shown, all_known_secrets()))
 
 
 def input_messages(messages: Iterable[Any]) -> tuple[list[Any], list[Any]]:
@@ -145,7 +145,7 @@ def _plain(raw: object, depth: int) -> Any:
     return str(raw)
 
 
-def _clean(raw: Any, depth: int) -> Any:
+def _clean(raw: Any) -> Any:
     """Redact by pattern and cut each text; drop None, which an attribute cannot hold."""
 
     if isinstance(raw, str):
@@ -153,12 +153,12 @@ def _clean(raw: Any, depth: int) -> Any:
     if isinstance(raw, dict):
         # A value the one rule calls a secret is redacted (``is_secret``, as ``mask_secrets``).
         return {
-            key: REDACTED if is_secret(key, item) else _clean(item, depth + 1)
+            key: REDACTED if is_secret(key, item) else _clean(item)
             for key, item in raw.items()
             if item is not None
         }
     if isinstance(raw, list):
-        return [_clean(item, depth + 1) if item is not None else "" for item in raw]
+        return [_clean(item) if item is not None else "" for item in raw]
     if raw is None:
         return ""
     return raw

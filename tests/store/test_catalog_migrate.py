@@ -34,8 +34,8 @@ from keel.ops.cli import main as runs_main
 from keel.policy import Policy
 from keel.runtime.control import mark_failed
 from keel.runtime.drain import clear_drain
+from keel.runtime.queue import job_key
 from keel.runtime.status import run_status
-from keel.serve.queue import job_key
 from keel.spend.ledger import SpendLedger
 from keel.store.catalog import LATEST, TABLES, SchemaMismatch, columns, ddl, index_statements
 from keel.store.db import Store

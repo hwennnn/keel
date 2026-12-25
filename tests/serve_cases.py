@@ -48,7 +48,7 @@ def _step_named(body: dict, name: str) -> dict | None:
 def _job_row(store: Path | str, run_id: str, schema: str | None = None):
     """The queue row of ``run_id`` (token and status), or None when it is not queued."""
 
-    from keel.serve.queue import job_key
+    from keel.runtime.queue import job_key
     from keel.store.db import Store
 
     with Store(str(store), migrate="off", schema=schema, policy=None) as db:

@@ -10,7 +10,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from functools import cache
 from typing import Any
 from urllib.parse import parse_qs, unquote_to_bytes
@@ -274,12 +274,6 @@ class SqliteConnection:
             raise said from err
         finally:
             self._raw.execute(f"PRAGMA busy_timeout = {int(before)}")
-
-    def executemany(self, sql: str, params: Iterable[Params]) -> Cursor:
-        return self._raw.executemany(sql, params)
-
-    def executescript(self, sql: str) -> Cursor:
-        return self._raw.executescript(sql)
 
     def close(self) -> None:
         if self._owned:

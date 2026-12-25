@@ -54,12 +54,12 @@ from keel.ops.report import run_view
 from keel.ops.tick import tick
 from keel.runtime.control import bind_fence, fence_for, operator_status, reset_fence
 from keel.runtime.drain import request_drain
+from keel.runtime.queue import Job, enqueue, job_key, job_view, queued, stamp_served
 from keel.runtime.status import run_status
 from keel.runtime.steps import _hand_off
 from keel.serve.app import Call
 from keel.serve.app import Service as PlainService
 from keel.serve.handler import bind
-from keel.serve.queue import Job, enqueue, job_key, job_view, queued, stamp_served
 from keel.spend.ledger import SpendLedger, held_holds
 from keel.store.db import Store
 from keel.store.readonly import open_readonly

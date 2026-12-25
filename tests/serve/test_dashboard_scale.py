@@ -155,7 +155,7 @@ def test_the_overview_adds_up_todays_spend_from_every_run(
     with open_readonly(store) as reader:
         found = scan(reader, now=noon, brief=True)
         full = scan(reader, now=noon)
-    assert len(found.runs) == found.total == RUNS
+    assert len(found.runs) == RUNS
     today: dict[str, float] = {}
     for line in found.runs:
         today[line.tenant] = today.get(line.tenant, 0.0) + line.today_usd

@@ -37,8 +37,8 @@ from keel.errors import BudgetExceeded, PolicyError
 from keel.ops.cli import main as runs_main
 from keel.runtime.drain import clear_drain
 from keel.runtime.keys import CONTROL_SUFFIXES
+from keel.runtime.queue import job_key
 from keel.serve.app import Service
-from keel.serve.queue import job_key
 from keel.spend.ledger import SpendLedger
 from keel.store.db import Store
 from keel.temporal.worker import Activities

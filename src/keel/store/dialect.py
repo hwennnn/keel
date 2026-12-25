@@ -645,10 +645,8 @@ def _placeholders(sql: str) -> str:
 
 
 def _dollar_quote_at(sql: str, index: int) -> str | None:
-    """The ``$$`` or ``$tag$`` opener at ``index``, if one starts there."""
+    """The ``$$`` or ``$tag$`` opener that the ``$`` at ``index`` starts, if it starts one."""
 
-    if index >= len(sql) or sql[index] != "$":
-        return None
     end = index + 1
     if end < len(sql) and (sql[end].isalpha() or sql[end] == "_"):
         end += 1

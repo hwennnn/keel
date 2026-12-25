@@ -22,7 +22,7 @@ from keel.api import SpendMeasure
 from keel.ops.approval import cut_note, hidden_note
 from keel.ops.approval_view import masked_note
 from keel.ops.overview import RunLine
-from keel.ops.readmodel import RunGraph, redact_shown
+from keel.ops.readmodel import RunGraph
 from keel.ops.report import RunReport, also_words, full_stop, render_report, was_words
 from keel.runtime.secret_names import ApprovalView
 from keel.runtime.status import child_runs_words
@@ -36,14 +36,13 @@ from keel.serve.ui.trace import (
     LIVE,
     build_trace,
     not_a_step,
-    step_rows,
     step_title,
     stored_decisions,
 )
 from keel.serve.ui.waterfall import render_trace
 from keel.spend.caps import cap_window
 
-__all__ = ["RunPage", "render_page", "run_actions", "step_rows"]
+__all__ = ["RunPage", "render_page", "run_actions"]
 
 
 @dataclass(frozen=True)
@@ -104,7 +103,7 @@ def render_page(
     values: dict[str, Any] = {}
     payload = "null"
     if graph is not None:
-        payload = json.dumps(redact_shown(graph.as_dict())).replace("<", "\\u003c")
+        payload = json.dumps(_redact(graph.as_dict())).replace("<", "\\u003c")
         if not missing:
             values = _run_main(
                 graph,

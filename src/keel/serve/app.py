@@ -173,7 +173,8 @@ class Service:
         self._store_seen = False
         self.tasks = tasks
         self._guards = threading.Lock()
-        self._runs: dict[str, threading.Lock] = {}
+        # The runs executing here.
+        self._runs: set[str] = set()
         self.httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -256,28 +257,19 @@ class Service:
     def _try_lock(self, run_id: str) -> bool:
         """Take this run's lock, or return False when it is already held.
 
-        Creation and the release that drops the map entry both happen under ``_guards``, so a
-        finisher and a new caller cannot both believe they own the run.
+        The check and the add happen under ``_guards``, as the release does, so a finisher
+        and a new caller cannot both believe they own the run.
         """
 
         with self._guards:
-            lock = self._runs.get(run_id)
-            if lock is not None and lock.locked():
+            if run_id in self._runs:
                 return False
-            if lock is None:
-                lock = threading.Lock()
-                self._runs[run_id] = lock
-            lock.acquire()
+            self._runs.add(run_id)
             return True
 
     def _unlock(self, run_id: str) -> None:
         with self._guards:
-            lock = self._runs.get(run_id)
-            if lock is None:
-                return
-            lock.release()
-            if not lock.locked() and self._runs.get(run_id) is lock:
-                del self._runs[run_id]
+            self._runs.discard(run_id)
 
     def _acquire_slot(self) -> bool:
         """Take a worker slot, or return False; check and increment share one lock."""
@@ -306,8 +298,7 @@ class Service:
 
     def _held(self, run_id: str) -> bool:
         with self._guards:
-            lock = self._runs.get(run_id)
-            return lock is not None and lock.locked()
+            return run_id in self._runs
 
     def _start_dispatcher(self) -> None:
         if not self.queue or self._dispatcher is not None:

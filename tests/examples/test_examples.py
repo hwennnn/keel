@@ -854,10 +854,11 @@ def _messages(client, store: Path, run_id: str, cap: float = 1.0):
 
 
 def test_a_new_messages_field_is_not_a_replay(tmp_path: Path) -> None:
-    from keel.wrappers.messages import _request_hash
+    from keel.wrappers.byo import hash_call
+    from keel.wrappers.messages import _HASH_IGNORED
 
     def digest(**changed) -> str:
-        return _request_hash(dict(kwargs, **changed), byo_anthropic.MODEL)
+        return hash_call(dict(kwargs, **changed), byo_anthropic.MODEL, ignored=_HASH_IGNORED)
 
     kwargs = _turn()
     base = digest()
