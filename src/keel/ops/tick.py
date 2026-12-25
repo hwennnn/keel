@@ -21,15 +21,13 @@ from keel.runtime.cap_gate import probing
 from keel.runtime.control import (
     HOST_TEMPORAL,
     TaskView,
-    fence_number,
-    mark_failed,
     recorded_tenant,
     stopped_by_cap,
 )
 from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained
 from keel.runtime.keys import check_run_id
-from keel.runtime.queue import REFUSALS, Job, job_view, never_opened, store_refusal, unserved
+from keel.runtime.queue import Job, job_view, never_opened, run_state, store_end, unserved
 from keel.runtime.queue import drop as drop_job
 from keel.runtime.run import App
 from keel.runtime.tasks import (
@@ -354,7 +352,7 @@ def _start_ready(
     if job is not None and (
         result.status != "interrupted" or is_paused(store, run_id, schema=schema)
     ):
-        drop_job(store, job, schema=schema)
+        note = " ".join(part for part in (note, _dropped(store, job, schema)) if part)
     said = " ".join(part for part in (note, result.reason) if part)
     return Ticked(run_id, name, result.status, said)
 
@@ -374,7 +372,7 @@ def _start_queued(
     run_id, name = job.run_id, job.task
     try:
         with open_readonly(store, schema=schema) as reader:
-            fence = fence_number(reader, run_id)
+            before = run_state(reader, run_id)
             owned = _temporal(stored_task(reader, run_id))
     except Exception as exc:
         return _not_started(run_id, name, exc)
@@ -414,22 +412,36 @@ def _start_queued(
         return Ticked(run_id, name, "skipped", "another process holds this run")
     except (Fenced, HoldLost, Drained):
         return Ticked(run_id, name, "skipped", "another process owns or has finished this run")
-    except REFUSALS as exc:
-        # run() stored why, or refused before it changed anything: kept where show reads it.
-        store_refusal(store, job, exc, fence, tenant=tenant(), schema=schema)
-        drop_job(store, job, schema=schema)
-        said = public_message(f"{type(exc).__name__}: {exc}", tenant(), echoed=(run_id,))
-        return Ticked(run_id, name, "error", said.splitlines()[0])
     except Exception as exc:
-        if never_opened(store, job, exc, fence, app=isinstance(entry, App), schema=schema):
-            return _not_started(run_id, name, exc)
         said = public_message(f"{type(exc).__name__}: {exc}", tenant(), echoed=(run_id,))
-        mark_failed(store, run_id, type(exc).__name__, schema=schema, keep_done=True)
-        drop_job(store, job, schema=schema)
-        return Ticked(run_id, name, "error", said.splitlines()[0])
+        said = said.splitlines()[0]
+        ended = f"{said.rstrip('.')}."
+        app = isinstance(entry, App)
+        try:
+            if never_opened(store, job, exc, before, app=app, schema=schema):
+                return _not_started(run_id, name, exc)
+            mine = entry.tenant_id if isinstance(entry, App) else None
+            store_end(store, job, exc, before, tenant=mine, schema=schema)
+        except Exception as err:
+            why = f"the store failed before that was stored ({type(err).__name__})"
+            return Ticked(run_id, name, "error", f"{ended} The run stays queued: {why}.")
+        left = _dropped(store, job, schema)
+        return Ticked(run_id, name, "error", f"{ended} {left}" if left else said)
+    left = ""
     if result.status != "interrupted" or is_paused(store, run_id, schema=schema):
+        left = _dropped(store, job, schema)
+    return Ticked(run_id, name, result.status, f"{result.reason} {left}".strip())
+
+
+def _dropped(store: str, job: Job, schema: str | None) -> str:
+    """Take ``job`` off the queue. A store that fails now must not keep ``tick`` from the
+    other runs: the job stays, and the words say so."""
+
+    try:
         drop_job(store, job, schema=schema)
-    return Ticked(run_id, name, result.status, result.reason)
+    except Exception as exc:
+        return f"The store failed ({type(exc).__name__}), so the run is still queued."
+    return ""
 
 
 def _not_started(run_id: str, name: str, exc: Exception) -> Ticked:

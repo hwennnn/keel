@@ -28,13 +28,15 @@ import os
 import threading
 import time
 from collections.abc import Iterable
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, NamedTuple
 
 from keel._checks import dollars
+from keel._clock import utcnow
 from keel.errors import Fenced, HoldLost, LeaseHeld
 from keel.ops.pause import is_paused
-from keel.runtime.control import fence_number, mark_failed, recorded_tenant
+from keel.runtime.control import recorded_tenant, view_run
 from keel.runtime.drain import Drained, clear_drain, drain_seconds, draining, request_drain
 from keel.runtime.queue import (
     REFUSALS,
@@ -43,8 +45,9 @@ from keel.runtime.queue import (
     job_view,
     never_opened,
     queued,
+    run_state,
     stamp_served,
-    store_refusal,
+    store_end,
 )
 from keel.runtime.queue import drop as drop_job
 from keel.runtime.run import App
@@ -86,6 +89,15 @@ def _claims_held() -> bool:
     """Test seam: tests hold the queue so a 202 can be observed before a worker starts the job."""
 
     return False
+
+
+class _Ended(NamedTuple):
+    """A start that raised ``error`` when the store could not take why: ``before`` is the
+    run's ``run_state`` before it. ``error`` is None once stored, with the job left to drop."""
+
+    job: Job
+    error: Exception | None
+    before: tuple[object, ...]
 
 
 class Service:
@@ -149,6 +161,10 @@ class Service:
         # The last pause of each run the store failed under, and when the log last said that
         # the queue cannot be read, monotonic.
         self._store_pauses: dict[str, float] = {}
+        # Why each of those waits: the error, for ``store_wait``.
+        self._store_errors: dict[str, BaseException] = {}
+        # Starts whose end the store could not take: stored before the run is started again.
+        self._ended: dict[str, _Ended] = {}
         self._unread_logged: float | None = None
         # When this server last stamped the store as served (``stamp_served``), monotonic.
         self._stamped: float | None = None
@@ -368,7 +384,9 @@ class Service:
             # A job cancelled, or finished by a peer, takes its pause with it.
             listed = {job.run_id for job in jobs}
             for run in self._store_pauses.keys() - listed:
-                del self._store_pauses[run]
+                self._forget(run)
+            for run in self._ended.keys() - listed:
+                self._forget(run)
         for job in jobs:
             if self._queue_stop.is_set() or not self._claims_allowed():
                 return True
@@ -411,9 +429,21 @@ class Service:
                 # A job cancelled (``cancel_run`` drops it) or done since the list was read.
                 if job_view(self.store, job.run_id, schema=self.schema) != job:
                     return
+                with self._skip_guard:
+                    ended = self._ended.get(job.run_id)
+                if ended is not None and ended.job == job:
+                    if ended.error is not None and self._running(job.run_id):
+                        # Another process started it, or the mark of the start that failed has
+                        # not run out: its outcome is not known yet.
+                        store_failed = True
+                        self._wait_for_store(job, ended.error)
+                        return
+                    done = self._store_end(task, ended)
+                    if done:
+                        return
                 # Every store read before the task is here: a store that fails now says
                 # nothing about the job, which was accepted and must not be dropped for it.
-                fence = self._fence(job.run_id)
+                before = self._run_state(job.run_id)
                 call = self._call(job.run_id, job.payload, job.tenant)
                 fill_call(task, call)
             except Exception as exc:
@@ -432,36 +462,24 @@ class Service:
                     with self._skip_guard:
                         self._not_before[job.run_id] = time.monotonic() + self.lease_seconds
                 return
-            except REFUSALS as exc:
-                if os.getpid() != parent:
-                    raise
-                # run() stored why, or refused before it changed anything.
-                done = True
-                self._store_refusal(job, task, exc, fence)
-                return
             except Exception as exc:
                 if os.getpid() != parent:
                     raise
-                app = isinstance(task, App)
-                if never_opened(self.store, job, exc, fence, app=app, schema=self.schema):
-                    store_failed = True
-                    self._wait_for_store(job, exc)
-                    return
-                done = True
-                log_internal(exc, self.store, self.tenant_of(task, job.run_id))
+                ended = _Ended(job, exc, before)
                 try:
-                    # A run whose outcome is done keeps it: the task may have raised after
-                    # its run finished, or after a later start finished it while this one
-                    # stalled, and this worker holds no fence to tell which.
-                    mark_failed(
-                        self.store,
-                        job.run_id,
-                        type(exc).__name__,
-                        schema=self.schema,
-                        keep_done=True,
-                    )
-                except Exception:
-                    pass
+                    done = self._store_end(task, ended)
+                except Exception as err:
+                    # Why it ended is not in the run yet, and the task may have acted: the job
+                    # stays, and its next turn stores that before anything is started.
+                    with self._skip_guard:
+                        self._ended[job.run_id] = ended
+                    log_internal(exc, self.store, self.tenant_of(task, job.run_id))
+                    store_failed = True
+                    self._wait_for_store(job, err)
+                else:
+                    if not done:
+                        store_failed = True
+                        self._wait_for_store(job, exc)
                 return
             if os.getpid() != parent:
                 return
@@ -480,7 +498,7 @@ class Service:
                         self._wait_for_store(job, exc)
                 if not store_failed:
                     with self._skip_guard:
-                        self._store_pauses.pop(job.run_id, None)
+                        self._forget(job.run_id)
                 self._unlock(job.run_id)
                 self._release_slot()
                 with self._worker_guard:
@@ -495,30 +513,53 @@ class Service:
             pause = min(pause, _LONGEST_STORE_PAUSE_SECONDS)
             self._store_pauses[job.run_id] = pause
             self._not_before[job.run_id] = time.monotonic() + pause
+            self._store_errors[job.run_id] = exc
         headline = (
             f"keel serve: run {job.run_id} stays queued: the store failed "
             f"({type(exc).__name__}: {exc}). This server tries it again in {pause:g} seconds."
         )
         log_store_error(exc, self.store, headline)
+        # Kept for ``store_wait``, without the frames of the start it ended.
+        exc.__traceback__ = None
 
-    def _fence(self, run_id: str) -> int:
+    def _forget(self, run_id: str) -> None:
+        self._store_pauses.pop(run_id, None)
+        self._store_errors.pop(run_id, None)
+        self._ended.pop(run_id, None)
+
+    def store_wait(self, run_id: str) -> tuple[BaseException, datetime] | None:
+        """The store error a queued run waits for on this server, and when it is tried next."""
+
+        with self._skip_guard:
+            exc = self._store_errors.get(run_id)
+            left = self._not_before.get(run_id, 0.0) - time.monotonic()
+        return None if exc is None else (exc, utcnow() + timedelta(seconds=max(left, 0.0)))
+
+    def _run_state(self, run_id: str) -> tuple[object, ...]:
         with open_readonly(self.store, schema=self.schema) as reader:
-            return fence_number(reader, run_id)
+            return run_state(reader, run_id)
 
-    def _store_refusal(self, job: Job, task: Task, exc: BaseException, fence: int) -> None:
-        """Keep why the run refused the job (``keel.runtime.queue.store_refusal``)."""
+    def _running(self, run_id: str) -> bool:
+        with open_readonly(self.store, schema=self.schema) as reader:
+            return view_run(reader, run_id).status == "running"
 
-        try:
-            store_refusal(
-                self.store,
-                job,
-                exc,
-                fence,
-                tenant=self.tenant_of(task, job.run_id),
-                schema=self.schema,
-            )
-        except Exception as err:
-            log_internal(err, self.store)
+    def _store_end(self, task: Task, ended: _Ended) -> bool:
+        """Store why a start ended, so its job may be dropped. False when the store failed
+        before the start changed anything: the run is to be started again."""
+
+        job, exc, before = ended
+        if exc is None:
+            return True
+        app = isinstance(task, App)
+        if never_opened(self.store, job, exc, before, app=app, schema=self.schema):
+            return False
+        tenant = task.tenant_id if isinstance(task, App) else None
+        store_end(self.store, job, exc, before, tenant=tenant, schema=self.schema)
+        with self._skip_guard:
+            self._ended[job.run_id] = ended._replace(error=None)
+        if not isinstance(exc, REFUSALS):
+            log_internal(exc, self.store, self.tenant_of(task, job.run_id))
+        return True
 
     def tenant_of(self, task: Task, run_id: str) -> str | None:
         """The tenant whose secrets scrub an error of ``task``'s run, or None when unknown.

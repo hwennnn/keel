@@ -97,7 +97,7 @@ from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained, drain_seconds, draining, grace_expired
 from keel.runtime.keys import check_name, check_run_id, refuse_dots
 from keel.runtime.permissions import resolve_tenant_cap
-from keel.runtime.queue import enqueue, job_view
+from keel.runtime.queue import enqueue, job_view, queued_in
 from keel.runtime.run import App
 from keel.runtime.tasks import Task, call_task, result_body
 from keel.serve.options import ServeError, log_internal, log_store_error
@@ -118,6 +118,7 @@ from keel.store.catalog import NoCatalog, SchemaMismatch
 from keel.store.dialect import is_postgres, missing_relation, store_failure
 from keel.store.names import SqliteRefused
 from keel.store.readonly import ReadStore, open_readonly
+from keel.store.renewal import lock_busy
 
 if TYPE_CHECKING:
     from keel.serve.app import Service
@@ -594,7 +595,11 @@ class Handler(BaseHTTPRequestHandler):
         # so a run not held here whose job is still queued has not been started by this
         # server since.
         held = service._held(run_id)
-        self._json(200, dict(run_view(service.store, run_id, schema=service.schema, held=held)))
+        body = dict(run_view(service.store, run_id, schema=service.schema, held=held))
+        wait = service.store_wait(run_id) if body["status"] == "queued" else None
+        if wait is not None:
+            body["store_wait"] = {"why": _wait_words(wait[0]), "next_try": wait[1].isoformat()}
+        self._json(200, body)
 
     def _page(self, run_id: str | None = None) -> None:
         """The dashboard: the run list from ``?offset=``, and the graph of one run.
@@ -616,6 +621,16 @@ class Handler(BaseHTTPRequestHandler):
                 tuple(run_lines(reader, ids[offset : offset + RunPage.limit])), len(ids), offset
             )
             missing = run_id is not None and not run_known(reader, run_id)
+            idle = run_id is not None and not service._held(run_id)
+            wait = service.store_wait(run_id) if run_id is not None and idle else None
+            queued = ""
+            if missing and any(job.run_id == run_id for job in queued_in(reader)):
+                queued = "This run was accepted and is queued. No step of it has run yet."
+            elif not missing and wait is not None:
+                queued = "This run is queued to be started."
+            if queued and wait is not None:
+                at = wait[1].strftime("%H:%M:%S")
+                queued += f" It waits because {_wait_words(wait[0])}. Next try at {at} UTC."
             pruned = pruned_at(reader, run_id) if run_id is not None and missing else None
             shown = run_id if run_id is not None else (ids[0] if ids else None)
             graph = None if shown is None or missing else load_graph(reader, shown)
@@ -630,9 +645,15 @@ class Handler(BaseHTTPRequestHandler):
                 # The run went, or never was more than a row: the page shows what is left.
                 report = None
         page = render_page(
-            runs, graph, missing=missing, pruned=pruned, report=report, **(seen or {})
+            runs,
+            graph,
+            missing=missing,
+            pruned=pruned,
+            queued=queued,
+            report=report,
+            **(seen or {}),
         )
-        self._html(page, found=not missing)
+        self._html(page, found=not missing or bool(queued))
 
     def _overview(self) -> None:
         """``GET /`` and ``GET /ui``: counts by status, approvals owed, spend per tenant, and
@@ -1028,6 +1049,16 @@ _NO_STORE_YET = "No store yet: the first run creates it."
 
 # Seconds a client waits before it asks again after a store failure.
 _STORE_RETRY_AFTER = 5
+
+
+def _wait_words(exc: BaseException) -> str:
+    """Why a queued run waits for the store, with nothing of where the store is."""
+
+    what = "is locked by another connection" if lock_busy(exc) else "could not be read or written"
+    cause = exc.__cause__
+    if cause is not None and lock_busy(cause):
+        what = "is locked by another connection"
+    return f"the store {what} ({type(exc).__name__}; the server log has the details)"
 
 
 def _store_down(exc: BaseException) -> dict[str, str] | None:
