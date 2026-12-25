@@ -17,7 +17,6 @@ import httpx
 
 from keel._checks import as_dollars
 from keel.errors import BudgetExceeded, KeelError, NotSent
-from keel.llm.retry_policy import Clock as Clock
 from keel.llm.retry_policy import RetryPolicy as RetryPolicy
 
 _RETRYABLE = frozenset({"rate_limit", "server", "connection", "timeout"})

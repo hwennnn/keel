@@ -57,7 +57,6 @@ from keel.llm.provider import (
     MissingProviderConfig,
     NetworkDisabled,
     SdkClient,
-    ensure_network_allowed,
 )
 from keel.llm.retry import CallError, RetryPolicy, classify_failure
 from keel.llm.types import Completion, CompletionRequest, Message, ToolCall, ToolSpec
@@ -1455,9 +1454,6 @@ def test_a_key_without_network_is_refused(monkeypatch: pytest.MonkeyPatch) -> No
         provider_client()
     with pytest.raises(NetworkDisabled, match="KEEL_ALLOW_NETWORK=1"):
         provider_client(env={"ANTHROPIC_API_KEY": "sk-test"})
-    with pytest.raises(NetworkDisabled):
-        ensure_network_allowed({})
-    ensure_network_allowed({"KEEL_ALLOW_NETWORK": "1"})
     allowed = provider_client({"ANTHROPIC_API_KEY": "sk-test", "KEEL_ALLOW_NETWORK": "1"})
     assert allowed.provider == "anthropic"
 
