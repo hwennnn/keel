@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import { ServerCodeBlock } from 'fumadocs-ui/components/codeblock.rsc';
-import { ArrowRight, Check } from 'lucide-react';
+import { plan } from '@/components/boat-paths';
+import { Hero } from '@/components/hero';
 import { RunAnimation } from '@/components/run-animation';
 import { appName, basePath, repoFile, repoUrl } from '@/lib/shared';
 
@@ -16,9 +17,6 @@ with wrap_messages(
 ) as guarded:
     answer = agent_loop(guarded, tools)  # your loop, unchanged
 `;
-
-// `python3 -m pip`: a Mac has no command named pip.
-const installCommand = 'python3 -m pip install keel-runtime';
 
 // The dashboard `keel serve` serves, on the store examples/email_agent/demo.py seeds.
 const dashboardImage = {
@@ -37,230 +35,158 @@ const worksWith = [
 ];
 const runsOn = ['SQLite', 'Postgres', 'Temporal'];
 
-// What the lines in the code panel beside it add to the loop.
+// What the lines in the code panel beside it add to the loop, with the part of the keel each
+// one comes from, in the order of the lines.
 const gains = [
-  'Each model call is checked against the $0.05 spend cap before it is sent',
-  "The send waits for a person's approval, and the process may exit while it waits",
-  'Starting the same run id again reads finished turns from the store, so nothing is paid for twice',
-  'Every turn, tool call and approval is on the record',
+  { part: 4, text: "The send waits for a person's approval, and the process may exit while it waits" },
+  { part: 1, text: 'Each model call is checked against the $0.05 spend cap before it is sent' },
+  {
+    part: 2,
+    text: 'Starting the same run id again reads finished turns from the store, so nothing is paid for twice',
+  },
+  { part: 5, text: 'Every turn, tool call and approval is on the record' },
 ];
 
-const values = [
-  {
-    title: 'Spend caps',
-    body: "A model call that does not fit the run's cap, or the cap of the tenant (the customer the run is for), is not sent.",
-    prevents: 'A loop that ran all night.',
-    href: '/docs/add-keel/spend',
-  },
-  {
-    title: 'Writes that happen once',
-    body: 'Before a tool that writes runs again, Keel asks your reconcile function whether the write is already there.',
-    prevents: 'A retry that sent the email twice.',
-    href: '/docs/add-keel/retries',
-  },
-  {
-    title: 'Permissions in code',
-    body: 'Each tool names the system it touches and whether it writes. An allow list per tenant decides.',
-    prevents: 'A model that called a tool it should not have.',
-    href: '/docs/add-keel/permissions',
-  },
-  {
-    title: 'Approvals on the record',
-    body: 'A person approves or denies, with a deadline. Who, when and why are stored.',
-    prevents: 'An approval nobody recorded.',
-    href: '/docs/add-keel/approval',
-  },
-  {
-    title: 'A full record of every run',
-    body: 'The step timeline, spend per call, approvals, refused calls and a report for each run.',
-    prevents: 'A run nobody can explain afterwards.',
-    href: '/docs/add-keel/record',
-  },
+// Short ways into the docs, from the floor of the page.
+const ways = [
+  { text: 'Quickstart', href: '/docs/getting-started/quickstart' },
+  { text: `Add ${appName} to your agent`, href: '/docs/add-keel' },
+  { text: `Let ${appName} run the steps`, href: '/docs/add-keel/steps' },
+  { text: 'Examples', href: '/docs/getting-started/examples' },
+  { text: 'Production', href: '/docs/guides/production' },
+  { text: 'Python API', href: '/docs/reference/python-api' },
+  { text: 'Why Keel', href: '/docs/why-keel' },
+  { text: 'All docs', href: '/docs' },
 ];
+
+const dashboardAlt =
+  "The Keel dashboard's overview: three emails waiting on a person's approval, one with a deadline, each tenant's spend against its cap, a send the allow list refused, a run a spend cap stopped, and the latest runs";
 
 export default function HomePage() {
   return (
     <main className="flex flex-1 flex-col">
-      <section className="relative overflow-hidden keel-hero-glow">
-        <div className="pointer-events-none absolute inset-0 keel-grid-bg" aria-hidden="true" />
-        <div className="relative mx-auto flex w-full max-w-4xl flex-col items-center px-6 pb-10 pt-16 text-center md:pt-24">
-          <p className="mb-6 inline-flex items-center gap-2 rounded-full border bg-fd-card px-3 py-1 text-xs text-fd-muted-foreground">
-            <span className="size-1.5 rounded-full bg-fd-primary" />
-            Open source · Python · beta
-          </p>
-          <h1 className="text-4xl font-semibold tracking-tight md:text-6xl">Guardrails for AI agents</h1>
-          <p className="mt-6 max-w-2xl text-lg text-fd-muted-foreground md:text-xl">
-            {appName} is a Python library that wraps the model client and the tools of the agent you
-            already have. It adds spend caps, writes that happen once, permissions, approvals and a
-            record of every run.
-          </p>
-          <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
-            <Link
-              href="/docs/getting-started/quickstart"
-              className="inline-flex items-center gap-2 rounded-lg bg-fd-primary px-5 py-2.5 text-sm font-medium text-fd-primary-foreground transition hover:opacity-90"
-            >
-              Quickstart <ArrowRight className="size-4" />
-            </Link>
-            <a
-              href={repoUrl}
-              className="inline-flex items-center rounded-lg border bg-fd-card px-5 py-2.5 text-sm font-medium transition hover:bg-fd-accent"
-            >
-              GitHub
-            </a>
+      <Hero />
+
+      <section className="band band-run">
+        <div className="wrap">
+          <div className="run-head">
+            <h2>One crash, one email</h2>
+            <p>
+              The email agent&apos;s tool loop under Keel. Each turn and tool call is checked
+              against the spend cap and the allow list, and the send waits for a person&apos;s
+              approval. The process dies after the email went out; on restart the email is not sent
+              again, and every step is on the record.
+            </p>
           </div>
-          <div className="mt-6 w-full max-w-xl text-left">
-            <ServerCodeBlock lang="bash" code={installCommand} />
-          </div>
+          <RunAnimation />
         </div>
       </section>
 
-      <section className="mx-auto w-full max-w-4xl px-6 pb-20">
-        <RunAnimation />
-        <p className="mt-2 text-center text-sm text-fd-muted-foreground">
-          The email agent&apos;s tool loop under Keel. Each turn and tool call is checked against
-          the spend cap and the allow list, and the send waits for a person&apos;s approval. The
-          process dies after the email went out; on restart the email is not sent again, and every
-          step is on the record.
-        </p>
-      </section>
-
-      <section className="border-y bg-fd-card/40">
-        <div className="mx-auto flex w-full max-w-4xl flex-wrap items-center justify-center gap-x-10 gap-y-3 px-6 py-6 text-sm">
-          <span className="text-fd-muted-foreground">Works with</span>
-          {worksWith.map((name) => (
-            <span key={name} className="font-medium">
-              {name}
-            </span>
-          ))}
-          <span className="text-fd-muted-foreground">Runs on</span>
-          {runsOn.map((name) => (
-            <span key={name} className="font-medium">
-              {name}
-            </span>
-          ))}
-        </div>
-      </section>
-
-      <section className="mx-auto w-full max-w-5xl px-6 py-24">
-        <h2 className="text-center text-2xl font-semibold tracking-tight md:text-3xl">
-          What {appName} adds
-        </h2>
-        <div className="mt-12 grid gap-x-10 gap-y-12 sm:grid-cols-2 lg:grid-cols-3">
-          {values.map(({ title, body, prevents, href }) => (
-            <Link key={title} href={href} className="group">
-              <h3 className="font-medium group-hover:text-fd-primary">{title}</h3>
-              <p className="mt-2 text-sm text-fd-muted-foreground">{body}</p>
-              <p className="mt-2 text-sm">
-                <span className="text-fd-muted-foreground">Prevents: </span>
-                {prevents}
-              </p>
-            </Link>
-          ))}
-        </div>
-        <p className="mx-auto mt-14 max-w-2xl text-center text-sm text-fd-muted-foreground">
-          Each check happens before the call, in code the model cannot edit. A runaway loop stops at
-          the spend cap, or sooner at a loop limit.
-        </p>
-      </section>
-
-      <section className="mx-auto grid w-full max-w-6xl gap-10 px-6 pb-24 lg:grid-cols-[1fr_1.7fr] lg:items-center">
-        <div>
-          <h2 className="text-2xl font-semibold tracking-tight md:text-3xl">Already have an agent?</h2>
-          <p className="mt-4 text-fd-muted-foreground">
+      <section className="band band-code">
+        <div className="wrap">
+          <h2>Already have an agent?</h2>
+          <p className="lede">
             Wrap the model client and the tools, and pass them to the loop you already have. Here{' '}
             <code>client</code> is your Anthropic client, <code>send</code> is your tool and{' '}
             <code>agent_loop</code> is your loop.
           </p>
-          <ul className="mt-6 space-y-2 text-sm">
-            {gains.map((gain) => (
-              <li key={gain} className="flex gap-2">
-                <Check className="mt-0.5 size-4 shrink-0 text-fd-primary" aria-hidden="true" />
-                {gain}
-              </li>
-            ))}
-          </ul>
-          <div className="mt-8 flex flex-col gap-2 text-sm">
-            <Link
-              href="/docs/add-keel"
-              className="inline-flex items-center gap-1 font-medium text-fd-primary hover:underline"
-            >
-              Add {appName} to your agent <ArrowRight className="size-4" />
-            </Link>
-            <Link
-              href="/docs/add-keel/steps"
-              className="inline-flex items-center gap-1 text-fd-muted-foreground hover:text-fd-foreground"
-            >
-              Or let {appName} run the steps <ArrowRight className="size-4" />
-            </Link>
+          <div className="chart">
+            <div className="chart-code">
+              <ServerCodeBlock
+                lang="python"
+                code={loopCode}
+                codeblock={{ title: 'The lines Keel adds' }}
+              />
+            </div>
+            {/* From the end of each line to its note: approval, spend_cap, run_id, the loop. */}
+            <svg viewBox="0 0 96 256" className="chart-leaders" aria-hidden="true">
+              <path d="M0 101H20L52 32H88M0 155H28L52 96H88M0 155H28L52 160H88M0 191H20L52 224H88" />
+            </svg>
+            <ul className="chart-notes">
+              {gains.map(({ part, text }) => (
+                <li key={part}>
+                  <span className="part-number" aria-hidden="true">
+                    {part}
+                  </span>
+                  {text}
+                </li>
+              ))}
+            </ul>
           </div>
-        </div>
-        <div className="keel-hero-code min-w-0 text-left">
-          <ServerCodeBlock
-            lang="python"
-            code={loopCode}
-            codeblock={{ title: 'The lines Keel adds' }}
-          />
-          <p className="mt-3 text-sm text-fd-muted-foreground">
+          <p className="after">
             The complete program, about 50 lines, runs offline:{' '}
-            <a href={repoFile(loopFile)} className="font-medium text-fd-primary hover:underline">
-              {loopFile}
-            </a>
-            . The{' '}
-            <Link
-              href="/docs/getting-started/quickstart"
-              className="font-medium text-fd-primary hover:underline"
-            >
-              quickstart
-            </Link>{' '}
-            runs it.
+            <a href={repoFile(loopFile)}>{loopFile}</a>. The{' '}
+            <Link href="/docs/getting-started/quickstart">quickstart</Link> runs it.
           </p>
+          <p className="after">
+            <Link href="/docs/add-keel">Add {appName} to your agent</Link>, or{' '}
+            <Link href="/docs/add-keel/steps">let {appName} run the steps</Link>.
+          </p>
+          <dl className="fits">
+            <dt>Works with</dt>
+            <dd>
+              {worksWith.map((name) => (
+                <span key={name}>{name}</span>
+              ))}
+            </dd>
+            <dt>Runs on</dt>
+            <dd>
+              {runsOn.map((name) => (
+                <span key={name}>{name}</span>
+              ))}
+            </dd>
+          </dl>
         </div>
       </section>
 
-      <section className="border-t">
-        <div className="mx-auto w-full max-w-5xl px-6 py-24 text-center">
-          <h2 className="text-2xl font-semibold tracking-tight md:text-3xl">Every run, on the record</h2>
-          <p className="mx-auto mt-4 max-w-2xl text-fd-muted-foreground">
-            See each step, what it cost, who approved it, and what was refused.
-          </p>
-          {/* eslint-disable @next/next/no-img-element */}
-          <img
-            src={dashboardImage.light}
-            alt="The Keel dashboard's overview: three emails waiting on a person's approval, one with a deadline, each tenant's spend against its cap, a send the allow list refused, a run a spend cap stopped, and the latest runs"
-            width={2560}
-            height={1996}
-            className="mt-10 h-auto w-full rounded-xl border shadow-lg dark:hidden"
-          />
-          <img
-            src={dashboardImage.dark}
-            alt="The Keel dashboard's overview: three emails waiting on a person's approval, one with a deadline, each tenant's spend against its cap, a send the allow list refused, a run a spend cap stopped, and the latest runs"
-            width={2560}
-            height={1996}
-            className="mt-10 hidden h-auto w-full rounded-xl border shadow-lg dark:block"
-          />
-          {/* eslint-enable @next/next/no-img-element */}
-          <p className="mt-6 text-sm">
-            <Link href="/docs/guides/dashboard" className="font-medium text-fd-primary hover:underline">
-              The dashboard
-            </Link>
-          </p>
-        </div>
-      </section>
-
-      <footer className="border-t">
-        <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center justify-between gap-4 px-6 py-8 text-sm text-fd-muted-foreground">
-          <span>{appName} · keel-runtime · Apache 2.0</span>
-          <div className="flex gap-5">
-            <Link href="/docs" className="hover:text-fd-foreground">
-              Docs
-            </Link>
-            <Link href="/docs/why-keel" className="hover:text-fd-foreground">
-              Why Keel
-            </Link>
-            <a href={repoUrl} className="hover:text-fd-foreground">
-              GitHub
-            </a>
+      <section className="band band-record">
+        <div className="wrap record">
+          <div className="record-words">
+            <h2>Every run, on the record</h2>
+            <p>See each step, what it cost, who approved it, and what was refused.</p>
+            <p>
+              <Link href="/docs/guides/dashboard">The dashboard</Link>
+            </p>
           </div>
+          <div className="record-picture">
+            {/* eslint-disable @next/next/no-img-element */}
+            <img src={dashboardImage.light} alt={dashboardAlt} width={2560} height={1996} loading="lazy" className="dark:hidden" />
+            <img src={dashboardImage.dark} alt={dashboardAlt} width={2560} height={1996} loading="lazy" className="hidden dark:block" />
+            {/* eslint-enable @next/next/no-img-element */}
+          </div>
+        </div>
+      </section>
+
+      <footer className="floor">
+        <div className="wrap floor-grid">
+          <nav aria-label="Docs">
+            <ul>
+              {ways.map(({ text, href }) => (
+                <li key={href}>
+                  <Link href={href}>{text}</Link>
+                </li>
+              ))}
+              <li>
+                <a href={repoUrl}>GitHub</a>
+              </li>
+            </ul>
+          </nav>
+          <svg viewBox="0 0 700 500" className="floor-plan" aria-hidden="true">
+            <path d="M0 140H700M0 380H700" className="floor-axis" />
+            <path d={plan.stock} />
+            <path d={plan.topsides} />
+            <path d={plan.bottom} />
+            <path d={plan.stationsHigh} className="floor-thin" />
+            <path d={plan.stationsLow} className="floor-thin" />
+            <path d={plan.waterlines} className="floor-thin" />
+            <path d={plan.planks} className="floor-thin" />
+            <path d={plan.rudder} />
+            {plan.faces.map((face) => (
+              <path key={face} d={face} className="floor-keel" />
+            ))}
+            <path d={plan.half} />
+          </svg>
+          <p>{appName} · keel-runtime · Apache 2.0 · beta</p>
         </div>
       </footer>
     </main>

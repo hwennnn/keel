@@ -2,27 +2,85 @@
 @import 'fumadocs-ui/css/neutral.css';
 @import 'fumadocs-ui/css/preset.css';
 
-/* One accent, teal, on a neutral base. The --keel-* names are also read by the SVGs in public/img. */
+/* Pale paper, ink blue, and red lead for what is under the water. By day the paper is the sky and
+   the sea is a shade below it; by night the sea is the darker of the two and the lines are light.
+   The --keel-* names are also read by the SVGs in public/img. */
 :root {
-  --color-fd-primary: hsl(175, 84%, 26%);
-  --color-fd-primary-foreground: hsl(0, 0%, 100%);
-  --color-fd-ring: hsl(175, 60%, 40%);
-  --keel-accent: hsl(175, 84%, 28%);
-  --keel-accent-foreground: hsl(0, 0%, 100%);
+  --keel-ink: #12263e;
+  --keel-sky: #f1f5f5;
+  --keel-sea: #dae5ea;
+  --keel-deep: #c9d8df;
+  --keel-red: #cf4030;
+  --keel-red-dark: #b23325;
+  --keel-red-deep: #7f1f16;
+  --keel-red-text: #ac2c1e;
+  --keel-line: #12263e;
+  --keel-sail: #ffffff;
+  --keel-sail-shade: #dfe8ec;
+  --keel-side: #b7c9d3;
+  --keel-hull: #17304d;
+  --keel-hull-line: #7d99b0;
+
+  --color-fd-background: #f1f5f5;
+  --color-fd-foreground: #12263e;
+  --color-fd-muted: #e4ecef;
+  --color-fd-muted-foreground: #46596d;
+  --color-fd-popover: #f8fafa;
+  --color-fd-popover-foreground: #12263e;
+  --color-fd-card: #e9f0f1;
+  --color-fd-card-foreground: #12263e;
+  --color-fd-border: #c5d3da;
+  --color-fd-secondary: #e4ecef;
+  --color-fd-secondary-foreground: #12263e;
+  --color-fd-accent: #dce6ea;
+  --color-fd-accent-foreground: #12263e;
+  --color-fd-primary: #1b4a78;
+  --color-fd-primary-foreground: #f8fafa;
+  --color-fd-ring: #cf4030;
+  --keel-accent: #1b4a78;
+  --keel-accent-foreground: #ffffff;
   --keel-warn: hsl(32, 95%, 44%);
   --keel-warn-bg: hsl(48, 96%, 89%);
-  --keel-danger: hsl(0, 72%, 51%);
+  --keel-danger: #c0271a;
 }
 
 .dark {
-  --color-fd-primary: hsl(172, 66%, 50%);
-  --color-fd-primary-foreground: hsl(180, 30%, 8%);
-  --color-fd-ring: hsl(172, 50%, 45%);
-  --keel-accent: hsl(173, 58%, 39%);
-  --keel-accent-foreground: hsl(0, 0%, 100%);
+  --keel-ink: #0c1a2a;
+  --keel-sky: #14273b;
+  --keel-sea: #0d1b2b;
+  --keel-deep: #0a1521;
+  --keel-red: #cb4434;
+  --keel-red-dark: #a83426;
+  --keel-red-deep: #70201a;
+  --keel-red-text: #ff9280;
+  --keel-line: #c3d6e2;
+  --keel-sail: #20384f;
+  --keel-sail-shade: #1a2f45;
+  --keel-side: #14273b;
+  --keel-hull: #0a1521;
+  --keel-hull-line: #56718a;
+
+  --color-fd-background: #0d1b2b;
+  --color-fd-foreground: #e3ecf1;
+  --color-fd-muted: #14273b;
+  --color-fd-muted-foreground: #a3b6c5;
+  --color-fd-popover: #122437;
+  --color-fd-popover-foreground: #e3ecf1;
+  --color-fd-card: #122437;
+  --color-fd-card-foreground: #e3ecf1;
+  --color-fd-border: #2a4159;
+  --color-fd-secondary: #17304a;
+  --color-fd-secondary-foreground: #e3ecf1;
+  --color-fd-accent: #1b344d;
+  --color-fd-accent-foreground: #e3ecf1;
+  --color-fd-primary: #9cc6e6;
+  --color-fd-primary-foreground: #0c1a2a;
+  --color-fd-ring: #ff9280;
+  --keel-accent: #3f7cab;
+  --keel-accent-foreground: #ffffff;
   --keel-warn: hsl(38, 92%, 55%);
   --keel-warn-bg: hsl(32, 60%, 16%);
-  --keel-danger: hsl(0, 84%, 64%);
+  --keel-danger: #ff8371;
 }
 
 html {
@@ -116,24 +174,6 @@ figure .fd-scroll-container {
   margin-bottom: 0;
 }
 
-/* Landing page. The hero sample and its output sit side by side, so their code is a step smaller. */
-.keel-hero-code .fd-scroll-container {
-  font-size: 0.75rem;
-}
-
-.keel-hero-glow {
-  background:
-    radial-gradient(60rem 30rem at 50% -10%, color-mix(in oklab, var(--color-fd-primary) 16%, transparent), transparent 70%);
-}
-
-.keel-grid-bg {
-  background-image:
-    linear-gradient(to right, color-mix(in oklab, var(--color-fd-border) 70%, transparent) 1px, transparent 1px),
-    linear-gradient(to bottom, color-mix(in oklab, var(--color-fd-border) 70%, transparent) 1px, transparent 1px);
-  background-size: 48px 48px;
-  mask-image: radial-gradient(ellipse at top, black 30%, transparent 75%);
-}
-
 /* <RunAnimation>: the crash label shakes once. */
 @keyframes keel-shake {
   0%, 100% { transform: translateX(0); }
@@ -149,4 +189,52 @@ figure .fd-scroll-container {
   .keel-shake {
     animation: none;
   }
+}
+
+.keel-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  font: 700 1.25rem/1 var(--font-display), serif;
+  letter-spacing: -0.01em;
+}
+
+/* Docs: the same letter for titles, and red lead only to mark a place. */
+#nd-page h1,
+#nd-page :is(h2, h3) {
+  font-family: var(--font-display), serif;
+  letter-spacing: -0.012em;
+}
+#nd-page h1 {
+  font-size: clamp(2rem, 4vw, 2.625rem);
+  font-weight: 600;
+  line-height: 1.1;
+}
+#nd-page .prose a:not([data-card]) {
+  text-decoration-color: var(--keel-red);
+}
+#nd-sidebar a[data-active='true'] {
+  color: var(--color-fd-foreground);
+}
+#nd-sidebar a[data-active='true']::before {
+  background: var(--keel-red);
+}
+.dark #nd-sidebar {
+  --color-fd-muted: #1b344d;
+  --color-fd-secondary: #17304a;
+  --color-fd-muted-foreground: #a3b6c5;
+}
+
+/* Three colours of the code theme are too faint on pale paper, and its comments on dark water. */
+.shiki [style*='--shiki-light:#D73A49'] {
+  --shiki-light: #ac2c1e !important;
+}
+.shiki [style*='--shiki-light:#E36209'] {
+  --shiki-light: #8f4a00 !important;
+}
+.shiki [style*='--shiki-light:#6A737D'] {
+  --shiki-light: #52606e !important;
+}
+.shiki [style*='--shiki-dark:#6A737D'] {
+  --shiki-dark: #93a5b5 !important;
 }
