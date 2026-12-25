@@ -182,6 +182,10 @@ def test_only_the_named_step_the_checks_after_it_and_what_only_names_run_again(
     else:
         mark = retry_from(onboarding.store, "onboard-1", "notify", by="ops-oncall", only=only)
         assert mark["only"] == list(only)
+        # Only the named step's outcome goes now. The start drops the others.
+        with Store(onboarding.store) as db:
+            kept = "SELECT 1 FROM idempotency WHERE key = 'onboard-1:open_ticket'"
+            assert db.fetchone(kept) is not None
     result = onboarding.run()
 
     assert result.status == "done"

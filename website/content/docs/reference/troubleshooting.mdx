@@ -62,6 +62,10 @@ A wrapped or SDK run whose process was killed reads `running` until its lease ru
 
 **Fix.** Raise that cap or lower `call_cost`, then start the run again. See [Spend](/docs/add-keel/spend).
 
+**What runs again.** If the refused call was made inside a `durable_tool`, that tool runs again from its first line. The calls inside it that finished replay. If the tool sends or writes something itself, give it a `reconcile`: Keel asks it first. Or put that action in a `durable_tool` of its own. See [Make tools safe to retry](/docs/add-keel/retries#when-a-cap-stops-a-tool).
+
+**If the error says that the refusal is stored,** a higher cap does not help. Start a new run id. If it is safe to call the tools again, copy the `retry_from` call from the error: it names every tool that has to run again.
+
 ### `BudgetExceeded: account spend a day (UTC) <x> plus <y> exceeds the built-in account cap $10.00 per day`
 
 **Cause.** No account cap is given, so all the runs in the store together may be charged $10 per UTC day: model calls and priced tools alike. The call was not sent.

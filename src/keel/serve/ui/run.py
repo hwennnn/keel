@@ -23,7 +23,7 @@ from keel.ops.approval import cut_note, hidden_note
 from keel.ops.approval_view import masked_note
 from keel.ops.overview import RunLine
 from keel.ops.readmodel import RunGraph, redact_shown
-from keel.ops.report import RunReport, full_stop, render_report, was_words
+from keel.ops.report import RunReport, also_words, full_stop, render_report, was_words
 from keel.runtime.secret_names import ApprovalView
 from keel.runtime.status import child_runs_words
 from keel.serve.ui.detail import Body, _pre, render_panels
@@ -813,7 +813,7 @@ def _audit(report: RunReport) -> list[tuple[datetime | None, str, str, str]]:
             continue
         action = str(value.get("action"))
         step = f" {value.get('step')}" if value.get("step") else ""
-        did = _ACTION_WORDS.get(action, action) + step
+        did = _ACTION_WORDS.get(action, action) + step + also_words(value)
         before = was_words(value.get("was"))
         if before:
             # A retry dropped the failed step's rows: its event kept why the run had stopped.

@@ -979,6 +979,7 @@ def _event_line(event: ReportEvent) -> str:
         step = f" {value.get('step')}" if value.get("step") else ""
         note = f" Note: {_sentence(value['note'])}" if value.get("note") else ""
         # A retry dropped the rows that said why the run had stopped: its event kept it.
+        step += also_words(value)
         before = was_words(value.get("was"))
         before = f" Until then {before}." if before else ""
         return f"- {at}: {value.get('by')} {verb}{step}.{before}{note}"
@@ -995,6 +996,14 @@ def _event_line(event: ReportEvent) -> str:
             f"{value.get('error')}: {_sentence(value.get('message'))}"
         )
     return f"- {at}: {field}: {_flat(event['value'])}"
+
+
+def also_words(action: Mapping[str, Any]) -> str:
+    """The steps an operator's retry named beside its first one (``only=``), as words."""
+
+    named = action.get("only")
+    also = [str(s) for s in named if s != action.get("step")] if isinstance(named, list) else []
+    return f" and {', '.join(also)}" if also else ""
 
 
 _WAS_WORDS = {
