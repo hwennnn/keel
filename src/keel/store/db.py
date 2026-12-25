@@ -26,9 +26,9 @@ from keel.store.names import (
     connect_sqlite,
     reopen_sqlite,
     resolve_schema,
-    rollback,
     sqlite_file,
     take_connection,
+    write_transaction,
 )
 from keel.store.owned import OwnsConnection
 from keel.store.patience import busy_wait_ms
@@ -99,9 +99,7 @@ class Store(OwnsConnection):
                 migrate=migrate,
                 schema=resolve_schema(schema),
                 connection=connection,
-                owned=owned,
                 factory=factory,
-                clock=self.clock,
             )
             self.schema = self._conn.schema
             self.catalog_changes = self._conn.catalog_changes
@@ -162,7 +160,6 @@ class Store(OwnsConnection):
             mode=mode,
             postgres=is_postgres(str(self.path)),
             schema=self.schema or "keel",
-            clock=self.clock,
         )
 
     def __repr__(self) -> str:
@@ -292,16 +289,8 @@ class Store(OwnsConnection):
 
         if self.policy is not None:
             self.policy.require_write()
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield self._conn
-                # A SQLite COMMIT that fails, behind a reader past the busy timeout, leaves the
-                # transaction open with the file's write lock, so it is rolled back too.
-                self._conn.execute("COMMIT")
-            except BaseException:
-                rollback(self._conn)
-                raise
+        with self._lock, write_transaction(self._conn):
+            yield self._conn
 
     def fetchone(self, sql: str, params: Params = ()) -> Row | None:
         """One row from a read. This does not take a write lock."""

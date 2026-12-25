@@ -250,7 +250,7 @@ def _key(run: str, step: str) -> str:
 def _spend_keys(conn: Query, run: str, name: str, names: AbstractSet[str]) -> list[str]:
     """The keys of the spend rows charged to step ``name``.
 
-    A client bills each call under ``{run}:{name}:live:{n}``, and a retry renames a charge to
+    A client bills each call under ``{run}:{name}:live:...``, and a retry renames a charge to
     ``{run}:{name}#retried-{id}``. A row under the prefix that ``spend_owner`` gives to a longer
     name in ``names`` is that step's.
     """

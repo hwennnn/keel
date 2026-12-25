@@ -536,7 +536,11 @@ def test_the_first_write_of_a_store_after_autocommit_was_turned_off(pg_db: str, 
         assert mine.info.transaction_status.name == "IDLE" and not mine.autocommit
 
 
-SESSIONS = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+# The server's own workers, such as autovacuum, are listed with the database too.
+SESSIONS = (
+    "SELECT count(*) FROM pg_stat_activity "
+    "WHERE datname = current_database() AND backend_type = 'client backend'"
+)
 
 
 def _sessions(conn: Any) -> int:
@@ -579,7 +583,7 @@ def test_steps_at_once_share_the_connection_beside_yours(pg_db: str, mine: Any) 
                 shared = store.beside()
             assert store.beside() is shared
             _write(shared)
-            assert _sessions(mine) == 2
+            assert _settles(mine, 2)
         assert _settles(mine, 1)
         # A renewal that comes after its step opens nothing, by the store or by what it held.
         with pytest.raises(RuntimeError, match="is over"):

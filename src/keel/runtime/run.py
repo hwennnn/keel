@@ -20,13 +20,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias, cast
 
-from keel._aio import caller_loop, is_async, not_awaited, run_sync
+from keel._aio import caller_loop, is_async, not_awaited
 from keel._checks import as_dollars, check_lease, dollars, signature_of
 from keel._money import usd
 from keel.api import JSON, ReplyFn, RunResult, Step, StepInput, Stored, Tool
 from keel.errors import AsyncFunctionError, BudgetExceeded, Fenced, LeaseHeld
+from keel.llm.live_replies import live_reply
 from keel.llm.step_bind import CLIENT_REPLY, LiveStep, current
-from keel.llm.types import CompletionRequest, Message, ModelClient
+from keel.llm.types import Message, ModelClient
 from keel.ops.actions import consume_retry
 from keel.policy import ACCESS, Policy, unsafe_tenant_id
 from keel.runtime.cap_gate import check_cap_moved
@@ -403,7 +404,6 @@ def _capped_client(model: ModelClient, inp: StepInput) -> str:
             "a model client passed to run() is capped only inside a model step. "
             "The call was not made."
         )
-    name = step.next_call()
     # A wrapper for this one call, on the step's open store and ledger: a client passed to many
     # runs keeps no connection between them, and a call opens none of its own.
     ledger = step.ledger
@@ -419,20 +419,12 @@ def _capped_client(model: ModelClient, inp: StepInput) -> str:
         account_cap=as_dollars(step.account_cap),
     )
 
-    async def _text() -> str:
-        completion = await wrapped.complete(
-            CompletionRequest(
-                messages=[Message(role=m["role"], content=m["content"]) for m in inp.messages()],
-                step=name,
-            )
-        )
-        return str(completion.content)
-
+    asked = [Message(role=each["role"], content=each["content"]) for each in inp.messages()]
     # The cap layer puts its policy on a ledger it is handed; the step's ledger keeps its own.
     held = ledger.policy if ledger is not None else None
     try:
         with wrapped:
-            text = run_sync(_text())
+            text = live_reply(step, wrapped, model, asked)
     finally:
         if ledger is not None:
             ledger.policy = held

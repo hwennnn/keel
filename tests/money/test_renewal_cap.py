@@ -16,7 +16,7 @@ from tests.store.test_taken_over_worker import _run_out
 from keel import BudgetExceeded, Retry, Step, durable_tool, run, wrap
 from keel.llm.retry import RetryPolicy
 from keel.llm.types import Completion, CompletionRequest, Message
-from keel.spend.ledger import SpendLedger
+from keel.spend.ledger import OldStop, SpendLedger
 from postgres_dsn import require_postgres
 
 COST = 0.6
@@ -253,3 +253,48 @@ def test_a_wrapped_turn_whose_reservation_ran_out_asks_the_caps_again(
         _turn(case, attempts=2)
     assert case.calls == attempt - 1
     assert case.rows() == [("other", "settled")]
+
+
+def _hold(case: Case, **options: Any) -> dict[str, Any]:
+    return {
+        "account_cap": CAP,
+        "spend_cap": CAP,
+        "run_id": case.run_id,
+        "lease_seconds": 30,
+        **options,
+    }
+
+
+def _row(case: Case, step: str) -> dict[str, Any]:
+    tokens = {"input_tokens": 0, "output_tokens": 0, "cost_usd": COST}
+    names = {"provider": "tool", "model": "send", "step_key": f"{case.run_id}:{step}"}
+    return {**tokens, **names, "owner_token": step}
+
+
+def test_a_worker_that_took_a_row_over_asks_the_caps_it_took_it_under(store: str) -> None:
+    case = Case(store)
+    with SpendLedger(store) as first, SpendLedger(store) as second:
+        row = first.reserve_within(**_hold(case), **_row(case, "one"))
+        _run_out(store, case.run_id)
+        assert second.claim(row, f"{case.run_id}:one", "two", **_hold(case))
+        case.stall()
+        with pytest.raises(BudgetExceeded, match="exceeds"):
+            second.renew_hold(row, "two", 30)
+
+
+def test_an_old_stop_is_gone_once_a_call_past_it_is_stored(store: str) -> None:
+    case = Case(store)
+    with SpendLedger(store) as ledger:
+        reserved, taken = (OldStop(f"{case.run_id}:failed", "{}", "") for _ in range(2))
+        with pytest.raises(BudgetExceeded):
+            over = {**_row(case, "one"), "cost_usd": CAP * 2}
+            ledger.reserve_within(**_hold(case, old_stop=reserved), **over)
+        assert not reserved.gone
+        row = ledger.reserve_within(**_hold(case, old_stop=reserved), **_row(case, "one"))
+        assert reserved.gone
+        key = f"{case.run_id}:one"
+        assert not ledger.claim(row, key, "two", **_hold(case, old_stop=taken))
+        assert not taken.gone
+        _run_out(store, case.run_id)
+        assert ledger.claim(row, key, "two", **_hold(case, old_stop=taken))
+        assert taken.gone

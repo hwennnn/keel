@@ -209,7 +209,6 @@ def test_the_page_documents_each_name_once() -> None:
         ("keel.ops.prune.parse_duration", False),
         ("keel.ops.approval.Decision", False),
         ("keel.ops.actions.consume_retry", True),
-        ("keel.ops.actions.record_action", True),
         ("keel.ops.approval.is_decision", True),
         ("keel.wrappers.middleware.wrap_step", True),
     ],

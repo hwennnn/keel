@@ -3,6 +3,7 @@
 import contextlib
 import copy
 import json
+import re
 import subprocess
 import sys
 import textwrap
@@ -721,6 +722,12 @@ def _two_clients() -> dict[str, "_Client"]:
     return {"cheap": _Client(CHEAP, "billing"), "strong": _Client(STRONG, "Dear customer")}
 
 
+def _without_hash(key: str) -> str:
+    """``{step}:live:{hash}:{n}`` as ``{step}:live:{n}``: the hash is of what the call asked."""
+
+    return re.sub(r":live:[0-9a-f]{12}:", ":live:", key)
+
+
 def test_each_step_is_settled_at_its_own_models_price_and_named_in_the_report(
     tmp_path: Path, backend: str, capsys
 ) -> None:
@@ -733,7 +740,7 @@ def test_each_step_is_settled_at_its_own_models_price_and_named_in_the_report(
     assert result.outputs["classify"]["text"] == "billing 1"
     assert result.outputs["write"]["text"] == "Dear customer 1"
     assert [len(client.requests) for client in models.values()] == [1, 1]
-    charged = _settled(store, run_id)
+    charged = {_without_hash(key): row for key, row in _settled(store, run_id).items()}
     assert charged == {
         f"{run_id}:classify:live:1": (CHEAP, pytest.approx(_price(CHEAP))),
         f"{run_id}:write:live:1": (STRONG, pytest.approx(_price(STRONG))),

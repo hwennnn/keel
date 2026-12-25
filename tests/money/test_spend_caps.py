@@ -1238,9 +1238,16 @@ def _ask_in_tool(store: str, run_id: str, ask: Callable[[], object], **more: Any
 
 
 def _charges(store: str, run_id: str) -> list[tuple[str, str, float]]:
+    """Each row's key in the run, its status and its cost.
+
+    A live call is named ``{step}:live:{hash of the question}:{n}``, given here without the hash.
+    """
+
     with SpendLedger(store) as ledger:
         rows = ledger.rows(run_id)
-    return [(str(r.step_key).removeprefix(f"{run_id}:"), r.status, r.cost_usd) for r in rows]
+    keys = [str(row.step_key).removeprefix(f"{run_id}:") for row in rows]
+    keys = [re.sub(r":live:[0-9a-f]{12}:", ":live:", key) for key in keys]
+    return [(key, row.status, row.cost_usd) for key, row in zip(keys, rows, strict=True)]
 
 
 def _on_new_thread(ask: Callable[[], str]) -> str:

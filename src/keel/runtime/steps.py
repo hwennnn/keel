@@ -1722,7 +1722,7 @@ class _Tries:
         ``paid`` holds the step keys settled before the try: a reply one of them paid for was
         written by the model the task named then, whatever it names for the step now. The
         step's own row under ``key`` was reserved with that name; a client's calls are billed
-        under ``{key}:live:{n}`` with its provider id, which is not the name.
+        under ``{key}:live:...`` with its provider id, which is not the name.
         """
 
         if step.tool is not None or step.wait or step.approval:
@@ -2157,7 +2157,7 @@ class _Tries:
 def _charged_to(row_key: str, key: str) -> bool:
     """True when a spend row under ``row_key`` paid for a reply of the step whose key is ``key``.
 
-    A client bills each call it makes inside the step under ``{key}:live:{n}``. A key with a
+    A client bills each call it makes inside the step under ``{key}:live:...``. A key with a
     ``#`` tail paid for no reply this step returns: a retry renames a charge it sent back to
     ``...#retried-{id}``, and a provider's bill for a failed call is ``...#billed``.
     """

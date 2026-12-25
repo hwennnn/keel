@@ -1872,13 +1872,13 @@ class _Calls:
         self.seen.append((began, self.done))
         return f"part {len(self.seen)}"
 
-    def finish_before(self, monkeypatch: pytest.MonkeyPatch, tail: str) -> None:
-        """Finish the run once, just before the reservation whose step key ends with ``tail``."""
+    def finish_before(self, monkeypatch: pytest.MonkeyPatch, part: str) -> None:
+        """Finish the run once, just before the reservation whose step key has ``part``."""
         real = SpendLedger.reserve_within
         fired: list[bool] = []
 
         def reserve(ledger: SpendLedger, **kwargs: Any) -> int:
-            if not fired and str(kwargs.get("step_key") or "").endswith(tail):
+            if not fired and part in str(kwargs.get("step_key") or ""):
                 fired.append(True)
                 self.finish()
             return real(ledger, **kwargs)
@@ -1923,8 +1923,8 @@ def test_a_stale_model_step_sends_no_call_after_the_run_is_done(
         return " ".join(live_complete(step.goal, client=Client()) for _ in range(5))
 
     if overtake == "before_first":
-        tail = ":draft:call:1" if surface == "metered" else ":draft:live:1"
-        seen.finish_before(monkeypatch, tail)
+        part = ":draft:call:" if surface == "metered" else ":draft:live:"
+        seen.finish_before(monkeypatch, part)
     llm = SimpleNamespace(complete=lambda prompt: seen.call(overtake))
     with pytest.raises(Fenced):
         _onboard_config(store, draft, llm if surface == "metered" else None).run(run_id)
@@ -3162,7 +3162,7 @@ def test_keel_serve_puts_back_a_queued_turn_another_worker_holds(
 
     holder = Worker(_turn, "messages", client, store, run_id)
     pause.wait()
-    # A worker that meets LeaseHeld skips the run for --lease-seconds, then tries it again.
+    # A worker that finds a step of the run held calls no task, and looks at the job again.
     service = Service(
         store, queue=True, workers=1, schema=schema, tasks={"turn": turn}, lease_seconds=2
     )
@@ -3172,9 +3172,14 @@ def test_keel_serve_puts_back_a_queued_turn_another_worker_holds(
             _post(f"http://127.0.0.1:{port}", {"task": "turn", "run_id": run_id, "input": {}})[0]
             == 202
         )
-        # Started, refused with LeaseHeld and kept, and started again.
-        assert _until_served(lambda: tried.count("LeaseHeld") >= 2, 10), tried
-        assert set(tried) == {"LeaseHeld"}
+        looked: set[float] = set()
+
+        def looked_twice() -> bool:
+            looked.update(service._not_before.values())
+            return len(looked) >= 2
+
+        assert _until_served(looked_twice, 10), looked
+        assert tried == []
         assert job_view(store, run_id, schema=schema) is not None
         pause.release()
         holder.join()
@@ -3183,7 +3188,7 @@ def test_keel_serve_puts_back_a_queued_turn_another_worker_holds(
         pause.release()
         service.stop()
     assert holder.raised is None
-    assert tried[-1] == "done" and set(tried[:-1]) == {"LeaseHeld"}
+    assert tried == ["done"]
     assert calls == [1]
     assert not _failed_mark(store, run_id, schema)
 
