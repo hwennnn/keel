@@ -17,16 +17,15 @@ from typing import Any
 from keel._checks import as_utc
 from keel._clock import utcnow
 from keel.api import SpendTotal
-from keel.ops.all_views import all_views
+from keel.ops.all_views import all_views, views_of
 from keel.ops.health import last_tick
 from keel.ops.holds import StuckHold, stuck_holds
 from keel.ops.prune import ROLLUP_RUN
 from keel.ops.readmodel import (
     all_run_ids,
+    first_listed,
     redact_shown,
-    run_money,
     run_outcome,
-    waiting_on_listed,
 )
 from keel.ops.readmodel import stored_rows as _rows
 from keel.runtime.cap_gate import _tenant_spend
@@ -36,13 +35,12 @@ from keel.runtime.control import (
     FailedView,
     stopped_by_cap,
     stopped_by_limit,
-    stored_task,
-    view_run,
+    stored_caps,
 )
 from keel.runtime.keys import body as stored_body
 from keel.runtime.queue import queued_in
 from keel.runtime.secret_names import MASK, mask_secrets
-from keel.runtime.status import RunTotals, expired_reservation, run_totals
+from keel.runtime.status import RunTotals, expired_reservation, totals_of
 from keel.spend.caps import Cap, window_since
 from keel.spend.ledger import HOLD_PROVIDER
 from keel.store.dialect import KEY_STARTS, prefix_range
@@ -53,6 +51,8 @@ from keel.store.readonly import ReadStore
 SCAN_CAP = 2000
 
 _EVENT_FIELDS = ("permission_denied", "approval")
+# How many runs one statement of ``run_lines`` names.
+_TOGETHER = 100
 
 
 @dataclass(frozen=True)
@@ -182,7 +182,7 @@ def scan(
 
     ``limit`` keeps only that many runs, the ones with the newest activity; ``Scan.total``
     still counts them all. ``brief=True`` reads the store in a few statements for all runs
-    instead of several for each (``RunLine.brief``), which is what a page over a store of
+    instead of a few for each hundred (``RunLine.brief``), which is what a page over a store of
     thousands of runs needs: it then calls ``detail`` for the lines it shows.
     """
 
@@ -283,13 +283,14 @@ def run_lines(
     """
 
     chosen = all_run_ids(reader) if ids is None else ids
-    bounds = _bounds(reader)
-    events = _events(reader)
-    today = _today(reader, _midnight(now or utcnow()))
+    midnight = _midnight(now or utcnow())
     jobs = {job.run_id: job for job in queued_in(reader)}
     lines = []
+    full: dict[str, RunLine] = {}
+    for at in range(0, len(chosen), _TOGETHER):
+        full.update(_full_lines(reader, list(dict.fromkeys(chosen[at : at + _TOGETHER])), midnight))
     for run_id in chosen:
-        line = _line(reader, run_id, bounds, events.get(run_id, []), today.get(run_id, 0.0))
+        line = full[run_id]
         if run_id in jobs and line.status not in ("running", "cancelled", "denied"):
             job = jobs[run_id]
             line = replace(
@@ -446,52 +447,53 @@ def opened_at(reader: ReadStore, run_id: str) -> datetime | None:
     return as_utc(rows[0]["lease_expires_at"]) if rows else None
 
 
-def _line(
-    reader: ReadStore,
-    run_id: str,
-    bounds: Mapping[str, tuple[int | None, int | None, str]],
-    events: list[tuple[str, dict[str, Any], str]],
-    today_usd: float,
-) -> RunLine:
-    view = view_run(reader, run_id)
-    status, failed, ready = view.status, view.failed, view.ready
-    if status not in OPERATOR_STATUSES:
-        status, failed, ready = run_outcome(reader, run_id)
-    task = stored_task(reader, run_id)
-    money = run_money(reader, run_id)
-    first, last, title = bounds.get(run_id, (None, None, ""))
-    kind, problem, problem_at = _problem(status, failed, view.marked_at, events)
-    waiting = status == "waiting" and bool(view.wait_name)
-    kind_waiting = _wait_kind(reader, run_id, view.wait_name) if waiting else ""
-    # A list masks the call broadly; ``keel runs show`` is the approver's view.
-    listed = waiting_on_listed(reader, run_id) if status == "waiting" else None
-    found = listed.get("call") if listed is not None else None
-    call = found if kind_waiting == "approval" and isinstance(found, Mapping) else None
-    return RunLine(
-        run_id=run_id,
-        task=task["name"],
-        tenant=task["tenant"],
-        title=mask_secrets(title),
-        status=str(status or ""),
-        paused=view.paused,
-        input=redact_shown(task["input"]),
-        opened=_ns(first),
-        last=_ns(last),
-        settled_usd=money.settled_usd,
-        reserved_usd=money.reserved_usd,
-        spend_cap=money.spend_cap,
-        today_usd=today_usd,
-        waiting_step=view.wait_name if waiting else "",
-        waiting_kind=kind_waiting,
-        waiting_call=call,
-        deadline=view.wait_deadline if waiting else None,
-        problem_kind=kind,
-        problem=mask_secrets(problem),
-        problem_at=problem_at or _ns(last),
-        ready=ready,
-        waiting_on=listed,
-        totals=run_totals(reader, run_id),
-    )
+def _full_lines(reader: ReadStore, runs: Sequence[str], midnight: datetime) -> dict[str, RunLine]:
+    """The full ``RunLine`` of each of ``runs``, which are read together."""
+
+    bounds, events = _bounds(reader, runs), _events(reader, runs)
+    today, caps = _today(reader, midnight, runs), stored_caps(reader, runs)
+    spent = totals_of(reader, runs)
+    lines = {}
+    for run_id, (view, task, waits) in views_of(reader, runs).items():
+        status, failed, ready = view.status, view.failed, view.ready
+        if status not in OPERATOR_STATUSES:
+            status, failed, ready = run_outcome(reader, run_id)
+        first, last, title = bounds.get(run_id, (None, None, ""))
+        kind, problem, problem_at = _problem(status, failed, view.marked_at, events.get(run_id, []))
+        waiting = status == "waiting" and bool(view.wait_name)
+        kind_waiting = _wait_kind(run_id, view.wait_name, waits) if waiting else ""
+        # A list masks the call broadly; ``keel runs show`` is the approver's view.
+        listed = first_listed(waits, task["steps"]) if status == "waiting" else None
+        found = listed.get("call") if listed is not None else None
+        own, totals = spent[run_id]
+        lines[run_id] = RunLine(
+            run_id=run_id,
+            task=task["name"],
+            tenant=task["tenant"],
+            title=mask_secrets(title),
+            status=str(status or ""),
+            paused=view.paused,
+            input=redact_shown(task["input"]),
+            opened=_ns(first),
+            last=_ns(last),
+            settled_usd=own.settled_usd,
+            reserved_usd=own.reserved_usd,
+            spend_cap=caps[run_id],
+            today_usd=today.get(run_id, 0.0),
+            waiting_step=view.wait_name if waiting else "",
+            waiting_kind=kind_waiting,
+            waiting_call=found
+            if kind_waiting == "approval" and isinstance(found, Mapping)
+            else None,
+            deadline=view.wait_deadline if waiting else None,
+            problem_kind=kind,
+            problem=mask_secrets(problem),
+            problem_at=problem_at or _ns(last),
+            ready=ready,
+            waiting_on=listed,
+            totals=totals,
+        )
+    return lines
 
 
 def _problem(
@@ -571,7 +573,6 @@ def _brief_lines(reader: ReadStore, now: datetime, texts: dict[str, str]) -> lis
         first, last, title = bounds.get(run_id, (None, None, ""))
         kind, problem, problem_at = _problem(status, failed, view.marked_at, events.get(run_id, []))
         waiting = status == "waiting" and bool(view.wait_name)
-        asked = waits.get(f"{run_id}:wait:{view.wait_name}:0", {}) if waiting else {}
         name, tenant = task["name"], task["tenant"]
         if run_id in jobs and status not in ("running", "cancelled", "denied"):
             status = "queued"
@@ -593,7 +594,7 @@ def _brief_lines(reader: ReadStore, now: datetime, texts: dict[str, str]) -> lis
                 reserved_usd=reserved,
                 today_usd=today.get(run_id, 0.0),
                 waiting_step=view.wait_name if waiting else "",
-                waiting_kind=("approval" if asked.get("approval") else "wait") if waiting else "",
+                waiting_kind=_wait_kind(run_id, view.wait_name, waits) if waiting else "",
                 deadline=view.wait_deadline if waiting else None,
                 problem_kind=kind,
                 problem=mask_secrets(problem) if problem else "",
@@ -624,42 +625,55 @@ def _brief_lines(reader: ReadStore, now: datetime, texts: dict[str, str]) -> lis
     return lines
 
 
-def _wait_kind(reader: ReadStore, run_id: str, name: str) -> str:
-    rows = _rows(
-        reader,
-        "SELECT result FROM idempotency WHERE key = ?",
-        (f"{run_id}:wait:{name}:0",),
-    )
-    body = (stored_body(rows[0]["result"]) if rows else None) or {}
-    return "approval" if body.get("approval") else "wait"
+def _wait_kind(run_id: str, name: str, waits: Mapping[str, Mapping[str, Any]]) -> str:
+    return "approval" if waits.get(f"{run_id}:wait:{name}:0", {}).get("approval") else "wait"
 
 
-def _bounds(reader: ReadStore) -> dict[str, tuple[int | None, int | None, str]]:
+def _among(
+    column: str, runs: Sequence[str] | None, joined: str = "AND"
+) -> tuple[str, tuple[str, ...]]:
+    """SQL that keeps the rows of ``runs``, and its parameters; nothing for every run."""
+
+    if runs is None:
+        return "", ()
+    return f" {joined} {column} IN ({', '.join('?' for _ in runs)})", tuple(runs)
+
+
+def _bounds(
+    reader: ReadStore, runs: Sequence[str] | None = None
+) -> dict[str, tuple[int | None, int | None, str]]:
     """Each run's first and last span time, and the goal its run span names."""
 
+    where, given = _among("trace_id", runs, "WHERE")
     found: dict[str, tuple[int | None, int | None, str]] = {}
     for row in _rows(
         reader,
         "SELECT trace_id, MIN(started_ns) AS first, "
-        "MAX(COALESCE(ended_ns, started_ns)) AS last FROM spans GROUP BY trace_id",
+        "MAX(COALESCE(ended_ns, started_ns)) AS last "
+        f"FROM spans{where} GROUP BY trace_id",
+        given,
     ):
         found[str(row["trace_id"])] = (_int(row["first"]), _int(row["last"]), "")
-    for row in _rows(reader, "SELECT trace_id, name FROM spans WHERE kind = 'run'"):
+    where, given = _among("trace_id", runs)
+    for row in _rows(reader, f"SELECT trace_id, name FROM spans WHERE kind = 'run'{where}", given):
         first, last, _title = found.get(str(row["trace_id"]), (None, None, ""))
         found[str(row["trace_id"])] = (first, last, str(row["name"] or ""))
     return found
 
 
-def _events(reader: ReadStore) -> dict[str, list[tuple[str, dict[str, Any], str]]]:
+def _events(
+    reader: ReadStore, runs: Sequence[str] | None = None
+) -> dict[str, list[tuple[str, dict[str, Any], str]]]:
     """Every refusal and approval decision, by run, oldest first."""
 
     marks = ", ".join("?" for _ in _EVENT_FIELDS)
+    where, given = _among("entity", runs)
     found: dict[str, list[tuple[str, dict[str, Any], str]]] = {}
     for row in _rows(
         reader,
-        f"SELECT entity, field, value, recorded_at FROM events WHERE field IN ({marks}) "
+        f"SELECT entity, field, value, recorded_at FROM events WHERE field IN ({marks}){where} "
         "ORDER BY seq",
-        _EVENT_FIELDS,
+        (*_EVENT_FIELDS, *given),
     ):
         found.setdefault(str(row["entity"]), []).append(
             (str(row["field"]), stored_body(row["value"]) or {}, str(row["recorded_at"]))
@@ -667,18 +681,21 @@ def _events(reader: ReadStore) -> dict[str, list[tuple[str, dict[str, Any], str]
     return found
 
 
-def _today(reader: ReadStore, midnight: datetime) -> dict[str, float]:
+def _today(
+    reader: ReadStore, midnight: datetime, runs: Sequence[str] | None = None
+) -> dict[str, float]:
     """What each run was charged since ``midnight``: its settled spend rows from then on.
 
     Read from the ledger, not from the tries a ``run()`` step records, so a wrapped loop's
     and an agent SDK run's spend counts too.
     """
 
+    where, given = _among("run_id", runs)
     found: dict[str, float] = {}
     for row in _rows(
         reader,
-        "SELECT run_id, cost_usd, at FROM spend WHERE status = 'settled' AND provider <> ?",
-        (HOLD_PROVIDER,),
+        "SELECT run_id, cost_usd, at FROM spend WHERE status = 'settled' AND provider <> ?" + where,
+        (HOLD_PROVIDER, *given),
     ):
         at = as_utc(row["at"])
         if at is None or at < midnight:

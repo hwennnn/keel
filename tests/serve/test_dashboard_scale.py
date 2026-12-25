@@ -260,8 +260,45 @@ def test_a_brief_scan_asks_no_more_of_a_large_store_than_of_a_small_one(
     assert counts[store] == counts[small] < 30
     with open_readonly(store) as reader:
         scan(reader, now=noon)
-    # A full scan asks for each run on its own.
-    assert sum(one is reader for one in asked) > RUNS
+    # A full scan asks for a hundred runs at a time.
+    assert sum(one is reader for one in asked) < RUNS / 5
+
+
+@pytest.mark.parametrize("path", ["/", "/ui/runs", f"/ui/runs/{NEWEST}"])
+def test_a_page_asks_for_the_runs_it_shows_together(
+    big: tuple[str, str, datetime], asked: list[ReadStore], path: str
+) -> None:
+    """Each run shown took nine statements or more of its own, a second on a Postgres server a
+    millisecond away for the hundred runs beside a run."""
+
+    base, _store, _noon = big
+    _get(base, path)
+    assert len(asked) < 80
+
+
+def test_a_step_lists_the_last_steps_before_it_and_says_how_many_more(tmp_path: Path) -> None:
+    store = str(tmp_path / "long.sqlite")
+    steps = tuple(Step(f"s{n}") for n in range(30))
+    run(name="long", goal="Many steps", steps=steps, model=_draft, store=store, run_id="long")
+    with _served(store, tasks={}) as (_service, base):
+        page = _get(base, "/ui/runs/long")
+
+    def seen(step: int) -> str:
+        panel = page.split(f"<section class='panel' id='n-s{step}'", 1)[1].split("</section>", 1)[0]
+        return (
+            panel.split("<ul class='seen'>", 1)[1].split("</ul>", 1)[0] if "seen" in panel else ""
+        )
+
+    def names(first: int, last: int) -> list[str]:
+        return [f"s{n}" for n in range(first, last)]
+
+    assert seen(0) == ""
+    # One more than ten is shown as it is, not said in a line of its own.
+    assert re.findall(r">(s\d+)<", seen(11)) == names(0, 11) and "steps from" not in seen(11)
+    assert "<li>2 steps from <a href='#n-s0'>s0</a> on, all in the trace</li>" in seen(12)
+    assert re.findall(r">(s\d+)<", seen(29)) == ["s0", *names(19, 29)]
+    # The trace has a row for each.
+    assert all(f"data-node='n-s{n}' data-parent" in page for n in range(30))
 
 
 def test_looking_at_every_run_asks_no_more_of_a_large_store_than_of_a_small_one(

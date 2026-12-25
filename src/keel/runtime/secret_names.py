@@ -1067,6 +1067,22 @@ KNOWN_FORMATS: tuple[KnownFormat, ...] = (
 )
 
 _KNOWN_PATTERNS = tuple((known, known.pattern()) for known in KNOWN_FORMATS)
+# The formats with a needle as short as ``.`` or ``gh``, which much text holds, and one pattern
+# that finds any needle of all the others. A short text, such as a key or a word, is asked for
+# that pattern first: most hold none, and then only the few formats here are left to try.
+_SHORT_NEEDLES = tuple(
+    pair for pair in _KNOWN_PATTERNS if any(len(needle) < 4 for needle in pair[0].needles)
+)
+_LONG_NEEDLE = re.compile(
+    "|".join(
+        re.escape(needle)
+        for pair in _KNOWN_PATTERNS
+        if pair not in _SHORT_NEEDLES
+        for needle in pair[0].needles
+    )
+)
+# In a longer text the plain search for each needle is the faster one.
+_SHORT_TEXT = 200
 
 
 def _token_pattern(known: KnownFormat) -> tuple[KnownFormat, re.Pattern[str], bool]:
@@ -1256,7 +1272,8 @@ def known_formats(text: str, mask: str = MASK) -> str:
     if not text:
         return text
     text = masked_spans(text, _pem_spans(text, whole=False), mask)
-    for known, pattern in _KNOWN_PATTERNS:
+    few = len(text) <= _SHORT_TEXT and _LONG_NEEDLE.search(text) is None
+    for known, pattern in _SHORT_NEEDLES if few else _KNOWN_PATTERNS:
         if any(needle in text for needle in known.needles):
             text = pattern.sub(functools.partial(_masked_key, known=known, mask=mask), text)
     if "eyJ" in text:

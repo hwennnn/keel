@@ -1,13 +1,14 @@
-"""The status of every run of a store, read together.
+"""The status of every run of a store, or of the runs of a page, read together.
 
 ``view_run`` reads one run. A caller that looks at each run (``keel.list_runs``, ``tick``, the
-health check, the overview) would send a statement or more for each, so ``all_views`` reads
-the rows of all of them in one statement and gives each run the view it would have had.
+health check, the overview) would send a statement or more for each, so ``all_views`` and
+``views_of`` read the rows of all of them in one statement and give each run the view it would
+have had.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, NamedTuple
 
@@ -17,22 +18,27 @@ from keel.runtime.keys import RESERVED_RUN_HEAD
 from keel.runtime.keys import body as _row_body
 from keel.runtime.pause_marks import TENANT_PAUSE_HEAD, tenant_pause_key
 from keel.spend.ledger import HOLD_PROVIDER
-from keel.store.dialect import missing_relation
+from keel.store.dialect import KEY_STARTS, missing_relation, prefix_range
 from keel.store.readonly import ReadStore
 
 # The marks whose body a status reads (``control._status_rows``); a step's stored result can
-# be large and no rule reads it. ``LIKE`` may match more, and ``all_views`` drops those. One
+# be large and no rule reads it. ``LIKE`` may match more, and ``_grouped`` drops those. One
 # statement, as for one run, so each view is its run at one moment.
-_ALL_ROWS = (
+_MARKS = (
     "SELECT 'mark' AS source, key, status, CASE WHEN key LIKE ? OR key LIKE ? OR key LIKE ? "
     "OR key LIKE ? OR key LIKE ? OR key LIKE ? OR key LIKE ? THEN result END AS result, "
-    "lease_expires_at AS at FROM idempotency "
-    "UNION ALL SELECT 'span' AS source, span_id AS key, status, NULL AS result, "
-    "CAST(ended_ns AS TEXT) AS at FROM spans WHERE span_id LIKE ? "
-    "UNION ALL SELECT 'hold' AS source, run_id AS key, status, NULL AS result, "
+    "lease_expires_at AS at FROM idempotency"
+)
+_SPANS = (
+    "SELECT 'span' AS source, span_id AS key, status, NULL AS result, "
+    "CAST(ended_ns AS TEXT) AS at FROM spans WHERE span_id"
+)
+_HOLDS = (
+    "SELECT 'hold' AS source, run_id AS key, status, NULL AS result, "
     "lease_expires_at AS at FROM spend "
     "WHERE status = 'reserved' AND lease_expires_at IS NOT NULL"
 )
+_ALL_ROWS = f"{_MARKS} UNION ALL {_SPANS} LIKE ? UNION ALL {_HOLDS}"
 _LIKE = (
     "%:wait:%",
     "%:signal:%",
@@ -61,11 +67,49 @@ def all_views(reader: ReadStore, now: datetime | None = None) -> dict[str, Viewe
     view with no status.
     """
 
-    moment = now or utcnow()
+    rows, pauses, listed = _grouped(_rows(reader, _ALL_ROWS, _LIKE))
+    for row in _rows(
+        reader,
+        "SELECT trace_id AS id FROM spans UNION SELECT run_id AS id FROM spend WHERE provider <> ?",
+        (HOLD_PROVIDER,),
+    ):
+        listed.add(str(row["id"]))
+    runs = sorted(run for run in listed if not run.startswith(RESERVED_RUN_HEAD))
+    return _viewed(runs, rows, pauses, now or utcnow())
+
+
+def views_of(
+    reader: ReadStore, runs: Sequence[str], now: datetime | None = None
+) -> dict[str, Viewed]:
+    """``all_views`` of ``runs`` alone. The statement names each run, so a caller asks for a
+    hundred at a time."""
+
+    if not runs:
+        return {}
+    ranges = [prefix_range(TENANT_PAUSE_HEAD), *(prefix_range(f"{run}:") for run in runs)]
+    marks = ", ".join("?" for _ in runs)
+    found = _rows(
+        reader,
+        f"{_MARKS} WHERE {' OR '.join(KEY_STARTS for _ in ranges)} "
+        f"UNION ALL {_SPANS} IN ({marks}) UNION ALL {_HOLDS} AND run_id IN ({marks})",
+        (
+            *_LIKE[:-1],
+            *(end for pair in ranges for end in pair),
+            *(f"{run}:run" for run in runs),
+            *runs,
+        ),
+    )
+    rows, pauses, _listed = _grouped(found)
+    return _viewed(runs, rows, pauses, now or utcnow())
+
+
+def _grouped(found: Iterable[Any]) -> tuple[dict[str, list[Any]], dict[str, Any], set[str]]:
+    """The rows of each run, the tenants' pause marks by key, and the runs that have a mark."""
+
     rows: dict[str, list[Any]] = {}
     pauses: dict[str, Any] = {}
     listed: set[str] = set()
-    for row in _rows(reader, _ALL_ROWS, _LIKE):
+    for row in found:
         source, key = row["source"], str(row["key"])
         if source == "hold":
             rows.setdefault(key, []).append(_as_row(row, "hold"))
@@ -84,16 +128,17 @@ def all_views(reader: ReadStore, now: datetime | None = None) -> dict[str, Viewe
         # A signal stored ahead of a run is not the run: it is listed once it starts.
         if not tail.startswith("signal:"):
             listed.add(run)
-    for row in _rows(
-        reader,
-        "SELECT trace_id AS id FROM spans UNION SELECT run_id AS id FROM spend WHERE provider <> ?",
-        (HOLD_PROVIDER,),
-    ):
-        listed.add(str(row["id"]))
+    return rows, pauses, listed
+
+
+def _viewed(
+    runs: Iterable[str],
+    rows: Mapping[str, list[Any]],
+    pauses: Mapping[str, Any],
+    moment: datetime,
+) -> dict[str, Viewed]:
     found = {}
-    for run in sorted(listed):
-        if run.startswith(RESERVED_RUN_HEAD):
-            continue
+    for run in runs:
         marks = rows.get(run, [])
         bodies = {str(row["key"]): row["result"] for row in marks if row["source"] == "mark"}
         task = task_view(_row_body(bodies.get(f"{run}:task")))

@@ -9,6 +9,7 @@ the dashboard, ``keel runs`` and the report reuse on a connection they already h
 import math
 import os
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from keel._clock import epoch
@@ -135,6 +136,38 @@ def run_totals(reader: ReadStore, run_id: str) -> RunTotals:
     """``spend_totals`` on a store opened read-only."""
 
     return spend_totals(ReaderQuery(reader), _columns(reader, "spend"), "?", run_id)
+
+
+def totals_of(reader: ReadStore, runs: Sequence[str]) -> dict[str, tuple[SpendMeasure, RunTotals]]:
+    """The own spend of each of ``runs`` and its ``run_totals``, read together. Only a run that
+    has child runs takes statements of its own."""
+
+    conn, columns = ReaderQuery(reader), _columns(reader, "spend")
+    marks = ", ".join("?" for _ in runs)
+    rows: dict[str, list[tuple[str, float, bool]]] = {run: [] for run in runs}
+    for run, status, cost, late in _spend(
+        conn, columns, "?", "", f"run_id IN ({marks})", tuple(runs)
+    ):
+        rows[run].append((status, cost, late))
+    try:
+        found = reader.fetchall(
+            f"SELECT DISTINCT parent_run_id AS id FROM run_parent WHERE parent_run_id IN ({marks})",
+            tuple(runs),
+        )
+    except Exception as err:
+        if not _missing_run_parent(err):
+            raise
+        found = []
+    parents = {str(row["id"]) for row in found}
+    return {
+        run: (
+            measure_spend(rows[run]),
+            spend_totals(conn, columns, "?", run)
+            if run in parents
+            else _totals(run, {run: rows[run]}),
+        )
+        for run in runs
+    }
 
 
 def child_runs_words(own_usd: float, with_children_usd: float, child_runs: int) -> str:

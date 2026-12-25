@@ -6,7 +6,7 @@ Spend figures use the same queries as ``run_status``.
 """
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, NamedTuple, cast
 
@@ -306,7 +306,10 @@ def waiting_on_listed(store: Reader, run_id: str) -> dict[str, object] | None:
     """``waiting_on`` as a list of runs shows it (``keel runs list``): the call masked broadly
     (``mask_secrets``), as every way out but the approval view masks a value."""
 
-    found = _waiting(store, run_id)
+    return _listed(_waiting(store, run_id))
+
+
+def _listed(found: tuple[dict[str, object], Any] | None) -> dict[str, object] | None:
     if found is None:
         return None
     on, call = found
@@ -377,11 +380,33 @@ def _waiting(store: Reader, run_id: str) -> tuple[dict[str, object], Any] | None
 
     if run_outcome(store, run_id).status != "waiting":
         return None
+    waits = dict(_pending_waits(store, run_id))
+    return _first_open(waits, lambda: stored_task(store, run_id)["steps"])
+
+
+def first_listed(
+    waits: Mapping[str, dict[str, Any]], steps: Sequence[str]
+) -> dict[str, object] | None:
+    """``waiting_on_listed`` of a waiting run, from the body of each of its wait rows by key
+    and its task's ``steps``."""
+
+    return _listed(_first_open(waits, lambda: steps))
+
+
+def _first_open(
+    waits: Mapping[str, dict[str, Any]], steps: Callable[[], Sequence[str]]
+) -> tuple[dict[str, object], Any] | None:
+    """What ``_waiting`` says of a run that waits, from its wait rows."""
+
     # A step's wait row carries on_timeout; a wait_for loop's does not.
-    pending = [wait for wait in _pending_waits(store, run_id) if "on_timeout" in wait[1]]
+    pending = [
+        (key, body)
+        for key, body in waits.items()
+        if body.get("status") == "pending" and "on_timeout" in body
+    ]
     if not pending:
         return None
-    _key, body = in_task_order(pending, stored_task(store, run_id)["steps"])[0]
+    _key, body = in_task_order(pending, steps())[0]
     on: dict[str, object] = {
         "step": str(body.get("name") or ""),
         "kind": "approval" if body.get("approval") else "wait",
