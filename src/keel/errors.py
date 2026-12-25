@@ -158,6 +158,13 @@ def install_hint(extra: str) -> str:
     )
 
 
+def is_key(text: str) -> bool:
+    """True when an error's ``text`` is the key it lost or found held, ``{run id}:{step}``, and
+    not a sentence: a run id and a step name can hold a space, but none follows the ``:``."""
+
+    return ":" in text and ": " not in text
+
+
 class LeaseHeld(KeelError):
     """This step already has a reserved row whose lease is still live.
 
@@ -195,7 +202,7 @@ class Fenced(KeelError):
     retryable = True
 
     def __str__(self) -> str:
-        if len(self.args) != 1 or not isinstance(self.args[0], str) or " " in self.args[0]:
+        if len(self.args) != 1 or not isinstance(self.args[0], str) or not is_key(self.args[0]):
             return super().__str__()
         return (
             f"{self.args[0]}: another worker now owns this step or run, so this worker stopped "
@@ -556,6 +563,8 @@ class BudgetExceeded(KeelError, RuntimeError):
     every field but ``window`` is None when the raise did not give it.
     """
 
+    # None as well on one a tool replays, which stored the error's JSON fields only.
+    provider_error: BaseException | None = None
     # The run whose call Keel refused (``keel.spend.caps.refused_for``). None for an error the
     # user's own code made, and for a stored one raised again.
     _keel_refused: Any = None
