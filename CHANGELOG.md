@@ -35,6 +35,7 @@ All notable changes to this project are recorded here. The format follows
   - A `COMMIT` that Postgres answers with `ROLLBACK`, since another store's or thread's statement had failed in the transaction, counted as stored. Keel now makes the write again where it can, and otherwise raises `StoreUnavailable`.
   - Still yours to do: run one run at a time on a connection, and while Keel writes on it, use it from no other thread. Keel cannot see a transaction that another thread of yours begins there at the same moment.
 - **A run that a cap stopped after its approval says so.** When the cap refused a `durable_tool` with `approval=` that is called outside a wrapped block, after the yes, `run_status` had no status and the report read `done`. The run now reads `failed`, with the cap as the reason, until a start with a higher cap goes on. The same holds for a tool with a `store=` of its own inside a block of the same run id.
+- **Two workers that make the same tool call with different arguments no longer share a result.** When both reached a `durable_tool` call of one run at the same moment, the late one got the first one's result, or its failure, for arguments it never sent, and no error. It now raises `StepMismatch`, as it does when it comes a moment later. A priced call that finds a stored failure this way also gives back what it reserved, which counted against the cap until its lease ran out.
 
 ### Changed
 
