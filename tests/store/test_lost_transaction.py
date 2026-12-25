@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -27,6 +28,8 @@ from keel.store.renewal import lock_wait_until
 from postgres_dsn import require_postgres
 
 psycopg = pytest.importorskip("psycopg")
+
+LEASE = timedelta(minutes=1)
 
 
 @pytest.fixture
@@ -192,7 +195,7 @@ def test_a_write_whose_commit_no_server_can_answer_for_is_not_run_again(
     _cut_once(monkeypatch, lambda text: text == "COMMIT", True)
     idem, key = Idempotency(store), f"kept-{time.time_ns()}"
     with pytest.raises(StoreUnavailable, match="landed is not known"):
-        idem.keep(key, {"n": 1})
+        idem.claim(key, LEASE)
 
 
 def _hold_the_write_lock() -> Any:
@@ -225,7 +228,7 @@ def test_one_wait_covers_the_whole_recovery_with_its_locks(
     began = time.monotonic()
     try:
         with pytest.raises(StoreUnavailable):
-            idem.keep(f"late-{time.time_ns()}", {"n": 1})
+            idem.claim(f"late-{time.time_ns()}", LEASE)
         # The lock is held for good, and its own limit is 20 seconds.
         assert time.monotonic() - began < 15
     finally:
@@ -318,7 +321,7 @@ def test_a_server_that_crashed_cannot_say_whether_a_commit_landed(
     monkeypatch.setattr(PgConnection, "_reconnect", reconnect)
     _cut_once(monkeypatch, lambda text: text == "COMMIT", True)
     with pytest.raises(StoreUnavailable, match="landed is not known"):
-        Idempotency(store).keep(f"crash-{time.time_ns()}", {"n": 1})
+        Idempotency(store).claim(f"crash-{time.time_ns()}", LEASE)
 
 
 class _Standby:
@@ -360,9 +363,9 @@ def test_a_write_waits_for_a_standby_that_is_not_promoted_yet(
     _cut(store._conn)
     if read_first:
         assert store.fetchall("SELECT 1 AS one")
-    idem.keep(key, {"n": 1})
+    assert idem.claim(key, LEASE).owner
     assert len(opened) == 4
-    assert idem.keep(key, {"n": 2}).value == {"n": 1}
+    assert not idem.claim(key, LEASE).owner
 
 
 def test_a_commit_lost_to_a_standby_has_an_unknown_outcome(
@@ -372,13 +375,13 @@ def test_a_commit_lost_to_a_standby_has_an_unknown_outcome(
     _promoted_after(monkeypatch, float("inf"))
     _cut_once(monkeypatch, lambda text: text == "COMMIT", True)
     with pytest.raises(StoreUnavailable, match="landed is not known"):
-        Idempotency(store).keep(f"standby-{time.time_ns()}", {"n": 1})
+        Idempotency(store).claim(f"standby-{time.time_ns()}", LEASE)
 
 
 def test_a_read_only_server_met_without_a_loss_raises_at_once(store: Store) -> None:
     store._conn._conn = _Standby(store._conn._conn)
     with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
-        Idempotency(store).keep(f"standby-{time.time_ns()}", {"n": 1})
+        Idempotency(store).claim(f"standby-{time.time_ns()}", LEASE)
 
 
 @pytest.mark.parametrize("bounded", [False, True])
@@ -398,7 +401,7 @@ def test_a_lost_commit_behind_a_held_lock_does_not_say_that_nothing_was_written(
     until = lock_wait_until(time.monotonic() + 1) if bounded else nullcontext()
     try:
         with pytest.raises(StoreUnavailable) as told, until:
-            Idempotency(store).keep(f"held-{time.time_ns()}", {"n": 1})
+            Idempotency(store).claim(f"held-{time.time_ns()}", LEASE)
     finally:
         holders[0].close()
     assert "landed is not known" in str(told.value)

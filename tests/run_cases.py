@@ -28,7 +28,6 @@ def _priced(
     reply=None,
     steps=None,
     parent_run_id=None,
-    llm=None,
 ):
     """A one-step ``write`` run that bills ``call_cost`` per call and counts calls in ``calls``."""
 
@@ -46,7 +45,6 @@ def _priced(
         account_cap=account_cap,
         lease_seconds=lease_seconds,
         parent_run_id=parent_run_id,
-        llm=llm,
     )
 
 
