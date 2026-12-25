@@ -5,7 +5,9 @@ The website includes ``docs/snippets/<name>.py`` as code and
 line ``::part <part>`` also gets ``<name>.<part>.out``: what it printed from
 that line to the next marker or ``::end``. Marker lines are left out of every file. Run
 ``python -m scripts.gen_snippet_outputs [NAME ...]`` from the repo root after changing
-a snippet. ``tests/docs/test_docs.py`` fails when a snippet exits
+a snippet or a text one prints. It runs a few snippets at a time, and leaves a file alone
+when only a clock time or a request id in it would change, so what ``git status`` shows
+afterwards is what to commit. ``tests/docs/test_docs.py`` fails when a snippet exits
 non-zero or prints something other than its committed ``.out`` file.
 """
 
@@ -17,10 +19,14 @@ import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SNIPPETS = ROOT / "docs" / "snippets"
+
+# Each snippet is a process that mostly waits: on a lease, a server, or its own children.
+WORKERS = 6
 
 _FIRST_AGENT = (str(SNIPPETS / "first_agent.py"),)
 _EMAIL = ("-m", "examples.email_agent")
@@ -195,23 +201,31 @@ def comparable(text: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Write every output, or only those named on the command line."""
+    """Write every output that changed, or only those named on the command line."""
 
     wanted = set(sys.argv[1:] if argv is None else argv)
     failed = False
+    todo = []
     for name in names():
         if wanted and name not in wanted:
             continue
         if missing(name):
             print(f"{name}: skipped, {missing(name)} is not installed", file=sys.stderr)
             continue
-        done = output(name)
+        todo.append(name)
+    with ThreadPoolExecutor(WORKERS) as pool:
+        finished = list(zip(todo, pool.map(output, todo), strict=True))
+    for name, done in finished:
         if done.returncode:
             failed = True
             print(f"{name}: exit {done.returncode}\n{done.stderr}", file=sys.stderr)
             continue
         for file_name, text in files(name, done.stdout).items():
             target = SNIPPETS / file_name
+            if target.exists() and comparable(target.read_text(encoding="utf-8")) == comparable(
+                text
+            ):
+                continue
             target.write_text(steady(text), encoding="utf-8")
             print(target.relative_to(ROOT))
     return 1 if failed else 0
