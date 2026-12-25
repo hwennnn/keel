@@ -1,7 +1,7 @@
 """Track the ``run()`` step a ``live_complete()`` call should charge, across threads.
 
 A model step that calls a function the caller passed as ``model=``, and a tool step in a
-process that has loaded ``live_complete``, wraps
+process that has loaded ``live_complete`` or loads it later, wraps
 ``Thread.__init__``, ``Thread._bootstrap_inner`` and ``ThreadPoolExecutor.submit`` once for
 the process. A thread started inside the step is stamped with it, so a ``live_complete()``
 on that thread is charged to the step, or refused, and is never charged to another ledger.
@@ -14,6 +14,7 @@ live call from it is refused. This module imports no provider client, because im
 
 import contextvars
 import os
+import sys
 import threading
 import types
 from collections.abc import Callable, Iterator
@@ -108,6 +109,8 @@ _TRY: ContextVar[LateTry | None] = ContextVar("keel_late_try", default=None)
 _PRICED_IN: ContextVar[LiveStep | None] = ContextVar("keel_priced_in", default=None)
 _HOOK = threading.Lock()
 _INHERIT = False
+# A tool step has run, so loading ``live_complete`` from here on wraps ``threading``.
+_WRAP_ON_LOAD = False
 
 
 def current() -> LiveStep | None:
@@ -211,6 +214,25 @@ def bind(step: LiveStep, *, install: bool = True) -> Token[LiveStep | None]:
     if install:
         install_thread_hook()
     return _CURRENT.set(step)
+
+
+def live_calls_loaded() -> bool:
+    """True when this process has loaded ``live_complete``.
+
+    When it has not, it keeps its own ``threading`` until it does: a tool's function is often
+    the first to import it, and starts its threads after that (``live_calls_load``).
+    """
+
+    global _WRAP_ON_LOAD
+    _WRAP_ON_LOAD = True
+    return "keel.llm.factory" in sys.modules
+
+
+def live_calls_load() -> None:
+    """``keel.llm.factory`` calls this as it loads."""
+
+    if _WRAP_ON_LOAD:
+        install_thread_hook()
 
 
 def _passes_on(step: LiveStep | None) -> bool:

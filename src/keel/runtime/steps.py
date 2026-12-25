@@ -15,7 +15,6 @@ import json
 import logging
 import math
 import os
-import sys
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -56,7 +55,14 @@ from keel.errors import (
     WaitTimedOut,
     not_undone,
 )
-from keel.llm.step_bind import LateTry, LiveStep, bind_late_try, current_late_try, reset_late_try
+from keel.llm.step_bind import (
+    LateTry,
+    LiveStep,
+    bind_late_try,
+    current_late_try,
+    live_calls_loaded,
+    reset_late_try,
+)
 from keel.llm.step_bind import bind as bind_live
 from keel.llm.step_bind import reset as reset_live
 from keel.ops.actions import RETRY_STARTED, decision_stands
@@ -1038,8 +1044,7 @@ def _tool_step(
             late_try=current_late_try(),
             tool=True,
         ),
-        # A process that has not loaded ``live_complete`` keeps its own ``threading``.
-        install="keel.llm.factory" in sys.modules,
+        install=live_calls_loaded(),
     )
     try:
         with (

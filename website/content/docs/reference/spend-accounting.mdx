@@ -141,6 +141,7 @@ The three SDK adapters do the same for the inner model's client. Pydantic AI's p
 
 - **A function that runs again calls the model again,** after a retry or a crash, and each call is charged. In a model step the stored reply comes back instead.
 - **Inside a `durable_tool` with `cost=`** the run is charged that tool's price, or what it notes with `note_tool_cost`. The model call itself goes to `KEEL_LEDGER_PATH`, so the run does not pay for it twice.
+- **On a thread the tool started before the process first imported `keel.llm.factory`** the call goes to `KEEL_LEDGER_PATH`. Import `live_complete` at the top of the module, or before the tool starts its threads.
 - **Outside a step nothing changes.** In a wrapped loop, a `durable_tool` of your own loop, or the `when=`, `until=`, `shows=` and `approval_when=` functions, `live_complete` is charged to `KEEL_LEDGER_PATH` and held to `KEEL_SPEND_CAP`, not to the run's cap.
 
 ## What a failed tool call costs
