@@ -31,6 +31,7 @@ from tests.support import empty_store, expire_spend, store_case
 
 from keel import (
     Policy,
+    Retry,
     ScriptedTurn,
     Step,
     durable_tool,
@@ -39,6 +40,7 @@ from keel import (
     run_report,
     run_status,
 )
+from keel._clock import with_retry_clock
 from keel.errors import BudgetExceeded, Fenced, LeaseHeld
 from keel.llm.factory import live_complete
 from keel.ops.tick import start_run
@@ -228,21 +230,32 @@ def test_a_held_model_call_inside_a_tool_is_no_outcome_of_it(
     assert start(run_id) == "ok"
 
 
-def test_tick_does_not_start_a_run_while_a_call_of_it_is_held(tmp_path: Path, backend: str) -> None:
+@pytest.mark.parametrize("ledger", ["same", "second"])
+def test_tick_does_not_start_a_run_while_a_call_of_it_is_held(
+    tmp_path: Path, backend: str, ledger: str
+) -> None:
     store, run_id = store_case(tmp_path, backend, "held-tick")
+    second = str(tmp_path / "spend.sqlite")
+    empty_store(second)
+    # Model calls are charged in the second database, and the refused tool in the run's store.
+    apart = Policy(spend_cap=5.0, ledger=second, tools=["crm"])
+    more: dict[str, Any] = {"policy": apart} if ledger == "second" else {}
     cap, sent = [0.5], [0]
 
     def out() -> Any:
         sent[0] += 1
-        return durable_tool(lambda: "paid", name="in", cost=0.6)()
+        return durable_tool(lambda: "paid", name="in", cost=0.6, system="crm")()
 
     def task(call: Any) -> None:
-        with _block(store, run_id, cap[0], task=run_id):
-            durable_tool(out, name="out")()
+        with _block(store, run_id, cap[0], task=run_id, **more):
+            durable_tool(out, name="out", system="crm")()
 
     with pytest.raises(BudgetExceeded):
         start_run({run_id: task}, run_id, run_id, store=store)
-    let_go = _hold(store, run_id, "tool:beside:0")
+    where = second if ledger == "second" else store
+    # The call of another run is no reason to wait.
+    _hold(where, f"{run_id}-other", "tool:beside:0")
+    let_go = _hold(where, run_id, "tool:beside:0")
     cap[0] = 5.0
     one = _tick(task, store, run_id)
     assert (one.outcome, "is held by another process" in one.detail) == ("skipped", True)
@@ -251,6 +264,70 @@ def test_tick_does_not_start_a_run_while_a_call_of_it_is_held(tmp_path: Path, ba
     let_go()
     assert _ticked(task, store, run_id) == ["done"]
     assert sent == [2]
+
+
+def test_the_fenced_of_another_run_is_the_tools_own_failure(tmp_path: Path, backend: str) -> None:
+    store, run_id = store_case(tmp_path, backend, "fenced-other")
+
+    def out() -> None:
+        raise Fenced(f"{run_id}-other:run")
+
+    with pytest.raises(Fenced), _block(store, run_id, 5.0):
+        durable_tool(out, name="out")()
+    assert _stored(store, run_id) == ["out:0"]
+
+
+@_KINDS
+def test_a_call_that_waits_for_its_retry_elsewhere_is_no_outcome_of_the_tool(
+    tmp_path: Path, backend: str, kind: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "held-retry")
+    empty_store(store)
+    asleep, go_on, tries = threading.Event(), threading.Event(), [0]
+    pin: dict[str, Any] = {"store": store, "run_id": run_id}
+
+    def flaky() -> str:
+        tries[0] += 1
+        if tries[0] == 1:
+            raise TimeoutError("again")
+        return "paid"
+
+    async def flaky_async() -> str:
+        return flaky()
+
+    fn: Any = flaky if kind == "sync" else flaky_async
+    now = [1_000_000.0]
+
+    def sleep(seconds: float) -> None:
+        asleep.set()
+        assert go_on.wait(30)
+        now[0] += seconds
+
+    clock = SimpleNamespace(time=lambda: now[0], sleep=sleep)
+    policy = with_retry_clock(Retry(max_attempts=3, backoff=5), clock)
+
+    def inner() -> Any:
+        return durable_tool(fn, name="in", retry=policy, **pin)()
+
+    other = threading.Thread(target=lambda: _go(inner))
+    other.start()
+    assert asleep.wait(30)
+
+    def out() -> Any:
+        return inner()
+
+    async def out_async() -> Any:
+        return await inner()
+
+    def outer() -> Any:
+        return durable_tool(out if kind == "sync" else out_async, name="out", **pin)()
+
+    with pytest.raises(LeaseHeld):
+        _go(outer)
+    assert not [key for key in _stored(store, run_id) if key.startswith("out:")]
+    go_on.set()
+    other.join(30)
+    assert _go(outer) == "paid"
 
 
 @pytest.mark.parametrize("call", ["current_model", "live_complete"])

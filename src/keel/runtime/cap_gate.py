@@ -199,9 +199,14 @@ def _check(
             probe.refused = f"{failed['message']} {said}"
             probe.refused += _UNSEEN if in_step or outside else ""
             raise StillOverCap(probe.refused)
-        if needs.get("apart") and ledger:
-            spend = opened.enter_context(open_readonly(ledger, schema=schema))
-        if not probe.passed and _is_held(reader, run_id):
+        stores = [reader]
+        if ledger:
+            # The model calls are held there, also when a tool, charged in the run's own store,
+            # was the one refused.
+            stores.append(opened.enter_context(open_readonly(ledger, schema=schema)))
+        if needs.get("apart"):
+            spend = stores[-1]
+        if not probe.passed and any(_is_held(one, run_id) for one in stores):
             probe.refused = (
                 f"a call of run {run_id} is held by another process, or by one that stopped "
                 f"less than a lease ago. {_NOTHING} The next tick after the lease ends goes on."
