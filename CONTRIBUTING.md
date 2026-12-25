@@ -21,7 +21,7 @@ install does not mix with another copy of the package:
 
 ```bash
 uv venv --seed
-uv pip install -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
+uv pip install --python .venv -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
 ```
 
 [uv](https://docs.astral.sh/uv/) does this in a few seconds, and its environments share
@@ -42,7 +42,7 @@ The agent SDKs (`pydantic-ai`, `langgraph`, `openai-agents`) are optional.
 install its extra as well:
 
 ```bash
-uv pip install -e ".[dev,serve,temporal,postgres,anthropic,otel,pydantic-ai,langgraph,openai-agents]"
+.venv/bin/pip install -e ".[dev,serve,temporal,postgres,anthropic,otel,pydantic-ai,langgraph,openai-agents]"
 ```
 
 No API key is required. Tests and the examples use a scripted
