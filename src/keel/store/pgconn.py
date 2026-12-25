@@ -473,10 +473,9 @@ class _Turn:
     between stores in several threads. Without turns the ``COMMIT`` of one would end the other's
     transaction, and neither could be told from the caller's.
 
-    The caller's is seen by the session's status, which reads as busy while a statement of
-    another thread runs. So a turn protects only a caller who is not using the connection
-    meanwhile: whatever Keel writes while the caller's code runs goes over a connection of its
-    own (``open_beside``).
+    The caller's is seen by the session's status, just before Keel's ``BEGIN``. Another thread
+    of theirs can begin one in between, which nothing here sees. So whatever Keel writes while
+    the caller's code runs goes over a connection of its own (``open_beside``).
     """
 
     def __init__(self, session: object) -> None:
@@ -497,8 +496,11 @@ class _Turn:
             if self._depth:
                 # The lock lets its own thread in again, and one PgConnection takes one turn.
                 raise RuntimeError(_NESTED)
-            # A lost session reads UNKNOWN. That is not this.
-            if raw.info.transaction_status in _IN_TRANSACTION:
+            # While another thread's statement runs the session reads ACTIVE, in a transaction or
+            # not, so this waits for its end, as the BEGIN would. A lost session reads UNKNOWN.
+            with raw.lock:
+                status = raw.info.transaction_status
+            if status in _IN_TRANSACTION:
                 raise CallersTransaction(_CALLERS)
         except BaseException:
             self._lock.release()

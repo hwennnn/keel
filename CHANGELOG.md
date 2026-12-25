@@ -31,7 +31,7 @@ All notable changes to this project are recorded here. The format follows
   - A tool that leaves its transaction open now fails its step, with an error that names the step. The tool ran, but its result is not stored, so the next start runs it again. End the transaction inside the tool.
   - A Keel write inside the transaction of another `Store` or `SpendLedger` on the same connection stored half of that one. It now raises `RuntimeError`. Writes from different threads take turns.
   - `Store.close` rolled your open transaction back. It now leaves it open, logs a warning, and does not put the session's settings back.
-  - Still yours to do: while Keel writes on the connection, use it from no other thread. Keel cannot always see a transaction that another thread of yours has open there.
+  - Still yours to do: while Keel writes on the connection, use it from no other thread. Keel cannot see a transaction that another thread of yours begins there at the same moment.
 
 ### Changed
 

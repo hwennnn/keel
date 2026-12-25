@@ -101,6 +101,35 @@ def test_a_keel_write_inside_the_callers_transaction_is_refused(
             call(keel)
 
 
+def test_a_transaction_of_another_thread_is_seen_while_its_statements_run(
+    pg_db: str, mine: Any
+) -> None:
+    began, stop = threading.Event(), threading.Event()
+
+    def busy() -> None:
+        mine.execute("BEGIN")
+        mine.execute("INSERT INTO public.mine VALUES (14)")
+        began.set()
+        while not stop.is_set():
+            mine.execute("SELECT pg_sleep(0.05)")
+        mine.execute("ROLLBACK")
+
+    with Store(pg_db, connection=mine) as store:
+        thread = threading.Thread(target=busy)
+        thread.start()
+        try:
+            assert began.wait(10)
+            for _ in range(10):
+                with pytest.raises(RuntimeError, match=THEIRS):
+                    _write(store)
+                # So that the next one meets a statement of theirs.
+                time.sleep(0.01)
+        finally:
+            stop.set()
+            thread.join(10)
+        assert _stored(pg_db) == []
+
+
 def test_a_callers_failed_transaction_is_left_to_them(pg_db: str, mine: Any) -> None:
     with Store(pg_db, connection=mine) as store:
         mine.execute("BEGIN")
@@ -406,11 +435,11 @@ def test_ctrl_c_at_the_end_of_a_write_frees_the_connection(
     class Interrupted(_Slots):
         __slots__ = ()
 
-        def execute(self, sql: Any, *args: Any) -> Any:
+        def execute(self, sql: Any, *args: Any, **options: Any) -> Any:
             if sql == command and armed:
                 armed.clear()
                 raise KeyboardInterrupt
-            return self.raw.execute(sql, *args)
+            return self.raw.execute(sql, *args, **options)
 
     armed: list[int] = []
     given = Interrupted(mine)
