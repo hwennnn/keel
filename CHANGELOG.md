@@ -12,7 +12,7 @@ All notable changes to this project are recorded here. The format follows
   - A hidden field that is new on each start, such as a `default_factory` id or a token rotated while the run waits, is now refused. Pass a fixed value, or leave the field out of the tool's arguments.
   - An approval of such a call that an earlier version asked, also one that was given but not used yet, is asked again once. One that was asked here is refused if you go back to 0.4.0.
   - An excluded field that holds a client object is refused with a `TypeError` that names it.
-  - A model with an extra field (`extra="allow"`) named like one of its own fields is refused in an approval: the approver could read one while the tool used the other.
+  - A model with an extra field (`extra="allow"`) named like one of its own fields, or like a property, method, class variable or private attribute its class defines, is refused in an approval: the approver could read one while the tool used the other.
   - All other calls keep the hash they have, and finished calls replay as before.
 
 ## 0.4.0 - 2026-12-25

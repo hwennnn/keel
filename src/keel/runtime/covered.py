@@ -46,6 +46,8 @@ _DEEP = 64
 # What ``canonical`` writes with its type, and a dump may write as its text or value alone.
 _WRITTEN = (enum.Enum, dt.date, dt.time, Decimal, uuid.UUID, PurePath)
 _FRESH: Any = object()
+# The packages whose classes a model inherits without its author defining anything.
+_LIBRARY = frozenset({"abc", "builtins", "pydantic", "pydantic_settings", "typing"})
 
 
 @dataclasses.dataclass
@@ -67,7 +69,7 @@ def look(value: object, where: str, *, refuse: bool = True) -> Look:
     """See the module. ``value`` has a plain form (``canonical(strict=True)``).
 
     A left-out value with no exact form raises ``NotCanonical``, unless ``refuse`` is False. A
-    model with an extra field named like one of its own raises ``TypeError``.
+    model with an extra field named like a field or attribute of its own raises ``TypeError``.
     """
 
     seen = Look(refuse)
@@ -275,29 +277,31 @@ def _fields(value: Any, where: str) -> dict[str, tuple[Any, Any, Any, str]] | No
     if dataclasses.is_dataclass(kind):
         own = getattr(kind, "__pydantic_fields__", {})
         hints = {name: field.annotation for name, field in own.items()} or _hints(kind)
+        names = [field.name for field in dataclasses.fields(value)]
+        extra = {}
+        if (getattr(kind, "__pydantic_config__", None) or {}).get("extra") == "allow":
+            # An input key that is no field is an attribute, which the dump leaves out.
+            extra = {name: one for name, one in vars(value).items() if name not in names}
         return {
             name: (_alias(own.get(name)) or name, getattr(value, name), hints.get(name), f".{name}")
-            for name in (field.name for field in dataclasses.fields(value))
-        }
+            for name in names
+        } | _extras(extra)
     held = getattr(value, "__dict__", {})
     if callable(getattr(value, "model_dump", None)) and hasattr(kind, "model_fields"):
         own = kind.model_fields
         extra = getattr(value, "__pydantic_extra__", None) or {}
-        for name in {*own, *map(_alias, own.values())} & {*extra}:
+        for name in {*own, *map(_alias, own.values()), *_defined(kind.__mro__)} & {*extra}:
             raise TypeError(
                 f"an approval is asked for {where}, a {_type_name(value)} with an extra field "
-                f"{name!r} beside its own field of that name. The approver could read one of "
-                "them while the tool uses the other, so nothing was asked. Leave the extra "
-                "field out."
+                f"{name!r} beside its own field or attribute of that name. The approver could "
+                "read one of them while the tool uses the other, so nothing was asked. Drop or "
+                "rename the extra field before the model is built."
             )
         return {
             name: (_alias(info) or name, held[name], getattr(info, "annotation", None), f".{name}")
             for name, info in own.items()
             if name in held
-        } | {
-            name: (name, item, None, f", extra {n}")
-            for n, (name, item) in enumerate(extra.items(), 1)
-        }
+        } | _extras(extra)
     if callable(getattr(value, "dict", None)) and hasattr(kind, "__fields__"):  # pydantic v1
         own = kind.__fields__
         return {
@@ -310,6 +314,27 @@ def _fields(value: Any, where: str) -> dict[str, tuple[Any, Any, Any, str]] | No
             for n, (name, item) in enumerate(held.items(), 1)
         }
     return None
+
+
+def _extras(extra: Mapping[str, Any]) -> dict[str, tuple[Any, Any, Any, str]]:
+    return {
+        name: (name, item, None, f", extra {n}") for n, (name, item) in enumerate(extra.items(), 1)
+    }
+
+
+@functools.lru_cache(maxsize=1024)
+def _defined(mro: tuple[type, ...]) -> frozenset[str]:
+    """What a model's own classes define beside fields: properties, methods, class variables and
+    private attributes. The tool reads those, not an extra field of the same name.
+
+    Pydantic's own names are left out: a payload may well have a key ``copy`` or ``json``.
+    """
+
+    names: set[str] = set()
+    for one in mro:
+        if one.__module__.partition(".")[0] not in _LIBRARY:
+            names.update(vars(one), getattr(one, "__private_attributes__", ()))
+    return frozenset(name for name in names if not name.startswith("__"))
 
 
 def _alias(info: Any) -> str | None:

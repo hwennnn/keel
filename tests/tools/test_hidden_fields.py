@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import html
 import json
 import sqlite3
@@ -12,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, ClassVar
 
 import pytest
 from pydantic import (
@@ -20,8 +21,10 @@ from pydantic import (
     ConfigDict,
     Field,
     PlainSerializer,
+    PrivateAttr,
     RootModel,
     SecretStr,
+    TypeAdapter,
     computed_field,
     field_serializer,
     model_serializer,
@@ -154,7 +157,9 @@ class Skips:
 
 
 class Keyed(BaseModel):
-    by_card: dict[Annotated[str, PlainSerializer(lambda key: "****")], Card]
+    by_card: dict[
+        Annotated[str, PlainSerializer(lambda key: key if key[0] == "[" else "****")], Card
+    ]
 
 
 class Text(BaseModel):
@@ -464,6 +469,78 @@ def test_an_extra_field_cannot_stand_in_for_a_real_one(name: str, make: Any) -> 
     assert _asked(Rich.model_validate({"to": "bob", "amountUsd": 1, "note": "x"}))["hidden"]
 
 
+@checked_dataclass(config=ConfigDict(extra="allow"))
+class OpenCard:
+    to: str
+
+
+class Labelled(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    kind: str = Field(default="", serialization_alias="type")
+
+
+class Cents(Labelled):
+    LIMIT: ClassVar[int] = 9999
+    cents: int
+    _spent: int = PrivateAttr(default=0)
+
+    @property
+    def amount(self) -> float:
+        return self.cents / 100
+
+    @functools.cached_property
+    def total(self) -> float:
+        return self.cents / 100
+
+    def pay(self) -> int:
+        return self.cents
+
+
+class CentsToo(Cents):
+    pass
+
+
+@pytest.mark.parametrize("name", ["amount", "total", "LIMIT", "pay", "_spent", "type"])
+@pytest.mark.parametrize("kind", [Cents, CentsToo])
+@pytest.mark.parametrize("make", [lambda one: one, lambda one: Send(to="a", client=[one])])
+def test_an_extra_field_cannot_stand_in_for_what_the_class_defines(
+    name: str, kind: Any, make: Any
+) -> None:
+    with pytest.raises(TypeError, match=f"extra field '{name}' beside its own"):
+        _asked(make(kind.model_validate({"cents": 999900, name: 5})))
+
+
+def test_an_extra_field_named_like_a_method_of_pydantic_is_shown() -> None:
+    honest = {"copy": 1, "json": "x", "schema": {"a": 2}, "note": "hi"}
+    asked = _asked(CentsToo.model_validate({"cents": 1, **honest}))
+    assert honest.items() <= asked["arguments"]["p"]["fields"].items()
+    assert "hidden" not in asked
+
+
+def test_an_extra_field_of_a_pydantic_dataclass_is_named_and_covered() -> None:
+    def ask(note: object) -> dict[str, Any]:
+        return _asked(TypeAdapter(OpenCard).validate_python({"to": "bob", "note": note}))
+
+    assert ask(1)["hidden"] == ["p, extra 1"]
+    assert "note" not in json.dumps(ask(1)["arguments"])
+    assert ask(1)["args_hash"] == ask(1)["args_hash"] != ask(2)["args_hash"]
+
+
+def test_no_two_hidden_values_of_a_call_share_a_hash() -> None:
+    """Each value is hashed once, by its id, so it must stay alive while the call is read."""
+
+    class Fresh:
+        def __init__(self, n: int) -> None:
+            self.n = n
+
+        def get_secret_value(self) -> list[int]:
+            return [self.n]  # a new list each time, freed right after
+
+    done: dict[int, tuple[object, Any]] = {}
+    forms = [whole(Fresh(n), "p", done, strict=True) for n in range(400)]
+    assert len({json.dumps(form) for form in forms}) == 400
+
+
 def _asked(value: object) -> dict[str, Any]:
     return tool_call_asked(lambda p: None, (value,), {}, "t", injected=(), secrets=[])
 
@@ -477,6 +554,9 @@ def test_a_place_never_holds_the_text_of_a_key() -> None:
     # A dict that has the label already keeps its own entry.
     held = _asked(Keyed(by_card={"1234501": Card(to="b", cvv="1")}))["arguments"]["p"]["fields"]
     assert held["by_card"] == {"****": {"to": "b"}, "[key 1]": HIDDEN}
+    two = Keyed(by_card={"12": Card(to="b", cvv="1"), "[key 1]": Card(to="c", cvv="1")})
+    held = _asked(two)["arguments"]["p"]["fields"]["by_card"]
+    assert held["[[key 1]]"] == HIDDEN and held["[key 1]"]["to"] == "c"
 
 
 def _page(store: str) -> str:
