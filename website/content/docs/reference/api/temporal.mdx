@@ -156,15 +156,17 @@ The `signal`, `approve` and `deny` signals store the same rows as
 because it can never apply is logged and dropped. A write that fails because the store is
 away is retried with backoff for as long as it takes: a store that is away for a minute
 loses no approval and no cancel. Any other failed write is retried `DELIVERY_TRIES`
-times, moved behind the other deliveries together with the later ones for the same step,
-and logged and dropped after `DEFER_LIMIT` rounds. `refused_decisions` lists each
-decision that was refused or dropped.
+times, moved behind the other deliveries together with the later ones for the same step
+or request, and logged and dropped after `DEFER_LIMIT` rounds. `refused_decisions`
+lists each decision that was refused or dropped.
 
 A `deny` that was refused or dropped, for any reason, holds back every later `approve`
 of the request it named: the workflow refuses that approve. One that named no request holds
 back every approve of its step, and one that named no step either, every approve of the
-run. The run waits on for a deny it can store. Someone who still wants to approve stores
-that outside the workflow (CLI, HTTP or Python) and sends `resume`.
+run. This needs every worker of the task queue on a Keel that does it: one on 0.4 or
+earlier lets the approve pass. The run waits on for a deny it can store. Someone who still
+wants to approve stores that outside the workflow (CLI, HTTP or Python) and sends
+`resume`.
 
 An `approve` or `deny` must name the request its person read
 (`Decision.request`); one without it is refused and dropped, also one sent before the run

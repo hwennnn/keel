@@ -115,10 +115,12 @@ done
 | A `Decision` built without `request`, or with no `step` or `by` | `TypeError` or `ValueError`, before anything is sent. |
 | An approve with no request id, such as an older client's | Refused. The run waits on, and a decision with the id goes through. |
 | A deny that Keel refuses or drops, for any reason | The run waits on, and every later approve of that request is refused. See below. |
+| A deny with the right request id and the name of a later step | Kept, and every later approve of that request is refused. |
+| An `approve` or `deny` signal with no payload | Refused, like one that names nothing. |
 | A decision whose request id is not asked yet | Kept until the run reaches its step. Refused there unless that step asks the same request. |
 | A decision that cannot be stored, for a reason other than an unreachable store | Tried again, before any later decision for the same step. After several rounds it is dropped, and the run waits on. |
 
-A Temporal signal gets no answer, so the sender does not see a refusal. Ask the workflow: its `refused_decisions` query lists the latest 50 refused or dropped decisions, every older deny, and why.
+A Temporal signal gets no answer, so the sender does not see a refusal. Ask the workflow: its `refused_decisions` query lists the latest 50 refused or dropped decisions, every older deny, and why. It keeps the first 300 characters of each text.
 
 ### A deny that was not stored still counts
 
@@ -126,6 +128,8 @@ No approve passes a deny that Keel could not store. The deny holds back every la
 
 - **To deny,** send the deny again with the request id. The run ends `denied`.
 - **To approve after all,** store the approve with `keel runs approve`, HTTP or Python, and send `resume`, as below.
+
+**Before you approve that way, read `refused_decisions`.** `keel runs show` prints the approval as pending and does not say that somebody denied it.
 
 A deny of an earlier request does not hold back an approve of the request the run asks now.
 
@@ -193,7 +197,17 @@ A run can wait on an approval for days, and you will deploy in the meantime.
 | A step renamed or removed that the run has stored work for | Its attempt raises `TaskChanged` and the workflow fails; the store is unchanged. Keep the old step list on the task queue until its parked runs finish, and deploy the new list under a new task name. |
 | A new Keel version | Replays its history through the new code when it wakes, so the new code must send the commands that history holds. A workflow parked by a pre-release build does not replay on this release: let it finish, or cancel it, before you move its task queue. Upgrade every worker on the task queue before you rely on something new. |
 
-You can update workers one by one, with old and new ones on the same task queue. A worker on Keel 0.4 or earlier cannot continue a workflow in which a newer one tried a failed decision again or held back an approve. The run does not fail: Temporal hands the work out again until a new worker takes it. Such a run may pause for a few minutes. The longer only old workers are up, the longer the pause between tries.
+You can update workers one by one, with old and new ones on the same task queue.
+
+**A deny is safe only when the last old worker is gone.** While a worker on Keel 0.4 or earlier is up, it may be the one that takes the deny. If it cannot store that deny, it lets a later approve pass, and the tool runs. Until then, check that a run you denied has ended `denied`. To see who is left, ask Temporal:
+
+```bash
+temporal task-queue describe --task-queue keel
+```
+
+It lists each worker that asked for work in the last few minutes, by default as `pid@host`. When only new ones are listed, the protection holds for every workflow, also for one that was open before the update.
+
+A worker on Keel 0.4 or earlier cannot continue a workflow in which a newer one refused a deny, held back an approve or tried a failed decision again. The run does not fail: Temporal hands the work out again until a new worker takes it. Such a run may pause for a few minutes. The longer only old workers are up, the longer the pause between tries.
 
 There is no rollback past a version a parked run has already woken under. Such a run can stay open without moving until a newer worker is back. Roll forward to a fix.
 

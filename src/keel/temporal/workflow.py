@@ -47,11 +47,12 @@ KEPT_LIMIT = 16
 # Refused decisions the ``refused_decisions`` query lists, the latest ones. An older deny is
 # listed too: it still holds back an approve.
 REFUSED_KEPT = 50
-# Patch ids. Each is asked only where the commands differ from Keel 0.4 and earlier, so another
-# history has no marker, and one that an earlier Keel recorded there replays as it ran.
-_KEPT_AGAIN = "keel-kept-decision-again"
-_STEP_ORDER = "keel-deferred-step-order"
-_DENY_HOLDS = "keel-refused-deny-holds"
+# Characters of each text of a refused decision that are kept: the list rides along too.
+REFUSED_TEXT = 300
+# Head of the patch ids (``RunWorkflow._as_now``). It is asked only where the commands differ from
+# Keel 0.4 and earlier, and when a deny is refused. So another history has no marker, and one that
+# an earlier Keel recorded there replays as it ran.
+_DECISIONS_KEPT = "keel-decisions-kept"
 # Why an approve was dropped after a deny that never reached the store.
 _DENIED_BEFORE = (
     "a deny of this request came first and could not be stored. Send the deny again. To approve "
@@ -188,6 +189,19 @@ class Decision:
                 raise ValueError(f"Decision {name} must be non-empty text")
 
 
+def _text(value: str | None) -> str:
+    """``value`` as a refused decision keeps it and as two are compared: trimmed and cut."""
+
+    return (value or "").strip()[:REFUSED_TEXT]
+
+
+def _go_together(one: Delivery, other: Delivery) -> bool:
+    """Whether the order of the two counts: they name the same step, or the same request."""
+
+    asked = _text(one.request)
+    return one.name == other.name or (bool(asked) and asked == _text(other.request))
+
+
 def _remembered(refused: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The latest ``REFUSED_KEPT`` of ``refused``, behind each older deny, the last of its kind."""
 
@@ -208,15 +222,17 @@ class RunWorkflow:
     because it can never apply is logged and dropped. A write that fails because the store is
     away is retried with backoff for as long as it takes: a store that is away for a minute
     loses no approval and no cancel. Any other failed write is retried ``DELIVERY_TRIES``
-    times, moved behind the other deliveries together with the later ones for the same step,
-    and logged and dropped after ``DEFER_LIMIT`` rounds. ``refused_decisions`` lists each
-    decision that was refused or dropped.
+    times, moved behind the other deliveries together with the later ones for the same step
+    or request, and logged and dropped after ``DEFER_LIMIT`` rounds. ``refused_decisions``
+    lists each decision that was refused or dropped.
 
     A ``deny`` that was refused or dropped, for any reason, holds back every later ``approve``
     of the request it named: the workflow refuses that approve. One that named no request holds
     back every approve of its step, and one that named no step either, every approve of the
-    run. The run waits on for a deny it can store. Someone who still wants to approve stores
-    that outside the workflow (CLI, HTTP or Python) and sends ``resume``.
+    run. This needs every worker of the task queue on a Keel that does it: one on 0.4 or
+    earlier lets the approve pass. The run waits on for a deny it can store. Someone who still
+    wants to approve stores that outside the workflow (CLI, HTTP or Python) and sends
+    ``resume``.
 
     An ``approve`` or ``deny`` must name the request its person read
     (``Decision.request``); one without it is refused and dropped, also one sent before the run
@@ -249,6 +265,9 @@ class RunWorkflow:
         # Decisions refused or dropped, for the ``refused_decisions`` query.
         self._refused = _remembered(req.refused)
         self._woken = False
+        # For ``_as_now``: how often it was asked, and whether the answer was yes.
+        self._asked = 0
+        self._marked = False
 
     @workflow.run
     async def run(self, req: RunRequest) -> RunOutcome:
@@ -294,12 +313,13 @@ class RunWorkflow:
     # A payload that is not a ``Decision`` (an older client's, with no request) still arrives as
     # a plain object: the worker refuses it, and ``refused_decisions`` lists it. Dropped while
     # decoding instead, it would leave no trace, and a history that holds one would not replay.
+    # So does one with no payload at all, which would otherwise fail every workflow task.
     @workflow.signal
-    def approve(self, decision: Decision | dict[str, Any]) -> None:
+    def approve(self, decision: Decision | dict[str, Any] | None = None) -> None:
         self._inbox.append(self._decision("approve", decision))
 
     @workflow.signal
-    def deny(self, decision: Decision | dict[str, Any]) -> None:
+    def deny(self, decision: Decision | dict[str, Any] | None = None) -> None:
         self._inbox.append(self._decision("deny", decision))
 
     @workflow.query
@@ -310,7 +330,21 @@ class RunWorkflow:
 
         return list(self._refused)
 
-    def _decision(self, kind: str, decision: Decision | dict[str, Any]) -> Delivery:
+    def _as_now(self) -> bool:
+        """Whether to do as this Keel does. False only while a history that an earlier Keel wrote
+        is replayed.
+
+        Temporal keeps the first answer to a patch id for the whole workflow. With one id, a
+        workflow in which an earlier Keel once took the old way would take it for good, so a no is
+        asked again under a new id. A yes leaves a marker, and no earlier Keel can go on from there.
+        """
+
+        if not self._marked:
+            self._asked += 1
+            self._marked = workflow.patched(f"{_DECISIONS_KEPT}-{self._asked}")
+        return self._marked
+
+    def _decision(self, kind: str, decision: Decision | dict[str, Any] | None) -> Delivery:
         if isinstance(decision, Decision):
             return self._delivery(
                 kind, decision.step, by=decision.by, note=decision.note, request=decision.request
@@ -330,27 +364,39 @@ class RunWorkflow:
 
         if item.kind not in ("approve", "deny"):
             return
+        if item.kind == "deny":
+            # A worker of an earlier Keel would let the next approve pass. It cannot go on with a
+            # workflow that has this marker, so Temporal waits for a worker that holds it back.
+            self._as_now()
         self._refused.append(
             {
                 "kind": item.kind,
-                "step": item.name,
-                "by": item.by,
-                "request": item.request,
-                "why": why,
+                "step": item.name[:REFUSED_TEXT],
+                "by": item.by[:REFUSED_TEXT],
+                "request": item.request and item.request[:REFUSED_TEXT],
+                "why": why[:REFUSED_TEXT],
             }
         )
         self._refused = _remembered(self._refused)
 
     def _denied(self, item: Delivery) -> bool:
-        """Whether ``item`` approves what a deny that never reached the store was for."""
+        """Whether ``item`` approves what a deny that never reached the store was for.
+
+        One that is kept for another step counts when it names the same request: a request
+        belongs to one step, so that deny has the wrong name. One kept for the same step is
+        stored before ``item``, in the order they were sent.
+        """
 
         if item.kind != "approve":
             return False
-        step, request = item.name.strip(), (item.request or "").strip()
+        step, request = _text(item.name), _text(item.request)
+        for kept in self._kept:
+            if kept.kind == "deny" and kept.name != item.name and _text(kept.request) == request:
+                return True
         for one in self._refused:
             if one["kind"] == "deny":
-                named = (one["request"] or "").strip()
-                if named == request if named else one["step"].strip() in ("", step):
+                named = _text(one["request"])
+                if named == request if named else _text(one["step"]) in ("", step):
                     return True
         return False
 
@@ -433,13 +479,14 @@ class RunWorkflow:
                     continue
                 # Behind the others: one failing item never blocks the ones after it.
                 rounds[id(item)] = tried
-                behind = [item]
-                if workflow.patched(_STEP_ORDER):
-                    # Those for the same step go with it, in the order they were sent: the
-                    # first decision wins, so an approve must not pass a deny sent before it.
-                    behind += [other for other in self._inbox if other.name == item.name]
-                    self._inbox = [other for other in self._inbox if other.name != item.name]
-                self._inbox += behind
+                with_it = [other for other in self._inbox if _go_together(item, other)]
+                if with_it and self._as_now():
+                    # Those for the same step or request go with it, in the order they were sent:
+                    # the first decision wins, so an approve must not pass a deny sent before it.
+                    self._inbox = [o for o in self._inbox if not _go_together(item, o)]
+                    self._inbox += [item, *with_it]
+                else:
+                    self._inbox.append(item)
 
     def _keep(self, item: Delivery) -> None:
         if len(self._kept) >= KEPT_LIMIT:
@@ -472,7 +519,7 @@ class RunWorkflow:
             taken = taken or settled == _STORED
             if settled not in (_EARLY, _DEFERRED):
                 continue
-            if not workflow.patched(_KEPT_AGAIN):
+            if not self._as_now():
                 # Replaying a history of an earlier Keel, which lost the decision here.
                 workflow.logger.warning("%s for %r was not delivered", item.kind, item.name)
                 self._refuse(item, "not delivered")
@@ -492,7 +539,7 @@ class RunWorkflow:
         """
 
         # Asked only here, so a history in which an earlier Keel stored the approve replays.
-        if self._denied(item) and workflow.patched(_DENY_HOLDS):
+        if self._denied(item) and self._as_now():
             workflow.logger.warning("%s for %r came after a deny: refused", item.kind, item.name)
             self._refuse(item, _DENIED_BEFORE)
             return _DROPPED_ITEM
