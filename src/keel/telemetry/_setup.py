@@ -29,13 +29,14 @@ def install(
     spans: Collection[str],
     store: str | os.PathLike[str] | None,
 ) -> None:
+    from keel import __version__
+
     unknown = sorted(set(spans) - set(_otel.SPAN_KINDS))
     if unknown:
         raise ValueError(f"spans may hold {', '.join(_otel.SPAN_KINDS)}, not {unknown[0]!r}")
     capture = _capture(capture_content)
-    version = _version()
-    tracer = (tracer_provider or trace.get_tracer_provider()).get_tracer(n.SCOPE, version)
-    meter = (meter_provider or metrics.get_meter_provider()).get_meter(n.SCOPE, version)
+    tracer = (tracer_provider or trace.get_tracer_provider()).get_tracer(n.SCOPE, __version__)
+    meter = (meter_provider or metrics.get_meter_provider()).get_meter(n.SCOPE, __version__)
     gauges = StoreGauges(meter, [] if store is None else [os.fspath(store)])
     hooks.install(
         _otel.Exporter(
@@ -62,12 +63,3 @@ def _capture(asked: bool | str | None) -> str | None:
     if asked == "json":
         return "json"
     raise ValueError(f"capture_content must be True, False or 'json', not {asked!r}")
-
-
-def _version() -> str:
-    try:
-        from importlib.metadata import version
-
-        return version("keel-runtime")
-    except Exception:
-        return ""

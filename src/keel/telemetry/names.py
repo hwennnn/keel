@@ -28,14 +28,12 @@ AGENT_ROOT = "gen_ai.agent.invocation.root"
 CONVERSATION = "gen_ai.conversation.id"
 REQUEST_MODEL = "gen_ai.request.model"
 REQUEST_MAX_TOKENS = "gen_ai.request.max_tokens"
-RESPONSE_MODEL = "gen_ai.response.model"
 RESPONSE_ID = "gen_ai.response.id"
 FINISH_REASONS = "gen_ai.response.finish_reasons"
 INPUT_TOKENS = "gen_ai.usage.input_tokens"
 OUTPUT_TOKENS = "gen_ai.usage.output_tokens"
 TOOL_NAME = "gen_ai.tool.name"
 TOOL_TYPE = "gen_ai.tool.type"
-TOOL_CALL_ID = "gen_ai.tool.call.id"
 ERROR_TYPE = "error.type"
 # Content, written only when content capture is on.
 INPUT_MESSAGES = "gen_ai.input.messages"
@@ -62,7 +60,6 @@ CHAT_ATTRIBUTES = frozenset(
         CONVERSATION,
         REQUEST_MODEL,
         REQUEST_MAX_TOKENS,
-        RESPONSE_MODEL,
         RESPONSE_ID,
         FINISH_REASONS,
         INPUT_TOKENS,
@@ -78,18 +75,12 @@ TOOL_ATTRIBUTES = frozenset(
         OPERATION,
         TOOL_NAME,
         TOOL_TYPE,
-        TOOL_CALL_ID,
         CONVERSATION,
         ERROR_TYPE,
         TOOL_ARGUMENTS,
         TOOL_RESULT,
     }
 )
-REQUIRED = {
-    OP_AGENT: frozenset({OPERATION}),
-    OP_CHAT: frozenset({OPERATION, PROVIDER}),
-    OP_TOOL: frozenset({OPERATION, TOOL_NAME}),
-}
 CONTENT_ATTRIBUTES = frozenset(
     {INPUT_MESSAGES, OUTPUT_MESSAGES, SYSTEM_INSTRUCTIONS, TOOL_ARGUMENTS, TOOL_RESULT}
 )

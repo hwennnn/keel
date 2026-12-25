@@ -352,10 +352,9 @@ class Exporter:
         if isinstance(path, str) and path != ":memory:":
             self.on_store(path, getattr(store, "schema", None))
 
-    def content(self, key: str, value: Any) -> Any:
+    def content(self, value: Any) -> Any:
         """A content attribute's value: structured, or JSON text when asked for."""
 
-        del key
         if self.capture == "json":
             return json.dumps(value, default=str)
         return value
@@ -632,17 +631,17 @@ class _ModelScope(_Live):
         if self.request is not None:
             system, history = _content.input_messages(getattr(self.request, "messages", ()))
             if system:
-                attributes[n.SYSTEM_INSTRUCTIONS] = out.content(n.SYSTEM_INSTRUCTIONS, system)
-            attributes[n.INPUT_MESSAGES] = out.content(n.INPUT_MESSAGES, history)
+                attributes[n.SYSTEM_INSTRUCTIONS] = out.content(system)
+            attributes[n.INPUT_MESSAGES] = out.content(history)
         elif self.prompt:
             said = _content.prompt(self.prompt)
-            attributes[n.INPUT_MESSAGES] = out.content(n.INPUT_MESSAGES, said)
+            attributes[n.INPUT_MESSAGES] = out.content(said)
         if completion is not None:
             replied = _content.output_messages(completion)
-            attributes[n.OUTPUT_MESSAGES] = out.content(n.OUTPUT_MESSAGES, replied)
+            attributes[n.OUTPUT_MESSAGES] = out.content(replied)
         elif isinstance(self.fields.get("value"), Mapping) and "text" in self.fields["value"]:
             replied = _content.reply(self.fields["value"]["text"])
-            attributes[n.OUTPUT_MESSAGES] = out.content(n.OUTPUT_MESSAGES, replied)
+            attributes[n.OUTPUT_MESSAGES] = out.content(replied)
 
     def _measure(self, seconds: float, tokens_in: int, tokens_out: int, failed: str | None) -> None:
         out = self.out
@@ -709,11 +708,11 @@ class _ToolScope(_Live):
                 for args, kwargs in self.arguments:
                     if args or kwargs:
                         packed = _content.arguments(args, kwargs)
-                        attributes[n.TOOL_ARGUMENTS] = out.content(n.TOOL_ARGUMENTS, packed)
+                        attributes[n.TOOL_ARGUMENTS] = out.content(packed)
                 for key in ("result", "value"):
                     if key in self.fields and exc is None:
                         shown = _content.value(self.fields[key])
-                        attributes[n.TOOL_RESULT] = out.content(n.TOOL_RESULT, shown)
+                        attributes[n.TOOL_RESULT] = out.content(shown)
                         break
             measured: dict[str, Any] = {n.TOOL_NAME: self.name, n.TOOL_TYPE: "function"}
             if self.task:
@@ -739,13 +738,9 @@ class _ToolScope(_Live):
 
 
 def _histogram(meter: Meter, name: str, unit: str, buckets: tuple[float, ...]) -> Any:
-    try:
-        return meter.create_histogram(
-            name, unit=unit, explicit_bucket_boundaries_advisory=list(buckets)
-        )
-    except TypeError:
-        # An API older than the advisory parameter.
-        return meter.create_histogram(name, unit=unit)
+    return meter.create_histogram(
+        name, unit=unit, explicit_bucket_boundaries_advisory=list(buckets)
+    )
 
 
 def _text(value: object) -> str:
