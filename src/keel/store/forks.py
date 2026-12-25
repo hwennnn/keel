@@ -72,6 +72,17 @@ class StoreLock:
 
         self._reopen = weakref.WeakMethod(reopen)
 
+    @contextmanager
+    def within(self, seconds: float) -> Iterator[bool]:
+        """Hold the lock, or yield False when another thread holds it for ``seconds``."""
+
+        got = self._lock.acquire(timeout=seconds)
+        try:
+            yield got
+        finally:
+            if got:
+                self._lock.release()
+
     def forked(self) -> bool:
         """True in a child ``os.fork`` made after this lock was made, until the child reopens."""
 

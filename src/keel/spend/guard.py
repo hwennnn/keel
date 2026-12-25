@@ -202,8 +202,6 @@ IMAGE_TOKENS = 5_000
 # The ``type`` of a content block that holds a picture, in the Messages, Chat Completions and
 # Responses APIs.
 _PICTURES = frozenset({"image", "image_url", "input_image"})
-# A block or a message: its keys are the API's own words, not text the model reads.
-_ENVELOPE = ("type", "role")
 
 
 def estimate_payload_tokens(payload: object) -> int:
@@ -241,7 +239,9 @@ def _sized(value: object, depth: int) -> tuple[int, int]:
         kind = value.get("type")
         if isinstance(kind, str) and kind in _PICTURES:
             return 0, 1
-        named = not any(isinstance(value.get(word), str) for word in _ENVELOPE)
+        # A block has a ``type`` and a message a ``role``: their keys are the API's own words,
+        # not text the model reads.
+        named = not (isinstance(kind, str) or isinstance(value.get("role"), str))
         for key, item in value.items():
             more, seen = _sized(item, depth + 1)
             chars += more + (len(str(key)) if named else 0)
