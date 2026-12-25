@@ -27,6 +27,7 @@ from pathlib import Path
 
 from keel import (
     App,
+    BudgetExceeded,
     MissingExtra,
     MissingProviderConfig,
     Step,
@@ -237,9 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         result = app.run(args.run_id)
-    except Exception as exc:
-        if type(exc).__name__ != "BudgetExceeded":
-            raise
+    except BudgetExceeded:
         status = run_status(args.store, args.run_id, spend_cap=cap)
         print("stopped")
         print(

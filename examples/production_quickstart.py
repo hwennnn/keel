@@ -50,7 +50,6 @@ TASKS = tasks("prod.sqlite")
 # endregion
 
 
-# region offline
 async def run_offline(store: str) -> dict:
     """Start ``email-ana``, approve it once it parks, and return its outputs.
 
@@ -76,9 +75,6 @@ async def run_offline(store: str) -> dict:
             outcome = await handle.result()
     assert outcome.status == "done"
     return dict(table["follow_up"].run("email-ana").outputs)
-
-
-# endregion
 
 
 def main() -> int:

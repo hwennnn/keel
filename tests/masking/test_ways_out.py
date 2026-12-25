@@ -408,7 +408,7 @@ def test_a_task_that_raises_with_the_tenant_secret_logs_it_redacted(
         shown = page(f"{base}/runs/s-1", status=None)
 
     log = "".join(seen) + capsys.readouterr().err
-    assert "keel serve: InternalError" in log
+    assert "keel serve: run s-1: InternalError" in log
     assert REDACTED in log
     for text in (log, str(body), shown, store_text(store)):
         assert token not in text

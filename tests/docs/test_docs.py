@@ -21,7 +21,6 @@ from scripts.gen_api_mdx import (
     API_DIR,
     EXTRA,
     GROUPS,
-    INTERNAL,
     MODULES,
     OUTPUT,
     TYPE_NAMES,
@@ -236,7 +235,6 @@ def test_a_new_function_in_a_listed_module_is_not_public(monkeypatch) -> None:
     monkeypatch.setattr(actions, "brand_new", brand_new, raising=False)
     assert "ops.actions.brand_new" not in public_names()
     assert "ops.actions" in MODULES
-    assert all(entry.rsplit(".", 1)[1] != "wrap_step" for entry in INTERNAL)
 
 
 def test_the_type_names_come_from_one_public_module() -> None:

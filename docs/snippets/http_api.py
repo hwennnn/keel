@@ -1,7 +1,7 @@
 """Send the HTTP pages' requests to a real ``keel serve`` and print each response.
 
-The server runs the ``greet`` task from ``my_tasks.py``. Each ``::part`` is one
-response on the HTTP API page or the operator service guide.
+The server runs the tasks in ``my_tasks.py``. Each ``::part`` is one response on the
+HTTP API page.
 """
 
 import json
@@ -73,8 +73,6 @@ if __name__ == "__main__":
         retry = {"step": "answer", "by": "dana", "note": "new prompt"}
         request(base, "retry", "POST", "/runs/greet-1/retry", retry)
         request(base, "status-queued", "GET", "/runs/greet-1")
-        request(base, "start-again", "POST", "/runs", start)
-        request(base, "status-again", "GET", "/runs/greet-1")
         request(
             base,
             "start-review",
