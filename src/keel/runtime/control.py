@@ -632,18 +632,32 @@ def stored_cap(store: StoreLike, run_id: str) -> float | None:
     run = run_id.strip()
     reader, owned = _borrow(store, who="stored_cap")
     try:
-        for key in (f"{run}:wrap_cap", f"{run}:spend_cap"):
-            cap = cap_mark(reader, key)
-            if cap is not None:
-                return cap
-        # Every run() start stores {run}:spend_cap, a run given no cap included, and that cap
-        # stands: a plain wrapper charging the same run holds only its own calls to its cap.
-        if _one(reader, _RESULT, (f"{run}:spend_cap",)) is None:
-            return cap_mark(reader, f"{run}:wrapped_cap")
-        return None
+        return stored_caps(reader, (run,))[run]
     finally:
         if owned:
             reader.close()
+
+
+def stored_caps(reader: Reader, runs: Sequence[str]) -> dict[str, float | None]:
+    """``stored_cap`` of each of ``runs``, from one statement."""
+
+    keys = [f"{run}:{kind}" for run in runs for kind in ("wrap_cap", "spend_cap", "wrapped_cap")]
+    marks = ", ".join("?" for _ in keys)
+    sql = f"SELECT key, result FROM idempotency WHERE key IN ({marks})"
+    caps = {
+        str(row["key"]): _cap_amount(_row_body(row["result"]) or {})
+        for row in _many(reader, sql, tuple(keys))
+    }
+
+    def of(run: str) -> float | None:
+        for key in (f"{run}:wrap_cap", f"{run}:spend_cap"):
+            if caps.get(key) is not None:
+                return caps[key]
+        # Every run() start stores {run}:spend_cap, a run given no cap included, and that cap
+        # stands: a plain wrapper charging the same run holds only its own calls to its cap.
+        return None if f"{run}:spend_cap" in caps else caps.get(f"{run}:wrapped_cap")
+
+    return {run: of(run) for run in runs}
 
 
 _RESULT = "SELECT result FROM idempotency WHERE key = ?"
