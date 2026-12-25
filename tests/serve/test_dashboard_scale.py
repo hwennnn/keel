@@ -2,7 +2,7 @@
 
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -12,8 +12,11 @@ import pytest
 from tests.serve_support import _exchange, _served
 
 from keel import RunSuspended, Step, list_runs, run
+from keel.ops.cli import main
+from keel.ops.health import check_health
 from keel.ops.overview import detail, scan, search
 from keel.ops.pause import pause_run
+from keel.ops.tick import _startable, ready_runs
 from keel.serve.page import LIST_LIMIT, overview_lines
 from keel.store.readonly import ReadStore, open_readonly
 from keel.testing import fake_clock
@@ -259,6 +262,44 @@ def test_a_brief_scan_asks_no_more_of_a_large_store_than_of_a_small_one(
         scan(reader, now=noon)
     # A full scan asks for each run on its own.
     assert sum(one is reader for one in asked) > RUNS
+
+
+def test_looking_at_every_run_asks_no_more_of_a_large_store_than_of_a_small_one(
+    big: tuple[str, str, datetime],
+    asked: list[ReadStore],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``list_runs``, what ``tick`` starts, the health check and ``keel runs list --limit``."""
+
+    _base, store, noon = big
+    small = str(tmp_path / "small.sqlite")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("KEEL_TOOL_ALLOW", raising=False)
+        patch.delenv("KEEL_POLICY", raising=False)
+        with fake_clock(noon):
+            _seed(small, range(3))
+
+    def health(path: str) -> None:
+        with open_readonly(path) as reader:
+            check_health(reader)
+
+    looks: dict[str, Callable[[str], object]] = {
+        "list_runs": list_runs,
+        "ready_runs": ready_runs,
+        "tick": lambda path: _startable(path, None),
+        "health": health,
+        "runs list": lambda path: main(["list", "--limit", "3", "--store", path]),
+    }
+    for name, look in looks.items():
+        counts = []
+        for path in (small, store):
+            asked.clear()
+            look(path)
+            counts.append(len(asked))
+        # ``runs list`` prints three runs of each store and reads those in full.
+        assert counts[1] == counts[0] < 60, (name, counts)
+    capsys.readouterr()
 
 
 def test_a_page_of_a_store_this_size_reads_only_the_runs_it_shows(

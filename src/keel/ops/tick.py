@@ -13,10 +13,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from keel.api import RunResult
-from keel.errors import BudgetExceeded, Fenced, HoldLost, LeaseHeld
+from keel.errors import BudgetExceeded, Fenced, ForkedStore, HoldLost, LeaseHeld
+from keel.ops.all_views import all_views
 from keel.ops.health import record_tick
 from keel.ops.pause import is_paused
-from keel.ops.readmodel import all_run_ids
 from keel.runtime.cap_gate import probing
 from keel.runtime.control import (
     HOST_TEMPORAL,
@@ -26,8 +26,6 @@ from keel.runtime.control import (
     recorded_task,
     recorded_tenant,
     stopped_by_cap,
-    stored_task,
-    view_run,
 )
 from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained
@@ -37,6 +35,7 @@ from keel.runtime.queue import drop as drop_job
 from keel.runtime.run import App
 from keel.runtime.tasks import (
     Call,
+    Task,
     TaskTable,
     call_task,
     check_app_stores,
@@ -79,9 +78,9 @@ def ready_runs(
 
     found: list[tuple[str, str]] = []
     with open_readonly(store, schema=schema) as reader:
-        for run_id in all_run_ids(reader):
-            if view_run(reader, run_id).ready:
-                found.append((run_id, stored_task(reader, run_id)["name"]))
+        for run_id, (view, task, _waits) in all_views(reader).items():
+            if view.ready:
+                found.append((run_id, task["name"]))
     return found
 
 
@@ -108,15 +107,13 @@ def _startable(
 
     found: list[tuple[str, str, bool, str]] = []
     with open_readonly(store, schema=schema) as reader:
-        for run_id in all_run_ids(reader):
-            view = view_run(reader, run_id)
+        for run_id, (view, task, _waits) in all_views(reader).items():
             if view.held_by_pause:
                 # Listed so tick says why it did not start the run (``keel.ops.pause``).
-                found.append((run_id, stored_task(reader, run_id)["name"], False, view.paused))
+                found.append((run_id, task["name"], False, view.paused))
                 continue
             capped = view.status == "failed" and stopped_by_cap(view.failed) and not view.paused
             if view.ready or capped:
-                task = stored_task(reader, run_id)
                 owned = _TEMPORAL_OWNS.format(run=run_id) if _temporal(task) else ""
                 found.append((run_id, task["name"], not view.ready, owned))
     return found
@@ -206,8 +203,9 @@ def tick(
     anything else is ``error`` and does not stop the others. A run a Temporal workflow
     drives is ``skipped`` too, and ``detail`` says to send the workflow its ``resume``
     signal: its worker starts every attempt, and a start here would leave the workflow
-    ``RUNNING``. A store that does not exist
-    yet has no ready runs. Each store read is stamped with the time, for ``keel runs
+    ``RUNNING``. A child process that a task forks and that leaves the task gets its own
+    error, or ``ForkedStore`` when it has none: it starts no other run. A store that does not
+    exist yet has no ready runs. Each store read is stamped with the time, for ``keel runs
     health`` and the dashboard to tell a stalled ``tick``.
     """
 
@@ -253,6 +251,30 @@ def tick(
     return done
 
 
+def _forked(parent: int) -> tuple[type[BaseException], ...]:
+    """What an ``except`` in ``parent``'s start catches first: everything in a child, else nothing.
+
+    A child ``os.fork`` made inside a task unwinds through the start with the parent's run and
+    job. Both are the parent's, so the child writes neither and gets its error as it raised it.
+    """
+
+    return () if os.getpid() == parent else (BaseException,)
+
+
+def _start(entry: Task, call: Call, parent: int) -> RunResult:
+    """``call_task``, which only ``parent`` comes back from: a child would go on as ``tick``."""
+
+    result = call_task(entry, call)
+    if os.getpid() != parent:
+        raise ForkedStore(
+            "this process was forked inside a task that tick started, and came back from that "
+            "task. The run and the rest of the tick are the parent's, so tick stops here and "
+            "wrote nothing for the run. End the child inside the task, with os._exit(), or "
+            'start it with multiprocessing\'s "spawn" or "forkserver" method.'
+        )
+    return result
+
+
 def _start_ready(
     tasks: TaskTable,
     run_id: str,
@@ -294,13 +316,16 @@ def _start_ready(
     # job's, so the job goes with it once the run has stopped for good, as a worker drops it.
     job = job_view(store, run_id, schema=schema)
     note = ""
+    parent = os.getpid()
     try:
         if capped:
             # The task's run(), or the block of the wrapper a task function opens, checks the
             # caps before it claims the run (``cap_gate``).
             with probing(run_id) as probe:
                 try:
-                    result = call_task(entry, call)
+                    result = _start(entry, call, parent)
+                except _forked(parent):
+                    raise
                 except BudgetExceeded as over:
                     if probe.refused:
                         return Ticked(run_id, name, "skipped", probe.refused)
@@ -312,7 +337,9 @@ def _start_ready(
                 return Ticked(run_id, name, "skipped", probe.refused)
             note = probe.note
         else:
-            result = call_task(entry, call)
+            result = _start(entry, call, parent)
+    except _forked(parent):
+        raise
     except LeaseHeld:
         return Ticked(run_id, name, "skipped", "another process holds this run")
     except Fenced:
@@ -368,8 +395,11 @@ def _start_queued(
 
     with open_readonly(store, schema=schema) as reader:
         fence = fence_number(reader, run_id)
+    parent = os.getpid()
     try:
-        result = call_task(entry, call)
+        result = _start(entry, call, parent)
+    except _forked(parent):
+        raise
     except LeaseHeld:
         return Ticked(run_id, name, "skipped", "another process holds this run")
     except (Fenced, HoldLost, Drained):

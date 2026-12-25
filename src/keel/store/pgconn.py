@@ -5,6 +5,11 @@ second connection waits and then sees the first commit. The lock is keyed by the
 so two stores in one database write without waiting for each other. Rows index by
 column name, and an insert's identity comes back as ``lastrowid``.
 
+Each transaction names its isolation, ``read committed``, so that its statements see what was
+committed while it waited for the lock. In ``repeatable read`` or ``serializable``, which a
+database, a role or a caller's session may have as its default, they would see the store as it
+was before the wait, and a cap would not count what others reserved meanwhile.
+
 A writer that stops inside its transaction (a stopped process, a long pause, a frozen VM)
 would hold that lock with no end, and every other writer would wait for it. So each session
 sets ``idle_in_transaction_session_timeout``: Postgres ends a transaction left idle that long
@@ -768,7 +773,8 @@ class PgConnection:
         try:
             # One round trip: the wait is bounded for the locks only, not the statements after.
             opened = self._conn.execute(
-                f"BEGIN; SET LOCAL lock_timeout = '{_ms(wait)}'; {locks}; "
+                "BEGIN ISOLATION LEVEL READ COMMITTED; "
+                f"SET LOCAL lock_timeout = '{_ms(wait)}'; {locks}; "
                 "SET LOCAL lock_timeout TO DEFAULT"
                 + ("" if schema_lock is not None else "; SELECT txid_current()::text")
             )
