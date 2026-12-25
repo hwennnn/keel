@@ -76,6 +76,7 @@ from keel.store.dialect import (
     KEY_STARTS,
     existing_store,
     is_postgres,
+    missing_relation,
     prefix_range,
     shown_store,
     store_path,
@@ -83,7 +84,7 @@ from keel.store.dialect import (
 from keel.store.events import Event, EventLog
 from keel.store.names import resolve_schema
 from keel.store.patience import rerun
-from keel.store.readonly import ReadStore
+from keel.store.readonly import ReadStore, open_readonly
 from keel.store.types import Conn
 
 DECISIONS = ("approve", "deny")
@@ -1047,9 +1048,6 @@ def _waiting_requests(
 ) -> list[PendingApproval]:
     """Every request ``run_id`` waits on, its call (``arguments``, ``reads``, ``shows``) passed
     through ``masked``, which may add how many values it hid (``masked``)."""
-
-    from keel.store.dialect import missing_relation
-    from keel.store.readonly import open_readonly
 
     run = check_run_id(run_id)
     path = existing_store(store, "pending_approvals")
