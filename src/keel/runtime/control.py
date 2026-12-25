@@ -1406,12 +1406,13 @@ def mark_failed(
 
 
 def write_cap_stop(conn: Conn, run: str, over: BudgetExceeded, now: str, message: str) -> None:
-    """Store a cap's refusal of a call outside a block, if the run stands at a wait.
+    """Store a cap's refusal of a call outside a block, if the run waited, as for an approval.
 
-    Nothing else says why such a run stopped, and the start that takes the answer drops the mark.
+    Nothing else says why such a run stopped. The start that takes the answer drops the mark, and
+    so does the first paid call that fits the cap (``OldStop``).
     """
 
-    if _pending_wait(conn, run):
+    if _wait_rows(ConnReader(conn), run):
         write_failed(conn, run, type(over).__name__, now, message=message, cap=over._stop())
 
 

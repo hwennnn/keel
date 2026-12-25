@@ -7,6 +7,7 @@ cap goes on. The stop an earlier start left is dropped by the first call that fi
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import os
@@ -33,8 +34,10 @@ from keel import (
     durable_tool,
     note_tool_cost,
     pending_approvals,
+    render_report,
     retry_from,
     run,
+    run_report,
     run_status,
     signal,
     wait_for,
@@ -723,6 +726,44 @@ def _stopped_outside_a_block(tmp_path: Path, backend: str, name: str) -> tuple[s
         _outside_a_block(store, run_id, 0.5)
     assert (_stored(store, run_id), _stopped(store, run_id)) == ([], ("failed", True))
     return store, run_id
+
+
+@pytest.mark.parametrize("beside", [False, True], ids=["alone", "beside-a-block"])
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_a_cap_stop_after_the_yes_is_on_the_run_until_a_higher_cap_takes_it_on(
+    tmp_path: Path, backend: str, kind: str, beside: bool
+) -> None:
+    # ``beside``: the tool is called in a block of the same run id in another store.
+    store, run_id = store_case(tmp_path, backend, "after-the-yes")
+    other = str(tmp_path / "block.sqlite")
+
+    async def pay_async() -> str:
+        return "paid"
+
+    def start(cap: float) -> Any:
+        tool = durable_tool(
+            (lambda: "paid") if kind == "sync" else pay_async,
+            name="pay",
+            store=store,
+            run_id=run_id,
+            cost=0.6,
+            spend_cap=cap,
+            approval="review",
+        )
+        with _block(other, run_id, 5.0) if beside else contextlib.nullcontext():
+            return _go(tool)
+
+    with pytest.raises(RunSuspended):
+        start(0.5)
+    [asked] = pending_approvals(store, run_id)
+    approve(store, run_id, asked["step"], by="ops", request=asked["request"])
+    with pytest.raises(BudgetExceeded):
+        start(0.5)
+    assert _stopped(store, run_id) == ("failed", True)
+    assert "exceeds the spend cap" in render_report(run_report(store, run_id))
+    assert start(1.0) == "paid"
+    assert not run_status(store, run_id).stopped_by_cap
+    assert run_status(store, run_id).status != "failed"
 
 
 def test_an_outer_tool_outside_a_block_goes_on_with_a_higher_cap(
