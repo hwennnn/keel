@@ -370,6 +370,27 @@ def test_every_shard_of_a_sharded_job_runs() -> None:
         assert listed == [f"{n}/{len(listed)}" for n in range(1, len(listed) + 1)], name
 
 
+def test_upgrade_yml_has_a_job_for_each_released_version() -> None:
+    """Here and not in tests/upgrade: pages.yml runs this for a change to upgrade.yml alone."""
+
+    known = _read(_ROOT / "tests" / "upgrade" / "test_store_upgrade.py")
+    (released,) = re.findall(r"^RELEASED = \((.+)\)$", known, re.MULTILINE)
+    (listed,) = re.findall(r"^ +version: \[(.+)\]$", _read(_UPGRADE), re.MULTILINE)
+    assert listed == released and '"0.4.0"' in listed
+
+
+@pytest.mark.parametrize("name", ["test_late.py", "late_test.py"])
+def test_a_shard_opens_a_file_by_either_name_pytest_knows(tmp_path: Path, name: str) -> None:
+    (tmp_path / name).touch()
+    (tmp_path / "support.py").touch()
+    shards.test_files.cache_clear()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(shards, "_ROOT", tmp_path)
+        assert shards.test_files((".",)) == (name,)
+    shards.test_files.cache_clear()
+    assert shards.is_test_file(Path("tests/ops") / name)
+
+
 @pytest.mark.parametrize("count", [1, 2, 4, 14, 40])
 def test_the_shards_run_every_file_and_every_part_of_it_once(count: int) -> None:
     files = shards.test_files()

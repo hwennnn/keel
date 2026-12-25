@@ -797,8 +797,6 @@ def _mark_tenant(store: Store, tenant: str, run_id: str) -> None:
         mark_tenant(conn, tenant, run_id, store.clock().isoformat())
 
 
-# A child forked during the attempt gets no store of the parent's back (``keel.store.forks``).
-@working()
 def _refuse_async(app: RunConfig) -> None:
     """Raise ``AsyncFunctionError`` for the first ``async def`` function ``run()`` would call
     and not await: a model function, a tool's function or ``reconcile``, or a step's ``when``.
@@ -818,6 +816,8 @@ def _refuse_async(app: RunConfig) -> None:
             raise AsyncFunctionError(not_awaited(what))
 
 
+# A child forked during the attempt gets no store of the parent's back (``keel.store.forks``).
+@working()
 def _execute(app: RunConfig, run_id: str, given: Stored) -> RunResult:
     """Run ``app`` once in process; a second call with the same id replays checkpoints."""
 

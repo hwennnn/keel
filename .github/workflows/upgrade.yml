@@ -1,15 +1,19 @@
 name: upgrade
 
 # Continues stores written by the released versions of Keel, installed from PyPI, with this
-# checkout's code, on SQLite and Postgres: one job for each version, which writes its
-# stores once. It runs only when the store,
-# the test or the dependencies change, so it has a workflow of its own: ci.yml's jobs share
-# one path list. The manual trigger is for the release checklist, docs/RELEASING.md.
+# checkout's code, on SQLite and Postgres: one job for each version, which writes its stores
+# once. It runs only when the store, what a stored step or approval is compared by, the test or
+# the dependencies change, so it has a workflow of its own: ci.yml's jobs share one path list.
+# The manual trigger is for the release checklist, docs/RELEASING.md.
 on:
   push:
     branches: [main]
     paths:
       - "src/keel/store/**"
+      - "src/keel/ops/approval.py"
+      - "src/keel/runtime/arguments.py"
+      - "src/keel/runtime/covered.py"
+      - "src/keel/runtime/tool_step.py"
       - "tests/upgrade/**"
       - "pyproject.toml"
       - ".github/workflows/upgrade.yml"
@@ -17,6 +21,10 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "src/keel/store/**"
+      - "src/keel/ops/approval.py"
+      - "src/keel/runtime/arguments.py"
+      - "src/keel/runtime/covered.py"
+      - "src/keel/runtime/tool_step.py"
       - "tests/upgrade/**"
       - "pyproject.toml"
       - ".github/workflows/upgrade.yml"
@@ -38,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ["0.1.0", "0.1.1", "0.2.0", "0.3.0"]
+        version: ["0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.4.0"]
     steps:
       # In the background and in memory: it is up when the install is done, where a service
       # container holds the job up for 13 seconds. One pull in 16 hangs for up to a minute, so a
@@ -66,7 +74,7 @@ jobs:
         run: |
           timeout 90 sh -c 'until docker exec pg pg_isready -q -h 127.0.0.1; do sleep 0.3; done' \
             2> /dev/null || { cat /tmp/pg.log; exit 1; }
-      # tests/upgrade holds that this list is the versions it knows and each test names one.
+      # tests/docs holds that the list above is RELEASED, tests/upgrade that each test names one.
       - name: Test
         run: pytest -n 4 --dist worksteal -m upgrade -k "${{ matrix.version }}" tests/upgrade
         env:

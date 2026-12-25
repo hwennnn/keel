@@ -1283,6 +1283,106 @@ def test_checked_counts_reads_an_sdk_s_cache_split() -> None:
     assert (missing.usage_problem, missing.input_tokens) == (None, None)
 
 
+def _agents_model(api: str, used: dict[str, int], details: dict[str, Any]) -> Any:
+    """The Agents SDK's own ``gpt-6-luna`` for ``api``, answered with this usage by a function."""
+
+    pytest.importorskip("agents")
+    import openai
+    from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
+    from agents.models.openai_responses import OpenAIResponsesModel
+
+    http = openai.DefaultAsyncHttpxClient
+    lib = importlib.import_module(http.__mro__[1].__module__.split(".")[0])
+    into, out = used["input"], used["output"]
+    total = {"total_tokens": into + out}
+    chat = {
+        "id": "c",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-6-luna",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "hello"},
+            }
+        ],
+        "usage": {
+            "prompt_tokens": into,
+            "completion_tokens": out,
+            "prompt_tokens_details": details,
+            **total,
+        },
+    }
+    said = {"type": "output_text", "text": "hello", "annotations": []}
+    message = {"type": "message", "id": "m", "role": "assistant", "status": "completed"}
+    responses = {
+        "id": "r",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-6-luna",
+        "status": "completed",
+        "output": [{**message, "content": [said]}],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {
+            "input_tokens": into,
+            "output_tokens": out,
+            "input_tokens_details": details,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            **total,
+        },
+    }
+    body = chat if api == "chat" else responses
+    client = openai.AsyncOpenAI(
+        api_key="k",
+        max_retries=0,
+        http_client=http(transport=lib.MockTransport(lambda _: lib.Response(200, json=body))),
+    )
+    made = OpenAIChatCompletionsModel if api == "chat" else OpenAIResponsesModel
+    return made(model="gpt-6-luna", openai_client=client)
+
+
+_WRITTEN = {"cached_tokens": 0, "cache_write_tokens": 100_000}
+
+
+@pytest.mark.parametrize(
+    ("api", "details", "owed"),
+    [
+        ("chat", {}, 0.010005),
+        ("chat", {"cached_tokens": 100_000}, 0.001005),
+        ("chat", _WRITTEN, 0.012505),
+        ("responses", {"cached_tokens": 100_000}, 0.001005),
+        ("responses", _WRITTEN, 0.012505),
+        (
+            "responses",
+            {
+                **_WRITTEN,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 0, "ttl_12h_tokens": 100_000},
+            },
+            0.025005,
+        ),
+    ],
+    ids=["plain", "read", "write", "responses-read", "responses-write", "responses-12-hours"],
+)
+def test_an_agents_sdk_turn_is_charged_the_cache_prices(
+    tmp_path: Path, api: str, details: dict[str, Any], owed: float
+) -> None:
+    # 100,000 input tokens of gpt-6-luna at $0.10 a million: reads at $0.01, writes at $0.125
+    # for 30 minutes and $0.25 for 12 hours.
+    inner = _agents_model(api, {"input": 100_000, "output": 10}, details)
+    from agents import Agent, set_tracing_disabled
+
+    from keel.integrations.openai_agents import guarded_model, run_agent
+
+    set_tracing_disabled(True)
+    store = str(tmp_path / "k.sqlite")
+    with guarded_model(inner, store=store, run_id="r", spend_cap=1.0) as model:
+        asyncio.run(run_agent(Agent(name="a", model=model), "hi"))
+    assert run_status(store, "r").settled_usd == pytest.approx(owed)
+
+
 def test_the_guide_shows_the_offline_fake_the_example_and_its_crash_tests_use(
     tmp_path: Path,
 ) -> None:

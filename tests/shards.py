@@ -17,6 +17,8 @@ from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
 _SECONDS = Path(__file__).with_name("seconds.json")
+# The names pytest opens as test files.
+_NAMES = ("test_*.py", "*_test.py")
 # For a file no run has measured yet.
 _NEW_FILE = 5.0
 
@@ -38,13 +40,17 @@ def measured() -> dict[str, dict[str, float]]:
     return {"files": files, "tests": tests}
 
 
+def is_test_file(path: Path) -> bool:
+    return any(path.match(name) for name in _NAMES)
+
+
 @cache
 def test_files(under: tuple[str, ...] = ("tests",)) -> tuple[str, ...]:
     """Every test file in or below the paths pytest was given."""
 
     found = set()
     for path in (_ROOT / name.partition("::")[0] for name in under):
-        found |= {path} if path.is_file() else set(path.rglob("test_*.py"))
+        found |= {path} if path.is_file() else {f for n in _NAMES for f in path.rglob(n)}
     return tuple(sorted(path.relative_to(_ROOT).as_posix() for path in found))
 
 

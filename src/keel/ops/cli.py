@@ -38,6 +38,7 @@ from keel.ops.approval import (
     approve,
     cut_note,
     deny,
+    hidden_note,
     pending_approvals,
     waiting_requests_masked,
 )
@@ -1218,7 +1219,7 @@ def _approval_lines(
     for one in asked:
         if len(asked) > 1:
             lines.append(f"approval {one['step']} request {one['request']}")
-        for note in (cut_note(one), masked_note(one)):
+        for note in (cut_note(one), hidden_note(one), masked_note(one)):
             if note is not None:
                 lines.append(f"  {note}")
         if one["tool"] is not None:

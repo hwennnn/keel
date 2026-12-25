@@ -11,12 +11,11 @@ import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from keel._clock import utcnow
 from keel.policy import Policy
-from keel.store.catalog import Changes, SchemaMismatch, migrate_conn
+from keel.store.catalog import Changes, NoCatalog, migrate_conn
 from keel.store.dialect import is_postgres, redact_dsn, refuse_keyword_dsn
 from keel.store.forks import StoreLock, keep_copied, refuse_fork_locked
 from keel.store.names import (
@@ -26,6 +25,7 @@ from keel.store.names import (
     reopen_sqlite,
     resolve_schema,
     rollback,
+    sqlite_file,
     take_connection,
 )
 from keel.store.owned import OwnsConnection
@@ -98,28 +98,16 @@ class Store(OwnsConnection):
             if owned:
                 self._lock.reopen_with(self._reopen)
             return
-        # verify and off must not create a missing file. create still does.
-        # An injected connection already exists, so it is not checked here.
-        if (
-            connection is None
-            and migrate in {"verify", "off"}
-            and raw != ":memory:"
-            and not Path(raw).is_file()
-        ):
-            if policy is not None:
-                raise SchemaMismatch(
-                    f"store {raw} does not exist. With a policy, Keel does not create stores: "
-                    f"run keel migrate --store {raw} once as the migrator."
-                )
-            raise SchemaMismatch(f"database file does not exist: {raw}")
         refuse_keyword_dsn(raw)
+        # An injected connection already exists, so its file is not checked here.
+        if connection is None:
+            refuse_missing(raw, migrate, policy)
         self.path = raw
         refuse_fork_locked(raw)
         # Held while the catalog is read or created, so a fork meanwhile refuses this file in
         # the child (``keel.store.forks``).
         with self._lock:
             if connection is None:
-                _create_private(self.path)
                 connection = connect_sqlite(self.path)
             try:
                 self._conn = bind_sqlite(connection, owned=owned)
@@ -246,21 +234,16 @@ def open_mode(policy: Policy | None) -> str:
     return "off"
 
 
-def _create_private(path: str) -> None:
-    """Create the SQLite file for its owner only (``0600``) when it does not exist yet.
+def refuse_missing(path: str, migrate: str, policy: Policy | None) -> None:
+    """Raise ``NoCatalog`` for a SQLite file that is not there when ``migrate`` only looks at
+    the store: ``verify`` and ``off`` must not create it."""
 
-    The store holds every step's input and result unmasked, and ``sqlite3.connect`` would
-    create it with the process umask, world-readable by default. SQLite gives its journal
-    the mode of the database file. A file that exists keeps its mode: it may be shared with
-    a group on purpose.
-    """
-
-    if path == ":memory:" or path.startswith("file:"):
+    file, _ = sqlite_file(path)
+    if migrate not in {"verify", "off"} or file is None or os.path.isfile(file):
         return
-    try:
-        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    except FileExistsError:
-        pass
-    except OSError:
-        # ``sqlite3.connect`` says why the file cannot be created.
-        pass
+    if policy is not None:
+        raise NoCatalog(
+            f"store {path} does not exist. With a policy, Keel does not create stores: "
+            f"run keel migrate --store {path} once as the migrator."
+        )
+    raise NoCatalog(f"database file does not exist: {path}")

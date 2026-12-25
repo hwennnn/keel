@@ -377,7 +377,9 @@ class CapLayer:
             return None
         if not isinstance(store, (str, os.PathLike, Store)):
             return None
-        return functools.partial(_note_failed_try, store, step_key, self.run_id or "")
+        return functools.partial(
+            _note_failed_try, store, step_key, self.run_id or "", schema=self.schema
+        )
 
     def _bill_stored(self, opened: _Opened, hold: _Hold, stored: Completion) -> None:
         """Bill the stored call once, as a replay of it does; a row lost meanwhile is left."""
@@ -408,13 +410,9 @@ class CapLayer:
         store = self._completions()
         if not hold.step_key or not isinstance(store, (str, os.PathLike, Store)) or store == "":
             return False
-        db = store if isinstance(store, Store) else open_store(store, schema=self.schema)
-        try:
+        with _opened_store(store, self.schema) as db:
             if checkpoint_owner(db, hold.step_key) != hold.token:
                 return False
-        finally:
-            if db is not store:
-                db.close()
         return opened.ledger.row_state(hold.row_id)[0] == "settled"
 
     def _lost_during_call(
@@ -474,7 +472,7 @@ class CapLayer:
                 run_id,
                 step_key,
                 self.limits,
-                lambda: _stored_completion(stored, step_key or "") is not None,
+                lambda: _stored_completion(stored, step_key or "", schema=self.schema) is not None,
             )
         token = None
         alive = None
@@ -484,7 +482,9 @@ class CapLayer:
             row_id = ledger.reserve_within(**charge, keep_alive=alive)
         else:
             if ledger.step_charged(run_id, step_key):
-                return _already_charged(self._completions(), run_id, step_key, request)
+                return _already_charged(
+                    self._completions(), run_id, step_key, request, schema=self.schema
+                )
             self._record_cap(run_id, charge["spend_cap"])
             token = uuid.uuid4().hex
             try:
@@ -499,7 +499,9 @@ class CapLayer:
                 # A settled step (late bills included) is charged; a live hold that raced in
                 # after the lookup is not, and the caller retries after its lease.
                 if ledger.step_charged(run_id, step_key):
-                    return _already_charged(self._completions(), run_id, step_key, request)
+                    return _already_charged(
+                        self._completions(), run_id, step_key, request, schema=self.schema
+                    )
                 raise _live_hold(ledger, run_id, step_key, self.lease_seconds) from None
         return _Hold(
             row_id,
@@ -529,7 +531,7 @@ class CapLayer:
             opened.model.require_price(model_name, premium)
         except UnknownPrice:
             if step_key is not None and (
-                _stored_completion(self._completions(), step_key) is not None
+                _stored_completion(self._completions(), step_key, schema=self.schema) is not None
                 or opened.ledger.step_charged(opened.run_id, step_key)
             ):
                 return
@@ -590,7 +592,7 @@ class CapLayer:
         # settles at that call's usage, and this call is billed on a row of its own.
         stored = None
         if superseded.get() and hold.step_key:
-            stored = _stored_checkpoint(self._completions(), hold.step_key)
+            stored = _stored_checkpoint(self._completions(), hold.step_key, schema=self.schema)
         try:
             _settle(
                 opened.ledger,
@@ -1647,11 +1649,13 @@ def _already_charged(
     run_id: str,
     step_key: str,
     request: CompletionRequest,
+    *,
+    schema: str | None,
 ) -> Completion:
     """Return the stored completion, or raise: a new call on a billed step has nowhere honest
     to be charged, and a completion stored for another request raises ``StepMismatch``."""
 
-    found = _stored_checkpoint(store, step_key)
+    found = _stored_checkpoint(store, step_key, schema=schema)
     if found is not None:
         saved, stored_hash = found
         if not same_request(stored_hash, request):
@@ -1664,14 +1668,30 @@ def _already_charged(
 
 
 def _stored_completion(
-    store: str | os.PathLike[str] | Store | SpendLedger | None, key: str
+    store: str | os.PathLike[str] | Store | SpendLedger | None, key: str, *, schema: str | None
 ) -> Completion | None:
-    found = _stored_checkpoint(store, key)
+    found = _stored_checkpoint(store, key, schema=schema)
     return None if found is None else found[0]
 
 
+@contextmanager
+def _opened_store(store: str | os.PathLike[str] | Store, schema: str | None) -> Iterator[Store]:
+    """``store`` itself, or the one at its path in ``schema``, which is closed at the end.
+
+    ``schema`` is the wrapper's: without it the default schema is read, and is created."""
+
+    if isinstance(store, Store):
+        yield store
+        return
+    db = open_store(store, schema=schema)
+    try:
+        yield db
+    finally:
+        db.close()
+
+
 def _stored_checkpoint(
-    store: str | os.PathLike[str] | Store | SpendLedger | None, key: str
+    store: str | os.PathLike[str] | Store | SpendLedger | None, key: str, *, schema: str | None
 ) -> tuple[Completion, str | None] | None:
     """The completion stored under ``key`` and the hash of the request it answered."""
 
@@ -1681,29 +1701,26 @@ def _stored_checkpoint(
         or store == ""
     ):
         return None
-    db = store if isinstance(store, Store) else open_store(store)
-    try:
+    with _opened_store(store, schema) as db:
         return read_checkpoint(db, key)
-    finally:
-        if db is not store:
-            db.close()
 
 
 def _note_failed_try(
-    store: str | os.PathLike[str] | Store, key: str, run_id: str, exc: BaseException
+    store: str | os.PathLike[str] | Store,
+    key: str,
+    run_id: str,
+    exc: BaseException,
+    *,
+    schema: str | None,
 ) -> None:
     """Keep a failed try of a model turn for its report, scrubbed with the secrets of the
     run's tenant. A store that cannot take it now is left as it is: the call's own error is
     what the caller must see."""
 
     try:
-        db = store if isinstance(store, Store) else open_store(store)
-        try:
+        with _opened_store(store, schema) as db:
             tenant = _run_tenant(db, run_id)
             note_failed_try(db, key, exc, known_secrets(tenant) if tenant else [])
-        finally:
-            if db is not store:
-                db.close()
     except Exception:
         return
 

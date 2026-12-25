@@ -194,10 +194,12 @@ def _shard() -> str:
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
     """Do not even open the test files another shard runs."""
 
-    if not _shard() or not collection_path.name.startswith("test_"):
+    if not _shard():
         return None
-    from tests.shards import own_files
+    from tests.shards import is_test_file, own_files
 
+    if not is_test_file(collection_path):
+        return None
     file = collection_path.relative_to(config.rootpath).as_posix()
     return (
         True

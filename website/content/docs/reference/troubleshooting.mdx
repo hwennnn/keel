@@ -327,9 +327,9 @@ See [Permissions](/docs/add-keel/permissions).
 
 ## The store
 
-### `SchemaMismatch: store <path> does not exist.`
+### `NoCatalog: store <path> does not exist.`
 
-**Cause.** The message goes on: with a policy, Keel does not create stores. A `run()`, `App` or `replay` was given a `policy` and a SQLite file that is not there, and a writer only verifies. The wrappers (`wrap`, `wrap_messages`, `wrap_openai`, `durable_tool`) still create a missing SQLite file with a policy; on Postgres a policy makes them check the tables only (`NoCatalog`).
+**Cause.** The message goes on: with a policy, Keel does not create stores. A `run()`, `App` or `replay` was given a `policy` and a SQLite file that is not there, and a writer only verifies. Up to 0.4.0 the error was a plain `SchemaMismatch`, which `NoCatalog` is a kind of. The wrappers (`wrap`, `wrap_messages`, `wrap_openai`, `durable_tool`) still create a missing SQLite file with a policy; on Postgres a policy makes them check the tables only (`NoCatalog`).
 
 **Fix.** Create the store once: `keel migrate --store <path>`.
 

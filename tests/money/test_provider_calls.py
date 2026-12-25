@@ -1,6 +1,7 @@
 """Provider calls are priced, retried, charged per request and closed."""
 
 import asyncio
+import contextlib
 import contextvars
 import dataclasses
 import gc
@@ -52,7 +53,12 @@ from keel.llm.adapters import (
 from keel.llm.factory import live_complete
 from keel.llm.fake import ScriptExhausted, chat_reply, messages_reply, responses_reply
 from keel.llm.openai_models import GPT6_LUNA
-from keel.llm.provider import MissingProviderConfig, NetworkDisabled, ensure_network_allowed
+from keel.llm.provider import (
+    MissingProviderConfig,
+    NetworkDisabled,
+    SdkClient,
+    ensure_network_allowed,
+)
 from keel.llm.retry import CallError, RetryPolicy, classify_failure
 from keel.llm.types import Completion, CompletionRequest, Message, ToolCall, ToolSpec
 from keel.ops.holds import void_billed_charge
@@ -66,6 +72,7 @@ from keel.store.db import Store
 from keel.store.idempotency import renew_until
 from keel.wrappers.byo import plain, sdk_object, sdk_raw
 from keel.wrappers.middleware import RetryLayer, cap, retry
+from keel.wrappers.openai_loop import OpenAIModel
 from keel.wrappers.sends import count_requests, sending, stop_watching, watch
 from keel.wrappers.store_layers import checkpoint
 
@@ -2853,6 +2860,181 @@ def test_a_model_step_whose_reply_was_cut_empty_fails_and_is_not_called_again(
     status = run_status(store, "r")
     assert (status.status, status.settled) == ("failed", 1)
     assert status.charged_usd == pytest.approx(cost_usd(GPT6_LUNA, 12, 4096))
+
+
+def _openai_answering(replies: list[dict[str, Any]], sent: list[Any], awaited: bool) -> Any:
+    """The OpenAI SDK's own client: request n is answered with reply n, with no network."""
+
+    cls = openai.AsyncOpenAI if awaited else openai.OpenAI
+    lib, client_cls, async_cls = _lib(cls)
+
+    def handle(request: Any) -> Any:
+        sent.append(json.loads(request.content))
+        return lib.Response(200, json=replies[len(sent) - 1])
+
+    async def ahandle(request: Any) -> Any:
+        return handle(request)
+
+    transport = lib.MockTransport(ahandle if awaited else handle)
+    http = (async_cls if awaited else client_cls)(transport=transport)
+    return cls(api_key="sk-test", http_client=http)
+
+
+def _chat_body(finish: str = "tool_calls", **message: Any) -> dict[str, Any]:
+    said = {"role": "assistant", **message}
+    return {
+        "id": "c",
+        "object": "chat.completion",
+        "created": 1,
+        "model": GPT6_LUNA,
+        "choices": [{"index": 0, "finish_reason": finish, "message": said}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+
+
+def _loop(client: Any, store: str, awaited: bool, *results: str) -> list[Any]:
+    """One start of a loop on run "r": a turn, then one more for each tool result."""
+
+    async def go() -> list[Any]:
+        wrapper = keel.wrap_async_openai if awaited else keel.wrap_openai
+        replies: list[Any] = []
+        messages: list[Any] = list(MSG)
+        opened = wrapper(client, store=store, spend_cap=1.0, run_id="r")
+        async with opened if awaited else contextlib.AsyncExitStack() as stack:
+            wrapped = opened if awaited else stack.enter_context(contextlib.closing(opened))
+            for result in (None, *results):
+                if result is not None:
+                    said = replies[-1].choices[0].message
+                    messages.append(said)
+                    for call in said.tool_calls:
+                        messages.append(
+                            {"role": "tool", "tool_call_id": call.id, "content": result}
+                        )
+                made = wrapped.chat.completions.create(
+                    model=GPT6_LUNA, max_completion_tokens=64, messages=messages
+                )
+                replies.append(await made if awaited else made)
+        return replies
+
+    return asyncio.run(go())
+
+
+_CUSTOM = {"id": "c1", "type": "custom", "custom": {"name": "sql", "input": "select 1"}}
+_FUNCTION = {"id": "c2", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+_LATER_KIND = {"id": "c1", "type": "hologram", "hologram": {"a": 1}}
+_TURN_USD = cost_usd(GPT6_LUNA, 10, 5)
+
+
+@pytest.mark.parametrize("awaited", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(_chat_body(tool_calls=[_CUSTOM]), id="custom"),
+        pytest.param(_chat_body(tool_calls=[_LATER_KIND]), id="later-kind"),
+        pytest.param(_chat_body(tool_calls=[_FUNCTION, _CUSTOM], content="hi"), id="mixed"),
+        pytest.param(_chat_body("length", tool_calls=[_CUSTOM]), id="cut"),
+    ],
+)
+def test_wrap_openai_hands_back_a_tool_call_that_is_no_function_call_and_pays_once(
+    tmp_path: Path, body: dict[str, Any], awaited: bool
+) -> None:
+    """It raised after OpenAI was paid and before the reply was stored: every start paid again."""
+
+    store = str(tmp_path / "s.sqlite")
+    sent: list[Any] = []
+    client = _openai_answering([body], sent, awaited)
+    for _ in range(2):
+        (reply,) = _loop(client, store, awaited)
+        assert type(reply).__name__ == "ChatCompletion"
+        assert reply.model_dump(mode="json", exclude_none=True, warnings=False) == body
+    assert len(sent) == 1
+    assert _charged(store, "r") == [pytest.approx(_TURN_USD)]
+
+
+def test_a_custom_tool_call_from_a_dearer_model_is_charged_at_its_price(tmp_path: Path) -> None:
+    """The loop asks for ``GPT6_LUNA``, and the reply says that another model answered."""
+
+    store, dearer = str(tmp_path / "s.sqlite"), "gpt-6.2-sol"
+    sent: list[Any] = []
+    client = _openai_answering([{**_chat_body(tool_calls=[_CUSTOM]), "model": dearer}], sent, False)
+    for _ in range(2):
+        _loop(client, store, False)
+    assert len(sent) == 1
+    paid = cost_usd(dearer, 10, 5)
+    assert paid > _TURN_USD
+    assert _charged(store, "r") == [pytest.approx(paid)]
+
+
+@pytest.mark.parametrize("awaited", [False, True], ids=["sync", "async"])
+def test_a_loop_goes_on_after_a_custom_tool_call_and_replays(tmp_path: Path, awaited: bool) -> None:
+    store = str(tmp_path / "s.sqlite")
+    sent: list[Any] = []
+    bodies = [_chat_body(tool_calls=[_CUSTOM, _FUNCTION]), _chat_body("stop", content="done")]
+    client = _openai_answering(bodies, sent, awaited)
+    for _ in range(2):
+        replies = _loop(client, store, awaited, "1")
+        assert [call.type for call in replies[0].choices[0].message.tool_calls] == [
+            "custom",
+            "function",
+        ]
+        assert replies[1].choices[0].message.content == "done"
+    assert len(sent) == 2
+    assert sent[1]["messages"][1]["tool_calls"] == [_CUSTOM, _FUNCTION]
+    assert _charged(store, "r") == [pytest.approx(_TURN_USD)] * 2
+
+
+def test_a_reply_with_no_choices_is_not_stored_and_the_next_start_asks_again(
+    tmp_path: Path,
+) -> None:
+    store = str(tmp_path / "s.sqlite")
+    sent: list[Any] = []
+    empty = {**_chat_body(), "choices": []}
+    client = _openai_answering([empty, _chat_body("stop", content="hi")], sent, False)
+    with pytest.raises(ValueError, match="had no choices"):
+        _loop(client, store, False)
+    for _ in range(2):
+        (reply,) = _loop(client, store, False)
+        assert reply.choices[0].message.content == "hi"
+    assert len(sent) == 2
+
+
+def test_an_unknown_responses_item_is_handed_back_and_paid_once(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    sent: list[Any] = []
+    body = {"id": "r", "object": "response", "created_at": 1, "status": "completed"}
+    usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+    items = [{"type": "hologram", "a": 1}]
+    client = _openai_answering(
+        [{**body, "model": GPT6_LUNA, "output": items, "usage": usage}], sent, False
+    )
+    for _ in range(2):
+        with keel.wrap_openai(client, store=store, spend_cap=1.0, run_id="r") as wrapped:
+            reply = wrapped.responses.create(model=GPT6_LUNA, max_output_tokens=64, input="hi")
+        assert reply.model_dump(mode="json", exclude_none=True, warnings=False)["output"] == items
+    assert len(sent) == 1
+    assert _charged(store, "r") == [pytest.approx(_TURN_USD)]
+
+
+def test_a_wrapped_function_and_a_live_model_still_raise_on_a_custom_tool_call(
+    tmp_path: Path,
+) -> None:
+    """Their caller gets text, which has no place for the call: nothing may read as an answer."""
+
+    sent: list[Any] = []
+    client = _openai_answering([_chat_body(tool_calls=[_CUSTOM])] * 2, sent, True)
+    create = client.chat.completions.create
+
+    async def ask(request: CompletionRequest) -> Any:
+        return await create(model=GPT6_LUNA, messages=MSG)
+
+    live = OpenAIModel(create, model=GPT6_LUNA, rates=None, kind="chat", client=client)
+    live_client = SdkClient(live, lambda request: {"model": GPT6_LUNA, "messages": MSG}, 64)
+    for number, model in enumerate((ask, live_client)):
+        store = str(tmp_path / f"{number}.sqlite")
+        with wrap(model, spend_cap=1.0, store=store, run_id="r") as wrapped:
+            asked = CompletionRequest([Message("user", "hi")], step="one")
+            with pytest.raises(AttributeError):
+                asyncio.run(wrapped.complete(asked))
 
 
 class _V1Message:

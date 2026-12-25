@@ -17,6 +17,7 @@ browser shows no tooltip for some disabled controls. #}
 {# An approval request's call: ``Call: tool {arguments}`` and ``Shows: {...}`` (``run.call_line``). #}
 {% macro call(c) %}
   {% if c.cut %}<b>{{ c.cut }}</b> {% endif %}
+  {% if c.hidden %}<b>{{ c.hidden }}</b> {% endif %}
   {% if c.masked %}<b>{{ c.masked }}</b> {% endif %}
   {% if c.tool is not none %}Call: <code>{{ c.tool }}</code> {{ c.arguments }}{% endif %}
   {% if c.tool is not none and c.shows is not none %} · {% endif %}

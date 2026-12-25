@@ -153,7 +153,7 @@ def named_model(sent: Mapping[str, SdkValue], model: str) -> str:
     return named.strip() if isinstance(named, str) and named.strip() else model
 
 
-def _sdk_class(value: object) -> bool:
+def is_sdk_object(value: object) -> bool:
     module = str(getattr(type(value), "__module__", "") or "")
     return module.split(".")[0] in _SDK_PACKAGES
 
@@ -182,7 +182,7 @@ def sdk_raw(response: object) -> dict[str, Any] | None:
     cls = type(response)
     module = str(getattr(cls, "__module__", "") or "")
     dump = getattr(response, "model_dump", None)
-    if not _sdk_class(response) or not callable(dump):
+    if not is_sdk_object(response) or not callable(dump):
         return None
     try:
         body = _json_of(dump)
@@ -260,7 +260,7 @@ def plain(value: SdkValue, *, nulls: bool = False) -> SdkValue:
         try:
             body = _json_of(dump)
         except Exception as err:
-            if _sdk_class(value):
+            if is_sdk_object(value):
                 raise WrapError(
                     f"the SDK's {type(value).__qualname__} in this request could not be read "
                     f"as JSON ({type(err).__name__}), so the turn cannot be matched on replay."
