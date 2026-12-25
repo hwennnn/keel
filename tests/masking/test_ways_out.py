@@ -34,6 +34,7 @@ from tests.secret_cases import (
     page,
     provider_key,
     resolve,
+    runs_commands,
     serving,
     store_text,
 )
@@ -1047,7 +1048,7 @@ def _cli_runs(store: str, app: str) -> dict[str, list[list[str]]]:
 
 
 def test_every_route_and_command_is_run_or_listed() -> None:
-    assert set(runs_cli.COMMANDS) == set(_cli_runs("s", "a:B"))
+    assert runs_commands() == set(_cli_runs("s", "a:B"))
     assert set(keel_cli.COMMANDS) == {"runs", "traces"} | QUIET_KEEL
 
 

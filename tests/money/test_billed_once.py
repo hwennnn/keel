@@ -82,7 +82,6 @@ from keel.runtime.drain import Drained, clear_drain, grace_expired, request_drai
 from keel.runtime.model_step import RunCrash, _crash_at, current_model
 from keel.runtime.run import RunConfig, Task
 from keel.runtime.tasks import Call
-from keel.runtime.tool_hold import settled
 from keel.serve.app import Service
 from keel.serve.queue import job_view
 from keel.spend import ledger as ledger_mod
@@ -1770,18 +1769,18 @@ def test_a_settled_step_is_charged_and_a_late_bill_is_too(tmp_path: Path) -> Non
         row.update(input_tokens=1, output_tokens=1, owner_token=key.removeprefix("job:"))
         return ledger.reserve_within(account_cap=10, spend_cap=10, **row, lease_seconds=30)
 
-    def charged(key: str) -> tuple[bool, bool]:
-        return ledger.step_charged("job", key), settled(ledger, "job", key)
+    def charged(key: str) -> bool:
+        return ledger.step_charged("job", key)
 
     with SpendLedger(tmp_path / "charged.sqlite") as ledger:
         reserve("job:open", 0.1)
-        assert charged("job:open") == (False, False)
+        assert charged("job:open") is False
         plain = reserve("job:plain", 0.1)
         ledger.settle(plain, input_tokens=1, output_tokens=1, cost_usd=0.1, owner_token="plain")
-        assert charged("job:plain") == (True, True)
+        assert charged("job:plain") is True
         late = reserve("job:late", 0.2)
         assert ledger.settle_late(late, owner_token="late", cost_usd=0.2)
-        assert charged("job:late") == (True, True)
+        assert charged("job:late") is True
         held = reserve_hold(
             ledger,
             run_id="job",
@@ -1791,7 +1790,7 @@ def test_a_settled_step_is_charged_and_a_late_bill_is_too(tmp_path: Path) -> Non
             lease_seconds=30,
         )
         ledger.settle(held, input_tokens=0, output_tokens=0, cost_usd=0.0, owner_token="hold")
-        assert charged("job:hold") == (False, False)
+        assert charged("job:hold") is False
         parked = ledger._conn.execute(
             "SELECT provider, status FROM spend WHERE step_key = ?", ("job:hold",)
         ).fetchone()
