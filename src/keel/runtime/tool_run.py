@@ -329,15 +329,23 @@ def paying_place() -> tuple[object, object]:
     return tool_run.get(), _calling.get()
 
 
-def paying_since(place: tuple[object, object]) -> tuple[ToolRun, float] | None:
+def paying_since(
+    place: tuple[object, object], store: str, run_id: str
+) -> tuple[ToolRun, float] | None:
     """``paying_run`` when its block or tool was opened after ``place`` was taken, else None.
 
     A ``run()`` step takes its place as it starts. A loop opened inside the step pays for its
-    own calls; one opened around the step does not pay for the step's.
+    own calls; one opened around the step does not pay for the step's. Nor does a lone tool
+    given ``store`` and ``run_id``, the step's own run: the step pays, and replays its replies.
     """
 
     now = paying_place()
-    return None if now[0] is place[0] and now[1] is place[1] else paying_run()
+    if now[0] is place[0] and now[1] is place[1]:
+        return None
+    found = paying_run()
+    if found is None or found[0]._block:
+        return found
+    return None if (found[0].store, found[0].run_id) == (store, run_id) else found
 
 
 def open_block_of(store: str, run_id: str) -> ToolRun | None:

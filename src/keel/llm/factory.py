@@ -100,7 +100,10 @@ def live_complete(
             "contextvars.copy_context().run."
         )
     model = client if client is not None else _gated_client(source)
-    paying = paying_run() if step is None else paying_since(step.place)
+    if step is None:
+        paying = paying_run()
+    else:
+        paying = paying_since(step.place, step.store, step.run_id)
     if paying is not None:
         return _in_loop(model, prompt, *paying)
     if step is None:

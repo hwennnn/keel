@@ -296,6 +296,22 @@ def test_a_run_started_inside_a_loop_inside_a_tool_pays_for_its_own_live_complet
     assert not elsewhere.exists()
 
 
+def test_a_loop_of_the_steps_own_run_is_held_to_the_cap_of_the_loop(
+    tmp_path: Path, backend: str, elsewhere: Path
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "beside-own")
+    client = _Live()
+
+    def work() -> str:
+        with keel.wrap(_Live(), spend_cap=0.2, store=store, run_id=run_id).as_run():
+            return live_complete("hi", client=client)
+
+    with pytest.raises(BudgetExceeded):
+        run(name="t", goal="g", store=store, run_id=run_id, spend_cap=5.0, **_in_a_tool_step(work))
+    assert client.sent == 0
+    assert not elsewhere.exists()
+
+
 def test_a_lone_tool_charges_a_run_that_has_a_cap_and_no_other(
     tmp_path: Path, backend: str, elsewhere: Path
 ) -> None:
