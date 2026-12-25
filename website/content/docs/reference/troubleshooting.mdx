@@ -225,7 +225,7 @@ See [Permissions](/docs/add-keel/permissions).
 
 **Cause.** A tool call reached its approval with arguments other than the ones the approver saw. The call was not run. A changed default, or a changed earlier output that the tool reads, does not raise this: the approval is asked again instead.
 
-**Fix.** Keep the call's arguments the same from one start to the next, by reading them from a stored step, or start a new run. Catch the error as `StepMismatch`: the subclass is not exported from `keel`.
+**Fix.** Keep the call's arguments the same from one start to the next, by reading them from a stored step, or start a new run. A start with the arguments the approver saw goes on. If Keel 0.4.2 or earlier refused a call whose approval is asked inside the tool's function, it stored the refusal as the tool's result: that run cannot go on, so start a new one. Catch the error as `StepMismatch`: the subclass is not exported from `keel`.
 
 ### A run you retried waits on an approval it had
 

@@ -38,6 +38,7 @@ from keel.api import Clock, CostEstimate, Stored, ToolArgs, ToolKwargs
 from keel.api import Decode as Decode
 from keel.api import Encode as Encode
 from keel.errors import (
+    ApprovedForOtherArguments,
     BlockClosed,
     BudgetExceeded,
     Fenced,
@@ -1144,15 +1145,18 @@ class _ToolBase:
     def _stops_the_run(self, state: ToolRun, exc: BaseException) -> bool:
         """True when ``exc``, raised by the function, stopped the run and not this tool: a wait
         (``wait_for`` or ``wait_for_approval``), a cap's refusal of a call of this run, made by
-        this function or by one beside it, a call of this run that another call still holds, as
-        one that was cancelled does until its lease ends, or a later start that took this run
-        over (``Fenced``). The tool did not finish, and nothing is stored."""
+        this function or by one beside it, an approval asked for other arguments
+        (``_other_asked``), a call of this run that another call still holds, as one that was
+        cancelled does until its lease ends, or a later start that took this run over
+        (``Fenced``). The tool did not finish, and nothing is stored."""
 
         if isinstance(exc, Fenced):
             lost = str(exc.args[0]) if exc.args else ""
             return lost.startswith(f"{state.run_id}:") and " " not in lost
-        return isinstance(exc, RunSuspended) or is_run_stop(
-            exc, state.store, state.schema, state.run_id
+        return (
+            isinstance(exc, RunSuspended)
+            or _other_asked(exc, state)
+            or is_run_stop(exc, state.store, state.schema, state.run_id)
         )
 
     def _one_stop(self, state: ToolRun, exc: BaseException) -> BaseException:
@@ -1167,6 +1171,16 @@ class _ToolBase:
         if block is not None and is_run_stop(exc, state.store, state.schema, state.run_id):
             inner_cap(exc, block.cap)
         return exc
+
+    def _same_place(self, state: ToolRun, index: int | str, exc: BaseException) -> None:
+        """Give the tool's next call the place of this one, which stored nothing.
+
+        Not after an approval that was asked for other arguments: the place is that of the call
+        the approver saw, and a start that makes it goes on there (as with ``approval=``).
+        """
+
+        if isinstance(index, int) and not _other_asked(exc, state):
+            state.note_retry(self._name, index)
 
     def _after_failure(self, state: ToolRun, key: str, entered: list[bool]) -> None:
         """Give the place back (never entered) or count the rerun (entered); see ``_settles``."""
@@ -1475,13 +1489,11 @@ class _ToolBase:
             # the decision or with a higher cap calls the function again from its first line.
             # What this call noted is spent all the same.
             release_noted(bill)
-            if isinstance(index, int):
-                state.note_retry(self._name, index)
+            self._same_place(state, index, exc)
             return
         if self._retry is True:
             release_noted(bill)
-            if isinstance(index, int):
-                state.note_retry(self._name, index)
+            self._same_place(state, index, exc)
             return
         bill_noted_failure(bill)
         failure = {
@@ -1811,8 +1823,7 @@ class _ToolBase:
         if self._stops_the_run(state, exc):
             # Not a failed try (``_fail``). A tool with no block has the same place next time.
             release_noted(bill)
-            if isinstance(index, int):
-                state.note_retry(self._name, index)
+            self._same_place(state, index, exc)
             raise exc
         bill_noted_failure(bill)
         done += 1
@@ -2015,6 +2026,16 @@ class _AsyncTool(_ToolBase):
 # its reservation. It gives back its loop limit place (``release_tool_place``). A denial is
 # read on a later start than the one that took the place, so it keeps the place.
 _NEVER_RAN = (BudgetExceeded,)
+
+
+def _other_asked(exc: BaseException, state: ToolRun) -> bool:
+    """True when an approval of this run refused ``exc``'s call: it was asked for other arguments.
+
+    It refused this start and not the tool: one with the arguments the approver saw goes on.
+    """
+
+    return isinstance(exc, ApprovedForOtherArguments) and exc.run_id == state.run_id
+
 
 # Set by each ``durable_tool`` call to a flag its function's entry turns True
 # (``_mark_entered``). A list, so a body run on another task still marks the call's own flag.
