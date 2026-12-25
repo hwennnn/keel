@@ -80,11 +80,11 @@ from keel.runtime import model_step, steps, tool_hold
 from keel.runtime.control import record_cap
 from keel.runtime.drain import Drained, clear_drain, grace_expired, request_drain
 from keel.runtime.model_step import RunCrash, _crash_at, current_model
+from keel.runtime.queue import job_view
 from keel.runtime.run import RunConfig, Task
 from keel.runtime.tasks import Call
 from keel.runtime.tool_hold import settled
 from keel.serve.app import Service
-from keel.serve.queue import job_view
 from keel.spend import ledger as ledger_mod
 from keel.spend.caps import window_since
 from keel.spend.guard import SpendGuard

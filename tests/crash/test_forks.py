@@ -511,7 +511,7 @@ print("parent:", got, flush=True)
 _QUEUED_SCRIPT = """
 from keel import Step, Tool, run
 from keel.serve.app import Service
-from keel.serve.queue import enqueue, queued
+from keel.runtime.queue import enqueue, queued
 
 STORE, RUN, LOCK = sys.argv[1:4]
 grab, grabbed, let_go = threading.Event(), threading.Event(), threading.Event()
@@ -704,7 +704,7 @@ from keel import Step, Tool, run, signal as answer
 from keel.errors import BudgetExceeded, LeaseHeld
 from keel.ops.tick import tick
 from keel.runtime import queue
-from keel.serve.queue import enqueue
+from keel.runtime.queue import enqueue
 
 STORE, SCHEMA, RUN, FROM, HOW, LOG = sys.argv[1:7]
 SCHEMA = SCHEMA or None

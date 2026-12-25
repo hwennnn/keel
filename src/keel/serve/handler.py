@@ -87,7 +87,6 @@ from keel.policy import operator_tenant_caps
 from keel.runtime.cap_gate import _tenant_spend
 from keel.runtime.control import (
     pruned_at,
-    recorded_tenant,
     run_known,
     stored_task,
     unknown_run,
@@ -105,11 +104,11 @@ from keel.serve.page import (
     LIST_LIMIT,
     bare_failures,
     overview_lines,
-    page_headers,
     render_overview,
     render_runs,
     tenant_filter,
 )
+from keel.serve.ui.layout import page_headers
 from keel.serve.ui.reads import run_cursor, spend_rows
 from keel.serve.ui.run import RunPage, failed_words, render_page
 from keel.serve.ui.trace import build_trace
@@ -354,7 +353,7 @@ class Handler(BaseHTTPRequestHandler):
         if _cancelled(service, call.run_id):
             raise ServeError(409, "Conflict", _CANCELLED.format(run=call.run_id))
         if service.queue:
-            self._enqueue(call)
+            self._enqueue(call, task)
             return
         # From here the thread may be inside a step: a drain waits for it and keeps its socket.
         with service._requests.in_task(self.connection):
@@ -418,7 +417,7 @@ class Handler(BaseHTTPRequestHandler):
         retry_after = 1 if word == "interrupted" else None
         self._json(_RESULT_CODES[word], result_body(result), retry_after=retry_after)
 
-    def _enqueue(self, call: _Request) -> None:
+    def _enqueue(self, call: _Request, task: Task) -> None:
         service = self.service
         # A worker here may run it now. The same body again is accepted then too, so a client
         # that posts its request once more, after a timeout, is not answered with an error:
@@ -437,7 +436,7 @@ class Handler(BaseHTTPRequestHandler):
                 again=held or service.ended(call.run_id),
             )
         except InputMismatch as exc:
-            raise _run_error(exc, service.tasks.get(call.task), service, call.run_id) from exc
+            raise _run_error(exc, task, service, call.run_id) from exc
         if outcome == "accepted":
             service._queue_wake.set()
             status = "running" if held else "queued"
@@ -607,7 +606,7 @@ class Handler(BaseHTTPRequestHandler):
             body["store_wait"] = {"why": _wait_words(wait[0]), "next_try": wait[1].isoformat()}
         self._json(200, body)
 
-    def _page(self, run_id: str | None = None) -> None:
+    def _page(self, run_id: str) -> None:
         """The dashboard: the run list from ``?offset=``, and the graph of one run.
 
         ``run_id`` is the run of ``GET /ui/runs/<id>``. A run id the store does not hold is
@@ -616,9 +615,7 @@ class Handler(BaseHTTPRequestHandler):
 
         service = self.service
         if _no_store(service.store):
-            self._html(
-                render_page(RunPage(), None, missing=run_id is not None), found=run_id is None
-            )
+            self._html(render_page(RunPage(), None, missing=True), found=False)
             return
         with open_readonly(service.store, schema=service.schema) as reader:
             ids = all_run_ids(reader)
@@ -626,9 +623,8 @@ class Handler(BaseHTTPRequestHandler):
             runs = RunPage(
                 tuple(run_lines(reader, ids[offset : offset + RunPage.limit])), len(ids), offset
             )
-            missing = run_id is not None and not run_known(reader, run_id)
-            idle = run_id is not None and not service._held(run_id)
-            wait = service.store_wait(run_id) if run_id is not None and idle else None
+            missing = not run_known(reader, run_id)
+            wait = None if service._held(run_id) else service.store_wait(run_id)
             queued = ""
             if missing and any(job.run_id == run_id for job in queued_in(reader)):
                 queued = "This run was accepted and is queued. No step of it has run yet."
@@ -637,9 +633,8 @@ class Handler(BaseHTTPRequestHandler):
             if queued and wait is not None:
                 at = wait[1].strftime("%H:%M:%S")
                 queued += f" It waits because {_wait_words(wait[0])}. Next try at {at} UTC."
-            pruned = pruned_at(reader, run_id) if run_id is not None and missing else None
-            shown = run_id if run_id is not None else (ids[0] if ids else None)
-            graph = None if shown is None or missing else load_graph(reader, shown)
+            pruned = pruned_at(reader, run_id) if missing else None
+            graph = None if missing else load_graph(reader, run_id)
             if graph is not None and not graph.nodes:
                 graph = None
             seen = None if graph is None else _run_reads(reader, graph.run_id, service)
@@ -938,7 +933,7 @@ _RUN_ERROR_STATUS: tuple[tuple[type[BaseException], int], ...] = (
 _RUN_ERRORS = tuple(cls for cls, _status in _RUN_ERROR_STATUS)
 
 
-def _run_error(exc: BaseException, task: Task | None, service: Service, run_id: str) -> ServeError:
+def _run_error(exc: BaseException, task: Task, service: Service, run_id: str) -> ServeError:
     """The refusal for ``exc``: its type as ``error`` and its scrubbed message as ``detail``.
 
     An ``App`` scrubs with its tenant's secrets, and a task function with those of the tenant
@@ -946,11 +941,7 @@ def _run_error(exc: BaseException, task: Task | None, service: Service, run_id: 
     the caller's and comes back as sent.
     """
 
-    if isinstance(task, App):
-        tenant: str | None = task.tenant_id
-    else:
-        tenant = recorded_tenant(service.store, run_id, schema=service.schema)
-    said = public_message(str(exc), tenant, echoed=(run_id,))
+    said = public_message(str(exc), service.tenant_of(task, run_id), echoed=(run_id,))
     return next(
         ServeError(status, cls.__name__, said)
         for cls, status in _RUN_ERROR_STATUS

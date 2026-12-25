@@ -63,7 +63,7 @@ from keel import signal as send_signal
 from keel.errors import BudgetExceeded
 from keel.ops.readmodel import load_graph
 from keel.runtime.drain import clear_drain
-from keel.serve.queue import job_key
+from keel.runtime.queue import job_key
 from keel.spend.ledger import SpendLedger
 from keel.store.catalog import TABLES, SchemaMismatch
 from keel.store.db import Store
