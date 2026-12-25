@@ -1,9 +1,23 @@
 ---
 title: Upgrade
-description: What to check before you move Keel to a new release, how to upgrade, and every change you may have to act on. From 0.4.0 to 0.4.1, from 0.3 to 0.4, from 0.2 to 0.3, and from 0.1 to 0.2.
+description: What to check before you move Keel to a new release, how to upgrade, and every change you may have to act on. From 0.4.1 to 0.4.2, from 0.4.0 to 0.4.1, from 0.3 to 0.4, from 0.2 to 0.3, and from 0.1 to 0.2.
 ---
 
 After this page your agent runs on the new release, with its store and its runs. Read the section for the release you leave, then each one above it. From 0.1.x, do [0.1 to 0.2](#from-01-to-02) first.
+
+## From 0.4.1 to 0.4.2
+
+0.4.2 only fixes, and reads long run lists faster. The store does not change: catalog 19, no new table, nothing to migrate. The [changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md) has every fix.
+
+Run `pip install --upgrade "keel-runtime>=0.4.2,<0.5"` for every worker, and restart them.
+
+| If you have | What changes, and what to do |
+| --- | --- |
+| A Postgres database, role, store URL or connection with a `default_transaction_isolation` other than `read committed` | The spend caps hold there now. One worker that still runs an older version can pass a cap, so upgrade every worker. |
+| Pydantic AI or LangGraph with a prompt cache | Tokens written to the long cache are charged at the long price. Leave room under the cap: a run can reach a cap it did not reach before. |
+| Code that reads `BudgetExceeded.provider_error` after `pickle` | It is `None` if the provider's error held more than plain values. If an earlier version pickled one to a file or a queue, it may hold your provider's API key: delete the file, or change the key. |
+
+To go back, install 0.4.1 again: it continues the same store, and has the faults above again.
 
 ## From 0.4.0 to 0.4.1
 
