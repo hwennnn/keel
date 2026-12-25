@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **A tool that pays and then waits is charged for what it paid.** A `durable_tool` with `cost=` that called `note_tool_cost` and then `wait_for` or `wait_for_approval` in the same function was not charged for that call. The function runs again from its first line on each start, so each start could pay the vendor while the report and every cap saw only the last one. Each call is now charged its note, so the run can reach its cap where it did not before. This concerns you if a priced tool waits inside its own function. Costs that earlier versions missed are not added.
+
 ## 0.4.0 - 2026-12-25
 
 Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.

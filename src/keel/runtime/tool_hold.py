@@ -462,7 +462,8 @@ def settle_stopped(bill: Bill) -> None:
 
 
 def bill_noted_failure(bill: Bill | None) -> None:
-    """Bill the cost a function noted before it raised, on a settled row keyed ``{key}#billed``.
+    """Bill the cost a function noted before it raised or asked for a wait, on a settled row
+    keyed ``{key}#billed``.
 
     The step's own row is still released, so a later attempt reserves it again; this row is the
     failed attempt's own charge, kept whatever the caps say, as a noted cost on success is.

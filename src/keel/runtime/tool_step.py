@@ -443,10 +443,11 @@ def note_tool_cost(cost_usd: float) -> None:
     """From inside a tool, settle this call at ``cost_usd`` instead of the estimate.
 
     Applies only when ``durable_tool`` was given ``cost=``. A replay skips the tool and the note.
-    A tool that raises, is cancelled or gets ``KeyboardInterrupt``, or returns a result that
-    cannot be stored, after the note is billed the noted cost on a settled row keyed
-    ``{step}#billed``, beside the step's released reservation; a resume reserves and runs the
-    step again. A stop before any note leaves the spend reserved until its lease runs out.
+    A tool that raises, asks for a wait or an approval, is cancelled or gets
+    ``KeyboardInterrupt``, or returns a result that cannot be stored, after the note is billed
+    the noted cost on a settled row keyed ``{step}#billed``, beside the step's released
+    reservation; a resume reserves and runs the step again. A stop before any note leaves the
+    spend reserved until its lease runs out.
     """
 
     noted_cost.set(cost_dollars(cost_usd))
@@ -1373,6 +1374,8 @@ class _ToolBase:
             # The function asked for a wait (``wait_for`` or ``wait_for_approval``) and the
             # run now waits. That is not the tool's failure: nothing is stored, so the start
             # after the signal or the decision calls the function again from its first line.
+            # What this call noted is spent all the same.
+            bill_noted_failure(bill)
             release_tool(bill)
             if isinstance(index, int):
                 state.note_retry(self._name, index)
@@ -1681,6 +1684,7 @@ class _ToolBase:
             raise exc
         if isinstance(exc, RunSuspended):
             # A wait the function asked for is not a failed try (``_fail``).
+            bill_noted_failure(bill)
             release_tool(bill)
             raise exc
         bill_noted_failure(bill)

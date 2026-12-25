@@ -23,12 +23,28 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.chaos_run import expire_leases
 from tests.left_by_0_1 import outcome_alone, store_reply
 from tests.race import Killed
 from tests.support import empty_store, expire_spend, reserve_hold, store_case, wait_until
 
 from durable_tool_support import _rows as _tool_rows
-from keel import App, Cap, Retry, Step, durable_tool, note_tool_cost, wrap_messages
+from keel import (
+    App,
+    Cap,
+    Retry,
+    RunSuspended,
+    Step,
+    approve,
+    durable_tool,
+    note_tool_cost,
+    pending_approvals,
+    run_status,
+    signal,
+    wait_for,
+    wait_for_approval,
+    wrap_messages,
+)
 from keel._clock import with_retry_clock
 from keel.errors import BudgetExceeded, HoldLost
 from keel.llm.factory import live_complete
@@ -1757,6 +1773,106 @@ def test_each_failed_attempt_that_noted_its_cost_is_billed_beside_the_one_that_r
         ("settled", "0#billed", 0.1),
         ("settled", "0#billed", 0.2),
     ]
+
+
+def _look_then(ask: Callable[[], Any], kind: str) -> Callable[[], Any]:
+    def look() -> object:
+        note_tool_cost(0.1)
+        ask()
+        return "ok"
+
+    async def look_async() -> object:
+        return look()
+
+    return look if kind == "sync" else look_async
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize(
+    "retry", [None, True, Retry(max_attempts=2)], ids=["once", "true", "retry"]
+)
+@pytest.mark.parametrize("asks", ["wait", "approval"])
+def test_a_cost_noted_before_a_wait_is_billed_on_every_start_that_spent_it(
+    tmp_path: Path, backend: str, kind: str, retry: Retry | bool | None, asks: str
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, f"noted-wait-{kind}-{asks}")
+
+    def ask() -> object:
+        if asks == "wait":
+            return wait_for("go", store=store, run_id=run_id)
+        return wait_for_approval("go", store=store, run_id=run_id)
+
+    def start() -> object:
+        return _call(_tool(store, run_id, _look_then(ask, kind), "look", retry=retry), kind)
+
+    for starts in (1, 2):
+        with pytest.raises(RunSuspended):
+            start()
+        assert _spent(store, run_id) == round(0.1 * starts, 2)
+    if asks == "wait":
+        signal(store, run_id, "go", {})
+    else:
+        (asked,) = pending_approvals(store, run_id)
+        approve(store, run_id, asked["step"], by="sam", request=asked["request"])
+    for _start_or_replay in range(2):
+        assert start() == "ok"
+        assert _spent(store, run_id) == 0.3
+    assert not any(row.status == "reserved" for row in _tool_rows(store, run_id))
+
+
+def _spent(store: str, run_id: str) -> float:
+    return round(run_status(store, run_id).charged_usd, 2)
+
+
+@_ONCE_OR_RETRY
+def test_a_cap_stops_a_tool_that_spends_before_each_wait(
+    tmp_path: Path, backend: str, retry: Retry | None
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, "noted-wait-cap")
+    calls: list[int] = []
+
+    def look() -> object:
+        calls.append(1)
+        note_tool_cost(0.1)
+        return wait_for("go", store=store, run_id=run_id)
+
+    tool = _tool(store, run_id, look, cost=0.1, spend_cap=0.25, retry=retry)
+    for _ in range(2):
+        with pytest.raises(RunSuspended):
+            tool()
+    for _ in range(2):
+        with pytest.raises(BudgetExceeded):
+            tool()
+    assert (len(calls), _spent(store, run_id)) == (2, 0.2)
+
+
+@pytest.mark.parametrize(
+    ("dies_in", "billed"), [("bill_noted_failure", 0), ("release_tool", 1)], ids=["before", "after"]
+)
+def test_a_kill_around_the_bill_of_a_call_that_waits_never_bills_its_note_twice(
+    tmp_path: Path, backend: str, dies_in: str, billed: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, "noted-wait-kill")
+
+    def start() -> object:
+        look = _look_then(lambda: wait_for("go", store=store, run_id=run_id), "sync")
+        return _tool(store, run_id, look, "look")()
+
+    pid = os.fork()
+    if pid == 0:
+        monkeypatch.setattr(f"keel.runtime.tool_step.{dies_in}", lambda *_: os._exit(9))
+        try:
+            start()
+        finally:
+            os._exit(1)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
+    notes = [row for row in _tool_rows(store, run_id) if (row.step_key or "").endswith("#billed")]
+    assert len(notes) == billed
+    expire_leases(store, run_id)  # The dead process's.
+    signal(store, run_id, "go", {})
+    assert start() == "ok"
+    # This start's own note, and the dead call's when it was billed before the kill.
+    assert _spent(store, run_id) == round(0.1 * (1 + billed), 2)
 
 
 def test_a_stop_after_the_note_on_a_row_a_peer_took_bills_the_note_beside_it(
