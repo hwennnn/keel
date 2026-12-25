@@ -80,7 +80,7 @@ from keel.store.db import Store, open_mode
 from keel.store.dialect import is_postgres, refuse_keyword_dsn
 from keel.store.forks import working
 from keel.store.names import resolve_schema
-from keel.store.patience import rerun
+from keel.store.patience import CallersTransaction, rerun
 from keel.store.traces import TraceLog
 from keel.telemetry import hooks as telemetry
 from keel.wrappers.middleware import wrap_step
@@ -882,6 +882,7 @@ def _execute(app: RunConfig, run_id: str, given: Stored) -> RunResult:
             connection=app.connection,
             policy=app.policy,
         )
+        ledger.renew_over(store)
 
         stored = stored_task(store, run_id)
         # open_attempt reopens a done run whose newest step list has a step left: this start
@@ -971,7 +972,10 @@ def _attempt(app: RunConfig, store: Store, ledger: SpendLedger, start: Start) ->
         raise
     except Exception as exc:
         if not start.replay.done and not store.forked():
-            _record_error(app, store, run_id, exc)
+            # The caller's transaction is still open on the connection they gave.
+            left_open = isinstance(exc, CallersTransaction)
+            with store.lending():
+                _record_error(app, store.beside() if left_open else store, run_id, exc)
         raise
     return replace(result, charged_usd=ledger.total(run_id))
 
