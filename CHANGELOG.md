@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- **`list_runs`, `keel runs tick`, `keel runs health` and a filtered `keel runs list` no longer send statements for each run in the store.** They read all runs in a few statements, however many there are, and give the same answer. `list_runs` sent about 8 statements a run: on Postgres 1 ms away, a store of 300 runs took 4.6 seconds and now takes 0.05. In exchange it holds the status rows of every run in memory at once, about 20 MB for 5,000 runs. `keel runs list` without a filter or `--limit` still reads each run in full.
+
 ## 0.4.1 - 2026-12-25
 
 Fixes only. The store does not change: catalog 19, no new table, nothing to migrate.
