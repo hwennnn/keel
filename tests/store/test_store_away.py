@@ -691,3 +691,10 @@ def test_a_policy_that_only_checks_the_catalog_leaves_no_file_behind(
     with pytest.raises(NoCatalog, match="keel migrate --store"):
         opener(str(path), policy=policy)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("opener", [open_store, SpendLedger])
+def test_a_keyword_dsn_with_a_policy_is_refused_without_its_password(opener: Any) -> None:
+    with pytest.raises(ValueError, match="keyword DSN") as refused:
+        opener("host=db dbname=keel password=hunter2", policy=Policy.dashboard())
+    assert "hunter2" not in str(refused.value)

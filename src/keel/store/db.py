@@ -99,10 +99,10 @@ class Store(OwnsConnection):
             if owned:
                 self._lock.reopen_with(self._reopen)
             return
+        refuse_keyword_dsn(raw)
         # An injected connection already exists, so its file is not checked here.
         if connection is None:
             refuse_missing(raw, migrate, policy)
-        refuse_keyword_dsn(raw)
         self.path = raw
         refuse_fork_locked(raw)
         # Held while the catalog is read or created, so a fork meanwhile refuses this file in
