@@ -110,10 +110,21 @@ def _finished(tmp_path: Path) -> Evidence:
 
 
 @pytest.fixture(scope="module")
-def finished(tmp_path_factory: pytest.TempPathFactory) -> Evidence:
-    """Clean evidence, made once: a test takes its own copy with ``_copy``."""
+def _made() -> list[Evidence]:
+    return []
 
-    return _finished(tmp_path_factory.mktemp("finished"))
+
+@pytest.fixture
+def finished(_made: list[Evidence], tmp_path_factory: pytest.TempPathFactory) -> Evidence:
+    """Clean evidence, made once: a test takes its own copy with ``_copy``.
+
+    The first test makes it, and not the module's setup, which runs before ``conftest.py`` has
+    cleared the operator's settings.
+    """
+
+    if not _made:
+        _made.append(_finished(tmp_path_factory.mktemp("finished")))
+    return _made[0]
 
 
 def _copy(finished: Evidence, folder: Path) -> Evidence:
