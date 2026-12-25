@@ -641,7 +641,9 @@ def stored_cap(store: StoreLike, run_id: str) -> float | None:
 def stored_caps(reader: Reader, runs: Sequence[str]) -> dict[str, float | None]:
     """``stored_cap`` of each of ``runs``, from one statement."""
 
-    keys = [f"{run}:{kind}" for run in runs for kind in ("wrap_cap", "spend_cap", "wrapped_cap")]
+    keys = [
+        key for run in runs for key in (f"{run}:wrap_cap", f"{run}:spend_cap", f"{run}:wrapped_cap")
+    ]
     marks = ", ".join("?" for _ in keys)
     sql = f"SELECT key, result FROM idempotency WHERE key IN ({marks})"
     caps = {
