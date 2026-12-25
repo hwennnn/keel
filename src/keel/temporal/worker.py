@@ -15,7 +15,7 @@ import pkgutil
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
@@ -508,7 +508,7 @@ def _attempt(
             raise
         raise ApplicationError(
             public_message(exc.message, tenant),
-            *_public_details(exc.details, tenant),
+            _public(list(exc.details), tenant),
             type=exc.type,
             non_retryable=exc.non_retryable,
             next_retry_delay=exc.next_retry_delay,
@@ -628,12 +628,6 @@ def _leased(app: App, run_id: str) -> bool:
 
     with open_readonly(os.fspath(app.store), schema=app.schema) as reader:
         return view_run(reader, run_id).leased
-
-
-def _public_details(details: Sequence[Any], tenant: str | None) -> list[Any]:
-    """An ``ApplicationError``'s details as one masked JSON text (``_public``)."""
-
-    return [_public(list(details), tenant)]
 
 
 def _public(value: Any, tenant: str | None) -> str:
@@ -781,11 +775,9 @@ def _deliver(app: App, item: Delivery, attempt: int = 1) -> None:
         if _cannot_hold(exc):
             # Postgres refuses a NUL in text, for one: the same delivery fails the same way.
             raise failure(exc, INVALID_DELIVERY) from None
-        if _store_away(exc):
-            # Retried without a limit, with nothing raw in the history.
-            raise failure(exc, final=False) from None
-        if attempt >= DELIVERY_TRIES:
+        if attempt >= DELIVERY_TRIES and not _store_away(exc):
             raise failure(exc, DELIVERY_DEFERRED) from None
+        # A store that is away is retried without a limit, with nothing raw in the history.
         raise failure(exc, final=False) from None
 
 

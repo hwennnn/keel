@@ -27,7 +27,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
-import json
 import logging
 import math
 import os
@@ -72,7 +71,6 @@ from keel.runtime.control import (
     refuse_new_dots,
     refuse_other_schema,
 )
-from keel.runtime.credentials import known_secrets
 from keel.runtime.held import held_step, moment
 from keel.runtime.keys import check_run_id
 from keel.runtime.loop_limits import NO_LIMITS, check_turn, loop_limits
@@ -87,6 +85,7 @@ from keel.spend.caps import (
     reset_tenant_cap,
 )
 from keel.spend.guard import (
+    LooseCall,
     SpendGuard,
     account_cap_for,
     estimate_input_tokens,
@@ -117,6 +116,7 @@ from keel.wrappers.store_layers import (
     StoredForAnotherRequest,
     TraceLayer,
     TurnHold,
+    _run_secrets,
     checkpoint,
     checkpoint_key,
     checkpoint_owner,
@@ -451,7 +451,8 @@ class CapLayer:
         """Reserve the estimate, or return the stored completion of an already charged step."""
 
         ledger, run_id = opened.ledger, opened.run_id
-        provider, model_name = _names(opened.model, request)
+        provider = opened.model.provider
+        model_name = call_model(request, opened.model.model_name)
         if self.policy is not None:
             self.policy.require_model(provider=provider, model=model_name)
         estimate_in = estimate_input_tokens(request)
@@ -492,7 +493,7 @@ class CapLayer:
         alive = None
         if step_key is None:
             self._record_cap(run_id, charge["spend_cap"])
-            alive = _LooseCall()
+            alive = LooseCall()
             row_id = ledger.reserve_within(**charge, keep_alive=alive)
         else:
             if ledger.step_charged(run_id, step_key):
@@ -727,10 +728,6 @@ class _Hold:
         )
 
 
-class _LooseCall:
-    """The token a loose call holds for as long as it runs (``SpendLedger.keep_loose``)."""
-
-
 @contextmanager
 def _bound(ledger: SpendLedger, hold: _Hold, lease_seconds: float) -> Iterator[TurnHold | None]:
     turn = None
@@ -767,7 +764,6 @@ class RetryLayer:
         # Lazy so workflow replay, which loads ``keel``, never imports the HTTP stack.
         from keel.llm.retry import charge_known, classify_failure
 
-        last: BaseException | None = None
         pid = os.getpid()
         attempts = call_attempts.get() or self.policy.max_attempts
         # The waits between tries stop at ``total_seconds``: past it the last error is raised.
@@ -786,7 +782,6 @@ class RetryLayer:
                     # A child os.fork made during the call: the call is the parent's to bill
                     # and retry, and the child gets its own error as it raised it.
                     raise
-                last = exc
                 noter = _failed_try.get()
                 if noter is not None:
                     noter(exc)
@@ -822,8 +817,6 @@ class RetryLayer:
                     self._clock.sleep(wait)
                 elif wait > 0:
                     await asyncio.sleep(wait)
-        if last is not None:
-            raise last
         raise WrapError("retry ended without a result or an error.")
 
 
@@ -1103,41 +1096,31 @@ def _wrap_model(
         )
     check_lease(lease_seconds)
     if middleware is None:
-        if spend_cap is REQUIRED:
+        layers: list[Middleware] = [retry()]
+        if spend_cap is not None or store is not None:
+            layers.extend([checkpoint(), trace()])
+    else:
+        layers = list(middleware)
+    has_cap = any(isinstance(layer, CapLayer) for layer in layers)
+    if spend_cap is None:
+        if has_cap:
+            raise WrapError(
+                "spend_cap=None turns the cap off, but the middleware list includes cap. "
+                "Remove middleware.cap(), or pass a number of dollars."
+            )
+        _log_cap_off()
+    elif spend_cap is REQUIRED:
+        if not has_cap:
             raise WrapError(
                 "a spend cap is required. Pass spend_cap= as a number of dollars, "
                 "include middleware.cap() in the list, or pass spend_cap=None to omit the cap. "
                 "spend_cap=None logs that the cap is off. keel.wrap cannot omit it."
             )
-        if spend_cap is None:
-            _log_cap_off()
-            layers: list[Middleware] = [retry()]
-            if store is not None:
-                layers.extend([checkpoint(), trace()])
-        else:
-            layers = [CapLayer(_check_spend_cap(spend_cap)), retry(), checkpoint(), trace()]
     else:
-        layers = list(middleware)
-        has_cap = any(isinstance(layer, CapLayer) for layer in layers)
-        if spend_cap is None:
-            if has_cap:
-                raise WrapError(
-                    "spend_cap=None turns the cap off, but the middleware list includes cap. "
-                    "Remove middleware.cap(), or pass a number of dollars."
-                )
-            _log_cap_off()
-        elif spend_cap is REQUIRED:
-            if not has_cap:
-                raise WrapError(
-                    "a spend cap is required. Pass spend_cap= as a number of dollars, "
-                    "include middleware.cap() in the list, or pass spend_cap=None to omit the cap. "
-                    "spend_cap=None logs that the cap is off. keel.wrap cannot omit it."
-                )
-        else:
-            amount = _check_spend_cap(spend_cap)
-            spend_cap = amount
-            if not has_cap:
-                layers.insert(0, CapLayer(amount))
+        amount = _check_spend_cap(spend_cap)
+        spend_cap = amount
+        if not has_cap:
+            layers.insert(0, CapLayer(amount))
     numeric_cap = None if spend_cap is None or spend_cap is REQUIRED else spend_cap
     for layer in layers:
         bind = getattr(layer, "bind", None)
@@ -1490,12 +1473,6 @@ def _bind_layer(layer: Middleware, nxt: Next) -> Next:
     return call
 
 
-def _names(model: _Adapted, request: CompletionRequest) -> tuple[str, str]:
-    provider = model.provider
-    fallback = model.model_name
-    return provider, call_model(request, fallback)
-
-
 def _text_attr(model: object, name: str) -> str | None:
     value = getattr(model, name, None)
     if isinstance(value, str) and value.strip():
@@ -1735,22 +1712,9 @@ def _note_failed_try(
 
     try:
         with _opened_store(store, schema) as db:
-            tenant = _run_tenant(db, run_id)
-            note_failed_try(db, key, exc, known_secrets(tenant) if tenant else [])
+            note_failed_try(db, key, exc, _run_secrets(db, run_id))
     except Exception:
         return
-
-
-def _run_tenant(db: Store, run_id: str) -> str:
-    """The tenant ``run_id``'s task row names, or ``""``."""
-
-    row = db.fetchone("SELECT result FROM idempotency WHERE key = ?", (f"{run_id}:task",))
-    try:
-        body = json.loads(row["result"]) if row is not None and row["result"] else {}
-    except ValueError:
-        return ""
-    tenant = body.get("tenant") if isinstance(body, dict) else None
-    return tenant if isinstance(tenant, str) else ""
 
 
 def _release_if_reserved(ledger: SpendLedger, row_id: int, token: str | None) -> None:

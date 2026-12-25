@@ -1,9 +1,12 @@
-"""The ``--store`` flag, the same on every ``keel`` subcommand."""
+"""The ``--store`` flag and the ``--spend-cap`` value, the same on every ``keel`` subcommand."""
 
 from __future__ import annotations
 
 import argparse
+import math
 import os
+
+from keel._checks import as_dollars
 
 STORE_ENV = "KEEL_STORE"
 # The default task queue of ``keel temporal worker``. It lives here so that the command's
@@ -39,3 +42,15 @@ def named_store(argv: list[str]) -> str | None:
         if word.startswith("--store="):
             return word.split("=", 1)[1]
     return os.environ.get(STORE_ENV) or None
+
+
+def cap_arg(text: str) -> float:
+    """``--spend-cap``: a finite number of dollars, 0 or more."""
+
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if as_dollars(value, zero_ok=True) is None:
+        raise argparse.ArgumentTypeError(f"cap must be a finite number >= 0, not {text!r}")
+    return value

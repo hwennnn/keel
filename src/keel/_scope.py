@@ -39,22 +39,10 @@ def _owner() -> object:
     return threading.current_thread()
 
 
-def _stamp_key() -> object:
-    """The identity of this thread or task.
-
-    The owner object, not ``id(owner)``. A test may inject a recycled
-    id. An ``id()`` return would then collide with the dead owner's stamp.
-    """
-
-    if _FORCED_STAMP_KEY is not None:
-        return _FORCED_STAMP_KEY
-    return _owner()
-
-
 def _scope() -> object:
     if _FORCED_STAMP_KEY is not None:
         return _FORCED_STAMP_KEY
-    owner = _stamp_key()
+    owner = _owner()
     sentinel = _SENTINELS.get(owner)
     if sentinel is None:
         sentinel = object()
