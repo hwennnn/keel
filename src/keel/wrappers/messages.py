@@ -52,7 +52,6 @@ from keel.wrappers.byo import (
     SdkValue,
     call_kwargs_var,
     cost_fields,
-    hash_call,
     is_unset,
     named_model,
     open_wrapped,
@@ -476,12 +475,6 @@ def _request_from_kwargs(kwargs: Mapping[str, SdkValue], model: str) -> Completi
         # in ``messages``.
         **request_fields(kwargs, sent, model, ignored=_HASH_IGNORED),
     )
-
-
-def _request_hash(kwargs: Mapping[str, SdkValue], model: str) -> str:
-    """The Anthropic digest of a ``create`` call (``hash_call``)."""
-
-    return hash_call(kwargs, model, ignored=_HASH_IGNORED)
 
 
 def _messages(kwargs: Mapping[str, SdkValue]) -> list[Message]:

@@ -46,12 +46,12 @@ from keel import App, Policy, Step, Tool, render_report, run, run_report, signal
 from keel.errors import BudgetExceeded
 from keel.ops.cli import main as keel_main
 from keel.runtime.drain import request_drain
+from keel.runtime.queue import enqueue, job_key, job_view
 from keel.runtime.status import run_status
 from keel.runtime.tasks import Call, load_tasks
 from keel.serve.app import Service as PlainService
 from keel.serve.handler import MAX_BODY, MAX_DEPTH
 from keel.serve.options import resolve_host
-from keel.serve.queue import enqueue, job_key, job_view
 from keel.store.db import Store
 
 
@@ -259,7 +259,7 @@ def test_a_run_id_python_takes_opens_over_http_too(tmp_path: Path) -> None:
             assert _call(f"{base}/runs/{quoted}/report")[0] == 200
             assert _call(f"{base}/ui/runs/{quoted}")[0] == 200
         # The per-run locks are dropped once the runs finish.
-        assert service._runs == {}
+        assert service._runs == set()
 
 
 def test_the_loopback_default() -> None:

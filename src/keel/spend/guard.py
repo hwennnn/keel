@@ -345,7 +345,7 @@ class SpendGuard:
           settle. The outcome is unknown, so the provider may have billed it.
         """
 
-        alive = _Call()
+        alive = LooseCall()
         row_id = self._reserve(run_id, provider, model, input_tokens, alive)
         try:
             yield row_id
@@ -426,8 +426,8 @@ class SpendGuard:
         self.ledger.release(row_id)
 
 
-class _Call:
-    """What a block opened by ``SpendGuard.authorized`` holds while it runs."""
+class LooseCall:
+    """The token a loose call holds for as long as it runs (``SpendLedger.keep_loose``)."""
 
 
 def _only_unsent(unsent: NotSent) -> bool:

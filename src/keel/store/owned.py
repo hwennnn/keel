@@ -9,6 +9,7 @@ connection is closed before the object goes, so Python 3.13 and psycopg do not w
 from __future__ import annotations
 
 import warnings
+from typing import Self
 
 from keel.store.forks import StoreLock
 
@@ -45,6 +46,12 @@ class OwnsConnection:
             self._owns_open = False
             return
         self._close_connection()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     def _close_connection(self) -> None:
         raise NotImplementedError

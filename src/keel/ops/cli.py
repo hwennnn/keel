@@ -25,8 +25,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from keel._checks import as_dollars
-from keel._cli import STORE_ENV, add_store, need_store
+from keel._cli import STORE_ENV, add_store, cap_arg, need_store
 from keel._clock import utcnow
 from keel._money import usd
 from keel._printed import one_line, printable
@@ -489,18 +488,6 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _cap_arg(text: str) -> float:
-    """``--spend-cap`` as ``keel serve`` reads it: a finite number of dollars, 0 or more."""
-
-    try:
-        value = float(text)
-    except ValueError:
-        value = math.nan
-    if as_dollars(value, zero_ok=True) is None:
-        raise argparse.ArgumentTypeError(f"cap must be a finite number >= 0, not {text!r}")
-    return value
-
-
 def _lease_arg(text: str) -> float:
     """``--lease-seconds``: a finite number of seconds above 0."""
 
@@ -522,7 +509,7 @@ def _app_arguments(command: argparse.ArgumentParser) -> None:
     )
     command.add_argument(
         "--spend-cap",
-        type=_cap_arg,
+        type=cap_arg,
         default=1.0,
         metavar="USD",
         help="The spend cap a task function gets in its Call. An App keeps its own. Default 1.",

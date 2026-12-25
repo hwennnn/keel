@@ -582,17 +582,11 @@ def migrate_conn(
     repair = mode == "create"
     # Other processes wait on the BEGIN IMMEDIATE itself. Exclusive locking mode is not used:
     # it would stay on the connection Store keeps open.
-    thread_lock = None if postgres else SQLITE_MIGRATE
-    if thread_lock is not None:
-        thread_lock.acquire()
-    try:
-        if postgres:
-            _create_postgres(conn, schema, changes, repair=repair, new=mode != "existing")
-        else:
+    if postgres:
+        _create_postgres(conn, schema, changes, repair=repair, new=mode != "existing")
+    else:
+        with SQLITE_MIGRATE:
             _create_sqlite(conn, changes, repair=repair, new=mode != "existing")
-    finally:
-        if thread_lock is not None:
-            thread_lock.release()
     return changes
 
 

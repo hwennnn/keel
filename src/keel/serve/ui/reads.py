@@ -25,26 +25,7 @@ def _rows(reader: Any, sql: str, params: tuple[object, ...]) -> list[Any]:
 def spend_rows(reader: Any, run_id: str) -> list[dict[str, Any]]:
     """The run's spend rows, oldest first: one per paid call, held or settled."""
 
-    return [
-        {
-            name: row[name]
-            for name in (
-                "id",
-                "at",
-                "provider",
-                "model",
-                "input_tokens",
-                "output_tokens",
-                "cost_usd",
-                "status",
-                "step_key",
-                "late_billed",
-                "claims",
-                "fence",
-            )
-        }
-        for row in _rows(reader, _SPEND, (run_id,))
-    ]
+    return [dict(row) for row in _rows(reader, _SPEND, (run_id,))]
 
 
 def run_cursor(reader: Any, run_id: str) -> str:
