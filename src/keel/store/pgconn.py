@@ -116,6 +116,22 @@ def _ms(seconds: float) -> str:
     return f"{min(math.ceil(seconds * 1000), 2**31 - 1)}ms"
 
 
+def _time_left() -> float | None:
+    """The seconds a lease renewal leaves for a lock, or None outside one."""
+
+    deadline = lock_deadline()
+    # A millisecond still asks once: a lock that is free is taken.
+    return None if deadline is None else max(deadline - time.monotonic(), 0.001)
+
+
+def _catalog_busy(waited: float) -> "PgLockBusy":
+    return PgLockBusy(
+        f"the store could not be opened: its catalog lock was not free after {waited:g} seconds. "
+        "A migration (keel migrate) may be running, another process stopped while it opened this "
+        f"store. Nothing was written; try again, or wait longer with {_SCHEMA_LOCK_WAIT_ENV}."
+    )
+
+
 def with_dead_peer(dsn: str) -> str:
     """``dsn`` with the libpq settings that drop a connection to a server silent too long.
 
@@ -249,8 +265,8 @@ def _command(statement: str) -> str:
     return "BEGIN" if command == "BEGIN IMMEDIATE" else command
 
 
-# How long ``look`` waits for a table, such as one another session alters.
-_LOOK_LOCK_MS = 200
+# The seconds ``look`` waits for a table, such as one another session alters.
+_LOOK_TABLE_WAIT = 0.2
 
 # The driver waits this long at least for a host, whatever ``connect_timeout`` asks for.
 _DRIVER_SHORTEST = 2.0
@@ -757,17 +773,13 @@ class PgConnection:
 
         write_ns, write_key = write_lock_args(self.schema)
         locks = f"SELECT pg_advisory_xact_lock({write_ns}, {write_key})"
-        wait = self._lock_wait_seconds
-        deadline = lock_deadline()
         if schema_lock is not None:
             namespace, key = schema_lock
             locks = f"SELECT pg_advisory_xact_lock({int(namespace)}, {int(key)}); {locks}"
-            wait = self._schema_wait_seconds
-        if deadline is not None:
-            # A millisecond still asks once: a lock that is free is taken.
-            left = max(deadline - time.monotonic(), 0.001)
-            # A zero schema wait is no limit, so the renewal's time is the shorter.
-            wait = left if schema_lock is None or wait <= 0 else min(wait, left)
+            wait = self._schema_lock_wait()
+        else:
+            left = _time_left()
+            wait = self._lock_wait_seconds if left is None else left
         if schema_lock is None and self._server is None:
             self._server = self._ask_server()
         try:
@@ -788,12 +800,7 @@ class PgConnection:
         except psycopg.errors.LockNotAvailable as err:
             self._rollback_quietly()
             if schema_lock is not None:
-                raise PgLockBusy(
-                    f"the store could not be opened: its catalog lock was not free after "
-                    f"{wait:g} seconds. A migration (keel migrate) may be running, another "
-                    "process stopped while it opened this store. Nothing was written; try "
-                    f"again, or wait longer with {_SCHEMA_LOCK_WAIT_ENV}."
-                ) from err
+                raise _catalog_busy(wait) from err
             raise PgLockBusy(
                 f"the store's write lock was not free after {wait:g} "
                 "seconds: another session held it that long. Nothing was written; try again."
@@ -801,6 +808,14 @@ class PgConnection:
         except BaseException:
             self._rollback_quietly()
             raise
+
+    def _schema_lock_wait(self) -> float:
+        """The seconds one wait for the schema lock may take. Zero is no limit."""
+
+        wait, left = self._schema_wait_seconds, _time_left()
+        if left is None:
+            return wait
+        return left if wait <= 0 else min(wait, left)
 
     def _ask_server(self) -> tuple[str, ...]:
         """Which server this session is on (``_SERVER``), or nothing when it does not say."""
@@ -838,24 +853,33 @@ class PgConnection:
     def look(self, schema_lock: tuple[int, int], statement: str) -> list[Row]:
         """The rows of one read made while no upgrade runs, in one round trip.
 
-        No rows when the database gives an error, when an upgrade or another catalog check holds
-        ``schema_lock``, or when a table the read needs stays locked for ``_LOOK_LOCK_MS``: the
-        caller then asks under the locks. A lost connection is such an error too, and
-        ``begin_catalog`` replaces it.
+        It waits for its share of ``schema_lock`` as long as ``begin_catalog`` waits for the
+        lock, and past that raises the same error. It must wait: if it went to the locked check
+        when it found another one there, that check would send the next opens there too, and
+        opens that overlap would never look again.
+
+        No rows when the database gives another error, or when a table the read needs stays
+        locked for ``_LOOK_TABLE_WAIT``: the caller then asks under the locks. A lost connection is
+        such an error too, and ``begin_catalog`` replaces it.
 
         The share of the lock is taken in a statement before the read, and each statement of a
         READ COMMITTED transaction sees what was committed when it began. So the read sees the
         upgrade that held the lock last, which a single statement, or a stricter isolation level
-        the database has as its default, would not. Transaction, lock and timeout end with the
+        the database has as its default, would not. Transaction, lock and timeouts end with the
         message.
         """
 
-        namespace, key = schema_lock
+        if self._open:
+            raise RuntimeError("transaction already open")
+        args = f"{int(schema_lock[0])}, {int(schema_lock[1])}"
+        wait, began = self._schema_lock_wait(), time.monotonic()
+        table_wait = min(wait, _LOOK_TABLE_WAIT) if wait > 0 else _LOOK_TABLE_WAIT
         try:
             found = self._conn.execute(
                 "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; "
-                f"SET LOCAL lock_timeout = {_LOOK_LOCK_MS}; "
-                f"SELECT pg_try_advisory_xact_lock_shared({int(namespace)}, {int(key)}) AS free; "
+                f"SET LOCAL lock_timeout = '{_ms(wait)}'; "
+                f"SELECT pg_advisory_xact_lock_shared({args}); "
+                f"SET LOCAL lock_timeout = '{_ms(table_wait)}'; "
                 f"{statement}; COMMIT",
                 prepare=False,
             )
@@ -863,12 +887,25 @@ class PgConnection:
             self._rollback_quietly()
             if not isinstance(err, psycopg.Error):
                 raise
+            # A wait for a table ends with the same error, so the lock is asked once more.
+            timed_out = isinstance(err, psycopg.errors.LockNotAvailable)
+            if timed_out and 0 < wait <= time.monotonic() - began and not self._shares(args):
+                raise _catalog_busy(wait) from err
             return []
-        for _skipped in range(2):
+        for _skipped in range(4):
             found.nextset()
-        free = PgCursor(found, None).fetchone()
-        found.nextset()
-        return PgCursor(found, None).fetchall() if free is not None and free["free"] else []
+        return PgCursor(found, None).fetchall()
+
+    def _shares(self, args: str) -> bool:
+        """False when another session holds the advisory lock ``args`` alone at this moment."""
+
+        try:
+            shown = self._conn.execute(
+                f"SELECT pg_try_advisory_xact_lock_shared({args})", prepare=False
+            ).fetchone()
+        except psycopg.Error:
+            return True
+        return shown is None or bool(shown[0])
 
     def execute_unlocked(self, statement: str, params: Params = ()) -> PgCursor:
         """Run one statement outside a transaction and without the write lock.

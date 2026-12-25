@@ -23,6 +23,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from keel.errors import NoCatalog as NoCatalog
 from keel.errors import SchemaMismatch as SchemaMismatch
+from keel.errors import StoreUnavailable
 from keel.store.dialect import units_sql, utc_day
 from keel.store.names import check_ident, quote_ident
 from keel.store.patience import busy_wait_ms
@@ -694,7 +695,7 @@ def _is_whole(conn: CatalogConn, schema: str) -> bool:
     writer waits for them; this takes only a share of the schema lock, which writers never hold.
     False for anything else, which that check then settles or refuses as if this had not been
     asked: a part that is missing, changed or not Keel's, another version, a store this role may
-    not read, a table another session keeps locked, and an upgrade that is running.
+    not read, and a table another session keeps locked. It waits for an upgrade that is running.
     """
 
     return _looked(conn, schema) == [(LATEST, True, _SHAPE)]
@@ -704,7 +705,10 @@ def has_other_parts(conn: CatalogConn, schema: str) -> bool:
     """True when the tables of an up-to-date store are not as this version makes them, such as
     with an index of the operator's own, so every open takes the locked check."""
 
-    found = _looked(conn, schema)
+    try:
+        found = _looked(conn, schema)
+    except StoreUnavailable:
+        return False
     return bool(found) and found != [(LATEST, True, _SHAPE)]
 
 

@@ -8,7 +8,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 
 import pytest
 from tests.cut_postgres import WHEN, Cutter
@@ -20,6 +20,7 @@ from keel.store.catalog import LATEST
 from keel.store.db import Store
 from keel.store.migrate import main as migrate
 from keel.store.pgconn import PgConnection, write_lock_args
+from keel.store.renewal import lock_wait_until
 
 psycopg = pytest.importorskip("psycopg")
 
@@ -240,6 +241,7 @@ def _another_session(dsn: str, *args: str) -> Iterator[Callable[[], None]]:
             proc.kill()
 
 
+@pytest.mark.parametrize("isolation", ["read committed", "repeatable read"])
 @pytest.mark.parametrize(
     "change",
     [
@@ -252,10 +254,14 @@ def _another_session(dsn: str, *args: str) -> Iterator[Callable[[], None]]:
 def test_an_open_that_begins_during_an_upgrade_is_refused_when_it_commits(
     pg_db: str,  # noqa: F811
     change: str,
+    isolation: str,
 ) -> None:
-    """The upgrade is another process, and changes a table that the quick look reads."""
+    """The upgrade is another process, and changes a table that the quick look reads. The
+    database's own default may be an isolation level that would still see the store before it."""
 
     Store(pg_db).close()
+    name = pg_db.rsplit("/", 1)[1].split("?")[0]
+    _pg(pg_db, f"ALTER DATABASE \"{name}\" SET default_transaction_isolation TO '{isolation}'")
     kinds = [Store, SpendLedger] * 2
     with _another_session(pg_db, "upgrade", change) as commit, ThreadPoolExecutor(4) as pool:
         opens = [pool.submit(_outcome, lambda kind=kind: kind(pg_db), "-") for kind in kinds]
@@ -269,23 +275,99 @@ def test_an_open_that_begins_during_an_upgrade_is_refused_when_it_commits(
 def test_an_open_waits_for_a_stopped_upgrade_no_longer_than_it_may(
     pg_db: str,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
+    locked: list[str],
+) -> None:
+    """Once, whichever is shorter: the limit for the lock, or what a lease renewal leaves."""
+
+    def waited(bound: AbstractContextManager[None]) -> float:
+        with bound:
+            began = time.monotonic()
+            assert "A migration (keel migrate) may be running" in _outcome(
+                lambda: Store(pg_db), "-"
+            )
+            return time.monotonic() - began
+
+    Store(pg_db).close()
+    locked.clear()
+    with _another_session(pg_db, "upgrade", "ALTER TABLE keel.spend ADD COLUMN later int"):
+        monkeypatch.setenv("KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS", "1.5")
+        assert 1.5 <= waited(nullcontext()) < 2.8
+        assert waited(lock_wait_until(time.monotonic() + 0.3)) < 1.4
+        monkeypatch.setenv("KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS", "0")
+        assert waited(lock_wait_until(time.monotonic() + 0.3)) < 1.4
+    assert locked == []
+
+
+def test_without_a_limit_an_open_waits_until_the_upgrade_ends(
+    pg_db: str,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     Store(pg_db).close()
-    monkeypatch.setenv("KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS", "1")
+    monkeypatch.setenv("KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS", "0")
     change = "ALTER TABLE keel.spend ADD COLUMN later int"
-    with _another_session(pg_db, "upgrade", change), ThreadPoolExecutor(1) as pool:
-        outcome = pool.submit(_outcome, lambda: Store(pg_db), "-").result(8)
-    assert "A migration (keel migrate) may be running" in outcome
+    with _another_session(pg_db, "upgrade", change) as commit, ThreadPoolExecutor(1) as pool:
+        one = pool.submit(_outcome, lambda: Store(pg_db), "-")
+        time.sleep(1)
+        assert not one.done()
+        commit()
+        assert one.result(20).startswith("SchemaMismatch")
 
 
-def test_an_open_does_not_wait_for_a_table_someone_alters(
+def test_opens_that_overlap_take_the_quick_way_again_after_a_locked_check(
     pg_db: str,  # noqa: F811
     locked: list[str],
 ) -> None:
-    """As the locked check, which reads no table of Keel's but the version. The time limit of
-    the quick look is gone from the session after it."""
+    """If one that finds the lock taken went to the locked check itself, it would take the lock
+    in turn, and eight openers without a pause would keep each other there for good."""
 
     Store(pg_db).close()
+    until = time.monotonic() + 2.5
+    opened = []
+
+    def opener() -> None:
+        while time.monotonic() < until:
+            Store(pg_db).close()
+            opened.append(time.monotonic())
+
+    with ThreadPoolExecutor(8) as pool:
+        openers = [pool.submit(opener) for _ in range(8)]
+        time.sleep(0.5)
+        locked.clear()
+        migrate(["migrate", "--store", pg_db])
+        ended = time.monotonic()
+        for one in openers:
+            one.result(30)
+    # `keel migrate` checks under the locks, and none of the opens beside and after it.
+    assert locked == ["keel"]
+    assert sum(at > ended for at in opened) > 8
+
+
+def test_the_quick_look_is_refused_in_an_open_transaction(pg_db: str) -> None:  # noqa: F811
+    """Its COMMIT would store what the transaction wrote so far."""
+
+    with Store(pg_db) as store:
+        conn = store._conn
+        with pytest.raises(ZeroDivisionError), store.transaction() as own:
+            own.execute("INSERT INTO run_parent(run_id, parent_run_id) VALUES ('a', 'p')")
+            with pytest.raises(RuntimeError, match="transaction already open"):
+                conn.look(catalog.schema_lock_args("keel"), "SELECT 1")  # type: ignore[attr-defined]
+            raise ZeroDivisionError
+        assert store.fetchall("SELECT run_id FROM run_parent") == []
+
+
+@pytest.mark.parametrize("limit", ["60", "0.1", "0"])
+def test_an_open_does_not_wait_for_a_table_someone_alters(
+    pg_db: str,  # noqa: F811
+    locked: list[str],
+    limit: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As the locked check, which reads no table of Keel's but the version. The time limit of
+    the quick look is gone from the session after it. The limit for the schema lock, which is
+    free here, does not matter, even when it is shorter than the wait for the table."""
+
+    Store(pg_db).close()
+    monkeypatch.setenv("KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS", limit)
     change = "ALTER TABLE keel.spend ADD COLUMN later int"
     with psycopg.connect(pg_db, autocommit=True) as mine:
         mine.execute("SET lock_timeout = '7s'")
@@ -318,7 +400,7 @@ def test_an_open_whose_session_ends_at_the_quick_look_opens_on_a_new_one(
         Store(pg_db).close()
         statements.append(str(cutter.cut))
     cutter.disarm()
-    assert sum("pg_try_advisory_xact_lock_shared" in one for one in statements) == 1, statements
+    assert sum("pg_advisory_xact_lock_shared" in one for one in statements) == 1, statements
     # Only the cut look is asked again under the locks.
     assert locked == ["keel"]
 
