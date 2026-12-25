@@ -104,7 +104,8 @@ def test_a_store_that_stays_away_is_not_stored_as_the_tools_failure(
     def cut_off() -> None:
         cutter.arm(1, "before", away=10**6)
 
-    call = Call(dsn, cut_off)
+    # An outcome is kept trying for as long as its call's lease lasts, so the lease is short.
+    call = Call(dsn, cut_off, lease=2.0)
     with pytest.raises(StoreUnavailable):
         start(call)
     cutter.disarm()
