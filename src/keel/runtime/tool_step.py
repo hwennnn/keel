@@ -99,7 +99,6 @@ from keel.runtime.keys import (
 )
 from keel.runtime.loop_limits import admit_tool, note_tool_run, release_tool_place
 from keel.runtime.permissions import require_loop_allowed, resolve_tenant_cap, system_id
-from keel.runtime.stored_errors import STORED_TEXT_LIMIT as STORED_TEXT_LIMIT
 from keel.runtime.stored_errors import error_fields as _error_fields
 from keel.runtime.stored_errors import rebuild
 from keel.runtime.tool_hold import (
@@ -118,7 +117,6 @@ from keel.runtime.tool_hold import (
     note_cost,
     noted_cost,
     release_failed_tool,
-    release_hold,
     release_noted,
     release_stopped,
     release_tool,
@@ -127,7 +125,6 @@ from keel.runtime.tool_hold import (
     retry_clock,
     settle_orphan_tool,
     settle_replay,
-    settled,
     step_is_held,
     store_outcome,
     wait_owned,
@@ -348,7 +345,7 @@ _TRIES_KEPT = 20
 
 
 def _stamp_count(store: Store, key: str, name: str, count: int, *, status: str) -> None:
-    """The attempts row is the only count `run_status` reads."""
+    """The attempts row is the count the report, ``keel traces`` and the dashboard show."""
 
     record = _load(store, attempts_key(key)) or {}
     record["kind"] = "tool_attempts"
@@ -827,9 +824,9 @@ def _settle_found(state: ToolRun, key: str, saved: Stored, bill: Bill | None) ->
     holds the row, else as the row its dead worker left (``settle_orphan_tool``)."""
 
     if bill is not None and bill.hold:
-        release_hold(bill)
+        release_tool(bill)
     elif bill is not None and bill.row_id is not None:
-        if settled(bill.ledger, state.run_id, key):
+        if bill.ledger.step_charged(state.run_id, key):
             release_tool(bill)
         else:
             settle_replay(bill, checkpoint_cost(saved, bill.estimate))
@@ -1353,7 +1350,10 @@ class _ToolBase:
         if (
             not isinstance(exc, BudgetExceeded)
             or state.parent
-            or (current is not None and current.run_id == state.run_id)
+            or (
+                current is not None
+                and (current.store, current.run_id) == (state.store, state.run_id)
+            )
         ):
             return
         db, run = state.db(), state.run_id
@@ -1398,8 +1398,8 @@ class _ToolBase:
                 f"{self._name} returned a value that is not JSON. "
                 "Pass encode and decode to durable_tool, or return a JSON value.",
             )
-            # By value only, as a ``run()`` step's result is: provider keys, and inside a
-            # ``run()`` tool step the tenant's secrets.
+            # By value only, as a ``run()`` step's result is: provider keys, and the secrets of
+            # the call's tenant, if it has one (``scope_secrets``).
             stored = scrub_result(stored, scope_secrets())
             if lost is not None:
                 lost = store_text(lost, scope_secrets(), MESSAGE_LIMIT)

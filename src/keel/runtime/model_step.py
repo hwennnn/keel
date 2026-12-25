@@ -95,7 +95,7 @@ def run_model_step(
         return OnceResult(value=stored, replayed=True)
     if claimed:
         row_id, cost, token = _supersede(app, ledger, run_id, key, step, row_id, token, guard)
-    if _dying(step.name, "before_reply", False):
+    if _dying(step.name, "before_reply"):
         raise RunCrash("before_reply")
     text, settled_live = _reply_held(
         app, ledger, traces, idem, run_id, key, step, row_id, token, cost, inp
@@ -106,9 +106,9 @@ def run_model_step(
         app, ledger, traces, idem, run_id, key, step, row_id, token, charge, str(text)
     )
     _stop_past_grace(run_id)
-    if _dying(step.name, "after_settle", False):
+    if _dying(step.name, "after_settle"):
         raise RunCrash("after_settle")
-    if _dying(step.name, "settle_raises", False):
+    if _dying(step.name, "settle_raises"):
         raise RuntimeError("settle")
     return result
 
@@ -133,7 +133,7 @@ def _store_and_settle(
     and raises ``Fenced``. A call whose reply the run's fence refuses is billed the same way.
     """
 
-    if _dying(step.name, "before_settle", False):
+    if _dying(step.name, "before_settle"):
         raise RunCrash("before_settle")
     kept: list[OnceResult] = []
 
@@ -296,7 +296,7 @@ def _metered_model_step(
     client = _StepModel(app, llm, ledger, traces, run_id, key, step, idem)
     token = _MODEL.set(client)
     try:
-        if _dying(step.name, "before_reply", False):
+        if _dying(step.name, "before_reply"):
             raise RunCrash("before_reply")
         text = _clean_reply(app, _reply(app, step, inp))
     finally:
@@ -393,9 +393,9 @@ class _StepModel:
             cost,
             full,
         )
-        if n == 1 and _dying(step.name, "settle_raises", False):
+        if n == 1 and _dying(step.name, "settle_raises"):
             raise RuntimeError("settle")
-        if n == 1 and _dying(step.name, "after_settle", False):
+        if n == 1 and _dying(step.name, "after_settle"):
             raise RunCrash("after_settle")
         _stop_past_grace(run_id)
         return full
@@ -424,11 +424,11 @@ def _heartbeat_wait(stop: threading.Event, seconds: float) -> bool:
 
 
 def _renew_open_mark(db: Store, run_id: str, owner: str, fence: int, lease_seconds: float) -> None:
-    """Extend the open mark on the run's open store, swallowing errors so only the spend renew
-    decides lease loss."""
+    """Extend the open mark on the run's open store (``Store.beside``), swallowing errors so
+    only the spend renew decides lease loss."""
 
     try:
-        renew_open_in(db, run_id, owner=owner, fence=fence, lease_seconds=lease_seconds)
+        renew_open_in(db.beside(), run_id, owner=owner, fence=fence, lease_seconds=lease_seconds)
     except Exception:
         return
 
@@ -507,6 +507,8 @@ def _call(
     The hold is renewed with every other hold of ``ledger`` in one statement a beat
     (``SpendLedger.holding``), on a thread of its own: the hold decides whether the call is
     lost, so neither the open mark nor a parallel call's hold may hold it up past its lease.
+    On a connection the caller gave, both go over one of Keel's own (``Store.beside``), and the
+    hold may wait there for the open mark, which is one beat.
     The heartbeat waits for the lock at most one beat. A zero lease, the reclaim seam, is
     renewed by the heartbeat.
     """
@@ -547,7 +549,7 @@ def _call(
             if _heartbeat_wait(stop, min(0.05, interval)):
                 return
 
-    with ledger.holding(row_id, token, app.lease_seconds) as lost:
+    with db.lending(), ledger.holding(row_id, token, app.lease_seconds) as lost:
         thread = threading.Thread(target=beat, args=(lost,), daemon=True)
         thread.start()
         try:
@@ -639,8 +641,8 @@ def _crash_at(point: str | None, step: str | None = None) -> Iterator[None]:
         _crash = previous
 
 
-def _dying(step_name: str, point: str, reused: bool) -> bool:
-    if reused or _crash is None or _crash[0] != point:
+def _dying(step_name: str, point: str) -> bool:
+    if _crash is None or _crash[0] != point:
         return False
     return _crash[1] is None or _crash[1] == step_name
 

@@ -60,7 +60,6 @@ from keel.runtime.permissions import (
     resolve_tenant_cap,
     system_id,
 )
-from keel.runtime.status import run_status
 from keel.runtime.steps import Replay, Start, abandoned_run, run_span, run_steps
 from keel.runtime.tool_step import Retry
 from keel.runtime.waits import check_wait_step
@@ -81,7 +80,7 @@ from keel.store.db import Store, open_mode
 from keel.store.dialect import is_postgres, refuse_keyword_dsn
 from keel.store.forks import working
 from keel.store.names import resolve_schema
-from keel.store.patience import rerun
+from keel.store.patience import CallersTransaction, rerun
 from keel.store.traces import TraceLog
 from keel.telemetry import hooks as telemetry
 from keel.wrappers.middleware import wrap_step
@@ -451,15 +450,10 @@ def _capped_client(model: ModelClient, inp: StepInput) -> str:
 
 
 def _charged(step: LiveStep) -> float:
-    """The run's reserved plus settled spend, read on the step's ledger when it has one.
+    """The run's reserved plus settled spend, read on the step's ledger."""
 
-    ``run_status`` reads the same figure (it matches ``SpendLedger.total``) but opens a store.
-    """
-
-    if step.ledger is not None:
-        return step.ledger.total(step.run_id)
-    status = run_status(step.store, step.run_id, schema=step.schema)
-    return status.charged_usd
+    assert step.ledger is not None  # A ``run()`` model step always passes one.
+    return step.ledger.total(step.run_id)
 
 
 def _smaller(cap: float | None, other: float | None) -> float | None:
@@ -885,6 +879,7 @@ def _execute(app: RunConfig, run_id: str, given: Stored) -> RunResult:
             connection=app.connection,
             policy=app.policy,
         )
+        ledger.renew_over(store)
 
         stored = stored_task(store, run_id)
         # open_attempt reopens a done run whose newest step list has a step left: this start
@@ -974,7 +969,10 @@ def _attempt(app: RunConfig, store: Store, ledger: SpendLedger, start: Start) ->
         raise
     except Exception as exc:
         if not start.replay.done and not store.forked():
-            _record_error(app, store, run_id, exc)
+            # The caller's transaction is still open on the connection they gave.
+            left_open = isinstance(exc, CallersTransaction)
+            with store.lending():
+                _record_error(app, store.beside() if left_open else store, run_id, exc)
         raise
     return replace(result, charged_usd=ledger.total(run_id))
 

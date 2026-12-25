@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from keel.errors import LoopLimit
+from keel.runtime.control import ConnReader
 from keel.runtime.keys import RESERVED_RUN_HEAD, attempts_key, body, is_tool_call
 from keel.spend.ledger import BILLED_TAIL, ESTIMATE_TAIL, HOLD_PROVIDER, SpendLedger, SpendRow
 from keel.store.db import Store
@@ -173,14 +174,11 @@ def tool_calls(reader: _Reader, run_id: str) -> dict[str, tuple[str, str | None]
 
     Those are the calls admitted (``admit_tool``) and the calls with a stored outcome or
     failed try. A call with only a ``Retry`` record of failed tries stored has no hash (None).
-    It reads every row of the run, so admission does not call it; it is for tests.
+    It reads every row of the run, so admission calls it only for a run with no counter yet.
     """
 
-    found = _stored_calls(reader, run_id)
-    for key, (name, digest) in _places(reader, run_id).items():
-        if key not in found or found[key][1] is None:
-            found[key] = (name, digest)
-    return found
+    # A place row already counted (a run whose counter was lost); keep its hash.
+    return {**_stored_calls(reader, run_id), **_places(reader, run_id)}
 
 
 def _stored_calls(reader: _Reader, run_id: str) -> dict[str, tuple[str, str | None]]:
@@ -222,14 +220,6 @@ def _places(reader: _Reader, run_id: str) -> dict[str, tuple[str, str | None]]:
         if isinstance(key, str) and isinstance(name, str):
             found[key] = (name, digest if isinstance(digest, str) else None)
     return found
-
-
-class _ConnReader:
-    def __init__(self, conn: Conn) -> None:
-        self._conn = conn
-
-    def fetchall(self, sql: str, params: Params = ()) -> list[Row]:
-        return list(self._conn.execute(sql, params).fetchall())
 
 
 def _read_body(conn: Conn, key: str) -> dict[str, object] | None:
@@ -281,14 +271,9 @@ def _calls(conn: Conn, run_id: str, now: str) -> int:
 
 
 def _first_count(conn: Conn, run_id: str, now: str) -> int:
-    reader = _ConnReader(conn)
-    calls = tool_calls(reader, run_id)
-    places = _places(reader, run_id)
+    calls = tool_calls(ConnReader(conn), run_id)
     repeats: dict[tuple[str, str], int] = {}
-    for key, (name, digest) in calls.items():
-        if key in places:
-            # A place row already counted (a run whose counter was lost); keep its hash.
-            name, digest = places[key]
+    for name, digest in calls.values():
         if digest is not None:
             repeats[(name, digest)] = repeats.get((name, digest), 0) + 1
     for (name, digest), count in repeats.items():
@@ -398,15 +383,4 @@ def release_tool_place(db: Store, run_id: str, key: str) -> None:
         if place is None:
             return
         conn.execute("DELETE FROM idempotency WHERE key = ?", (place_key,))
-        name, digest = place.get("tool"), place.get("hash")
-        if isinstance(name, str) and isinstance(digest, str):
-            _add(conn, run_id, name, digest, -1, db.clock().isoformat())
-        else:
-            counter = _counter_key(run_id)
-            calls = _count(_read_body(conn, counter), "calls")
-            _put(
-                conn,
-                counter,
-                {"kind": "tool_calls", "calls": max(calls - 1, 0)},
-                db.clock().isoformat(),
-            )
+        _add(conn, run_id, str(place["tool"]), str(place["hash"]), -1, db.clock().isoformat())

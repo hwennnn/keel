@@ -112,7 +112,7 @@ For tests, `FakeLLM` and `keel.testing.fake_clock()` call no provider and move n
 | `tenant_id`, `credentials` | `""`, `None` | The tenant the run belongs to, and `resolve(tenant_id, system) -> str`, read by `current_credential()` in a tool. |
 | `input` | `None` | This run's own data, a dict of JSON values. Stored on the first start and shown as given: no secrets. |
 | `lease_seconds` | `30.0` | How long a step's claim stays live after a crash. Above 0, and at most a year. |
-| `schema`, `connection` | `None` | A Postgres schema (`keel` when omitted), and a DB-API connection you opened, which `run` does not close. |
+| `schema`, `connection` | `None` | A Postgres schema (`keel` when omitted), and a DB-API connection you opened, which `run` does not close. On Postgres, end your own transaction on it before `run` and inside each tool ([the rules](/docs/reference/lower-level#policy-store-and-roles)). |
 | `thread_hook` | `True` | `False` stops a thread a `model=` function or a tool starts from inheriting the step. See [Lower-level API](/docs/reference/lower-level). |
 
 ### `Tool`
