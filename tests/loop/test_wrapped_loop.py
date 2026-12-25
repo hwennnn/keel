@@ -2616,7 +2616,9 @@ def test_a_private_name_on_a_wrapped_client_is_a_plain_attribute_error(tmp_path:
                         getattr(client, name)
                     assert not isinstance(plain.value, keel.KeelError)
             # ``copy.copy`` probes dunder names; it must not trip over a refusal.
-            assert copy.copy(chat.chat.completions) is not None
+            views = (messages.with_options(timeout=3), chat.with_options(timeout=3))
+            for client in (chat, chat.chat, chat.chat.completions, chat.responses, *views):
+                assert type(copy.copy(client)) is type(client)
 
 
 class _Free:

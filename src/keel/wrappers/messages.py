@@ -55,6 +55,7 @@ from keel.wrappers.byo import (
     is_unset,
     named_model,
     open_wrapped,
+    read_field,
     refuse_stream,
     request_fields,
     sdk_raw,
@@ -484,36 +485,24 @@ def _messages(kwargs: Mapping[str, SdkValue]) -> list[Message]:
 
 def _message(item: SdkValue) -> Message:
     role = item["role"] if isinstance(item, dict) else item.role
-    content = item.get("content", "") if isinstance(item, dict) else getattr(item, "content", "")
+    content = read_field(item, "content")
     texts: list[str] = []
     calls: list[ToolCall] = []
     if isinstance(content, list):
         for block in content:
-            if isinstance(block, dict):
-                kind = block.get("type")
-                raw_text = block.get("text", "")
-            else:
-                kind = getattr(block, "type", None)
-                raw_text = getattr(block, "text", "")
+            kind = read_field(block, "type")
             if kind == "text":
-                texts.append(str(raw_text))
+                texts.append(str(read_field(block, "text", "")))
             elif kind == "tool_use":
-                raw = block.get("input") if isinstance(block, dict) else getattr(block, "input", {})
-                call_id = block.get("id") if isinstance(block, dict) else getattr(block, "id", "")
-                name = block.get("name") if isinstance(block, dict) else getattr(block, "name", "")
                 calls.append(
                     ToolCall(
-                        call_id=str(call_id or ""),
-                        name=str(name or ""),
-                        arguments=json.dumps(raw or {}, sort_keys=True),
+                        call_id=str(read_field(block, "id") or ""),
+                        name=str(read_field(block, "name") or ""),
+                        arguments=json.dumps(read_field(block, "input") or {}, sort_keys=True),
                     )
                 )
             elif kind == "tool_result":
-                if isinstance(block, dict):
-                    payload = block.get("content")
-                else:
-                    payload = getattr(block, "content", "")
-                texts.append(_tool_result_text(payload))
+                texts.append(_tool_result_text(read_field(block, "content")))
     else:
         texts.append(str(content or ""))
     tool_call_id = ""
@@ -531,29 +520,17 @@ def _tool_result_text(payload: object) -> str:
     """Text from a tool result. A list of blocks contributes its text blocks."""
 
     if isinstance(payload, list):
-        parts: list[str] = []
-        for block in payload:
-            if isinstance(block, dict):
-                kind = block.get("type")
-                raw = block.get("text", "")
-            else:
-                kind = getattr(block, "type", None)
-                raw = getattr(block, "text", "")
-            if kind == "text":
-                parts.append(str(raw))
-        return "".join(parts)
+        return "".join(
+            str(read_field(block, "text", ""))
+            for block in payload
+            if read_field(block, "type") == "text"
+        )
     return str(payload or "")
 
 
 def _tool(spec: object) -> ToolSpec:
-    if isinstance(spec, dict):
-        return ToolSpec(
-            name=str(spec.get("name") or ""),
-            description=str(spec.get("description") or ""),
-            parameters=dict(spec.get("input_schema") or {}),
-        )
     return ToolSpec(
-        name=str(getattr(spec, "name", "") or ""),
-        description=str(getattr(spec, "description", "") or ""),
-        parameters=dict(getattr(spec, "input_schema", None) or {}),
+        name=str(read_field(spec, "name") or ""),
+        description=str(read_field(spec, "description") or ""),
+        parameters=dict(read_field(spec, "input_schema") or {}),
     )

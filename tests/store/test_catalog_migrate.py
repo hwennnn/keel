@@ -317,10 +317,15 @@ def test_another_tools_table_of_a_catalog_name_is_refused(
 
 def test_schema_locks_are_separate_from_the_write_lock() -> None:
     pytest.importorskip("psycopg")
-    from keel.store.catalog import _INDEX_BUILD_NS, _SCHEMA_LOCK_NS, schema_lock_key
-    from keel.store.pgconn import _WRITE_LOCK_NS, write_lock_args
+    from keel.store.catalog import (
+        _INDEX_BUILD_NS,
+        _SCHEMA_LOCK_NS,
+        WRITE_LOCK_NS,
+        schema_lock_key,
+    )
+    from keel.store.pgconn import write_lock_args
 
-    assert len({_SCHEMA_LOCK_NS, _INDEX_BUILD_NS, _WRITE_LOCK_NS}) == 3
+    assert len({_SCHEMA_LOCK_NS, _INDEX_BUILD_NS, WRITE_LOCK_NS}) == 3
     assert write_lock_args("keel") != write_lock_args("public")
     assert schema_lock_key("public") != schema_lock_key("keel")
 

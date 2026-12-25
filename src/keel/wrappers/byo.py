@@ -759,3 +759,9 @@ def open_wrapped(
         db.close()
         raise
     return db, wrapped
+
+
+def read_field(item: object, name: str, default: object = None) -> Any:
+    """``name`` of a request's message, block or tool, a dict or an object of the SDK."""
+
+    return item.get(name, default) if isinstance(item, dict) else getattr(item, name, default)

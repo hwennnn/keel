@@ -1421,10 +1421,17 @@ def test_a_child_that_finishes_later_extends_its_parent(tmp_path: Path) -> None:
         parent = log.record(trace_id="r", span_id="r:run", parent_id="", kind="run", name="r")
         other = log.record(trace_id="r", span_id="r:other", parent_id="", kind="run", name="other")
         log.open(trace_id="r", span_id="r:tool:1", parent_id="r:run", kind="tool", name="lookup")
-        log.close(trace_id="r", span_id="r:tool:1", parent_id="r:other", status="ok")
+        log.close(trace_id="r", span_id="r:tool:1", status="ok")
         spans = {span.span_id: span for span in log.spans("r")}
         tool, whole, decoy = spans["r:tool:1"], spans["r:run"], spans["r:other"]
         assert tool.ended_ns is not None and whole.ended_ns is not None
         assert tool.ended_ns <= whole.ended_ns
         assert whole.ended_ns > parent.ended_ns
         assert decoy.ended_ns == other.ended_ns
+
+
+def test_ending_a_span_whose_run_was_pruned_adds_no_row(tmp_path: Path) -> None:
+    with Store(tmp_path / "pruned.sqlite") as store:
+        log = TraceLog(store)
+        log.close(trace_id="r", span_id="r:tool:1", status="cancelled")
+        assert log.spans("r") == []
