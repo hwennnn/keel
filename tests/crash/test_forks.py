@@ -780,6 +780,100 @@ def test_a_child_uses_a_store_it_copied_only_when_the_parent_was_quiet(
     assert done.stdout.splitlines() == expected, done.stderr
 
 
+_COUNT_SCRIPT = """
+from types import SimpleNamespace
+from keel import Step, Tool, durable_tool, run, wrap_messages
+from keel.errors import ForkedStore
+
+STORE, RUN, ENTRY, MODE = sys.argv[1:5]
+db = Store(STORE, policy=None)
+db.fetchone("SELECT 1 AS one")
+
+def read(store):
+    try:
+        return str(store.fetchone("SELECT 1 AS one")["one"])
+    except ForkedStore:
+        return "ForkedStore"
+
+def fork(child):
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(20)
+        child()
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+def child():
+    own = Store(STORE, policy=None)
+    print("child:", read(own), flush=True)
+
+    def grandchild(when):
+        print(f"grandchild, {when}: child's store {read(own)}, first store {read(db)}", flush=True)
+
+    fork(lambda: grandchild("child idle"))
+    body = lambda: fork(lambda: grandchild("child in a tool"))
+    durable_tool(body, store=STORE, run_id=RUN + "-child", name="t")()
+    # The child's own work is over, so the count is back to none.
+    fork(lambda: grandchild("child idle again"))
+
+def body():
+    if MODE == "raises":
+        raise RuntimeError("the body failed")
+    fork(child)
+    return "ok"
+
+try:
+    if ENTRY == "run":
+        run(name="t", goal="g", store=STORE, run_id=RUN, tool_allow=["a"],
+            steps=(Step("s", tool="s", system="a"),), tools=(Tool("s", body),))
+    elif ENTRY == "tool":
+        durable_tool(body, store=STORE, run_id=RUN, name="t")()
+    else:
+        client = SimpleNamespace()
+        client.messages = client
+        with wrap_messages(client, store=STORE, spend_cap=5.0, run_id=RUN):
+            body()
+except Exception as exc:
+    print("raised:", type(exc).__name__, flush=True)
+fork(lambda: print("child after:", read(db), flush=True))
+print("parent:", read(db), flush=True)
+db.close()
+"""
+
+
+@needs_fork
+@pytest.mark.parametrize("entry", ["run", "tool", "block"])
+def test_a_child_forks_with_its_own_work_counted_and_not_its_parents(
+    tmp_path: Path, backend: str, entry: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, f"count-{entry}")
+
+    done = _run_script(_COUNT_SCRIPT, store, run_id, entry, "forks")
+
+    assert done.stdout.splitlines() == [
+        "child: 1",
+        "grandchild, child idle: child's store 1, first store ForkedStore",
+        "grandchild, child in a tool: child's store ForkedStore, first store ForkedStore",
+        "grandchild, child idle again: child's store 1, first store ForkedStore",
+        "child after: 1",
+        "parent: 1",
+    ], done.stderr
+
+
+@needs_fork
+@pytest.mark.parametrize("entry", ["run", "tool", "block"])
+def test_work_that_raised_is_over_for_the_next_fork(
+    tmp_path: Path, backend: str, entry: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, f"raised-{entry}")
+
+    done = _run_script(_COUNT_SCRIPT, store, run_id, entry, "raises")
+
+    printed = done.stdout.splitlines()
+    assert printed[0].startswith("raised: "), done.stderr
+    assert printed[1:] == ["child after: 1", "parent: 1"], done.stderr
+
+
 _SQLITE_FORK_SCRIPT = """
 from keel.errors import ForkedStore
 from keel.spend.ledger import SpendLedger
