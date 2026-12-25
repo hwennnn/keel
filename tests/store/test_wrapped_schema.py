@@ -5,15 +5,29 @@ Each database here is the test's own, so a table in any other schema was made by
 
 import asyncio
 from contextvars import Context
+from pathlib import Path
 from typing import Any
 
 import pytest
 from tests.store.test_catalog_migrate import _pg, pg_db  # noqa: F401
 
-from keel import LoopLimit, Step, Tool, durable_tool, run, run_status, wrap, wrap_model
+from keel import (
+    HoldLost,
+    LoopLimit,
+    Policy,
+    Step,
+    Tool,
+    durable_tool,
+    run,
+    run_status,
+    wrap,
+    wrap_model,
+)
 from keel.llm.types import Completion, CompletionRequest, Message
 from keel.ops.report import run_report
+from keel.spend.ledger import SpendLedger
 from keel.store.db import Store
+from keel.wrappers import middleware
 from keel.wrappers.middleware import RetryPolicy
 from keel.wrappers.store_layers import _save_checkpoint, note_failed_try
 
@@ -123,6 +137,53 @@ def test_a_turn_another_worker_stored_first_returns_that_reply(pg_db) -> None:  
             return await super().complete(request)
 
     assert _ask(Overtaken("ours"), pg_db, "a") == "theirs"
+    assert _schemas(pg_db) == {APP}
+
+
+def test_a_step_paid_between_the_look_and_the_hold_is_replayed(
+    pg_db,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another worker pays the step after this one found it unpaid, so the hold is refused."""
+
+    assert _ask(_Client("theirs"), pg_db, "a") == "theirs"
+    looks: list[bool] = []
+    real = SpendLedger.step_charged
+
+    def step_charged(self: SpendLedger, run_id: str, step_key: str) -> bool:
+        looks.append(bool(looks) and real(self, run_id, step_key))
+        return looks[-1]
+
+    monkeypatch.setattr(SpendLedger, "step_charged", step_charged)
+    silent = _Client()
+    assert _ask(silent, pg_db, "a") == "theirs"
+    assert (silent.calls, looks[:2]) == (0, [False, True])
+    assert run_status(pg_db, "r", schema=APP).settled == 1
+    assert _schemas(pg_db) == {APP}
+
+
+def test_a_reply_already_settled_in_a_second_database_is_returned(
+    pg_db,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The settle ran again after a lost connection and finds its own first try committed."""
+
+    spend = str(tmp_path / "spend.sqlite")
+    Store(pg_db, policy=None, schema=APP).close()
+    SpendLedger(spend, policy=None).close()
+    real = middleware._settle
+
+    def settled_twice(*args: Any) -> None:
+        real(*args)
+        raise HoldLost("the row is settled")
+
+    monkeypatch.setattr(middleware, "_settle", settled_twice)
+    client = _Client("paid")
+    assert _ask(client, pg_db, "a", policy=Policy(spend_cap=5, ledger=spend)) == "paid"
+    assert client.calls == 1
+    with SpendLedger(spend, policy=None) as ledger:
+        assert [row.status for row in ledger.rows("r")] == ["settled"]
     assert _schemas(pg_db) == {APP}
 
 
