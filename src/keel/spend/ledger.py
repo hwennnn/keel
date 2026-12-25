@@ -377,8 +377,9 @@ class SpendLedger(OwnsConnection):
         self._clock = clock
         postgres = is_postgres(raw)
         factory, connection, owned = take_connection(connection)
-        # A caller's own connection is the only one there is: its beats renew on it.
-        self._own_beat_conn = owned and raw != ":memory:"
+        # A caller's own SQLite connection is the only one there is: its beats renew on it. On
+        # Postgres that could store what the caller's code then undoes (``open_beside``).
+        self._own_beat_conn = postgres or (owned and raw != ":memory:")
         if postgres:
             from keel.store.pgconn import open_postgres  # imports psycopg
 
@@ -1839,7 +1840,7 @@ class SpendLedger(OwnsConnection):
         store's write lock, which on Postgres is the flat ``KEEL_PG_LOCK_WAIT_SECONDS``, and a
         beat queued behind it could not ask for the write lock until the lease had run out.
         The statement still matches owner and fence, so a takeover still wins. A ledger on a
-        caller's own connection has no other, and renews on that one.
+        caller's own SQLite connection has no other, and renews on that one.
         """
 
         self._require_write()
@@ -1856,9 +1857,12 @@ class SpendLedger(OwnsConnection):
         # closed, as the ledger's own is (``keel.store.forks``).
         conn: SqliteConnection | PgConnection
         if is_postgres(self.path):
-            from keel.store.pgconn import open_postgres  # imports psycopg
+            from keel.store.pgconn import PgConnection, open_beside, open_postgres
 
-            conn = open_postgres(self.path, migrate="off", schema=self.schema or "keel")
+            if isinstance(self._conn, PgConnection) and self._conn.handed:
+                conn = open_beside(self._conn, self.path)
+            else:
+                conn = open_postgres(self.path, migrate="off", schema=self.schema or "keel")
         else:
             conn = reopen_sqlite(self.path)
         self._beat_conn, self._beat_pid = conn, os.getpid()

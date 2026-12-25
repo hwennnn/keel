@@ -8,6 +8,7 @@ Postgres database share committed rows. The tables come from ``store/catalog.py`
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -71,6 +72,10 @@ class Store(OwnsConnection):
         self.policy = policy
         self._conn: SqliteConnection | PgConnection
         self.schema: str | None
+        # ``beside``, once it was asked for, and whether ``close`` ran.
+        self._beside: Store | None = None
+        self._beside_lock = threading.Lock()
+        self._closed = False
         # What the last catalog step changed in the store, for ``keel migrate`` to print.
         self.catalog_changes = Changes()
         if policy is not None:
@@ -163,7 +168,48 @@ class Store(OwnsConnection):
     def __exit__(self, *exc: object) -> None:
         self.close()
 
+    def beside(self) -> Store:
+        """The store for a write Keel makes while the caller's code runs, as a renewal is.
+
+        It is this one, unless this one is on a Postgres connection the caller gave. Then it is
+        a store on a connection of Keel's own, opened by ``path`` when first asked for and
+        closed with this one. When that cannot be opened this raises, and does not go back to
+        the caller's connection (``keel.store.pgconn.open_beside``).
+        """
+
+        handed = self._conn
+        if isinstance(handed, SqliteConnection) or not handed.handed:
+            return self
+        from keel.store.pgconn import open_beside
+
+        with self._beside_lock:
+            if self._closed:
+                raise RuntimeError("the store is closed")
+            if self._beside is None:
+                self._beside = Store(
+                    self.path,
+                    self.clock,
+                    migrate="off",
+                    schema=self.schema,
+                    connection=open_beside(handed, self.path),
+                    policy=self.policy,
+                )
+            return self._beside
+
+    def require_free(self) -> None:
+        """Raise ``CallersTransaction`` when the caller left a transaction open on the Postgres
+        connection they gave."""
+
+        if not isinstance(self._conn, SqliteConnection) and self._conn.handed:
+            with self._lock:
+                self._conn.require_free()
+
     def _close_connection(self) -> None:
+        with self._beside_lock:
+            self._closed = True
+            beside, self._beside = self._beside, None
+        if beside is not None:
+            beside.close()
         with self._lock:
             self._owns_open = False
             self._conn.close()

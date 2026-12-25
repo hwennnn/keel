@@ -424,11 +424,11 @@ def _heartbeat_wait(stop: threading.Event, seconds: float) -> bool:
 
 
 def _renew_open_mark(db: Store, run_id: str, owner: str, fence: int, lease_seconds: float) -> None:
-    """Extend the open mark on the run's open store, swallowing errors so only the spend renew
-    decides lease loss."""
+    """Extend the open mark on the run's open store (``Store.beside``), swallowing errors so
+    only the spend renew decides lease loss."""
 
     try:
-        renew_open_in(db, run_id, owner=owner, fence=fence, lease_seconds=lease_seconds)
+        renew_open_in(db.beside(), run_id, owner=owner, fence=fence, lease_seconds=lease_seconds)
     except Exception:
         return
 

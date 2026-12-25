@@ -80,7 +80,7 @@ from keel.store.db import Store, open_mode
 from keel.store.dialect import is_postgres, refuse_keyword_dsn
 from keel.store.forks import working
 from keel.store.names import resolve_schema
-from keel.store.patience import rerun
+from keel.store.patience import CallersTransaction, rerun
 from keel.store.traces import TraceLog
 from keel.telemetry import hooks as telemetry
 from keel.wrappers.middleware import wrap_step
@@ -974,7 +974,9 @@ def _attempt(app: RunConfig, store: Store, ledger: SpendLedger, start: Start) ->
         raise
     except Exception as exc:
         if not start.replay.done and not store.forked():
-            _record_error(app, store, run_id, exc)
+            # The caller's transaction is still open on the connection they gave.
+            left_open = isinstance(exc, CallersTransaction)
+            _record_error(app, store.beside() if left_open else store, run_id, exc)
         raise
     return replace(result, charged_usd=ledger.total(run_id))
 

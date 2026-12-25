@@ -120,7 +120,7 @@ from keel.store.idempotency import (
     completed_result,
     renewing,
 )
-from keel.store.patience import rerun
+from keel.store.patience import CallersTransaction, rerun
 from keel.store.traces import TraceLog
 from keel.store.types import Conn
 from keel.telemetry import hooks as telemetry
@@ -876,6 +876,11 @@ def _step(
             # that process's: an error written over it after it finished would read as a
             # failed step.
             raise
+        except CallersTransaction as exc:
+            # Nothing can be stored on the run's own connection now, and no try could be either.
+            if not store.forked():
+                _err(TraceLog(store.beside()), run_id, span_id, step, _error_name(app, exc))
+            raise
         except Exception as exc:
             if store.forked():
                 raise
@@ -1015,7 +1020,7 @@ def _tool_step(
     try:
         with (
             renewing(
-                lambda: idem.renew(key, claim.token, lease),
+                lambda: idem.beside().renew(key, claim.token, lease),
                 interval,
                 name="keel-tool-lease",
                 lease=app.lease_seconds,
@@ -1027,9 +1032,14 @@ def _tool_step(
                 if lost.is_set() or not idem.renew(key, claim.token, lease):
                     raise Fenced(key)
 
-            value, found, warning = _call_tool(
-                tool, step, (prior, given), seen, check_run, still_held
-            )
+            try:
+                value, found, warning = _call_tool(
+                    tool, step, (prior, given), seen, check_run, still_held
+                )
+            except Exception as failed:
+                _refuse_left_open(idem, step, failed)
+                raise
+            _refuse_left_open(idem, step)
     except CheckFailed as failed:
         # The claim stays until the failure is stored (``_HeldCheckFailed``).
         raise _HeldCheckFailed(failed, _Claimed(key, claim.token)) from None
@@ -1040,7 +1050,7 @@ def _tool_step(
         try:
             # In a child os.fork made inside the tool the claim is the parent's.
             if not idem.store.forked():
-                _drop_claim(idem, key, claim.token)
+                _drop_claim(_usable(idem), key, claim.token)
         except Exception as dropped:
             if replaced is exc:
                 raise
@@ -1160,6 +1170,33 @@ def _stored_form(raw: object, step: str) -> tuple[Stored, str | None]:
             f"tool step {step} returned a value that cannot be stored: {exc}. "
             "Return JSON: a dict, list, string, number, bool or None."
         ) from exc
+
+
+def _refuse_left_open(idem: Idempotency, step: Step, failed: Exception | None = None) -> None:
+    """Raise when the step's tool ended inside a transaction it began on the connection given to
+    the run: nothing can be stored there without storing the tool's rows with it."""
+
+    if idem.store.forked():
+        return
+    try:
+        idem.store.require_free()
+    except CallersTransaction:
+        raise CallersTransaction(
+            f"the tool of step {step.name!r} ran and left a transaction open on the connection "
+            "you gave Keel. Keel's own COMMIT would store your rows with it, so the step's "
+            "result is not stored, and the next start runs the tool again. End the transaction "
+            "inside the tool, or give Keel a connection of its own."
+        ) from failed
+
+
+def _usable(idem: Idempotency) -> Idempotency:
+    """``idem``, or the one beside it while the caller's transaction is open on its connection."""
+
+    try:
+        idem.store.require_free()
+    except CallersTransaction:
+        return idem.beside()
+    return idem
 
 
 @rerun

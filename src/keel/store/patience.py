@@ -58,6 +58,11 @@ def busy_wait_ms(longest: int) -> int:
     return min(longest, max(1000, int(store_wait() * 1000)))
 
 
+class CallersTransaction(RuntimeError):
+    """A write was refused: the connection the caller gave Keel is inside a transaction of
+    theirs, which Keel's own ``COMMIT`` would end."""
+
+
 class WriteLost(StoreUnavailable):
     """``StoreUnavailable`` for a transaction whose connection was lost before it was stored.
     Nothing of it was written, so Keel runs a write of its own again (``rerun``)."""

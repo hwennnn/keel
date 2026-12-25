@@ -95,6 +95,12 @@ class Idempotency:
         self.store = store
         self._guard = guard
 
+    def beside(self) -> "Idempotency":
+        """The same claims for a thread of Keel's own (``Store.beside``)."""
+
+        beside = self.store.beside()
+        return self if beside is self.store else Idempotency(beside, self._guard)
+
     def _where(self) -> tuple[str, tuple[object, ...]]:
         if self._guard is None:
             return "", ()
