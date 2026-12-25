@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **A child process forked inside a step of `run()` can no longer finish the run.** If a tool of `run()`, `App.run` or `App.async_run` forked and the child returned from the tool instead of exiting, the child went on as the run: it called the next tools and models, and the parent stopped with `Fenced`. The same held for a fork in a step's `when` and a tool's `reconcile` or `approval_when`. The child now gets `ForkedStore`, as in a `durable_tool` and a wrapped block, and the parent finishes the run. You were affected if your code, or a library you use, forks there and the child does not exit. In such a child, a `Store`, a `SpendLedger` or a wrapped client you opened before the fork raises `ForkedStore` too: open it in the child.
+
 ## 0.4.0 - 2026-12-25
 
 Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.

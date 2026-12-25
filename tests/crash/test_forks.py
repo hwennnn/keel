@@ -226,6 +226,182 @@ def test_a_child_forked_in_a_run_leaves_the_parents_run_alone(
     ], done.stderr
 
 
+# ENTRY names the function of the run that forks. The child returns, raises or exits there, and one
+# that does not exit goes on through the same code as the parent, as after a library forks.
+_RETURNS_SCRIPT = """
+import asyncio
+from keel import App, Step, Tool, run
+from keel.spend.ledger import SpendLedger
+
+STORE, RUN, ENTRY, LOG = sys.argv[1:5]
+seen = {}
+
+def note(what):
+    with open(LOG, "a") as log:
+        log.write(("parent " if os.getpid() == PARENT else "child ") + what + "\\n")
+
+def say(text):
+    print(seen["kind"] + " child:", text, flush=True)
+
+def fork(where):
+    if where != ENTRY.removeprefix("App.").removeprefix("async_") or "before" in seen:
+        return
+    seen["before"] = snapshot(STORE, RUN)
+    for kind in ("exit", "return", "raise"):
+        seen["kind"] = kind
+        pid = os.fork()
+        if pid == 0:
+            if ENTRY == "App.async_run":
+                # The steps run on a pool thread, and a child that leaves them there waits for
+                # the pool's next job, as in any Python program.
+                threading.Timer(1.5, os._exit, (0,)).start()
+            signal.alarm(40)
+            if kind == "exit":
+                os._exit(0)
+            if kind == "raise":
+                raise ChildFailed("the child's own work failed")
+            return
+        os.waitpid(pid, 0)
+    seen["after"] = snapshot(STORE, RUN)
+
+def first():
+    fork("run")
+    return "first"
+
+def when(prior):
+    fork("when")
+    return True
+
+def reconcile():
+    fork("reconcile")
+
+def approval_when():
+    fork("approval_when")
+    return False
+
+def second():
+    note("second")
+    return "second"
+
+def model(step):
+    note("model")
+    fork("model")
+    return "text"
+
+task = dict(
+    name="t", goal="g", store=STORE, model=model, call_cost=0.1, spend_cap=5.0,
+    steps=(Step("first", tool="first", system="a", access="write", when=when),
+           Step("second", tool="second", system="a", access="write"), Step("text")),
+    tools=(Tool("first", first, reconcile=reconcile, approval="ok", approval_when=approval_when),
+           Tool("second", second)),
+    tool_allow=["a"],
+)
+try:
+    if ENTRY == "App.run":
+        got = App(**task).run(RUN)
+    elif ENTRY == "App.async_run":
+        got = asyncio.run(App(**task).async_run(RUN))
+    else:
+        got = run(run_id=RUN, **task)
+except BaseException as exc:
+    if os.getpid() == PARENT:
+        raise
+    say("ended by " + type(exc).__name__)
+    os._exit(0)
+if os.getpid() != PARENT:
+    say("finished the run: " + got.status)
+    os._exit(0)
+print("parent:", got.status, flush=True)
+print("child wrote nothing:", seen["before"] == seen["after"], flush=True)
+ledger = SpendLedger(STORE, policy=None)
+print("rows:", [(r.status, r.cost_usd) for r in ledger.rows(RUN)], flush=True)
+ledger.close()
+print("sent:", open(LOG).read().splitlines(), flush=True)
+"""
+
+
+@needs_fork
+@pytest.mark.parametrize(
+    "entry",
+    ["run", "App.run", "App.async_run", "when", "reconcile", "approval_when", "model"],
+)
+def test_a_child_that_leaves_a_function_of_the_run_does_not_finish_the_run(
+    tmp_path: Path, backend: str, entry: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "fork-returns")
+
+    done = _run_script(_RETURNS_SCRIPT, store, run_id, entry, str(tmp_path / "sent"))
+
+    ends = ["return child: ended by ForkedStore", "raise child: ended by ChildFailed"]
+    assert done.stdout.splitlines() == [
+        *([] if entry == "App.async_run" else ends),
+        "parent: done",
+        "child wrote nothing: True",
+        "rows: [('settled', 0.1)]",
+        "sent: ['parent second', 'parent model']",
+    ], done.stderr
+
+
+_POOL_SCRIPT = """
+import multiprocessing
+from types import SimpleNamespace
+from keel import Step, Tool, durable_tool, run, wrap_messages
+
+STORE, RUN, ENTRY = sys.argv[1:4]
+at = {"store": STORE, "run_id": RUN} if ENTRY == "pinned" else {}
+
+def square(n):
+    return [n * n, os.getpid() != PARENT]
+
+def call(n):
+    # A name for each item: every child counts a tool's calls from where the parent was.
+    return durable_tool(square, name=f"square-{n}", **at)(n)
+
+def spread():
+    if ENTRY != "block":
+        # The parent used the run's store before the fork. A block keeps it open, and then its
+        # children cannot use the run's tools.
+        call(9)
+    with multiprocessing.get_context("fork").Pool(2) as pool:
+        return pool.map(call, range(4))
+
+if ENTRY == "run":
+    got = run(
+        name="t", goal="g", store=STORE, run_id=RUN, tool_allow=["a"],
+        steps=(Step("spread", tool="spread", system="a"),), tools=(Tool("spread", spread),),
+    ).outputs["spread"]["value"]
+elif ENTRY == "block":
+    client = SimpleNamespace()
+    client.messages = client
+    with wrap_messages(client, store=STORE, spend_cap=5.0, run_id=RUN):
+        got = spread()
+else:
+    got = spread()
+print("parent:", got, flush=True)
+db = Store(STORE, policy=None)
+rows = db.fetchall("SELECT key FROM idempotency WHERE key LIKE ? AND status = 'completed'",
+                   (RUN + ":%square-%",))
+print("stored:", len(rows) - (ENTRY != "block"), flush=True)
+db.close()
+"""
+
+
+@needs_fork
+@pytest.mark.parametrize("entry", ["run", "block", "pinned"])
+def test_a_pool_of_forked_children_may_call_the_runs_tools(
+    tmp_path: Path, backend: str, entry: str
+) -> None:
+    # On purpose: each child opens a store of its own, and the parent takes their results.
+    store, run_id = store_case(tmp_path, backend, "fork-pool")
+
+    done = _run_script(_POOL_SCRIPT, store, run_id, entry)
+
+    assert done.stdout.splitlines() == [
+        "parent: [[0, True], [1, True], [4, True], [9, True]]",
+        "stored: 4",
+    ], done.stderr
+
+
 _WRAPPED_SCRIPT = """
 import asyncio
 from keel.llm.types import Completion, CompletionRequest, Message
