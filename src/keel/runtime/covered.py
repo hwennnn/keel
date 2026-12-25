@@ -104,6 +104,8 @@ def whole(
     when ``strict``. ``done`` holds the parts read before."""
 
     done = {} if done is None else done
+    if not strict:
+        done = dict(done)  # A part read here may name a type only, which strict must refuse.
 
     def form(item: object, depth: int) -> Any:
         if item is None or isinstance(item, bool | int | str):
@@ -113,8 +115,7 @@ def whole(
         if depth >= _DEEP:
             raise NotCanonical(where, item)
         made = {"$whole": _hash(_parts(item, where, strict, lambda one: form(one, depth + 1)))}
-        if strict:
-            done[id(item)] = (item, made)
+        done[id(item)] = (item, made)
         return made
 
     return form(value, 0)

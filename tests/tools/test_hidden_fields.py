@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import functools
 import html
@@ -289,7 +290,8 @@ def test_an_approval_holds_for_a_value_its_type_hides(
         _run(store, lambda: tool(make(1234501)))
     (asked,) = pending_approvals(store, "r")
     assert HIDDEN in json.dumps(asked["arguments"]) and asked["hidden"] == [name]
-    assert "1234501" not in "\n".join(sqlite3.connect(store).iterdump())
+    with contextlib.closing(sqlite3.connect(store)) as db:
+        assert "1234501" not in "\n".join(db.iterdump())
 
     _approve(store)
     with pytest.raises(ApprovedForOtherArguments) as other:
@@ -306,9 +308,10 @@ def test_a_changed_value_the_approver_saw_is_not_blamed_on_a_hidden_one(tmp_path
     tool = durable_tool(lambda p: "ok", name="pay", approval="review")
     with pytest.raises(RunSuspended):
         _run(store, lambda: tool(Card(to="bob", cvv="1")))
-    (kept,) = sqlite3.connect(store).execute(
-        "SELECT result FROM idempotency WHERE key = ?", (wait_key("r", "review.pay.0", 0),)
-    )
+    with contextlib.closing(sqlite3.connect(store)) as db:
+        (kept,) = db.execute(
+            "SELECT result FROM idempotency WHERE key = ?", (wait_key("r", "review.pay.0", 0),)
+        )
     # The older hash is for the next check alone, and is not stored.
     assert set(json.loads(kept[0])["call"]) == {"tool", "arguments", "hidden"}
     with pytest.raises(ApprovedForOtherArguments) as other:
@@ -599,6 +602,19 @@ def test_a_hidden_value_with_a_shared_part_or_half_a_character_is_covered() -> N
     assert time.monotonic() - began < 5
     assert first != _asked(Send(to="a", client=[shared]))["args_hash"]
     assert _asked(Send(to="a", client="\udc80"))["args_hash"].startswith("v1:")
+
+
+def test_a_hidden_shared_part_in_a_default_is_read_once() -> None:
+    shared: list[Any] = [1]
+    for _ in range(40):
+        shared = [shared, shared]
+
+    def pay(to: str, by: Send = Send(to="a", client=shared)) -> None:  # noqa: B008
+        """Never called."""
+
+    began = time.monotonic()
+    tool_call_asked(pay, ("bob",), {}, "t", injected=(), secrets=[])
+    assert time.monotonic() - began < 5
 
 
 def test_a_hidden_cycle_is_refused(tmp_path: Path) -> None:
