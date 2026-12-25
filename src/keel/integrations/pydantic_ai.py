@@ -36,6 +36,7 @@ from keel.integrations._guard import (
     guard,
     long_cache,
     missing,
+    own_message,
     refuse_stream,
     sdk_call,
 )
@@ -64,7 +65,7 @@ from keel.llm.retry import RetryPolicy
 from keel.llm.types import Completion, CompletionRequest, Message, ToolCall, ToolSpec
 from keel.policy import Policy
 from keel.spend.pricing import PRICED_AS_HINT, require_price
-from keel.wrappers.byo import request_digest, retry_count
+from keel.wrappers.byo import own_containers, request_digest, retry_count
 from keel.wrappers.middleware import WrappedRun, call_attempts, wrap
 from keel.wrappers.sends import count_requests, sending
 
@@ -161,6 +162,9 @@ class KeelModel(WrapperModel):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
+        # The turn as it was asked for, whatever the caller does to the history meanwhile.
+        messages = [_own(message) for message in messages]
+        model_settings = own_containers(model_settings)
         transcript = [entry for message in messages for entry in _entries(message)]
         tools = [
             ToolSpec(tool.name, tool.description or "", tool.parameters_json_schema)
@@ -480,6 +484,12 @@ def _is_context(annotation: object) -> bool:
     if isinstance(annotation, str):
         return annotation.startswith("RunContext")
     return annotation is RunContext or getattr(annotation, "__origin__", None) is RunContext
+
+
+def _own(message: ModelMessage) -> ModelMessage:
+    own: ModelMessage = own_message(message)
+    own.parts = [own_message(part) for part in own.parts]
+    return own
 
 
 def _entries(message: ModelMessage) -> list[Message]:
