@@ -50,6 +50,7 @@ from keel.runtime.keys import body as _row_body
 from keel.runtime.pause_marks import Pause, as_pause, pause_words, run_pause_key, tenant_pause_key
 from keel.runtime.task_steps import admit_steps
 from keel.spend.caps import TENANT_HEAD, cap_window, tenant_key
+from keel.spend.ledger import OldStop
 from keel.store.db import Store, open_store
 from keel.store.dialect import (
     KEY_STARTS,
@@ -601,11 +602,18 @@ def cancelled(store: Store, run_id: str) -> bool:
     return row is not None
 
 
-def ensure_running(store: Store, run_id: str) -> None:
-    """Raise ``RunCancelled`` before a new step when the run was cancelled."""
+def ensure_running(store: Store, run_id: str) -> OldStop | None:
+    """Raise ``RunCancelled`` before a new step when the run was cancelled. Return the cap stop
+    on the run's failed mark, read in the same statement, or None."""
 
-    if cancelled(store, check_run_id(run_id)):
-        raise RunCancelled(check_run_id(run_id))
+    run = check_run_id(run_id)
+    rows = store.fetchall(
+        "SELECT key, result, lease_expires_at FROM idempotency WHERE key IN (?, ?)",
+        (f"{run}:cancel", f"{run}:failed"),
+    )
+    if any(row["key"] == f"{run}:cancel" for row in rows):
+        raise RunCancelled(run)
+    return _as_cap_stop(rows[0]) if rows else None
 
 
 def stored_cap(store: StoreLike, run_id: str) -> float | None:
@@ -1942,13 +1950,16 @@ def clear_open(
 
 
 @rerun
-def open_block(store: str, run_id: str, lease_seconds: float, *, cap: float | None = None) -> str:
-    """Write ``{run}:open`` for a wrapped block that is starting, and return its owner token.
+def open_block(
+    store: str, run_id: str, lease_seconds: float, *, cap: float | None = None
+) -> tuple[str, OldStop | None]:
+    """Write ``{run}:open`` for a wrapped block that is starting; return its owner token and the
+    cap stop an earlier start left on the run, or None.
 
     The mark says a process is driving the run, until ``lease_seconds`` from now; the block
     renews it (``renew_block``) and expires it as it ends (``close_block``). A process that
     dies leaves it to run out, and the run then reads ``interrupted`` instead of ``running``.
-    A mark another block still holds is left alone and ``""`` is returned: that block's
+    A mark another block still holds is left alone and the token is ``""``: that block's
     process owns the run's status, and this one is about to find its step held.
 
     ``cap`` is the cap this opening passed (``record_cap`` with ``WRAP_CAP``). It is stored in
@@ -1961,6 +1972,7 @@ def open_block(store: str, run_id: str, lease_seconds: float, *, cap: float | No
     run = check_run_id(run_id)
     owner = uuid.uuid4().hex
     with Store(store, policy=None) as db, db.transaction() as conn:
+        stop = _cap_stop(conn, run)
         if cap is not None:
             _put_cap(conn, f"{run}:wrap_cap", WRAP_CAP, cap, db.clock().isoformat())
         key = f"{run}:open"
@@ -1970,7 +1982,7 @@ def open_block(store: str, run_id: str, lease_seconds: float, *, cap: float | No
         if row is not None:
             expires = as_utc(row["lease_expires_at"])
             if expires is not None and expires > _now():
-                return ""
+                return "", stop
         take_retry(conn, run)
         # A drain handed the run on, and this block is the start that takes it.
         conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run}:drain",))
@@ -1982,7 +1994,30 @@ def open_block(store: str, run_id: str, lease_seconds: float, *, cap: float | No
             {"kind": "open", "owner": owner, "block": True},
             _expires(db, lease_seconds),
         )
-    return owner
+    return owner, stop
+
+
+def _cap_stop(conn: Conn, run: str) -> OldStop | None:
+    """The run's failed mark when a spend cap's refusal is on it, else None."""
+
+    row = conn.execute(
+        "SELECT key, result, lease_expires_at FROM idempotency WHERE key = ?", (f"{run}:failed",)
+    ).fetchone()
+    return None if row is None else _as_cap_stop(row)
+
+
+def _as_cap_stop(row: Row) -> OldStop | None:
+    failed = failed_view(_row_body(row["result"]))
+    if failed is None or not stopped_by_cap(failed):
+        return None
+    refused = failed.get("cap") or {}
+    amount = None if refused.get("kind") == "provider" else refused.get("amount")
+    return OldStop(
+        str(row["key"]),
+        str(row["result"]),
+        str(row["lease_expires_at"]),
+        float(amount) if isinstance(amount, int | float) else None,
+    )
 
 
 def take_retry(conn: Conn, run: str) -> bool:

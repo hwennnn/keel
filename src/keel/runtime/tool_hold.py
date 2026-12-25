@@ -44,7 +44,8 @@ from keel.errors import BudgetExceeded, LeaseHeld, StoreUnavailable
 from keel.llm.step_bind import late_recorder
 from keel.runtime.control import cap_mark
 from keel.runtime.drain import draining, exit_requested
-from keel.runtime.tool_run import ToolRun
+from keel.runtime.tool_run import ToolRun, old_stop, open_block_of
+from keel.spend.caps import refused_for
 from keel.spend.guard import account_cap_for
 from keel.spend.ledger import (
     HOLD_PROVIDER,
@@ -365,6 +366,16 @@ def reserve_tool(
             return Bill(ledger, None, "", estimate, key, lease=seconds)
         held = ledger.reserved(state.run_id, key)
         token = uuid.uuid4().hex
+        stop = old_stop(state.store, state.run_id)
+        left = state.left_stop
+        if (
+            left is not None
+            and not state.parent
+            and open_block_of(state.store, state.run_id) is None
+        ):
+            # Outside a block nothing says when the start began, so a call beside this one may
+            # have stored the stop. It is over all the same when a call as dear as it fits now.
+            stop = left if left.amount is not None and estimate >= left.amount else None
         if held is not None:
             row_id = held.id
             if ledger.claim(
@@ -376,6 +387,7 @@ def reserve_tool(
                 account_cap=account_cap,
                 spend_cap=cap,
                 run_id=state.run_id,
+                old_stop=stop,
             ):
                 bill = Bill(
                     ledger,
@@ -403,6 +415,7 @@ def reserve_tool(
                 step_key=key,
                 owner_token=token,
                 lease_seconds=seconds,
+                old_stop=stop,
             )
         except StepHeld:
             raise LeaseHeld(key) from None
@@ -469,12 +482,13 @@ def _spend_cap(state: ToolRun, own: float | None = None) -> float:
     if own is not None:
         return own if cap is None else min(cap, own)
     if cap is None:
-        raise BudgetExceeded(
+        missing = BudgetExceeded(
             f"run {state.run_id} has no spend cap, so a priced tool cannot reserve its cost. "
             "Give the run one before the tool runs: pass spend_cap= to durable_tool, open the "
             "run with wrap_messages or wrap_openai, or charge a model call on this run through "
             "wrap(..., spend_cap=..., run_id=...) first."
         )
+        raise refused_for(missing, state.store, state.schema, state.run_id)
     return cap
 
 

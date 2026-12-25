@@ -99,7 +99,7 @@ from keel.runtime.loop_limits import admit_tool, note_tool_run, release_tool_pla
 from keel.runtime.permissions import require_loop_allowed, resolve_tenant_cap, system_id
 from keel.runtime.stored_errors import STORED_TEXT_LIMIT as STORED_TEXT_LIMIT
 from keel.runtime.stored_errors import error_fields as _error_fields
-from keel.runtime.stored_errors import reraise as _reraise
+from keel.runtime.stored_errors import rebuild
 from keel.runtime.tool_hold import (
     STOPS,
     Bill,
@@ -139,7 +139,7 @@ from keel.runtime.tool_run import (
     stopping,
     tool_run,
 )
-from keel.spend.caps import bind_tenant_cap, no_window, reset_tenant_cap
+from keel.spend.caps import bind_tenant_cap, is_cap_stop, no_window, reset_tenant_cap
 from keel.spend.ledger import HoldLost
 from keel.store.db import Store
 from keel.store.idempotency import COMPLETED, completed_result, put_completed
@@ -460,9 +460,9 @@ def note_tool_cost(cost_usd: float) -> None:
 
     Applies only when ``durable_tool`` was given ``cost=``, and not to a call that returns a
     ``ToolCost``. A replay skips the tool and the note.
-    A tool that raises, asks for a wait or an approval, is cancelled or gets
-    ``KeyboardInterrupt``, or returns a result that cannot be stored, after the note is billed
-    the noted cost on a settled row keyed ``{step}#billed``, beside the step's released
+    A tool that raises, asks for a wait or an approval, is stopped by a spend cap, is cancelled
+    or gets ``KeyboardInterrupt``, or returns a result that cannot be stored, after the note is
+    billed the noted cost on a settled row keyed ``{step}#billed``, beside the step's released
     reservation; a resume reserves and runs the step again. A stop before any note leaves the
     spend reserved until its lease runs out.
     """
@@ -550,7 +550,9 @@ def durable_tool(
     Pin a run with ``store`` and ``run_id``, or call inside ``with wrap_messages(...)`` /
     ``with wrap_openai(...)``, which supplies the store, run id and call index. A raised
     exception is stored and re-raised on replay without calling ``fn``, unless ``retry=True``
-    (the same index runs again) or a ``Retry`` policy applies.
+    (the same index runs again) or a ``Retry`` policy applies. A wait ``fn`` asks for, and a
+    spend cap's refusal of a call of the same run that leaves ``fn``, are not its failure:
+    nothing is stored, and the next start calls ``fn`` again from its first line.
 
     The result is stored as JSON, and every start gets it as it was stored, the one that ran
     ``fn`` too: a tuple is a list, a dict key is text and ``1`` is ``"1"``. Of two keys that are
@@ -1104,6 +1106,7 @@ class _ToolBase:
 
     def _settles(
         self,
+        state: ToolRun,
         scope: RunScope,
         admitted: bool,
         entered: list[bool],
@@ -1128,7 +1131,16 @@ class _ToolBase:
             return False
         if not entered[0]:
             return admitted and isinstance(exc, _NEVER_RAN)
-        return self._retry is True and not isinstance(exc, RunSuspended)
+        return self._retry is True and not self._stops_the_run(state, exc)
+
+    def _stops_the_run(self, state: ToolRun, exc: BaseException) -> bool:
+        """True when ``exc``, raised by the function, stopped the run and not this tool: a wait
+        (``wait_for`` or ``wait_for_approval``), or a cap's refusal of a call of this run, made
+        by this function or by one beside it. The tool did not finish, and nothing is stored."""
+
+        return isinstance(exc, RunSuspended) or is_cap_stop(
+            exc, state.store, state.schema, state.run_id
+        )
 
     def _after_failure(self, state: ToolRun, key: str, entered: list[bool]) -> None:
         """Give the place back (never entered) or count the rerun (entered); see ``_settles``."""
@@ -1310,13 +1322,13 @@ class _ToolBase:
         ):
             return
         db, run = state.db(), state.run_id
-        if exc.kind == "run" and exc.limit != self._more.spend_cap:
+        if not exc._keel_kept and exc.kind == "run" and exc.limit != self._more.spend_cap:
             exc.args = (
                 f"{exc}. Another call or an earlier start gave the run that cap. To go on with "
                 "a higher one, call the tool inside with wrap_messages(..., run_id=..., "
                 "spend_cap=...) or with wrap_openai(...).",
             )
-        said = store_text(str(exc), scope_secrets(), MESSAGE_LIMIT)
+        said = store_text(exc._reason(), scope_secrets(), MESSAGE_LIMIT)
         with contextlib.suppress(Exception), db.transaction() as conn:
             write_cap_stop(conn, run, exc, db.clock().isoformat(), said)
 
@@ -1391,7 +1403,7 @@ class _ToolBase:
             # outcome is the step's, and this call is billed on a row of its own.
             if bill is not None:
                 bill_outrun(bill, outrun, actual)
-            return self._replay(outrun)
+            return self._replay(state, key, outrun)
         if attempts:
             _stamp_count(state.db(), key, self._name, attempts, status="done")
         if lost is not None:
@@ -1401,7 +1413,7 @@ class _ToolBase:
         _refuse_past_grace(state)
         # What a replay returns, so every start goes on with the same value: the JSON that was
         # stored, or what ``decode`` makes of it.
-        return self._replay(payload)
+        return self._replay(state, key, payload)
 
     def _fail(
         self,
@@ -1424,10 +1436,9 @@ class _ToolBase:
 
         if bill.forked():
             return
-        if isinstance(exc, RunSuspended):
-            # The function asked for a wait (``wait_for`` or ``wait_for_approval``) and the
-            # run now waits. That is not the tool's failure: nothing is stored, so the start
-            # after the signal or the decision calls the function again from its first line.
+        if self._stops_the_run(state, exc):
+            # Not the tool's failure: nothing is stored, so the start after the signal, after
+            # the decision or with a higher cap calls the function again from its first line.
             # What this call noted is spent all the same.
             release_noted(bill)
             if isinstance(index, int):
@@ -1460,13 +1471,18 @@ class _ToolBase:
             _settle_found(state, key, saved, bill)
         else:
             release_failed_tool(state, key, saved)
-        return _Hit(self._replay(saved))
+        return _Hit(self._replay(state, key, saved))
 
-    def _replay(self, saved: Stored) -> object:
+    def _replay(self, state: ToolRun, key: str, saved: Stored) -> object:
         if saved.get("ok") is True:
             value = saved.get("value")
             return self._decode(value) if self._decode is not None else value
-        _reraise(saved)
+        failed = rebuild(saved)
+        if isinstance(failed, BudgetExceeded):
+            # Beside the text, which a loop may have sent to the model: that must not change.
+            failed._keel_kept = _kept_refusal(state, key)
+            failed.add_note(f"Keel: {failed._keel_kept}")
+        raise failed
 
     def _replay_saved(self, state: ToolRun, key: str, bill: Bill | None) -> _Hit | None:
         """The result another worker stored first as a ``_Hit``, or ``None`` when nothing is."""
@@ -1477,7 +1493,7 @@ class _ToolBase:
                 return None
             if saved.get("ok") is True:
                 _settle_found(state, key, saved, bill)
-            return _Hit(self._replay(saved))
+            return _Hit(self._replay(state, key, saved))
         except BaseException:
             close_bill(bill)
             raise
@@ -1589,7 +1605,7 @@ class _ToolBase:
         """
 
         while True:
-            ensure_running(state.db(), state.run_id)
+            state.left_stop = ensure_running(state.db(), state.run_id)
             saved = _load(state.db(), key)
             if saved is not None:
                 # ``bill`` still holds the row here: it was renewed through the last attempt.
@@ -1619,7 +1635,7 @@ class _ToolBase:
         self, state: ToolRun, key: str, digest: str, policy: Retry, bill: Bill | None
     ) -> _Hit | None:
         while True:
-            ensure_running(state.db(), state.run_id)
+            state.left_stop = ensure_running(state.db(), state.run_id)
             saved = _load(state.db(), key)
             if saved is not None:
                 # ``bill`` still holds the row here: it was renewed through the last attempt.
@@ -1665,7 +1681,7 @@ class _ToolBase:
             return self._commit(state, key, digest, value, bill, done + 1, started)
 
         def failed(exc: Exception) -> object:
-            return self._failed_attempt(state, key, digest, bill, policy, done, exc)
+            return self._failed_attempt(state, key, digest, bill, policy, done, exc, index)
 
         note = begin_note(state.run_id, self._name)
         try:
@@ -1701,7 +1717,7 @@ class _ToolBase:
             return self._commit(state, key, digest, value, bill, done + 1, started)
 
         def failed(exc: Exception) -> object:
-            return self._failed_attempt(state, key, digest, bill, policy, done, exc)
+            return self._failed_attempt(state, key, digest, bill, policy, done, exc, index)
 
         note = begin_note(state.run_id, self._name)
         try:
@@ -1724,6 +1740,7 @@ class _ToolBase:
         policy: Retry,
         done: int,
         exc: Exception,
+        index: int | str,
     ) -> object:
         """Record a failed attempt without letting go of the step.
 
@@ -1735,9 +1752,11 @@ class _ToolBase:
 
         if bill is not None and bill.forked():
             raise exc
-        if isinstance(exc, RunSuspended):
-            # A wait the function asked for is not a failed try (``_fail``).
+        if self._stops_the_run(state, exc):
+            # Not a failed try (``_fail``). A tool with no block has the same place next time.
             release_noted(bill)
+            if isinstance(index, int):
+                state.note_retry(self._name, index)
             raise exc
         bill_noted_failure(bill)
         done += 1
@@ -1753,7 +1772,7 @@ class _ToolBase:
             record = _load(state.db(), attempts_key(key)) or {}
             _terminal_from_record(state.db(), key, digest, record, done)
             saved = _load(state.db(), key)
-        return self._replay(saved or {})
+        return self._replay(state, key, saved or {})
 
 
 class _SyncTool(_ToolBase):
@@ -1781,7 +1800,7 @@ class _SyncTool(_ToolBase):
                 except Exception as exc:
                     if not entered[0]:
                         self._refused(state, exc)
-                    if self._settles(scope, admitted, entered, exc, started):
+                    if self._settles(state, scope, admitted, entered, exc, started):
                         self._after_failure(state, key, entered)
                     raise
                 finally:
@@ -1803,7 +1822,7 @@ class _SyncTool(_ToolBase):
             return self._hit(state, key, saved).value
         if isinstance(self._retry, Retry):
             return self._retry_sync(key, index, state, digest, args, kwargs)
-        ensure_running(state.db(), state.run_id)
+        state.left_stop = ensure_running(state.db(), state.run_id)
         _refuse_past_grace(state)
         _refuse_after_block(state, self._name)
         bill = self._reserve(state, key, args, kwargs)
@@ -1872,7 +1891,7 @@ class _AsyncTool(_ToolBase):
                 except Exception as exc:
                     if not entered[0]:
                         await off_loop(self._refused, state, exc)
-                    if self._settles(scope, admitted, entered, exc, started):
+                    if self._settles(state, scope, admitted, entered, exc, started):
                         await off_loop(self._after_failure, state, key, entered)
                     raise
                 finally:
@@ -1894,7 +1913,7 @@ class _AsyncTool(_ToolBase):
             return self._hit(state, key, saved).value
         if isinstance(self._retry, Retry):
             return await self._retry_async(key, index, state, digest, args, kwargs)
-        await off_loop(lambda: ensure_running(state.db(), state.run_id))
+        state.left_stop = await off_loop(lambda: ensure_running(state.db(), state.run_id))
         _refuse_past_grace(state)
         _refuse_after_block(state, self._name)
         bill = await _reserve_off_loop(lambda: self._reserve(state, key, args, kwargs))
@@ -2108,6 +2127,25 @@ def _load(store: Store, key: str) -> Stored | None:
 def _put(store: Store, conn: Conn, key: str, payload: Stored, *, keep: bool = False) -> bool:
     at = store.clock().isoformat()
     return put_completed(conn, key, payload, token=_TOKEN, at=at, keep=keep)
+
+
+def _kept_refusal(state: ToolRun, key: str) -> str:
+    """What to do about a cap's refusal that is stored as the outcome of the tool at ``key``.
+
+    A refusal of the tool's own run stores nothing now (``_stops_the_run``). A stored one is
+    from Keel 0.4.1 or earlier, from another run or store, or the user's own. None of them says
+    that the function can run again without repeating what it did.
+    """
+
+    tail = key.removeprefix(f"{state.run_id}:")
+    step = tail if tail.startswith("tool:") else tail.split(":", 1)[0]
+    return (
+        f"This refusal is stored as the outcome of {tail}, so a higher cap does not change it. "
+        "Keel 0.4.1 or earlier stored it, or it came from another run, another store or your own "
+        "code. The tool is not called again, because it may have acted before the refusal. Start "
+        f'a new run id, or call retry_from(store, run_id, "{step}", by=...) if it is safe to '
+        "call the tool again."
+    )
 
 
 @rerun

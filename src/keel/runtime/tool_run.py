@@ -46,7 +46,7 @@ from keel.runtime.control import (
 from keel.runtime.credentials import known_secrets, store_text
 from keel.runtime.drain import Drained, draining, grace_expired
 from keel.runtime.loop_limits import NO_LIMITS, LoopLimits
-from keel.spend.ledger import SpendLedger
+from keel.spend.ledger import OldStop, SpendLedger
 from keel.store.db import Store
 from keel.store.forks import begin_work, end_work, working
 from keel.store.idempotency import renewing
@@ -188,6 +188,10 @@ class ToolRun:
         # again before anything is sent, stored or billed (``stopping``).
         self.stopped: BaseException | None = None
         self._block = held
+        # The cap stop an earlier start left on the run, as the ``with`` block found it.
+        self.old_stop: OldStop | None = None
+        # The run's cap stop as this tool's last call found it (``ensure_running``).
+        self.left_stop: OldStop | None = None
         # False until the first call of a run no ``with`` block and no ``run()`` step holds:
         # that call is the run starting, which takes a ``retry_from`` mark (``take_retry``).
         self._started = held or bool(parent)
@@ -277,6 +281,23 @@ class ToolRun:
                 self._pending[name] = index
 
 
+def open_block_of(store: str, run_id: str) -> ToolRun | None:
+    """The open ``with`` block that drives ``run_id`` in ``store`` on this context, or None."""
+
+    block = tool_run.get()
+    if block is None or not block._block or (block.store, block.run_id) != (store, run_id):
+        return None
+    return block
+
+
+def old_stop(store: str, run_id: str) -> OldStop | None:
+    """The cap stop an earlier start of the open block's run left, until a call got past it."""
+
+    block = open_block_of(store, run_id)
+    stop = None if block is None else block.old_stop
+    return None if stop is None or stop.gone else stop
+
+
 @contextmanager
 def stopping(store: str | None, run_id: str, *, model: bool = False) -> Iterator[None]:
     """One model call, tool call or wait of the run, held to the open block's stop.
@@ -359,7 +380,7 @@ class ToolRunScope:
             if cap is not None:
                 # The cap and the open mark in one transaction: a process killed here leaves
                 # no run, or one that reads running and then interrupted.
-                self._tool_beat = _OpenBeat.start(
+                self._tool_beat, self._tool_held.old_stop = _OpenBeat.start(
                     self._tool_store, self._tool_run_id, self._tool_lease_seconds, float(cap)
                 )
         except BaseException:
@@ -472,14 +493,16 @@ class _OpenBeat:
         self._beat = contextlib.ExitStack()
 
     @classmethod
-    def start(cls, store: str, run_id: str, lease: float, cap: float) -> _OpenBeat | None:
-        owner = open_block(store, run_id, lease, cap=cap)
+    def start(
+        cls, store: str, run_id: str, lease: float, cap: float
+    ) -> tuple[_OpenBeat | None, OldStop | None]:
+        owner, stop = open_block(store, run_id, lease, cap=cap)
         if not owner:
-            return None
+            return None, stop
         beat = cls(store, run_id, owner, lease)
         interval = max(lease / 3, 0.05) if lease > 0 else 0.0
         beat._beat.enter_context(renewing(beat._renew, interval, name="keel-block-open"))
-        return beat
+        return beat, stop
 
     def stop(self) -> None:
         self._beat.close()
@@ -516,7 +539,8 @@ def _remember_failure(
     try:
         message = None
         if isinstance(exc, (BudgetExceeded, LoopLimit, StepMismatch)):
-            message = store_text(str(exc), list(known_secrets(tenant)) if tenant else [])
+            said = exc._reason() if isinstance(exc, BudgetExceeded) else str(exc)
+            message = store_text(said, list(known_secrets(tenant)) if tenant else [])
         if isinstance(exc, StepMismatch) and not exc.billed:
             # Nothing was replayed and nothing was called. A run that had finished stays
             # done, and the refused start is an event on its record.

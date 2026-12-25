@@ -22,6 +22,7 @@ from keel.spend.caps import (
     ENV_CAP_NAMES,
     bind_tenant_cap,
     naming_caps,
+    refused_for,
     reset_tenant_cap,
 )
 from keel.spend.guard import (
@@ -166,12 +167,13 @@ def _stop_if_over(store: str, run_id: str, cap: float, ledger: SpendLedger | Non
 
     charged = ledger.total(run_id) if ledger is not None else run_status(store, run_id).charged_usd
     if charged > cap and not math.isclose(charged, cap):
-        raise BudgetExceeded(
+        over = BudgetExceeded(
             f"run {run_id} spend {usd(charged)} exceeds the cap {usd(cap)}",
             kind="run",
             spent=charged,
             limit=float(cap),
         )
+        raise refused_for(over, store, None if ledger is None else ledger.schema, run_id)
 
 
 async def _complete_text(client: LLMClient, prompt: str, step: str | None) -> str:

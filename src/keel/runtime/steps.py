@@ -2122,7 +2122,8 @@ def _error_detail(app: RunConfig, exc: BaseException) -> dict[str, Any]:
     text nor what went wrong.
     """
 
-    message = store_text(str(exc), known_secrets(app.task.tenant_id), MESSAGE_LIMIT)
+    text = exc._reason() if isinstance(exc, BudgetExceeded) else str(exc)
+    message = store_text(text, known_secrets(app.task.tenant_id), MESSAGE_LIMIT)
     detail: dict[str, Any] = {"error": _error_name(app, exc), "message": message[:MESSAGE_LIMIT]}
     if isinstance(exc, BudgetExceeded) and exc.provider_error is not None:
         said = store_text(str(exc.provider_error), known_secrets(app.task.tenant_id), MESSAGE_LIMIT)

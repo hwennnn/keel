@@ -12,6 +12,7 @@ import math
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple
 
@@ -404,6 +405,38 @@ def account_cap_said(cap: float) -> tuple[str, str]:
     return source.name, f"{each} ({said})"
 
 
+@dataclass(frozen=True)
+class _RefusedCall:
+    """The store and the run of the call a cap refused."""
+
+    where: StoreName
+    run_id: str
+
+
+def refused_for(
+    refused: BudgetExceeded, store: object, schema: str | None, run_id: str
+) -> BudgetExceeded:
+    """Note on ``refused`` that Keel refused a call of ``run_id`` in ``store``; return it."""
+
+    refused._keel_refused = _RefusedCall(StoreName.of(store, schema), run_id)
+    return refused
+
+
+def is_cap_stop(exc: BaseException, store: object, schema: str | None, run_id: str) -> bool:
+    """True when ``exc`` is Keel's own refusal of a call of ``run_id`` in ``store``.
+
+    False for a ``BudgetExceeded`` the user's code made, for another run's or another store's,
+    and for a stored one a replay raises again: none carries ``refused_for``'s note for this run.
+    """
+
+    call = exc._keel_refused if isinstance(exc, BudgetExceeded) else None
+    return (
+        isinstance(call, _RefusedCall)
+        and call.run_id == run_id
+        and call.where.same(StoreName.of(store, schema))
+    )
+
+
 def billed_past_cap(
     billed: float,
     provider_error: BaseException,
@@ -428,7 +461,7 @@ def billed_past_cap(
         if refused.holder and refused.cap
         else str(refused)
     )
-    return BudgetExceeded(
+    passed_cap = BudgetExceeded(
         (
             f"Keel's estimate of {usd(billed)} was charged for a failed call that may have "
             f"been billed ({what}); {passed}"
@@ -445,3 +478,5 @@ def billed_past_cap(
         amount=None,
         limit=refused.limit,
     )
+    passed_cap._keel_refused = refused._keel_refused
+    return passed_cap

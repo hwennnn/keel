@@ -554,6 +554,12 @@ class BudgetExceeded(KeelError, RuntimeError):
     every field but ``window`` is None when the raise did not give it.
     """
 
+    # The run whose call Keel refused (``keel.spend.caps.refused_for``). None for an error the
+    # user's own code made, and for a stored one raised again.
+    _keel_refused: Any = None
+    # Set on one a tool replays as its stored outcome: why it stands, and what to do.
+    _keel_kept: str = ""
+
     def __init__(
         self,
         message: str,
@@ -576,6 +582,11 @@ class BudgetExceeded(KeelError, RuntimeError):
         self.amount = amount
         self.limit = limit
         super().__init__(message)
+
+    def _reason(self) -> str:
+        """The message, and for a stored refusal why it stands: what a run's status says."""
+
+        return f"{self}. {self._keel_kept}" if self._keel_kept else str(self)
 
     def refusal(self) -> dict[str, Any] | None:
         """``{kind, window, spent, amount, limit}`` as a run's failed mark stores them, or

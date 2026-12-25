@@ -38,6 +38,7 @@ from keel.spend.caps import (
     cap_parts,
     cap_window,
     exceeds_cap,
+    refused_for,
     usd,
     window_params,
     window_since,
@@ -118,14 +119,19 @@ def check_cap_moved(
     probe = _PROBED.get()
     if probe is None or probe.run_id != run_id:
         return
-    _check(
-        probe,
-        (store, schema),
-        tenant=tenant.strip(),
-        run_cap=run_cap,
-        tenant_cap=tenant_cap,
-        account_cap=account_cap,
-    )
+    try:
+        _check(
+            probe,
+            (store, schema),
+            tenant=tenant.strip(),
+            run_cap=run_cap,
+            tenant_cap=tenant_cap,
+            account_cap=account_cap,
+        )
+    except StillOverCap as refused:
+        # A tool this start is inside of must not keep it as its own failure.
+        refused_for(refused, store, schema, run_id)
+        raise
 
 
 def _check(

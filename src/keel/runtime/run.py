@@ -71,6 +71,7 @@ from keel.spend.caps import (
     holding_account_cap,
     naming_caps,
     no_window,
+    refused_for,
     reset_tenant_cap,
     tightest,
 )
@@ -441,12 +442,14 @@ def _capped_client(model: ModelClient, inp: StepInput) -> str:
             ledger.policy = held
     charged = _charged(step)
     if charged > step.spend_cap and not math.isclose(charged, step.spend_cap):
-        raise BudgetExceeded(
+        over = BudgetExceeded(
             f"run {step.run_id} spend {usd(charged)} exceeds spend_cap {usd(step.spend_cap)}",
             kind="run",
             spent=charged,
             limit=float(step.spend_cap),
         )
+        schema = None if step.ledger is None else step.ledger.schema
+        raise refused_for(over, step.store, schema, step.run_id)
     return text
 
 

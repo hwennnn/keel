@@ -77,12 +77,13 @@ from keel.runtime.held import held_step, moment
 from keel.runtime.keys import check_run_id
 from keel.runtime.loop_limits import NO_LIMITS, check_turn, loop_limits
 from keel.runtime.permissions import resolve_tenant_cap
-from keel.runtime.tool_run import RunScope, ToolRunScope, stopping
+from keel.runtime.tool_run import RunScope, ToolRunScope, old_stop, stopping
 from keel.spend.caps import (
     billed_past_cap,
     bind_tenant_cap,
     naming_caps,
     no_window,
+    refused_for,
     reset_tenant_cap,
 )
 from keel.spend.guard import (
@@ -95,6 +96,7 @@ from keel.spend.ledger import (
     HoldLost,
     LateBill,
     ModelCall,
+    OldStop,
     SpendLedger,
     StepHeld,
     bill_late,
@@ -301,8 +303,17 @@ class CapLayer:
         return self.completions if self.completions is not None else self.store
 
     async def __call__(self, request: CompletionRequest, nxt: Next) -> Completion:
-        with naming_caps(self.cap_names, outer_wins=True):
-            return await self._charge(request, nxt)
+        try:
+            with naming_caps(self.cap_names, outer_wins=True):
+                return await self._charge(request, nxt)
+        except BudgetExceeded as refused:
+            if self.policy is not None and self.policy.ledger and refused._keel_refused is not None:
+                # The spend is in a second database, and the call was still this run's.
+                given = self.store
+                store = given.path if isinstance(given, SpendLedger) else given
+                schema = given.schema if isinstance(given, SpendLedger) else self.schema
+                refused_for(refused, store, schema, self.run_id or "")
+            raise
 
     async def _charge(self, request: CompletionRequest, nxt: Next) -> Completion:
         if (
@@ -461,6 +472,7 @@ class CapLayer:
             ),
             "provider_cap": provider_cap,
             "guard": done_guard(run_id),
+            "old_stop": old_stop(str(ledger.path), run_id),
         }
         step_key = checkpoint_key(run_id, request)
         self._require_price(opened, model_name, step_key, getattr(request, "premium", ""))
@@ -686,6 +698,7 @@ class _Charge(TypedDict):
     cost_usd: float
     provider_cap: float | None
     guard: WriteGuard | None
+    old_stop: OldStop | None
 
 
 @dataclass(frozen=True)
@@ -1896,6 +1909,7 @@ def _reserve_or_reclaim(
     cost_usd: float,
     provider_cap: float | None,
     guard: WriteGuard | None,
+    old_stop: OldStop | None,
 ) -> int:
     """Reclaim a crashed hold once its lease expires (a live one raises), or insert one.
 
@@ -1913,6 +1927,7 @@ def _reserve_or_reclaim(
             spend_cap=spend_cap,
             run_id=run_id,
             call=ModelCall(provider, model, input_tokens, output_tokens, cost_usd, provider_cap),
+            old_stop=old_stop,
         ):
             return row_id
         raise _live_hold(ledger, run_id, step_key, lease_seconds)
@@ -1931,6 +1946,7 @@ def _reserve_or_reclaim(
         lease_seconds=lease_seconds,
         refuse_settled=True,
         guard=guard,
+        old_stop=old_stop,
     )
 
 
