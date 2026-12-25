@@ -37,6 +37,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 
 from keel._clock import override_clock
 from keel.errors import ScriptExhausted
@@ -61,18 +62,22 @@ class FakeClock:
     """The clock inside a ``fake_clock`` block: read it with ``now``, move it with ``advance``.
 
     It keeps ticking at the speed of the wall clock from where it was last set, so two things
-    Keel records a moment apart stay in order. ``advance`` and ``move_to`` jump it at once.
+    Keel records a moment apart stay in order, also when the machine's own clock is set back.
+    ``advance`` and ``move_to`` jump it at once.
     """
 
     def __init__(self, start: datetime | None = None) -> None:
-        self._offset = timedelta(0)
+        self._set(datetime.now(UTC))
         if start is not None:
             self.move_to(start)
 
     def now(self) -> datetime:
         """The clock's time, as an aware ``datetime`` in UTC."""
 
-        return datetime.now(UTC) + self._offset
+        return self._start + timedelta(seconds=monotonic() - self._since)
+
+    def _set(self, start: datetime) -> None:
+        self._start, self._since = start, monotonic()
 
     def advance(
         self,
@@ -94,7 +99,7 @@ class FakeClock:
                 f"advance moves the clock forward, and {step} is negative. Open a new "
                 "fake_clock(start=...) to test an earlier time."
             )
-        self._offset += step
+        self._start += step
         return self.now()
 
     def move_to(self, moment: datetime) -> datetime:
@@ -111,7 +116,7 @@ class FakeClock:
                 f"{moment.isoformat()} has no timezone, so it does not name one moment. "
                 "Pass an aware datetime, such as datetime(2027, 3, 1, 9, tzinfo=timezone.utc)."
             )
-        self._offset = moment.astimezone(UTC) - datetime.now(UTC)
+        self._set(moment.astimezone(UTC))
         return self.now()
 
 

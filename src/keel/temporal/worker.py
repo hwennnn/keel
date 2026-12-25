@@ -55,6 +55,7 @@ from keel.runtime.waits import signal
 from keel.spend.ledger import StepHeld
 from keel.store.dialect import is_postgres, missing_relation
 from keel.store.idempotency import LeaseHeld as KeyHeld
+from keel.store.patience import store_wait
 from keel.store.readonly import open_readonly
 from keel.temporal.workflow import (
     ATTEMPT,
@@ -101,6 +102,13 @@ _STOPPED = frozenset(
 LEASE_MARGIN = 5.0
 # How often a waiting attempt looks whether the run is free.
 LEASE_POLL = 1.0
+# How long one look at a run's lease may go unanswered before its attempt is given up, in
+# seconds the worker was awake. A look ends by itself in far less: a connection is tried for 5
+# seconds, a server that went silent is dropped after 20, a statement waits 20 for a lock and a
+# store that is away is waited for 30 (``KEEL_STORE_WAIT_SECONDS``; the limit is twice that when
+# it is set longer). All of them one after the other, and a wait for a free thread before them,
+# stay well under five minutes, so only a look that will not come back reaches it.
+LOOK_LIMIT = 300.0
 # The error type of a run id ``run()`` refuses, such as one with ``:`` or the ``keel|`` head.
 INVALID_RUN_ID = "InvalidRunId"
 # The error type of an attempt whose run stopped holding any lease while its thread ran.
@@ -169,6 +177,7 @@ class Activities:
         holds no live lease for the app's ``lease_seconds`` plus ``LEASE_MARGIN``, the step
         thread is not doing its work: the attempt stops heartbeating and fails as
         ``LEASE_LOST``, and Temporal starts another, which the store lets take the run over.
+        So does a store that leaves one look at the lease unanswered for ``LOOK_LIMIT``.
         """
 
         app = self._app(req.task)
@@ -185,8 +194,7 @@ class Activities:
                     work.add_done_callback(_forget)
                     raise ApplicationError(
                         public_message(
-                            f"run {req.run_id}: no lease was renewed for {lease.grace:g} s "
-                            "while the attempt ran",
+                            f"run {req.run_id}: {lease.lost_why} while the attempt ran",
                             app.tenant_id or None,
                         ),
                         type=LEASE_LOST,
@@ -269,10 +277,20 @@ class _LeaseWatch:
 
     A look is one read of the store on ``pool``, at most every third of the lease and never
     more often than the heartbeat. ``live`` never waits for it: it answers from the last look.
-    A store that cannot be read counts as held, so an outage does not fail the attempt here.
-    So does a look still queued for a thread of ``pool``, which every attempt and delivery
-    shares: its answer is unknown, not "not held". An app with no lease (``lease_seconds``
-    of 0 or less) is always live.
+    The lease is lost once looks have read none for ``grace`` seconds, counted from the first
+    that did. Time alone says nothing: a look that waits for a thread of ``pool`` or is still
+    reading, and a process that stood still for longer than the grace, have read no loss. A
+    store that cannot be read counts as held, so an outage does not fail the attempt here. An
+    app with no lease (``lease_seconds`` of 0 or less) is always live.
+
+    A look that never returns would keep a dead attempt for ever, so one with no answer for
+    ``LOOK_LIMIT`` counts as lost too. Only time this process was awake adds to it: a gap
+    between two calls of ``live`` counts for two heartbeats at most. ``lost_why`` says which of
+    the two it was.
+
+    This decides when Temporal may try again, not who may write. A run another worker took over
+    has a live lease, so it reads as held here. The store refuses the first worker where it
+    writes (``Fenced``), whatever this answers.
     """
 
     def __init__(self, pool: ThreadPoolExecutor, app: App, run_id: str) -> None:
@@ -281,34 +299,41 @@ class _LeaseWatch:
         self._on = seconds > 0
         self.grace = max(0.0, seconds) + LEASE_MARGIN
         self._every = max(HEARTBEAT_EVERY, seconds / 3)
-        self._seen = time.monotonic()
-        self._next = self._seen + self._every
+        self._next = time.monotonic() + self._every
         self._look: asyncio.Future[bool] | None = None
-        self._started = threading.Event()
+        # When the first of the looks in a row that read no lease was answered.
+        self._none_since: float | None = None
+        self._lost = False
+        self.lost_why = f"no lease was renewed for {self.grace:g} s"
+        # Seconds awake since the look in flight was sent, and when ``live`` was last called.
+        self._unanswered = 0.0
+        self._called = time.monotonic()
+        self._patience = max(LOOK_LIMIT, 2 * store_wait())
 
     def live(self) -> bool:
         if not self._on:
             return True
         now = time.monotonic()
+        awake, self._called = min(now - self._called, 2 * HEARTBEAT_EVERY), now
+        if self._look is not None and not self._look.done():
+            self._unanswered += awake
+            if self._unanswered > self._patience:
+                self._lost = True
+                self.lost_why = (
+                    f"the store did not answer a look at its lease for {self._patience:g} s"
+                )
         if self._look is not None and self._look.done():
             if self._look.cancelled() or self._look.exception() is not None or self._look.result():
-                self._seen = now
+                self._none_since = None
+            elif self._none_since is None:
+                self._none_since = now
+            self._lost = self._none_since is not None and now - self._none_since > self.grace
             self._look = None
             self._next = now + self._every
-        elif self._look is not None and not self._started.is_set():
-            # Still waiting for a thread: nothing was read, so nothing says the lease is lost.
-            self._seen = now
         if self._look is None and now >= self._next:
-            self._started = threading.Event()
-            self._look = _in_thread(
-                self._pool, _look_started, self._started, self._app, self._run_id
-            )
-        return now - self._seen <= self.grace
-
-
-def _look_started(started: threading.Event, app: App, run_id: str) -> bool:
-    started.set()
-    return _held_now(app, run_id)
+            self._look = _in_thread(self._pool, _held_now, self._app, self._run_id)
+            self._unanswered = 0.0
+        return not self._lost
 
 
 def _in_thread(pool: ThreadPoolExecutor, fn: Callable[..., _T], *args: Any) -> asyncio.Future[_T]:

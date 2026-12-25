@@ -1,6 +1,6 @@
 [project]
 name = "keel-runtime"
-version = "0.3.0"
+version = "0.4.0"
 description = "Guardrails for AI agents: spend caps, writes that happen once, permissions, approvals and a record of every run."
 readme = "PACKAGE.md"
 requires-python = ">=3.11"
@@ -25,7 +25,8 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "Operating System :: OS Independent",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Framework :: AsyncIO",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries",

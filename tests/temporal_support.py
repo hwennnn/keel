@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import time
 import uuid
 from pathlib import Path
 
 from temporalio.client import WorkflowFailureError, WorkflowHandle
+from temporalio.exceptions import ApplicationError
+from temporalio.testing import ActivityEnvironment
 
-from keel import App, Step, run_status
+from keel import App, Step, Tool, run_status
+from keel.temporal import worker
+from keel.temporal.worker import Activities
+from keel.temporal.workflow import RunRequest
 
 
 class Model:
@@ -22,7 +29,7 @@ class Model:
         return f"Draft: {step.goal}"
 
 
-def make_app(store: Path, steps: tuple[Step, ...], *, tools=(), model=None, **more) -> App:
+def make_app(store: str | Path, steps: tuple[Step, ...], *, tools=(), model=None, **more) -> App:
     return App(
         name="greet",
         goal="Greet Ana",
@@ -89,3 +96,40 @@ async def attempts_of(handle: WorkflowHandle, activity: str = "keel.attempt") ->
             continue
         total += by_id[done.started_event_id].activity_task_started_event_attributes.attempt
     return total
+
+
+def attempt_in_a_process(store: str, run_id: str, folder: str, look_hangs: bool) -> None:
+    """One Temporal attempt of ``run_id`` in a process of its own, for a test that stops it.
+
+    Its model writes ``entered`` and waits for ``go``. Its tool writes ``sent``. How the attempt
+    ended goes to ``outcome``. With ``look_hangs`` the lease watch never gets an answer.
+    """
+
+    at = Path(folder)
+
+    def reply(step: Step) -> str:
+        (at / "entered").write_text("1")
+        deadline = time.monotonic() + 60
+        while not (at / "go").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return "from the first worker"
+
+    worker.HEARTBEAT_EVERY = 0.1
+    if look_hangs:
+        worker._held_now = lambda app, run_id: time.sleep(3600) or True
+    app = taken_app(store, reply, lambda: (at / "sent").write_text("1"))
+    attempt = Activities({"greet": app}).attempt
+    try:
+        outcome = asyncio.run(ActivityEnvironment().run(attempt, RunRequest("greet", run_id)))
+        said = str(outcome.status)
+    except ApplicationError as failed:
+        said = str(failed.type)
+    (at / "outcome").write_text(said)
+    # A look that hangs would hold the exit of the process.
+    os._exit(0)
+
+
+def taken_app(store: str, reply, send) -> App:
+    steps = (Step("draft"), Step("send", tool="send", system="crm"))
+    tool = Tool("send", lambda: {"sent": bool(send())})
+    return make_app(store, steps, tools=(tool,), model=reply, lease_seconds=1)

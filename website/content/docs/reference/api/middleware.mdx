@@ -181,7 +181,8 @@ read from the store, so a restart keeps them, and a replayed call does not count
 
 Raises:
     WrapError: `spend_cap` or `store` is `None` or invalid.
-    ValueError: a loop limit is not a whole number of at least 1.
+    ValueError: a loop limit is not a whole number of at least 1, or `lease_seconds` is
+        not a finite number above 0.
 
 ### `wrap_model`
 

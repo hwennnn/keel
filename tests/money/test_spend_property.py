@@ -237,7 +237,7 @@ def test_every_view_of_a_runs_spend_agrees_and_its_tries_add_up_to_it(
     db = Store(store, policy=None)
     try:
         rows = db.fetchall(
-            "SELECT id, cost_usd FROM spend WHERE run_id = ? AND status = 'settled' "
+            "SELECT id, cost_usd, step_key FROM spend WHERE run_id = ? AND status = 'settled' "
             "AND provider <> 'hold'",
             (run_id,),
         )
@@ -267,14 +267,26 @@ def test_every_view_of_a_runs_spend_agrees_and_its_tries_add_up_to_it(
     assert _reserved_views(store, run_id, report, capsys) == dict.fromkeys(
         _VIEWS, round(charged - mine, 6)
     )
+    # A tool called outside the steps has its rows on its own line, whatever try lists them.
+    calls = {int(row["id"]) for row in rows if row["step_key"].startswith(f"{run_id}:tool:")}
+    on_calls = [
+        float(attempt["charge_usd"])
+        for step in report["steps"]
+        if step["name"].startswith("tool:")
+        for attempt in step["attempts"]
+    ]
+    assert round(sum(on_calls), 6) == round(sum(cost[row_id] for row_id in calls), 6)
     # The tries the report adds for rows no try lists charge only those rows.
     listed = {int(row_id) for event in events for row_id in event["spend_rows"]}
     placed = sum(
         float(attempt["charge_usd"])
-        for attempt in tries
+        for step in report["steps"]
+        if not step["name"].startswith("tool:")
+        for attempt in step["attempts"]
         if attempt["cause"] in ("unrecorded", "lost_call")
     )
-    assert placed <= sum(c for row_id, c in cost.items() if row_id not in listed) + _CENT
+    unlisted = sum(c for row_id, c in cost.items() if row_id not in listed | calls)
+    assert placed <= unlisted + _CENT
     assert {step["name"] for step in report["steps"]} >= {"draft_welcome"}
 
 

@@ -801,9 +801,10 @@ def test_a_parent_and_its_children_share_one_cap(fresh_store: str) -> None:
     # A crashed child's resume reuses its row, and the family still stops at the cap.
     calls = {"n": 0}
     priced().run("take-root")
-    child = priced(calls=calls, lease_seconds=0, parent_run_id="take-root")
+    child = priced(calls=calls, parent_run_id="take-root")
     with pytest.raises(RunCrash), _crash_at("before_reply"):
         child.run("take-child")
+    expire_spend(store, "take-child")
     child.run("take-child")
     assert calls["n"] == 1
     _assert_run_spend(store, "take-child", 0.40, reserved=0, settled=1, cap=1.00)
@@ -1103,9 +1104,10 @@ def test_two_resumes_after_expiry_run_once(fresh_store: str) -> None:
     import keel.runtime.model_step as model_step
 
     calls = {"n": 0}
-    app = _priced(fresh_store, spend_cap=5.00, call_cost=0.30, calls=calls, lease_seconds=0)
+    app = _priced(fresh_store, spend_cap=5.00, call_cost=0.30, calls=calls)
     with pytest.raises(RunCrash), _crash_at("before_reply"):
         app.run("run-race")
+    _expire_lease(fresh_store)
     assert calls["n"] == 0
     entered = {"n": 0}
     lock = threading.Lock()
@@ -1199,11 +1201,12 @@ def test_a_failure_before_reserve_leaves_no_row(tmp_path, monkeypatch) -> None:
 def test_a_crash_before_reply_runs_again(fresh_store: str) -> None:
     path = fresh_store
     calls = {"n": 0}
-    app = _cheap(path, calls=calls, lease_seconds=0)
+    app = _cheap(path, calls=calls)
     with pytest.raises(RunCrash), _crash_at("before_reply"):
         app.run("run-a")
+    _expire_lease(path)
     assert calls["n"] == 0
-    # lease_seconds=0 is already expired, so the reserved row is not in the cap total.
+    # The lease ran out, so the reserved row is not in the cap total.
     _assert_run_spend(path, "run-a", 0.0, reserved=1, settled=0)
     _assert_status(path, "run-a", spend_cap=0.50)
     result = app.run("run-a")
@@ -1282,8 +1285,9 @@ def test_two_processes_cannot_share_a_live_reservation(
 def test_an_abandoned_reservation_keeps_its_cost(tmp_path) -> None:
     path = str(tmp_path / "reprice.sqlite")
     with pytest.raises(RunCrash), _crash_at("before_reply"):
-        _cheap(path, spend_cap=2.00, call_cost=0.10, lease_seconds=0).run("run-a")
-    _cheap(path, spend_cap=2.00, call_cost=0.90, lease_seconds=0).run("run-a")
+        _cheap(path, spend_cap=2.00, call_cost=0.10).run("run-a")
+    _expire_lease(path)
+    _cheap(path, spend_cap=2.00, call_cost=0.90).run("run-a")
     _assert_run_spend(path, "run-a", 0.90, reserved=0, settled=1, cap=2.00, abandoned=0.10)
 
 
@@ -2656,7 +2660,8 @@ def test_a_three_day_approval_wait_is_tested_in_milliseconds(tmp_path: Path) -> 
         assert run_status(store, "r-1").ready is True
         assert due_waits(store) == ["r-1"]
         assert app.run("r-1").status == "failed"
-    assert time.monotonic() - began < 5
+    # Any bound far under three days will do: this one no busy machine reaches.
+    assert time.monotonic() - began < 60
 
     # An approval given on day two is in time.
     with fake_clock(datetime(2027, 3, 1, 9, tzinfo=UTC)) as clock:

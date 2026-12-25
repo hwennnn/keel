@@ -1,0 +1,27 @@
+name: Question
+description: Ask how to do something, or how something works.
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The [docs](https://hwennnn.github.io/keel/docs) may answer it already.
+        This page is public. Do not paste an API key, a token, or a store URL with a password.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: What you are trying to do, and where you got stuck.
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Code
+      description: The smallest piece of code that shows it, if there is one.
+      render: python
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`pip show keel-runtime`"

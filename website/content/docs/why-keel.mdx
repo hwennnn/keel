@@ -18,14 +18,14 @@ The model proposes; your code decides. Keel is that code, and the store is the p
 
 | You need | Use | What Keel adds, if you need it |
 | --- | --- | --- |
-| One ceiling on the monthly bill | Your model provider's spend limit | Caps per run and per tenant, checked before each call. |
+| One ceiling on the monthly bill | Your model provider's spend limit | Caps per run and per tenant (each customer), checked before each call. |
 | To see traces and costs afterwards | A tracing tool such as Langfuse | A tracing tool records a call. Keel can refuse one. |
 | Runs that survive a crash, in many languages, at scale | Temporal | Spend caps, an allow list and recorded approvals. [Keel runs on Temporal](/docs/guides/temporal). |
 | An agent that only reads and answers | Nothing | There is no write to repeat and little to cap. |
 
 ## When not to use Keel
 
-- You need an API that never changes. Keel is beta (0.3.0): a minor release can still change it, as [Compatibility](/docs/reference/compatibility) says.
+- You need an API that never changes. Keel is beta (0.4.0): a minor release can still change it, as [Compatibility](/docs/reference/compatibility) says.
 - You stream model output to users. A streamed call is refused before anything is sent: `stream=True` and the `stream()` methods on `wrap_messages` and `wrap_openai`, and the SDK adapters' stream methods.
 - You need per-caller access control over HTTP. `keel serve` has one shared token.
 - You need a language other than Python.

@@ -13,12 +13,14 @@ python3 -m venv .venv && source .venv/bin/activate
 python -m pip install keel-runtime
 ```
 
-Keel is beta (0.3.0): [Compatibility](/docs/reference/compatibility) says what a new version may change. The package on PyPI is `keel-runtime`; the import name and the command are `keel`. Keel does not install `anthropic` or `openai`: keep the one you use. Runs are stored in a SQLite file, so there is no server to start. The extras, such as `serve` for the dashboard, are in [Configuration](/docs/reference/configuration).
+**Is your Python new enough?** `python3 --version` must say 3.11 or newer. `No matching distribution found for keel-runtime` means that Python is too old, as the 3.9 that comes with Apple's command line tools is: install a newer one from [python.org](https://www.python.org/downloads/) and make the environment again with it, such as `python3.13 -m venv --clear .venv`. In the fish shell, activate it with `source .venv/bin/activate.fish`.
+
+Keel is beta (0.4.0): [Compatibility](/docs/reference/compatibility) says what a new version may change. The package on PyPI is `keel-runtime`; the import name and the command are `keel`. Keel does not install `anthropic` or `openai`: keep the one you use. Runs are stored in a SQLite file, so there is no server to start. The extras, such as `serve` for the dashboard, are in [Configuration](/docs/reference/configuration).
 
 </Step>
 <Step title="Run a loop under Keel">
 
-Save this as `agent.py`. It is a tool loop with one tool, `send`, and Keel around the client and the tool:
+Save this as `agent.py`. It is a tool loop with one tool, `send`, and Keel around the client and the tool. `run_id` names this piece of work, a run: start it again with the same id and it goes on from what is stored.
 
 <include cwd lang="python" meta='title="docs/snippets/readme_loop.py"'>../docs/snippets/readme_loop.py</include>
 

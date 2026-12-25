@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 from tests.serve_support import _OPENER, _exchange, _get
-from tests.support import asked_request, request_of, store_case
+from tests.support import asked_request, request_of, store_case, wait_until
 
 import keel
 import keel.runtime.control as control
@@ -437,6 +437,7 @@ def test_the_heartbeat_marks_draining_once(
     with _parked(store, run_id):
         try:
             request_drain()
+            wait_until(lambda: bool(calls), timeout=30)
             time.sleep(0.3)
             assert calls == [1]
             assert _seen_as(store, run_id) == "running"

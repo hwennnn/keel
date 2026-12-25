@@ -41,6 +41,7 @@ from keel.runtime.control import (
     run_known,
     stored_cap,
     task_view,
+    unknown_run,
 )
 from keel.runtime.credentials import CredentialResolver
 from keel.runtime.keys import CONTROL_SUFFIXES, check_run_id, wait_name
@@ -109,12 +110,13 @@ def label(
         try:
             steps = {step["name"] for step in run_report(store, run, schema=schema)["steps"]}
         except UnknownRun:
-            raise UnknownRun(f"run {run} is not in this store; no label was stored") from None
+            with open_readonly(store, schema=schema) as reader:
+                raise unknown_run(reader, run, "no label was stored") from None
         if name not in steps:
             raise UnknownStep(f"run {run} has no step {name!r}; no label was stored")
     with open_existing(store, schema) as db:
         if not run_known(db, run):
-            raise UnknownRun(f"run {run} is not in this store; no label was stored")
+            raise unknown_run(db, run, "no label was stored")
         now = db.clock()
         body: Label = {
             "verdict": verdict,

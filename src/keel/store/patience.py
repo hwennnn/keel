@@ -50,6 +50,14 @@ def store_wait() -> float:
     return value
 
 
+def busy_wait_ms(longest: int) -> int:
+    """How long one SQLite statement waits for a lock, in milliseconds: ``longest``, or
+    ``store_wait()`` when that is shorter. Never under a second, which is ample for the short
+    commits of Keel's own workers: they are not a store that is away."""
+
+    return min(longest, max(1000, int(store_wait() * 1000)))
+
+
 class WriteLost(StoreUnavailable):
     """``StoreUnavailable`` for a transaction whose connection was lost before it was stored.
     Nothing of it was written, so Keel runs a write of its own again (``rerun``)."""

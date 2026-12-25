@@ -8,7 +8,6 @@ Postgres database share committed rows. The tables come from ``store/catalog.py`
 from __future__ import annotations
 
 import os
-import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -23,12 +22,14 @@ from keel.store.forks import StoreLock, keep_copied, refuse_fork_locked
 from keel.store.names import (
     SqliteConnection,
     bind_sqlite,
+    connect_sqlite,
     reopen_sqlite,
     resolve_schema,
     rollback,
     take_connection,
 )
 from keel.store.owned import OwnsConnection
+from keel.store.patience import busy_wait_ms
 from keel.store.types import Conn, Params, Row
 
 if TYPE_CHECKING:
@@ -119,15 +120,13 @@ class Store(OwnsConnection):
         with self._lock:
             if connection is None:
                 _create_private(self.path)
-                connection = sqlite3.connect(
-                    self.path, check_same_thread=False, isolation_level=None
-                )
+                connection = connect_sqlite(self.path)
             try:
                 self._conn = bind_sqlite(connection, owned=owned)
                 self.schema = None
                 # A second process waits for this connection's write lock instead
                 # of failing the call.
-                self._conn.execute("PRAGMA busy_timeout = 5000")
+                self._conn.execute(f"PRAGMA busy_timeout = {busy_wait_ms(5000)}")
                 self._migrate(migrate)
             except Exception:
                 if owned:

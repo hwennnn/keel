@@ -50,14 +50,16 @@ jobs:
       run:
         working-directory: website
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: website/package-lock.json
       - name: Cache the Next.js build
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: website/.next/cache
           # Turbopack's cache stores absolute paths, so it is only valid for one checkout
@@ -72,7 +74,7 @@ jobs:
         run: npm run build
       - name: Upload the site
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.event.repository.private == false
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: website/out
 
@@ -97,4 +99,4 @@ jobs:
       # No check that this commit is still the head of main: a later commit that touches
       # no docs path starts no docs run, so such a check skipped the deploy for good.
       - id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

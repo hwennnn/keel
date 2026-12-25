@@ -27,7 +27,7 @@ The **store** is where Keel records every run: its steps, its spend and its appr
 Two things hold for both:
 
 - **Your code is not given `KEEL_STORE`.** The `keel` commands read it. `run()`, `App`, the wrappers and `guarded_model` take `store=`, so pass it yourself, such as `store=os.environ["KEEL_STORE"]`.
-- **With `KEEL_POLICY` set, Keel does not create a store.** Run `keel migrate --store agent.sqlite` once, as the migrator, before the first worker starts. Until then `POST /runs` answers `503` `SchemaMismatch`.
+- **A `run()` or `App` with a `policy=` does not create a store.** Run `keel migrate --store agent.sqlite` once, before the first worker starts. Until then a start raises `SchemaMismatch`, and `POST /runs` answers `503`. Without `policy=` the first start creates a SQLite store, also with `KEEL_POLICY` set.
 
 ### Set up Postgres
 
@@ -52,11 +52,11 @@ The three roles:
 
 | Role | May | May not |
 | --- | --- | --- |
-| `migrator` | Create the tables and build a missing index again. | Reserve spend, so it cannot finish a run. |
+| `migrator` | Create the tables, build a missing index again, and prune. | Nothing in the database stops it: it owns the tables. Keep its URL away from the workers. |
 | `writer` | Run tasks: charge each call and store each step. | Create or change tables. |
 | `reader` | Read runs and reports. | Write anything. |
 
-On Postgres the role is the database user in the store URL: each `keel` command and each worker may do what its user was granted, and one that may not gets a one-line refusal that names the three roles. `keel migrate --role` and `keel grants --role`, `KEEL_ROLE` and the policy file's `role` say which role a process is meant to be, so Keel refuses early what that role may not do. Run `keel grants --apply` again after a Keel release that adds a table.
+On Postgres the role is the database user in the store URL: each `keel` command and each worker may do what its user was granted, and one that may not gets a one-line refusal that names the three roles. `keel migrate --role` and the `role` of a `policy=` say which role a process is meant to be, so Keel refuses early what that role may not do: a run whose policy has the role `migrator` or `reader` cannot spend. Run `keel grants --apply` again after a Keel release that adds a table.
 
 What to know before you size it:
 
@@ -64,7 +64,7 @@ What to know before you size it:
 - **Writes to one store take turns.** Each write takes one lock for the whole schema, for one short transaction: a claim, a reservation or a stored step, not the model call or the tool call between them. A writer that waits longer than `KEEL_PG_LOCK_WAIT_SECONDS` (20) gets `StoreUnavailable`, which is also the driver's `LockNotAvailable`. Two schemas in one database do not wait for each other.
 - **A restart or a failover of a few seconds costs a run nothing.** A write whose connection is lost, before, during or after its `COMMIT`, opens a new one and asks the server whether the transaction landed. One that did is done. One that did not is made again from its start, so it decides on what is in the store by then. If a standby answers instead, or the server had crashed, it cannot say what became of the last commit: the write raises `StoreUnavailable`, which says that the outcome is not known, and the next start goes on from what that server holds. With several hosts in the URL, add `target_session_attrs=read-write`, so that Keel connects to the server that takes writes. Keel keeps asking for up to `KEEL_STORE_WAIT_SECONDS` (30), so a tool that finished during the outage still has its result stored, and the tool is not called twice. Past that the step fails with [`StoreUnavailable`](/docs/reference/troubleshooting#the-store) and the next start asks the tool's `reconcile` first, as after a crash.
 - **Your own SQL in a Keel transaction is not made again.** When the connection is lost inside a `Store.transaction()` block or an `Idempotency.once` callback, `StoreUnavailable` is raised, every later statement in the block raises it too, and nothing of the block is stored, unless the error says that the outcome is not known. Run the block again yourself. A lone statement outside a transaction may be sent twice, so do not put a `SELECT` with effects, such as one that calls a function that writes, there. `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` raise `ValueError` on Postgres: a failed statement is already undone on its own.
-- **Keel has no connection pool.** A run opens its connections when it starts and closes them when that start ends, so the connections in use follow the runs executing at once: on Temporal, up to the worker's `max_concurrent_activities`, 100 by default. Keel publishes no connection count per run and no throughput figure. Watch `pg_stat_activity` under your own load before you set `max_connections` and the worker's limit.
+- **Keel has no connection pool.** A run opens its connections when it starts and closes them when that start ends, so the connections in use follow the runs executing at once: on Temporal, up to the worker's `max_concurrent_activities`, 100 by default. On Postgres 16 a process had about 5 connections open for each run in progress and 1 for each tool call in flight: 6 for one run with one call, 50 for five runs with five calls each. Past the server's limit a run stops with `too many clients already`. Keel publishes no throughput figure. Watch `pg_stat_activity` under your own load before you set `max_connections` and the worker's limit.
 
 ## A task table
 
@@ -238,6 +238,8 @@ What is masked, and by which rule, is in [SECURITY.md](https://github.com/hwennn
 Keel has no backup or restore command. The store is one SQLite file or one Postgres schema, so your own tools back it up.
 
 - **SQLite:** copy the store with SQLite itself, which is safe while workers write: `sqlite3 -cmd ".timeout 10000" agent.sqlite "VACUUM INTO 'backup.sqlite'"`. The timeout makes it wait for a worker's write instead of stopping with `database is locked`, and `backup.sqlite` must not exist yet. Check the exit code: on an error there is no usable copy. Do not copy the file with `cp` while a worker has it open.
+- **`agent.sqlite` and `agent.sqlite-journal` belong together.** The journal is there while a worker writes, and stays when the worker is killed in a commit. The next command or start uses it to undo the half-written commit, and then deletes it. So never delete it, and when you move or copy a store that no process has open, take both files. A copy without its journal can be damaged, and nothing says so.
+- **To restore a SQLite store,** stop every process that uses it, and move the old `agent.sqlite` away together with its `-journal`. Then put the backup in place. An old journal left beside a restored file would be written into it. For a file in WAL mode, the same holds for `-wal` and `-shm`.
 - **Postgres:** `pg_dump --schema keel`, or your base backups.
 - **A restored store is the store as it was at the backup.** A step that finished after it has no checkpoint there and runs again when the run is started, so every tool that writes needs [`reconcile`](/docs/add-keel/retries). Spend charged after the backup is not in it.
 
@@ -248,6 +250,7 @@ A store records the catalog version (the version of its table layout) that creat
 - **Every release so far uses catalog 19.** Upgrade the package on every worker, and restart them.
 - **0.2.0 adds the table `spend_total` to it,** and on SQLite a helper table, `spend_total_replaced`. SQLite adds both on open. On Postgres run `keel migrate` as the owner, then `keel grants --apply`. Until then caps are right but slower.
 - **0.3.0 changes nothing in the store.** [Upgrade](/docs/guides/upgrade#from-02-to-03) lists what it changes in your code.
+- **0.4.0 changes nothing in the store.** [Upgrade](/docs/guides/upgrade#from-03-to-04) lists what it changes in your code.
 - **From 0.1.x, read [Upgrade](/docs/guides/upgrade#from-01-to-02) first.** The account cap now holds model calls, and a few kinds of unfinished run need care before you upgrade.
 - **A release that changes the catalog must convert the older store,** and its changelog will say what to run. No release has needed to, so there is no converter today. [Compatibility](/docs/reference/compatibility#your-store) has the whole rule and its exceptions.
 - **An older Keel refuses a newer catalog** with `SchemaMismatch` and changes nothing.

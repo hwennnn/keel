@@ -25,6 +25,7 @@ from keel.errors import NoCatalog as NoCatalog
 from keel.errors import SchemaMismatch as SchemaMismatch
 from keel.store.dialect import units_sql, utc_day
 from keel.store.names import check_ident, quote_ident
+from keel.store.patience import busy_wait_ms
 from keel.store.types import Conn, Cursor, Params, RawConn
 
 # The catalog lock's first key. The write lock in ``pgconn`` has another.
@@ -554,7 +555,9 @@ def migrate_conn(
     that lost a table or a column. ``init`` checks the version only, as every worker's open
     does. ``create`` and ``init`` create the catalog in a store that has none, and add the
     spend totals (``totals_ddl``) to one without them, ``init`` only as the store's
-    owner. ``clock`` is accepted for callers that pass the store clock; nothing reads it.
+    owner. ``existing`` is ``init`` for a call that has nothing to do in a new store: one with
+    no catalog raises ``NoCatalog`` and is left as it is. ``clock`` is accepted for callers
+    that pass the store clock; nothing reads it.
 
     Raises:
         SchemaMismatch: The store records a catalog version other than this one; in
@@ -571,7 +574,7 @@ def migrate_conn(
     if mode == "verify":
         _verify(conn, postgres, schema)
         return changes
-    if mode not in {"create", "init"}:
+    if mode not in {"create", "init", "existing"}:
         raise ValueError(f"unknown migrate mode {mode}")
     repair = mode == "create"
     # Other processes wait on the BEGIN IMMEDIATE itself. Exclusive locking mode is not used:
@@ -581,22 +584,23 @@ def migrate_conn(
         thread_lock.acquire()
     try:
         if postgres:
-            _create_postgres(conn, schema, changes, repair=repair)
+            _create_postgres(conn, schema, changes, repair=repair, new=mode != "existing")
         else:
-            _create_sqlite(conn, changes, repair=repair)
+            _create_sqlite(conn, changes, repair=repair, new=mode != "existing")
     finally:
         if thread_lock is not None:
             thread_lock.release()
     return changes
 
 
-def _create_sqlite(conn: Conn, changes: Changes, *, repair: bool) -> None:
+def _create_sqlite(conn: Conn, changes: Changes, *, repair: bool, new: bool) -> None:
     timeout = _sqlite_busy_timeout(conn)
-    if timeout < 30000:
-        conn.execute("PRAGMA busy_timeout = 30000").fetchone()
+    wait = busy_wait_ms(30000)
+    if timeout < wait:
+        conn.execute(f"PRAGMA busy_timeout = {wait}").fetchone()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        _apply(conn, changes=changes, postgres=False, schema="", repair=repair)
+        _apply(conn, changes=changes, postgres=False, schema="", repair=repair, new=new)
         conn.execute("COMMIT")
     except BaseException:
         try:
@@ -608,7 +612,7 @@ def _create_sqlite(conn: Conn, changes: Changes, *, repair: bool) -> None:
         conn.execute(f"PRAGMA busy_timeout = {timeout}").fetchone()
 
 
-def _create_postgres(conn: Conn, schema: str, changes: Changes, *, repair: bool) -> None:
+def _create_postgres(conn: Conn, schema: str, changes: Changes, *, repair: bool, new: bool) -> None:
     if not isinstance(conn, CatalogConn):
         raise TypeError("a Postgres catalog is applied on a keel.store.pgconn.PgConnection")
     built = _build_indexes_first(conn, schema) if repair else []
@@ -623,9 +627,11 @@ def _create_postgres(conn: Conn, schema: str, changes: Changes, *, repair: bool)
         found = conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = ?", (schema,))
         if found.fetchone() is None:
             _refuse_catalog_elsewhere(_fetch(conn), schema)
+            if not new:
+                raise NoCatalog(_NO_CATALOG)
             conn.execute(f"CREATE SCHEMA IF NOT EXISTS {quoted}")
         conn.execute(f"SET search_path TO {quoted}")
-        _apply(conn, changes=changes, postgres=True, schema=schema, repair=repair)
+        _apply(conn, changes=changes, postgres=True, schema=schema, repair=repair, new=new)
     except BaseException:
         conn.execute("ROLLBACK")
         raise
@@ -633,9 +639,13 @@ def _create_postgres(conn: Conn, schema: str, changes: Changes, *, repair: bool)
     changes.indexes[:0] = built
 
 
-def _apply(conn: Conn, *, changes: Changes, postgres: bool, schema: str, repair: bool) -> None:
+def _apply(
+    conn: Conn, *, changes: Changes, postgres: bool, schema: str, repair: bool, new: bool
+) -> None:
     tables = _tables(_fetch(conn), postgres, schema)
     if not _has_catalog(_fetch(conn), postgres, schema, tables):
+        if not new:
+            raise NoCatalog(_NO_CATALOG)
         conn.execute(MIGRATIONS_DDL)
     applied = _applied(conn)
     _refuse_unknown(applied)
@@ -821,8 +831,9 @@ class _Fetches(Protocol):
     def fetchall(self, sql: str, params: Params = ()) -> Any: ...
 
 
-def refuse_unreadable(reader: _Fetches, *, postgres: bool, schema: str | None) -> None:
-    """Refuse to read a store this Keel would not write, with the error a write gets.
+def refuse_unreadable(reader: _Fetches, *, postgres: bool, schema: str | None) -> bool:
+    """Refuse to read a store this Keel would not write, with the error a write gets. True
+    when the store has a catalog, False when it reads as empty.
 
     A read path calls it once after it opens the store. A store at another catalog version
     may keep its rows in a form this one would misread, and tables that are not this
@@ -851,8 +862,10 @@ def refuse_unreadable(reader: _Fetches, *, postgres: bool, schema: str | None) -
     if _has_catalog(fetch, postgres, where, tables):
         rows = fetch("SELECT version FROM schema_migrations", ())
         _refuse_unknown({int(row["version"]) for row in rows})
-    elif postgres and not fetch("SELECT 1 FROM pg_namespace WHERE nspname = ?", (where,)):
+        return True
+    if postgres and not fetch("SELECT 1 FROM pg_namespace WHERE nspname = ?", (where,)):
         _refuse_catalog_elsewhere(fetch, where)
+    return False
 
 
 def _refuse_unknown(applied: set[int]) -> None:
@@ -874,13 +887,16 @@ def _refuse_unknown(applied: set[int]) -> None:
     )
 
 
+_NO_CATALOG = (
+    "missing table schema_migrations: this store has no catalog yet. "
+    "Run `keel migrate --mode create` on it as its migrator to create one."
+)
+
+
 def _verify(conn: Conn, postgres: bool, schema: str) -> None:
     tables = _tables(_fetch(conn), postgres, schema)
     if not _has_catalog(_fetch(conn), postgres, schema, tables):
-        raise NoCatalog(
-            "missing table schema_migrations: this store has no catalog yet. "
-            "Run `keel migrate --mode create` on it as its migrator to create one."
-        )
+        raise NoCatalog(_NO_CATALOG)
     applied = _applied(conn)
     _refuse_unknown(applied)
     if not applied:

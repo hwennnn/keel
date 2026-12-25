@@ -3,6 +3,11 @@
 Thank you for helping. This page says how to set up a checkout, how to
 check a change, and what a pull request needs.
 
+Keel has one maintainer, [@hwennnn](https://github.com/hwennnn), who answers
+issues and reviews pull requests in spare time. For anything larger than a small
+fix, open an issue first, so that you do not write code that cannot be merged.
+[SUPPORT.md](SUPPORT.md) says where to ask a question.
+
 Be kind in issues and reviews. The [code of conduct](CODE_OF_CONDUCT.md)
 applies everywhere in this project. Report a security problem privately,
 as [SECURITY.md](SECURITY.md) says. Do not open a public issue for it.
@@ -75,12 +80,13 @@ CI (`.github/workflows/ci.yml`) has three jobs:
 | `test` | `pytest -n 4 --dist worksteal --durations=15` on Python 3.11, 3.12, 3.13 and 3.14, with the `anthropic` and `openai` extras. On 3.12 the suite runs against SQLite and a Postgres service together, then `KEEL_TEST_PACKAGING=1 pytest -m packaging`; on the others, against SQLite. On 3.14 it also runs `tests/money/test_provider_calls.py` with `-X thread_inherit_context=1`. |
 | `adapters` | Installs the three agent SDK extras, runs mypy on the three adapter modules, and runs their tests. |
 
-Two more workflows run only when a file they check changes:
+Three more workflows run only when a file they check changes:
 
 | Workflow | What it checks |
 | --- | --- |
 | `upgrade.yml` | Stores written by each released Keel, from PyPI, go on under this checkout, on SQLite and Postgres. |
 | `lowest.yml` | The documented programs and the provider tests pass on the oldest dependency versions `pyproject.toml` allows. |
+| `pages.yml` | The tests that read a page, a picture or a workflow file, when only those change. `ci.yml` does not run for such a change. |
 
 After a change to the store, or to how a step, an approval or a wait is named,
 run the upgrade test yourself. It installs from PyPI, so the default `pytest`
@@ -92,7 +98,7 @@ KEEL_TEST_UPGRADE=1 .venv/bin/pytest -m upgrade tests/upgrade
 
 What a release may change is on the
 [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility)
-page. A breaking change goes under "Changed" in the changelog, with what to do,
+page. A breaking change is marked **Breaking** in the changelog, with what to do,
 and a public name raises `DeprecationWarning` for a minor release before it goes.
 
 The Python versions are the classifiers in `pyproject.toml`;
@@ -186,9 +192,9 @@ Temporal CLI. That needs a network. It does not call a model provider.
 To watch the demos:
 
 ```bash
-python -m examples.crash_resume --store crash.sqlite --crash-after 2
-python -m examples.crash_resume --store crash.sqlite --expire-lease
-python -m examples.production_quickstart
+.venv/bin/python -m examples.crash_resume --store crash.sqlite --crash-after 2
+.venv/bin/python -m examples.crash_resume --store crash.sqlite --expire-lease
+.venv/bin/python -m examples.production_quickstart
 ```
 
 ## Layout
@@ -257,8 +263,8 @@ the same pull request. Some tests read the docs:
 | Every link to the site | A page that exists | `tests/docs/test_docs.py` |
 | The examples and every Python block in the docs | Imports of names on the Python API page only | `tests/docs/test_docs.py` |
 
-`tests/docs/test_docs.py` fails when a test reads a page that the CI path
-filters would skip.
+`tests/docs/test_docs.py` fails when a test file that names a page is not in
+the command of `pages.yml`.
 
 The README's animated picture, `docs/assets/keel-run.svg`, is drawn by
 `python -m scripts.gen_run_svg`; the landing page shows the same story in
@@ -317,7 +323,7 @@ cd website && npm ci && npm run lint && npm run build
 [docs/RELEASING.md](docs/RELEASING.md) is the ordered checklist: what the release
 commit changes, the commands that verify it, and the steps only the owner
 can do. A pushed version tag runs `.github/workflows/release.yml`, which
-builds and checks the files and publishes them once a maintainer approves.
+builds and checks the files and publishes them to PyPI. Nobody is asked in between.
 
 ## License
 

@@ -8,16 +8,18 @@ import functools
 import importlib
 import inspect
 import json
+import multiprocessing
+import os
 import pkgutil
 import random
 import re
+import signal as signals
 import sqlite3
 import string
 import subprocess
 import sys
 import textwrap
 import threading
-import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -36,7 +38,17 @@ from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
 from tests.support import request_of, store_case
 from tests.temporal_sandbox_probe import Probe
-from tests.temporal_support import Model, attempts_of, make_app, outcome_of, parked, queue, until
+from tests.temporal_support import (
+    Model,
+    attempt_in_a_process,
+    attempts_of,
+    make_app,
+    outcome_of,
+    parked,
+    queue,
+    taken_app,
+    until,
+)
 
 import keel
 from keel import App, BudgetExceeded, Step, Tool, approve, run_report, run_status, signal
@@ -471,6 +483,44 @@ def test_a_worker_with_a_postgres_store_and_no_driver_does_not_start(
     said = capsys.readouterr()
     assert said.out == ""
     assert said.err.startswith("keel temporal: ") and "keel-runtime[postgres]" in said.err
+
+
+def test_a_worker_with_no_server_says_so_in_one_line(tmp_path, monkeypatch, capsys) -> None:
+    (tmp_path / "lost_apps.py").write_text(
+        "from keel import App, Step\n"
+        "TASKS = {'greet': App(name='greet', goal='g', steps=(Step('draft'),),\n"
+        "                      model=lambda step: 'hi', store='s.sqlite')}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("TEMPORAL_ADDRESS", "127.0.0.1:1")
+    assert main_temporal(["worker", "--app", "lost_apps:TASKS"]) == 1
+    said = capsys.readouterr()
+    assert said.out == "" and said.err.count("\n") == 1
+    assert said.err.startswith("keel temporal: cannot connect to the Temporal server 127.0.0.1:1")
+    assert "TEMPORAL_ADDRESS" in said.err
+
+
+def test_a_worker_refuses_a_drain_setting_it_cannot_read(tmp_path, monkeypatch, capsys) -> None:
+    """Read only on SIGTERM, a bad value would fail the drain."""
+
+    (tmp_path / "drain_apps.py").write_text(
+        "from keel import App, Step\n"
+        "TASKS = {'greet': App(name='greet', goal='g', steps=(Step('draft'),),\n"
+        "                      model=lambda step: 'hi', store='s.sqlite')}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    async def no_worker(*args: object) -> None:
+        raise AssertionError("the worker was about to start")
+
+    monkeypatch.setattr("keel.temporal.cli._serve", no_worker)
+    monkeypatch.setenv("KEEL_DRAIN_SECONDS", "abc")
+    assert main_temporal(["worker", "--app", "drain_apps:TASKS"]) == 1
+    said = capsys.readouterr()
+    assert said.out == ""
+    assert said.err.startswith("keel temporal: KEEL_DRAIN_SECONDS must be ")
 
 
 def test_load_apps_reads_a_module_attribute_and_refuses_anything_else(
@@ -1039,37 +1089,102 @@ async def test_a_history_this_code_wrote_replays_with_no_version_marker(tmp_path
     await Replayer(workflows=[RunWorkflow]).replay_workflow(history)
 
 
-@pytest.mark.parametrize("queued", [True, False], ids=["look-still-queued", "lease-read-lost"])
-def test_a_lease_look_fails_the_attempt_only_when_it_reads_the_lease_lost(
+def _watch(monkeypatch: pytest.MonkeyPatch, pool: ThreadPoolExecutor, now: list[float]) -> Any:
+    """A lease watch on the clock ``now``: a grace of 35 seconds and a look every 10."""
+
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    return worker._LeaseWatch(pool, SimpleNamespace(lease_seconds=30), "run")  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_a_lease_is_lost_only_once_looks_have_read_it_lost_for_the_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now, held = [0.0], [True]
+    monkeypatch.setattr(worker, "_held_now", lambda app, run_id: held[0])
+    with ThreadPoolExecutor(1) as pool:
+        watch = _watch(monkeypatch, pool, now)
+
+        async def looks(later: float) -> bool:
+            now[0] += later
+            assert watch.live(), "it answered before it looked"
+            await asyncio.wait({watch._look})
+            return watch.live()
+
+        assert await looks(10)
+        # The whole process stood still for an hour (a laptop asleep, a machine with no time for
+        # it). The last look read a lease, and nothing has read otherwise since.
+        assert await looks(3600)
+        # It stood still again and its lease ran out; the step's own thread then renews it.
+        held[0] = False
+        assert await looks(3600)
+        held[0] = True
+        assert await looks(10)
+        # Lost for good: the grace runs from the first look that read no lease.
+        held[0] = False
+        assert [await looks(10) for _ in range(5)] == [True, True, True, True, False]
+
+
+@pytest.mark.parametrize("queued", [True, False], ids=["look-still-queued", "look-still-reading"])
+@pytest.mark.asyncio
+async def test_a_lease_look_with_no_answer_yet_does_not_fail_the_attempt(
     monkeypatch: pytest.MonkeyPatch, queued: bool
 ) -> None:
-    monkeypatch.setattr(worker, "HEARTBEAT_EVERY", 0.05)
-    monkeypatch.setattr(worker, "LEASE_MARGIN", 0.1)
-    monkeypatch.setattr(worker, "_held_now", lambda app, run_id: False)
-    pool, busy = ThreadPoolExecutor(1), threading.Event()
-    if queued:
-        pool.submit(busy.wait, 10)
+    now, answer, reading = [0.0], threading.Event(), threading.Event()
 
-    async def look() -> list[bool]:
-        # A grace of 0.4 s, and a look every 0.1 s.
-        watch = worker._LeaseWatch(pool, SimpleNamespace(lease_seconds=0.3), "run")  # type: ignore[arg-type]
-        seen: list[bool] = []
-        end = time.monotonic() + 1.0
-        while time.monotonic() < end:
-            seen.append(watch.live())
-            await asyncio.sleep(0.02)
-        return seen
+    def held_now(app: object, run_id: str) -> bool:
+        reading.set()
+        answer.wait(30)
+        return False
 
-    try:
-        seen = asyncio.run(look())
-    finally:
-        busy.set()
-        pool.shutdown(wait=True)
-    if queued:
-        # Every look waited behind the busy thread, past the grace, and read nothing.
-        assert all(seen)
-    else:
-        assert (seen[0], seen[-1]) == (True, False)
+    monkeypatch.setattr(worker, "_held_now", held_now)
+    with ThreadPoolExecutor(1) as pool:
+        if queued:
+            pool.submit(answer.wait, 30)
+        try:
+            watch = _watch(monkeypatch, pool, now)
+            for _ in range(20):
+                now[0] += 10
+                assert watch.live()
+                if not queued:
+                    assert reading.wait(30)
+            assert reading.is_set() is not queued
+            # Minutes with no answer, awake, are the store's or the worker's fault.
+            assert [watch.live() for now[0] in range(210, 331, 10)] == [True] * 11 + [False] * 2
+            assert watch.lost_why == "the store did not answer a look at its lease for 300 s"
+        finally:
+            answer.set()
+
+
+@pytest.mark.asyncio
+async def test_a_look_with_no_answer_does_not_count_the_time_the_process_stood_still(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KEEL_STORE_WAIT_SECONDS", "400")
+    now, answer = [0.0], threading.Event()
+
+    def held_now(app: object, run_id: str) -> bool:
+        answer.wait(30)
+        return True
+
+    monkeypatch.setattr(worker, "_held_now", held_now)
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            watch = _watch(monkeypatch, pool, now)
+            # Asleep for an hour at a time, and awake for one heartbeat between.
+            for _ in range(20):
+                now[0] += 3600
+                assert watch.live()
+            # A look waits for a store that is away as long as it is told to, and is given
+            # twice that.
+            for _ in range(60):
+                now[0] += 10
+                assert watch.live()
+            answer.set()
+            await asyncio.wait({watch._look})
+            assert watch.live()
+        finally:
+            answer.set()
 
 
 @pytest.mark.asyncio
@@ -1159,6 +1274,7 @@ def test_only_the_errors_another_worker_or_attempt_can_clear_are_retried() -> No
         "NotSent",
         "StoreUnavailable",
         "SqliteUnavailable",
+        "SqliteRefused",
         "PgUnavailable",
         "PgLockBusy",
         "WriteLost",
@@ -1474,8 +1590,8 @@ async def test_an_attempt_whose_run_holds_no_lease_stops_heartbeating_and_fails(
     )
     await until(slow.inside.is_set, what="the tool step starting")
     # While the step renews its lease, the attempt heartbeats for longer than the grace.
-    await asyncio.sleep(1.0)
-    assert not attempt.done() and len(beats) >= 5
+    await until(lambda: len(beats) >= 5 and beats[-1] - beats[0] > 1.0, what="its heartbeats")
+    assert not attempt.done()
     lost.set()
     with pytest.raises(ApplicationError) as failed:
         await asyncio.wait_for(attempt, 10)
@@ -1487,6 +1603,59 @@ async def test_an_attempt_whose_run_holds_no_lease_stops_heartbeating_and_fails(
     slow.release.set()
     await until(lambda: run_status(str(store), "r-lost").status == "interrupted")
     assert model.calls == 0
+
+
+@pytest.mark.parametrize("look_hangs", [False, True], ids=["looks", "look-hangs"])
+@pytest.mark.parametrize("still_running", [False, True], ids=["other-done", "other-running"])
+@pytest.mark.asyncio
+async def test_a_stopped_worker_whose_run_was_taken_over_is_fenced_where_it_writes(
+    tmp_path: Path, backend: str, look_hangs: bool, still_running: bool
+) -> None:
+    """The lease watch cannot be what protects the store: while the other worker runs, the run
+    has a live lease, and a look may not answer. The write itself is refused."""
+
+    store, run_id = store_case(tmp_path, backend, "taken")
+    inside, let_go, sent = threading.Event(), threading.Event(), []
+
+    def reply(step: Step) -> str:
+        inside.set()
+        assert let_go.wait(60)
+        return "from the second worker"
+
+    if not still_running:
+        let_go.set()
+    first = multiprocessing.get_context("spawn").Process(
+        target=attempt_in_a_process, args=(store, run_id, str(tmp_path), look_hangs)
+    )
+    first.start()
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            await until((tmp_path / "entered").exists, what="the first worker's model call")
+            assert first.pid is not None
+            os.kill(first.pid, signals.SIGSTOP)
+            other = taken_app(store, reply, lambda: sent.append(1) or True)
+            await until(lambda: not worker._leased(other, run_id), what="its lease's end")
+            second = pool.submit(other.run, run_id)
+            await until(inside.is_set, what="the second worker's model call")
+            if not still_running:
+                await until(second.done, what="the second worker's end")
+            (tmp_path / "go").write_text("1")
+            os.kill(first.pid, signals.SIGCONT)
+            await until((tmp_path / "outcome").exists, what="the first worker's end")
+            assert (tmp_path / "outcome").read_text() == "Fenced"
+        finally:
+            let_go.set()
+            if first.is_alive():
+                first.kill()
+            first.join(10)
+        result = second.result(30)
+    # One result, the second worker's, and the first went on to no other step.
+    assert result.status == "done"
+    assert result.outputs["draft"] == {"text": "from the second worker"}
+    assert (len(sent), (tmp_path / "sent").exists()) == (1, False)
+    # Both model calls were made, so both are billed, the first one on a row of its own.
+    status = run_status(store, run_id)
+    assert (status.reserved, status.late_billed, status.late_billed_usd) == (0, 1, 0.01)
 
 
 @pytest.mark.asyncio

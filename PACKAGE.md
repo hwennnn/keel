@@ -4,7 +4,7 @@ Keel is a Python library that puts guardrails on the AI agent you already have. 
 model client and the tools, and adds spend caps, writes that happen once, permissions,
 approvals and a record of every run.
 
-No server and no account: runs are stored in a SQLite file. Beta (0.3.0): a minor release can
+No server and no account: runs are stored in a SQLite file. Beta (0.4.0): a minor release can
 still change the API, and [says how](https://hwennnn.github.io/keel/docs/reference/compatibility).
 
 The distribution is `keel-runtime` and the import is `keel`.
@@ -12,10 +12,18 @@ The distribution is `keel-runtime` and the import is `keel`.
 ## Install
 
 ```bash
-pip install keel-runtime
+python3 -m venv .venv && source .venv/bin/activate
+python -m pip install keel-runtime
 ```
 
-You need Python 3.11 or newer. Install an extra by name: `pip install "keel-runtime[serve]"`.
+You need Python 3.11 or newer, on macOS or Linux: `python3 --version` says which you have.
+Windows is not tested yet.
+`No matching distribution found for keel-runtime` means that Python is too old, as the 3.9 that
+comes with Apple's command line tools is: install a newer one from
+[python.org](https://www.python.org/downloads/) and make the environment again with it, such as
+`python3.13 -m venv --clear .venv`.
+
+Install an extra by name: `pip install "keel-runtime[serve]"`.
 The extras are `serve`, `postgres`, `anthropic`, `openai`, `temporal`, `otel`, `pydantic-ai`,
 `langgraph` and `openai-agents`; `import keel` needs none of them. `keel serve`, the HTTP API
 and the dashboard, needs the `serve` extra. A live model call
@@ -108,7 +116,7 @@ have a page for each.
 
 ## Status and limits
 
-- Beta, version 0.3.0, Python only. A 0.x minor release can still change the API: see [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility).
+- Beta, version 0.4.0, Python only. A 0.x minor release can still change the API: see [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility).
 - No streaming: a streamed call is refused before anything is sent. That is `stream=True` and `messages.stream()` on `wrap_messages`, `stream=True` on `wrap_openai`, and the agent SDK adapters' stream methods.
 - A wrapped loop has no `when` rules (run a step only if a condition holds) and no check steps (a last step that reads the real system, so the run is done only if it passes). Both need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps), where Keel runs the steps.
 - A tool whose write cannot be read back can still write twice after a crash.

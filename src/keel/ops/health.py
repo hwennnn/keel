@@ -111,10 +111,14 @@ class Health:
         else:
             lines.append(f"last tick: {_age(self.tick_age_minutes or 0.0)} ago")
         if self.tick_stale:
+            since = (
+                "it never ran on this store"
+                if self.last_tick is None
+                else f"nothing ran it for over {_age(self.stale_after)}"
+            )
             lines.append(
-                f"tick is stale: nothing ran it for over {_age(self.stale_after)}, and "
-                f"{self.ready} run(s) are ready. Check the cron job or worker that runs "
-                "keel runs tick."
+                f"tick is stale: {since}, and {self.ready} run(s) are ready. Check the cron job "
+                "or worker that runs keel runs tick."
             )
         if self.capped:
             lines.append(

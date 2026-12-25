@@ -190,6 +190,10 @@ Register a function the task may call; `prior` and `input` are injected.
 A function with a parameter named `prior` gets every earlier step's output, and one
 named `input` gets the run's input. Neither is a `Step(args=...)` key.
 
+The result is stored as JSON, and every step and start reads it as stored: a tuple is a
+list and a dict key is text. Of two keys that are one in JSON,
+such as `1` and `"1"`, the last value stays: a warning is logged and the report has it.
+
 `reconcile` is an optional read of the real system with `fn`'s arguments, run before
 every call of `fn` under the same `current_step_key()`. `None` means no effect is
 visible, so `fn` runs; any other value means an earlier call already wrote (say, before a

@@ -1281,9 +1281,10 @@ def test_a_durable_tool_result_is_returned_stored_and_replayed_redacted(tmp_path
     assert first == again == {"debug": _echo(REDACTED, shaped), "n": 3}
     assert calls == [1]
     assert key not in store_text(store)
-    # A result with no secret is returned as the tool made it.
+    # A result with no secret is returned as the store gives it back.
     made = {"rows": (1, 2)}
-    assert durable_tool(lambda: made, store=store, run_id="d", name="rows")() is made
+    rows = durable_tool(lambda: made, store=store, run_id="d", name="rows")()
+    assert rows == {"rows": [1, 2]}
     # A decoded result is redacted before it is decoded.
     coded = durable_tool(
         lambda: SimpleNamespace(said=f"echo {key}"),

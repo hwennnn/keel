@@ -12,6 +12,7 @@ from __future__ import annotations
 import functools
 import inspect
 import json
+import logging
 import os
 import threading
 import uuid
@@ -85,7 +86,7 @@ from keel.runtime.credentials import (
 )
 from keel.runtime.drain import Drained, draining, grace_expired, stop_requested
 from keel.runtime.keys import body as row_body
-from keel.runtime.keys import step_approval_label, wait_key, when_key
+from keel.runtime.keys import json_form, step_approval_label, wait_key, when_key
 from keel.runtime.model_step import run_model_step, settle_orphan
 from keel.runtime.pause_marks import run_pause_key, tenant_pause_key
 from keel.runtime.permissions import (
@@ -127,6 +128,8 @@ from keel.telemetry import hooks as telemetry
 if TYPE_CHECKING:
     from keel.policy import Policy
     from keel.runtime.run import RunConfig
+
+_log = logging.getLogger(__name__)
 
 
 # Set by async_run: once its awaiting task is cancelled, the run stops at the next step boundary.
@@ -799,7 +802,9 @@ def _step(
         # Asked before the first try, outside the retries: a person decides once.
         _tool_approval(store, run_id, step, tools[step.tool], prior, given, app.task.tenant_id)
 
-    def attempt(span_id: str, number: int, found: list[bool]) -> tuple[Stored, bool]:
+    def attempt(
+        span_id: str, number: int, found: list[bool], warned: list[str]
+    ) -> tuple[Stored, bool]:
         if step.tool is None:
             inp = _step_input(app.task.goal, step, prior, given)
             result = run_model_step(app, ledger, traces, idem, run_id, key, step, inp)
@@ -818,6 +823,7 @@ def _step(
                 prior,
                 key,
                 reconciled,
+                warned=warned,
                 check_run=run_id if step.check else None,
                 attempt=number,
                 given=given,
@@ -834,6 +840,7 @@ def _step(
         span_id = key if number == 1 else f"{key}:retry"
         cause = tries.cause(step.name, number)
         found: list[bool] = []
+        warned: list[str] = []
         tries.begin()
         if number > 1 or not opened:
             _open(traces, run_id, span_id, step)
@@ -843,7 +850,7 @@ def _step(
                 with telemetry.start(
                     "step", run_id=run_id, step=step, app=app, attempt=number
                 ) as seen:
-                    value, replayed = attempt(span_id, number, found)
+                    value, replayed = attempt(span_id, number, found, warned)
                     seen.set(replayed=replayed, found=bool(found), value=value)
             finally:
                 reset_late_try(late)
@@ -910,7 +917,8 @@ def _step(
                 raise _Stopped(stop) from None
             continue
         if not replayed or tries.billed_late():
-            tries.finished(step, key, cause, "reconciled" if found else "done")
+            outcome = "reconciled" if found else "done"
+            tries.finished(step, key, cause, outcome, warned[0] if warned else None)
         return value, replayed
 
 
@@ -968,6 +976,7 @@ def _tool_step(
     key: str,
     reconciled: Callable[[], None] | None = None,
     *,
+    warned: list[str] | None = None,
     check_run: str | None = None,
     attempt: int = 1,
     given: Mapping[str, Any] = MappingProxyType({}),
@@ -983,6 +992,8 @@ def _tool_step(
     effect, and a renew that finds the token lost stores nothing. ``tool.reconcile`` runs under
     the claim first (not on check steps); its value replaces the call and ``reconciled`` fires.
     ``keep=False`` drops the claim instead of storing the result, so the next start calls again.
+
+    ``warned`` gets what the stored form lost, in words (``json_form``), once it is stored.
 
     With ``run_id``, a ``durable_tool`` the function calls takes this step's store, run,
     tenant, policy and credentials, and is keyed under the step's key (``_inner_run``).
@@ -1016,7 +1027,9 @@ def _tool_step(
                 if lost.is_set() or not idem.renew(key, claim.token, lease):
                     raise Fenced(key)
 
-            value, found = _call_tool(tool, step, (prior, given), seen, check_run, still_held)
+            value, found, warning = _call_tool(
+                tool, step, (prior, given), seen, check_run, still_held
+            )
     except CheckFailed as failed:
         # The claim stays until the failure is stored (``_HeldCheckFailed``).
         raise _HeldCheckFailed(failed, _Claimed(key, claim.token)) from None
@@ -1051,18 +1064,16 @@ def _tool_step(
         idem.finish(key, claim.token, value)
     except StaleToken:
         raise Fenced(key) from None
-    except TypeError as exc:
-        # Not JSON. The same call returns it again, so a scheduler must not run the step again.
-        _drop_claim(idem, key, claim.token)
-        raise ToolResultError(
-            f"tool step {step.name} returned a value that cannot be stored: {exc}. "
-            "Return JSON: a dict, list, string, number, bool or None."
-        ) from exc
     except BaseException:
         _drop_claim(idem, key, claim.token)
         raise
     if found is not None and reconciled is not None:
         reconciled()
+    if warning is not None:
+        warning = store_text(warning, seen, MESSAGE_LIMIT)
+        _log.warning("run %s: the result of step %s: %s", run_id, step.name, warning)
+        if warned is not None:
+            warned.append(warning)
     return OnceResult(value=value, replayed=False)
 
 
@@ -1105,8 +1116,9 @@ def _call_tool(
     seen: list[str],
     check_run: str | None,
     still_held: Callable[[], None],
-) -> tuple[Stored, object]:
-    """Return the tool's value and what ``reconcile`` found (None for nothing).
+) -> tuple[Stored, object, str | None]:
+    """Return the tool's value, what ``reconcile`` found (None for nothing), and what the
+    stored form of the value lost (``json_form``).
 
     ``injected`` is ``(prior, input)``. ``still_held`` raises when the step is no longer this
     start's; it runs after a reconcile that found nothing, before the write. A check's failed
@@ -1131,7 +1143,23 @@ def _call_tool(
         if reasons:
             raise CheckFailed(check_run, step.name, reasons)
         raw = {"verified": True}
-    return _as_dict(raw), found
+    formed, lost = _stored_form(raw, step.name)
+    return formed, found, lost
+
+
+def _stored_form(raw: object, step: str) -> tuple[Stored, str | None]:
+    """The step's output as the store gives it back (``json_form``), so the steps after it read
+    the same value in this start as in a later one, and what was lost by that."""
+
+    value = _as_dict(raw)
+    try:
+        return json_form(value)
+    except TypeError as exc:
+        # The same call returns it again, so a scheduler must not run the step again.
+        raise ToolResultError(
+            f"tool step {step} returned a value that cannot be stored: {exc}. "
+            "Return JSON: a dict, list, string, number, bool or None."
+        ) from exc
 
 
 @rerun
@@ -1382,7 +1410,9 @@ def _invoke(
     kwargs: dict[str, Any] = dict(args)
     wanted = _parameters(fn)
     if "prior" in wanted:
-        kwargs["prior"] = prior
+        # Through JSON, so the first start reads what a resume reads back from the store (a
+        # tuple is a list, an int key is text), and a tool that edits it edits its own copy.
+        kwargs["prior"] = json.loads(json.dumps(dict(prior), default=str))
     if "input" in wanted:
         # A copy, so a tool that edits its input does not change what the next step gets.
         kwargs["input"] = json.loads(json.dumps(given))
@@ -1843,17 +1873,25 @@ class _Tries:
         _when_span(traces, self._run_id, step, _SKIPPED)
         self._append(step, self.cause(step.name, 1), _SKIPPED, {}, None, charges=False)
 
-    def finished(self, step: Step, key: str, cause: dict[str, Any], outcome: str) -> None:
+    def finished(
+        self,
+        step: Step,
+        key: str,
+        cause: dict[str, Any],
+        outcome: str,
+        warning: str | None = None,
+    ) -> None:
         """Record the try that stored ``step``'s checkpoint under ``key``, or that read it
-        after a late bill."""
+        after a late bill. ``warning`` is what the stored result lost."""
 
+        said = {} if warning is None else {"warning": warning}
         model = self._model(step, key, self._paid)
         with self._lost_lock:
             if self._lost is not None:
-                detail = {} if model is None else {"model": model}
+                detail = said if model is None else {**said, "model": model}
                 self._lost = self._amend(step, self._lost, None, outcome, detail, key=key)
                 return
-            self._append(step, cause, outcome, self._start(), model, key=key)
+            self._append(step, cause, outcome, {**self._start(), **said}, model, key=key)
 
     @rerun
     def recover(self, step: Step, key: str) -> None:

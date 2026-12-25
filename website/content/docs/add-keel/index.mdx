@@ -5,10 +5,10 @@ description: Keep the agent and the loop you have. Wrap the model client and the
 
 After this page the loop you already have runs under Keel, and you know which page adds each guardrail. Your loop does not change: you wrap the model client and each tool, and pass them to it.
 
-Install Keel in your project. Nothing here needs the repository:
+Install Keel in your project's virtual environment. Nothing here needs the repository:
 
 ```bash
-pip install keel-runtime
+python -m pip install keel-runtime
 ```
 
 Python 3.11 or newer. Keel does not install `anthropic` or `openai`: keep the one you use.

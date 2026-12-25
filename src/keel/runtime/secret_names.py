@@ -298,7 +298,8 @@ def _broad_walk(value: Any, mask: str, secrets: tuple[str, ...], depth: int) -> 
     if isinstance(value, Mapping):
         shown: dict[Any, Any] = {}
         for key, item in value.items():
-            shown[_shown_key(key, mask, secrets, shown)] = (
+            named = known_formats(key, mask) if isinstance(key, str) else key
+            shown[_shown_key(named, mask, secrets, shown)] = (
                 item
                 if isinstance(item, ApprovalView)
                 else mask

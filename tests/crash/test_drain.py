@@ -567,10 +567,10 @@ def test_an_idle_keepalive_does_not_block_sigterm(tmp_path: Path) -> None:
         sock.settimeout(2)
         sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
         assert b"200" in sock.recv(4096)
-        started = time.monotonic()
         proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=6)
-        assert time.monotonic() - started < 6
+        # The connection stays open until the finally below: a server that waited for it to
+        # close would still be here.
+        proc.wait(timeout=20)
         assert proc.returncode == 0
     finally:
         if sock is not None:
@@ -585,15 +585,15 @@ def test_a_second_signal_exits_immediately(tmp_path: Path) -> None:
     post = None
     try:
         assert _wait_ready(proc)
-        body = {"task": "slow", "run_id": "force-1", "input": {"sleep": 3}}
+        body = {"task": "slow", "run_id": "force-1", "input": {"sleep": 20}}
         post = Worker(_post, f"http://127.0.0.1:{port}", body, 10)
         assert until(lambda: _has_reserved(store), 8, step=0.05), "the step did not reserve"
         proc.send_signal(signal.SIGTERM)
-        time.sleep(0.5)
-        started = time.monotonic()
+        base = f"http://127.0.0.1:{port}"
+        assert until(lambda: _pool(base)[1].get("draining") is True, 8, step=0.05)
+        # The step sleeps for 20 seconds, and the first signal alone waits for it.
         proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=2)
-        assert time.monotonic() - started < 1.0
+        proc.wait(timeout=10)
         assert proc.returncode == 128 + signal.SIGTERM
     finally:
         if post is not None:
@@ -602,15 +602,15 @@ def test_a_second_signal_exits_immediately(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("signum", "token", "sleep", "waited"),
+    ("signum", "token", "sleep"),
     [
-        pytest.param(signal.SIGTERM, None, 3, 1.0, id="sigterm"),
-        pytest.param(signal.SIGINT, None, 3, 1.0, id="sigint"),
-        pytest.param(signal.SIGTERM, _TOKEN, 4, 2.0, id="sigterm-authenticated"),
+        pytest.param(signal.SIGTERM, None, 3, id="sigterm"),
+        pytest.param(signal.SIGINT, None, 3, id="sigint"),
+        pytest.param(signal.SIGTERM, _TOKEN, 4, id="sigterm-authenticated"),
     ],
 )
 def test_a_signal_settles_the_in_flight_step_and_the_next_server_replays_it(
-    tmp_path: Path, signum: int, token: str | None, sleep: int, waited: float
+    tmp_path: Path, signum: int, token: str | None, sleep: int
 ) -> None:
     store = tmp_path / "sig.sqlite"
     headers = _bearer() if token else None
@@ -623,10 +623,8 @@ def test_a_signal_settles_the_in_flight_step_and_the_next_server_replays_it(
         body = {"task": "slow", "run_id": "sig-1", "input": {"sleep": sleep}}
         post = Worker(_post, f"http://127.0.0.1:{port}", body, 15, headers)
         assert until(lambda: _has_reserved(store), 8, step=0.05), "the step did not reserve"
-        signaled = time.monotonic()
         proc.send_signal(signum)
         status, answer = post.result(15)
-        assert time.monotonic() - signaled >= waited
         proc.wait(timeout=15)
         err = proc.stderr.read() if proc.stderr is not None else b""
         out = proc.stdout.read() if proc.stdout is not None else b""

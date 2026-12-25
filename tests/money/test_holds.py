@@ -357,30 +357,35 @@ def test_renew_hold_waits_for_the_write_lock_no_longer_than_its_lease(tmp_path: 
         other.execute("ROLLBACK")
         other.close()
     # Bounded by the 0.5-second lease it writes, less the margin; the flat wait is 5 seconds.
-    assert waited < 1.5
+    assert waited < 4.5
     ledger.close()
 
 
 @contextmanager
-def _write_lock_held(path: Path, seconds: float) -> Iterator[None]:
-    """Hold the file's write lock from another connection for ``seconds`` from entry."""
-    taken = threading.Event()
+def _write_lock_held(
+    path: Path, seconds: float, let_go: threading.Event | None = None
+) -> Iterator[list[datetime]]:
+    """Hold the file's write lock from another connection for ``seconds`` from entry, or until
+    ``let_go``. Yields a list that gets the time just before the lock was free."""
+    taken, freed = threading.Event(), []
+    wait = (let_go or threading.Event()).wait
 
     def hold() -> None:
         conn = sqlite3.connect(path, isolation_level=None)
         conn.execute("BEGIN IMMEDIATE")
         taken.set()
-        time.sleep(seconds)
+        wait(seconds)
+        freed.append(datetime.now(UTC))
         conn.execute("COMMIT")
         conn.close()
 
     thread = threading.Thread(target=hold, daemon=True)
     thread.start()
-    taken.wait(5)
+    assert taken.wait(30)
     try:
-        yield
+        yield freed
     finally:
-        thread.join(10)
+        thread.join(30)
 
 
 @contextmanager
@@ -404,14 +409,16 @@ def test_a_renewal_write_waits_for_the_sqlite_lock_no_longer_than_its_bound(
     path = tmp_path / "bound.sqlite"
     with _idempotency(path) as idem:
         claim = idem.claim("k", timedelta(seconds=30))
-        with _write_lock_held(path, 1.5):
+        tried = threading.Event()
+        with _write_lock_held(path, 30, tried):
             began = time.monotonic()
             with pytest.raises(sqlite3.OperationalError) as caught:
                 with renewal.lock_wait_until(time.monotonic() + 0.3):
                     idem.renew("k", claim.token, timedelta(seconds=30))
             waited = time.monotonic() - began
+            tried.set()
         # The flat busy timeout is 5 seconds; the renewal's bound is 0.3.
-        assert waited < 1.0
+        assert waited < 4.5
         assert renewal.lock_busy(caught.value)
         # The connection's own busy timeout is back for every other write.
         assert idem.store.fetchone("PRAGMA busy_timeout")[0] == 5000
@@ -422,9 +429,10 @@ def test_a_renewal_that_finds_the_sqlite_lock_busy_asks_again_while_its_lease_la
 ) -> None:
     path = tmp_path / "again.sqlite"
     calls: list[tuple[float, float]] = []
+    tried = threading.Event()
     with _idempotency(path) as idem:
-        claim = idem.claim("k", timedelta(seconds=1.0))
-        held_until = time.monotonic() + 1.8
+        claim = idem.claim("k", timedelta(seconds=30))
+        held_until = time.monotonic() + 30
 
         def renew() -> bool:
             began = time.monotonic()
@@ -432,14 +440,17 @@ def test_a_renewal_that_finds_the_sqlite_lock_busy_asks_again_while_its_lease_la
                 return idem.renew("k", claim.token, timedelta(seconds=1.0))
             finally:
                 calls.append((began, time.monotonic()))
+                tried.set()
 
-        with _write_lock_held(path, 1.2):
+        # The lock is held until the first try gave up.
+        with _write_lock_held(path, 30, tried):
             kept, _written = renewal.renew_within(renew, 1.0, held_until)
     assert kept is True
-    # The first try gave up at its bound (0.9 s) and the second got the lock once it was free.
+    # The first try gave up at its bound (0.9 s, where the flat wait is 5) and a later one got
+    # the lock once it was free.
     assert len(calls) >= 2
     first_began, first_ended = calls[0]
-    assert first_ended - first_began < 0.9 + 0.3
+    assert first_ended - first_began < 4.5
 
 
 def test_a_claim_that_waited_for_the_lock_counts_its_lease_from_when_it_got_it(
@@ -447,7 +458,7 @@ def test_a_claim_that_waited_for_the_lock_counts_its_lease_from_when_it_got_it(
 ) -> None:
     path = tmp_path / "claim.sqlite"
     with _idempotency(path) as idem:
-        with _write_lock_held(path, 1.0):
+        with _write_lock_held(path, 1.0) as freed:
             claim = idem.claim("k", timedelta(seconds=2))
         assert claim.owner
         conn = sqlite3.connect(path)
@@ -462,9 +473,8 @@ def test_a_claim_that_waited_for_the_lock_counts_its_lease_from_when_it_got_it(
             conn.close()
     if expires.tzinfo is None:
         expires = expires.replace(tzinfo=UTC)
-    # Counted from before the wait, the lease would have about 1 second left here. On a loaded
-    # machine the read after the claim took half a second (1.48 left), so the line is at 1.3.
-    assert (expires - datetime.now(UTC)).total_seconds() > 1.3
+    # Counted from before the wait, the lease would end about a second earlier than this.
+    assert expires >= freed[0] + timedelta(seconds=2)
 
 
 def test_a_resumed_priced_tool_row_is_checked_against_the_cap(tmp_path: Path) -> None:
@@ -792,8 +802,8 @@ def test_another_ledgers_settle_is_counted_by_its_own_time(tmp_path: Path, fast)
         _age(store, row, 72)
         with a._lock:
             assert a._sum(since=window_since(DAILY)) == 0.0
-        time.sleep(0.3)  # a's beat finds the row settled and stops renewing it
-        assert a._loose_held[row].ended()
+        # a's beat finds the row settled and stops renewing it.
+        wait_until(lambda: a._loose_held[row].ended(), timeout=30)
         assert alive is not None
 
 
@@ -999,21 +1009,19 @@ def test_a_busy_lock_after_the_lease_ran_out_counts_as_a_failure() -> None:
 
 
 def test_a_renewal_that_waited_long_is_followed_by_another_at_once() -> None:
-    lease = 0.6
-    stamps: list[float] = []
+    lease, asked = 0.6, []
 
     def renew() -> bool:
-        stamps.append(time.monotonic())
-        if len(stamps) == 1:
+        asked.append(None)
+        if len(asked) == 1:
             time.sleep(lease * 0.9)  # the lock came free late: the lease has a tenth left
         return True
 
-    with renewing(renew, lease / 3, lease=lease) as lost:
-        time.sleep(lease * 1.4)
-    assert not lost.is_set()
-    assert len(stamps) >= 2
-    # The second renewal did not wait a whole interval after the slow one.
-    assert stamps[1] - stamps[0] < lease * 0.9 + lease / 3 - 0.05
+    stop, lost = _Stop(rounds=1), threading.Event()
+    renew_until(stop, renew, lost, lease / 3, lease)
+    assert not lost.is_set() and len(asked) >= 2
+    # The second renewal did not wait an interval after the slow one.
+    assert stop.waits[:2] == [lease / 3, 0.0]
 
 
 def test_no_lease_keeps_the_flat_wait() -> None:

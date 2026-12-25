@@ -26,6 +26,7 @@ from keel import (
     StepInput,
     Tool,
     ToolCost,
+    UnknownRun,
     Waiting,
     approve,
     async_run,
@@ -221,6 +222,8 @@ def operator_actions() -> None:
     assert_type(status.child_runs, int)
     assert_type(status.stopped_by_cap, bool)
     assert_type(status.wait_deadline, datetime | None)
+    assert_type(status.pruned_at, datetime | None)
+    assert_type(UnknownRun("gone").pruned_at, datetime | None)
 
 
 def reports_and_labels() -> None:

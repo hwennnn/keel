@@ -163,7 +163,8 @@ def sending(*, counted: bool | RequestHook | None = False) -> Iterator[None]:
 def proves_unsent(exc: BaseException) -> bool:
     """True when ``exc``, raised by a try whose hooked transport saw no request, proves the
     request never left: ``NotSent``, a refused connection, or an error an SDK raises from its
-    own checks before any I/O (``TypeError``, ``ValueError``, ``ImportError``). A decoding
+    own checks before any I/O (``TypeError``, ``ValueError``, ``ImportError``, and Pydantic
+    AI's ``ModelRequestRejectedError`` for a request it knows the API refuses). A decoding
     error and a pydantic ``ValidationError`` are ``ValueError`` too, but an answer can raise
     them, so they prove nothing; nor does any other error."""
 
@@ -174,8 +175,11 @@ def proves_unsent(exc: BaseException) -> bool:
         return True
     if isinstance(exc, UnicodeError | json.JSONDecodeError):
         return False
-    if any(base.__name__ == "ValidationError" for base in type(exc).__mro__):
+    names = {base.__name__ for base in type(exc).__mro__}
+    if "ValidationError" in names:
         return False
+    if "ModelRequestRejectedError" in names:
+        return True
     return isinstance(exc, TypeError | ValueError | ImportError)
 
 

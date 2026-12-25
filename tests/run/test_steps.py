@@ -1,6 +1,7 @@
 """Steps: when, until, model, input, retries and the tries each one lists."""
 
 import contextlib
+import copy
 import json
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from keel import (
     PermissionDenied,
     Policy,
     Retry,
+    RunResult,
     ScriptedTurn,
     Step,
     StepInput,
@@ -602,6 +604,49 @@ def test_prior_holds_the_stored_values_so_a_resume_sees_the_same_input(tmp_path:
     # A tuple from the tool reads back as the list JSON stores, on the first attempt too.
     assert first[0]["lookup"]["tags"] == ["new", "payments"]
     assert resumed == [first[0]]
+
+
+def test_a_tool_reads_the_same_prior_on_the_first_start_and_on_a_resume(tmp_path: Path) -> None:
+    seen: list[dict] = []
+
+    def count() -> dict:
+        return {1: "one", "tags": ("new", "payments")}
+
+    def write(prior: dict) -> str:
+        seen.append(copy.deepcopy(prior))
+        prior["count"]["tags"].append("mine")
+        if len(seen) == 1:
+            raise RuntimeError("the mail server is down")
+        return "sent"
+
+    def check(prior: dict) -> bool:
+        seen.append(prior)
+        return True
+
+    def start() -> RunResult:
+        return run(
+            name="welcome",
+            goal="Welcome Dana",
+            steps=[
+                Step("count", tool="count", system="crm", access="read"),
+                Step("write", tool="write", system="mail"),
+                Step("check", tool="check", system="mail", access="read", check=True),
+            ],
+            tools=[Tool("count", count), Tool("write", write), Tool("check", check)],
+            tool_allow={"crm", "mail"},
+            store=str(tmp_path / "prior.sqlite"),
+            run_id="r-1",
+        )
+
+    with pytest.raises(RuntimeError, match="mail server"):
+        start()
+    assert start().status == "done"
+
+    first, resumed, checked = seen
+    # The int key and the tuple read as JSON stores them, before a crash as after it.
+    assert first == resumed == {"count": {"1": "one", "tags": ["new", "payments"]}}
+    # A tool that edits what it was given does not change what the next step reads.
+    assert checked["count"] == first["count"]
 
 
 def test_a_client_gets_the_goal_as_system_and_the_step_and_prior_as_user(tmp_path: Path) -> None:

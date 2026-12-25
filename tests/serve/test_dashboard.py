@@ -1,6 +1,7 @@
 """The dashboard pages."""
 
 import base64
+import contextlib
 import hashlib
 import html
 import json
@@ -21,12 +22,16 @@ from tests.serve_support import _exchange, _post, _served
 from tests.support import asked_request, request_of
 
 from keel import (
+    ApprovalDenied,
     FakeMessages,
     RunSuspended,
     ToolCall,
     approve,
+    cancel_run,
     deny,
     durable_tool,
+    pause_run,
+    pending_approvals,
     render_report,
     run_report,
     wrap_messages,
@@ -1469,6 +1474,49 @@ def test_refused_failed_crashed_paused_and_cancelled_run_pages(seeded) -> None:
     assert "The contact unsubscribed" in cancelled
     assert _enabled(cancelled) == set()
     assert _why_not(cancelled, "cancel") == "The run is already cancelled."
+
+
+def test_a_run_that_is_over_does_not_say_it_goes_on_after_a_resume(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    steps = (Step("ship", wait=True),)
+    run(name="t", goal="g", steps=steps, store=store, run_id="held")
+    pause_run(store, "held", by="dana")
+    run(name="t", goal="g", steps=(), store=store, run_id="over", tenant_id="north")
+    pause_run(store, tenant="north", by="dana")
+    goes_on = "The run goes on after a resume."
+    with _served(store) as (_service, base):
+        assert goes_on in _fetch(base, "/ui/runs/held")[1]
+        assert goes_on in render_report(run_report(store, "held"))
+        cancel_run(store, "held", by="dana")
+        cancelled = _fetch(base, "/ui/runs/held")[1]
+        assert "<b>Cancelled.</b> By dana on " in cancelled
+        assert goes_on not in cancelled and "<b>Paused" not in cancelled
+        assert goes_on not in render_report(run_report(store, "held"))
+        assert goes_on not in _fetch(base, "/ui/runs/over")[1]
+
+
+def test_a_note_ends_in_one_full_stop_on_the_run_page_and_in_the_report(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    steps = (Step("ship", approval=True), Step("sent"))
+
+    def start(run_id: str) -> None:
+        run(name="t", goal="g", steps=steps, model=lambda s: "x", store=store, run_id=run_id)
+
+    for run_id in ("held", "stopped", "refused"):
+        start(run_id)
+    pause_run(store, "held", by="dana", note="Under review.")
+    cancel_run(store, "stopped", by="dana", note="Sent by hand.")
+    (asked,) = pending_approvals(store, "refused")
+    deny(store, "refused", "ship", by="dana", request=asked["request"], note="Wrong list.")
+    with contextlib.suppress(ApprovalDenied):
+        start("refused")
+    said = {"held": "Under review.", "stopped": "Sent by hand.", "refused": "Wrong list."}
+    with _served(store) as (_service, base):
+        for run_id, note in said.items():
+            shown = _fetch(base, f"/ui/runs/{run_id}")[1]
+            report = render_report(run_report(store, run_id))
+            assert f"{note} " in shown and note in report, run_id
+            assert f"{note}." not in shown + report, run_id
 
 
 @pytest.fixture

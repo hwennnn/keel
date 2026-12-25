@@ -392,18 +392,19 @@ _SQLITE_REFUSALS: tuple[tuple[int, str, str], ...] = (
         8,
         "readonly database",
         "cannot be written: the file or its folder is read-only for this user ({said}). "
-        "Nothing was changed.",
+        "Nothing more was stored. Give this user write access to both, then try again.",
     ),
     (
         14,
         "unable to open database file",
         "cannot be opened ({said}): check that its folder exists and that this user may "
-        "read and write it.",
+        "read and write it, then try again.",
     ),
     (
         13,
         "disk is full",
-        "cannot be written: the disk is full ({said}). Nothing was changed.",
+        "cannot be written: the disk is full ({said}). Nothing more was stored. Free some "
+        "space on it, then try again.",
     ),
     (
         10,
@@ -411,6 +412,19 @@ _SQLITE_REFUSALS: tuple[tuple[int, str, str], ...] = (
         "cannot be read or written ({said}): check the disk the file is on.",
     ),
 )
+
+
+def sqlite_refusal(shown: str, err: BaseException) -> str | None:
+    """One line for a file SQLite cannot open or write, or None for any other error."""
+
+    if not isinstance(err, sqlite3.OperationalError):
+        return None
+    said = " ".join(str(err).split())
+    code = getattr(err, "sqlite_errorcode", None)
+    for number, text, words in _SQLITE_REFUSALS:
+        if text in said.lower() or (code is not None and int(code) & 0xFF == number):
+            return f"{shown} {words.format(said=said)}"
+    return None
 
 
 def _sqlite_failure(store: str | None, err: BaseException) -> str | None:
@@ -430,9 +444,9 @@ def _sqlite_failure(store: str | None, err: BaseException) -> str | None:
         )
     if not isinstance(err, sqlite3.OperationalError):
         return None
-    for number, text, words in _SQLITE_REFUSALS:
-        if primary == number or text in lowered:
-            return f"{shown} {words.format(said=said)}"
+    refused = sqlite_refusal(shown, err)
+    if refused is not None:
+        return refused
     if primary == 5 or "database is locked" in lowered:
         return (
             f"{shown} is locked by another connection ({said}). Nothing was changed. Close "
@@ -445,12 +459,12 @@ def store_failure(store: str | None, err: BaseException) -> str | None:
     """One line for an error that is the store's, or ``None`` for any other error.
 
     A SQLite file that is not a database, is read-only, locked or on a full disk; a store
-    that stayed away (``StoreUnavailable``); a Postgres role that may not do what was asked;
-    and a Postgres ``OperationalError``, or a URL the driver cannot read. The Postgres line has
-    the store URL with its password hidden, the error's class name and its SQLSTATE. For a
-    session that never opened, the driver's own text is left out: it can quote the password.
-    For an error inside a running command, such as a deadlock or a connection lost mid-command, the
-    driver's text follows, with the password hidden.
+    that stayed away (``StoreUnavailable``); a Postgres role that may not do what was asked, or
+    cannot use the schema; and a Postgres ``OperationalError``, or a URL the driver cannot read.
+    The Postgres line has the store URL with its password hidden, the error's class name and its
+    SQLSTATE. For a session that never opened, the driver's own text is left out: it can quote
+    the password. For an error inside a running command, such as a deadlock or a connection lost
+    mid-command, the driver's text follows, with the password hidden.
     """
 
     if isinstance(err, StoreUnavailable):
@@ -472,6 +486,13 @@ def store_failure(store: str | None, err: BaseException) -> str | None:
             "changed. Reading runs takes the reader role; starting, ticking and steering runs "
             "(approve, deny, signal, cancel, pause, retry, label) the writer; keel migrate and "
             "keel runs prune the migrator. Use a store URL of that role, and see keel grants."
+        )
+    if isinstance(err, psycopg.errors.InvalidSchemaName):
+        detail = " ".join(hide_store_password(store, str(err)).split())
+        return (
+            f"the database role of the store {shown} cannot use the schema: {detail}. Nothing "
+            "was changed. Create the store with keel migrate, then run keel grants --apply, "
+            "both as the role that owns the schema."
         )
     if isinstance(err, psycopg.ProgrammingError) and err.sqlstate is None and store and postgres:
         # The driver raises this for a URL it cannot read, and for a statement it cannot

@@ -400,12 +400,12 @@ def test_a_check_passed_by_one_worker_and_replayed_by_another_shows_one_try(
     real = step_loop._Tries.finished
     second: list[str] = []
 
-    def finished(self, step, key, cause, outcome):
+    def finished(self, step, key, cause, outcome, warning=None):
         if step.name == "ticket_ok" and not second:
             # The pass is stored and the try not yet: a second worker replays the check here.
             second.append("started")
             second.append(start().status)
-        return real(self, step, key, cause, outcome)
+        return real(self, step, key, cause, outcome, warning)
 
     monkeypatch.setattr(step_loop._Tries, "finished", finished)
 
@@ -1624,7 +1624,7 @@ def _race_recover(monkeypatch, store: str, run_id: str, variant: str) -> dict[st
         record = tries.lost_call(step, key, cause)
         record(LateBill(tries._run_id, "fake", "scripted", f"{key}#late", 0.01))
 
-    def finished(self, step, key, cause, outcome):
+    def finished(self, step, key, cause, outcome, warning=None):
         if threading.current_thread() in writer and step.name == "a":
             if variant == "wide":
                 assert replayer_read.wait(20)
@@ -1635,7 +1635,7 @@ def _race_recover(monkeypatch, store: str, run_id: str, variant: str) -> dict[st
                 assert go.wait(20)
             if variant == "after":
                 bill_late(self, step, key, cause)
-        return real_finished(self, step, key, cause, outcome)
+        return real_finished(self, step, key, cause, outcome, warning)
 
     def init(self, *args, **kwargs):
         real_init(self, *args, **kwargs)

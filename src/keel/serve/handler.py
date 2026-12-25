@@ -85,7 +85,14 @@ from keel.ops.readmodel import (
 from keel.ops.report import run_report, run_view
 from keel.policy import operator_tenant_caps
 from keel.runtime.cap_gate import _tenant_spend
-from keel.runtime.control import recorded_tenant, run_known, stored_task, view_run
+from keel.runtime.control import (
+    pruned_at,
+    recorded_tenant,
+    run_known,
+    stored_task,
+    unknown_run,
+    view_run,
+)
 from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained, drain_seconds, draining, grace_expired
 from keel.runtime.keys import check_name, check_run_id, refuse_dots
@@ -109,6 +116,7 @@ from keel.serve.ui.trace import build_trace
 from keel.spend.caps import tightest, window_since
 from keel.store.catalog import NoCatalog, SchemaMismatch
 from keel.store.dialect import is_postgres, missing_relation, store_failure
+from keel.store.names import SqliteRefused
 from keel.store.readonly import ReadStore, open_readonly
 
 if TYPE_CHECKING:
@@ -277,8 +285,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(503, {"error": "SchemaMismatch", "detail": public_message(str(exc))})
         except UnknownStep:
             self._json(404, {"error": "unknown step"})
-        except (UnknownStore, UnknownRun):
+        except UnknownStore:
             self._json(404, {"error": "not found"})
+        except UnknownRun as gone:
+            self._json(404, _unknown(gone))
         except CancelRefused as refused:
             if refused.finished:
                 self._json(409, {"error": "Finished", "detail": public_message(str(refused))})
@@ -434,7 +444,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _pause(self, run_id: str, verb: str = "pause") -> None:
         body = _operator_body(self)
-        _known(body, ("by", "note"), verb)
+        _known(body, ("by", "note"), f"/runs/<id>/{verb}")
         by, note = _operator_fields(body)
         act = pause_run if verb == "pause" else resume_run
         _require_run(self.service, run_id)
@@ -453,7 +463,7 @@ class Handler(BaseHTTPRequestHandler):
 
         service = self.service
         body = _operator_body(self)
-        _known(body, ("by", "note"), "cancel")
+        _known(body, ("by", "note"), "/runs/<id>/cancel")
         by, note = _operator_fields(body)
         queued = job_view(service.store, run_id, schema=service.schema)
         cancel_run(
@@ -474,7 +484,9 @@ class Handler(BaseHTTPRequestHandler):
         """
 
         service = self.service
-        by, note = _operator_fields(_operator_body(self))
+        body = _operator_body(self)
+        _known(body, ("by", "note"), "/holds/<id>/release")
+        by, note = _operator_fields(body)
         if not raw.isascii() or not raw.isdigit() or len(raw) > 18 or _no_store(service.store):
             raise ServeError(404, "not found")
         try:
@@ -486,24 +498,25 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"released": True, "hold": hold.body()})
 
     def _approve(self, run_id: str) -> None:
-        self._operate(run_id, approve, decision=True)
+        self._operate(run_id, approve, "approve", decision=True)
 
     def _deny(self, run_id: str) -> None:
-        self._operate(run_id, deny, decision=True)
+        self._operate(run_id, deny, "deny", decision=True)
 
     def _retry(self, run_id: str) -> None:
-        self._operate(run_id, retry_from)
+        self._operate(run_id, retry_from, "retry")
 
     def _operate(
         self,
         run_id: str,
         action: Callable[..., Mapping[str, object]],
+        verb: str,
         *,
         decision: bool = False,
     ) -> None:
         body = _operator_body(self)
-        if not decision:
-            _known(body, ("by", "note", "only", "step"), "retry")
+        fields = ("by", "note", "request" if decision else "only", "step")
+        _known(body, fields, f"/runs/<id>/{verb}")
         step = check_name(body.get("step"), "step")
         by, note = _operator_fields(body)
         if decision:
@@ -524,7 +537,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _label(self, run_id: str) -> None:
         body = _operator_body(self)
-        _known(body, ("by", "note", "step", "verdict"), "label")
+        _known(body, ("by", "note", "step", "verdict"), "/runs/<id>/label")
         # ``label`` checks the verdict, ``by``, the step and the note itself: its ValueError is
         # the 400, and a step the run does not have is ``UnknownStep``, the 404.
         verdict: Any = body.get("verdict")
@@ -550,7 +563,7 @@ class Handler(BaseHTTPRequestHandler):
         service = self.service
         with open_readonly(service.store, schema=service.schema) as reader:
             if not run_known(reader, run_id):
-                raise UnknownRun(run_id)
+                raise unknown_run(reader, run_id)
             graph = load_graph(reader, run_id)
             task = stored_task(reader, run_id)
             opened = opened_at(reader, run_id)
@@ -568,7 +581,7 @@ class Handler(BaseHTTPRequestHandler):
         service = self.service
         with open_readonly(service.store, schema=service.schema) as reader:
             if not run_known(reader, run_id):
-                raise UnknownRun(run_id)
+                raise unknown_run(reader, run_id)
             self._json(200, {"run_id": run_id, "cursor": run_cursor(reader, run_id)})
 
     def _status(self, run_id: str) -> None:
@@ -603,6 +616,7 @@ class Handler(BaseHTTPRequestHandler):
                 tuple(run_lines(reader, ids[offset : offset + RunPage.limit])), len(ids), offset
             )
             missing = run_id is not None and not run_known(reader, run_id)
+            pruned = pruned_at(reader, run_id) if run_id is not None and missing else None
             shown = run_id if run_id is not None else (ids[0] if ids else None)
             graph = None if shown is None or missing else load_graph(reader, shown)
             if graph is not None and not graph.nodes:
@@ -615,7 +629,9 @@ class Handler(BaseHTTPRequestHandler):
             except (UnknownRun, UnknownStore):
                 # The run went, or never was more than a row: the page shows what is left.
                 report = None
-        page = render_page(runs, graph, missing=missing, report=report, **(seen or {}))
+        page = render_page(
+            runs, graph, missing=missing, pruned=pruned, report=report, **(seen or {})
+        )
         self._html(page, found=not missing)
 
     def _overview(self) -> None:
@@ -843,6 +859,17 @@ _RESULT_CODES = {
     "interrupted": 503,
 }
 
+
+def _unknown(gone: UnknownRun) -> dict[str, str]:
+    """The ``404`` body for a run the store does not hold: a pruned one says so and when."""
+
+    body = {"error": "not found"}
+    if gone.pruned_at is not None:
+        body["detail"] = public_message(str(gone))
+        body["pruned_at"] = gone.pruned_at.isoformat()
+    return body
+
+
 _NOT_FOUND: tuple[int, dict[str, str]] = (404, {"error": "not found"})
 
 # The ``detail`` of an error that is a bare word otherwise.
@@ -1014,7 +1041,11 @@ def _store_down(exc: BaseException) -> dict[str, str] | None:
     if store_failure(None, exc) is None:
         return None
     if isinstance(exc, sqlite3.Error):
-        detail = store_failure(None, exc) or ""
+        # A client is not told where on the server the file is.
+        if isinstance(exc, SqliteRefused):
+            detail = exc.public or store_failure(None, exc.__cause__ or exc) or ""
+        else:
+            detail = store_failure(None, exc) or ""
     else:
         detail = (
             "The store did not answer or refused this request, so it was not completed. "
@@ -1033,12 +1064,10 @@ class _Trouble(NamedTuple):
 
 
 def _creates_store(service: Service) -> bool:
-    """True when a run started here creates a store that is not there: no policy is in
-    force (with one, only ``keel migrate`` creates), and the store was never seen."""
+    """True when a run started here creates a store that is not there: no served App has a
+    ``policy`` (with one, only ``keel migrate`` creates), and the store was never seen."""
 
     if service._store_seen:
-        return False
-    if os.environ.get("KEEL_POLICY") or os.environ.get("KEEL_ROLE"):
         return False
     return not any(
         isinstance(task, App) and task.policy is not None for task in service.tasks.values()
@@ -1125,7 +1154,7 @@ def _require_run(service: Service, run_id: str) -> None:
         raise ServeError(404, "not found")
     with open_readonly(service.store, schema=service.schema) as reader:
         if not run_known(reader, run_id):
-            raise UnknownRun(run_id)
+            raise unknown_run(reader, run_id)
 
 
 def _cancelled(service: Service, run_id: str) -> bool:
@@ -1163,7 +1192,7 @@ def _operator_fields(body: Mapping[str, Any]) -> tuple[str, str | None]:
     return by.strip(), note
 
 
-def _known(body: dict[str, Any], fields: tuple[str, ...], verb: str) -> None:
+def _known(body: dict[str, Any], fields: tuple[str, ...], route: str) -> None:
     """Refuse a field the route does not take. A misspelt ``step`` or ``only`` would
     otherwise be dropped, and the request would act on more than it meant to."""
 
@@ -1172,7 +1201,7 @@ def _known(body: dict[str, Any], fields: tuple[str, ...], verb: str) -> None:
         raise ServeError(
             400,
             f"unknown field {unknown[0]!r}",
-            f"The body of POST /runs/<id>/{verb} takes {', '.join(fields[:-1])} and {fields[-1]}.",
+            f"The body of POST {route} takes {', '.join(fields[:-1])} and {fields[-1]}.",
         )
 
 

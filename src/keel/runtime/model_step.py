@@ -33,6 +33,7 @@ from keel.spend.caps import bound_tenant_cap
 from keel.spend.ledger import HoldLost, LateBill, SpendLedger, StepHeld, bill_late
 from keel.store.db import Store
 from keel.store.idempotency import Idempotency, OnceResult, WriteGuard
+from keel.store.names import SqliteRefused
 from keel.store.renewal import lock_wait_until
 from keel.store.traces import TraceLog
 from keel.store.types import Conn
@@ -155,8 +156,11 @@ def _store_and_settle(
         else:
             ledger.settle(row_id, input_tokens=0, output_tokens=0, cost_usd=cost, owner_token=token)
         return kept[-1]
-    except StoreUnavailable:
-        # Whether it was stored and settled may not be known, so nothing more is charged.
+    except StoreUnavailable as err:
+        # Whether it was stored and settled may not be known, so nothing more is charged. A
+        # file that refused the write stored nothing: the call is billed on its own, if it can.
+        if cost is not None and isinstance(err, SqliteRefused):
+            _bill_lost_call(ledger, app, run_id, step, cost, row_id, token)
         raise
     except HoldLost:
         if cost is not None:

@@ -27,6 +27,8 @@ from pathlib import Path
 
 from keel import (
     App,
+    MissingExtra,
+    MissingProviderConfig,
     Step,
     StepInput,
     Tool,
@@ -225,7 +227,14 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["RESEARCH_READY"] = args.ready
     else:
         os.environ.pop("RESEARCH_READY", None)
-    app = build(args.store, Path(args.effects), spend_cap=cap, live=args.live)
+    try:
+        app = build(args.store, Path(args.effects), spend_cap=cap, live=args.live)
+    except MissingProviderConfig:
+        print("set ANTHROPIC_API_KEY or OPENAI_API_KEY for --live", file=sys.stderr)
+        return 2
+    except MissingExtra as missing:
+        print(missing, file=sys.stderr)
+        return 2
     try:
         result = app.run(args.run_id)
     except Exception as exc:

@@ -291,8 +291,12 @@ class ReplayMissing(KeelError, LookupError):
 class UnknownRun(KeelError, LookupError):
     """The store has no evidence that the run started. Nothing was stored.
 
-    A signal stored ahead of a run and a label are not evidence.
+    A signal stored ahead of a run and a label are not evidence. ``pruned_at`` is when ``keel
+    runs prune`` removed the run, in UTC, and None for a run id the store never held: a pruned
+    run needs nothing, and a run that should be there may mean the wrong store.
     """
+
+    pruned_at: datetime | None = None
 
 
 class UnknownStep(KeelError, ValueError):
@@ -304,7 +308,8 @@ class UnknownStep(KeelError, ValueError):
 
 
 class UnknownStore(KeelError, FileNotFoundError):
-    """The SQLite file is not there. Nothing was created.
+    """The SQLite file is not there, or, for a decision on an approval, the Postgres
+    schema has no Keel tables. Nothing was created.
 
     Starting a run creates its store, and so do ``keel migrate`` and a ``signal`` stored ahead
     of a run. Every call that reads or steers stored runs raises this instead, so a mistyped
@@ -324,7 +329,8 @@ class StoreUnavailable(KeelError):
     A SQLite file stayed locked by another connection (a ``sqlite3`` shell, a database
     browser, a backup or a slow read), or the Postgres server could not be reached. Keel
     tries such a call again for ``KEEL_STORE_WAIT_SECONDS`` (30 unset) before it raises this,
-    so a lock or a restart of a few seconds costs a run nothing.
+    so a lock or a restart of a few seconds costs a run nothing. A SQLite file on a full disk,
+    or one this user may not write, raises it at once: waiting does not help.
 
     What was stored before stays stored. A step whose tool had run and whose result could not
     be stored has no outcome on record, as after a crash at that point: the next start asks
@@ -625,7 +631,10 @@ class ForkedStore(KeelError, RuntimeError):
 
 
 class ToolResultError(KeelError, TypeError):
-    """The tool returned a value that cannot be stored."""
+    """The tool returned a value that is not JSON, so it cannot be stored.
+
+    ``signal`` raises it too, for a payload that is not JSON or that has two keys that are one
+    in JSON, such as ``1`` and ``"1"``. Nothing was stored."""
 
 
 class ReplayedError(KeelError):
@@ -731,7 +740,14 @@ class MissingProviderConfig(KeelError, RuntimeError):
 
     def __init__(self, missing: list[str]) -> None:
         self.missing = missing
-        super().__init__("Missing provider settings: " + ", ".join(missing))
+        names = ", ".join(missing)
+        if {"KEEL_API_KEY", "KEEL_BASE_URL"} <= set(missing):
+            # No provider is named at all: most callers want one of these two.
+            names = (
+                "set ANTHROPIC_API_KEY or OPENAI_API_KEY, or for another Chat Completions "
+                f"server {names}"
+            )
+        super().__init__(f"Missing provider settings: {names}")
 
 
 class ApprovedForOtherArguments(StepMismatch):

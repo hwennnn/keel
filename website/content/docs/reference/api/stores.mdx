@@ -179,7 +179,8 @@ The store could not be read or written for as long as Keel waits for it.
 A SQLite file stayed locked by another connection (a `sqlite3` shell, a database
 browser, a backup or a slow read), or the Postgres server could not be reached. Keel
 tries such a call again for `KEEL_STORE_WAIT_SECONDS` (30 unset) before it raises this,
-so a lock or a restart of a few seconds costs a run nothing.
+so a lock or a restart of a few seconds costs a run nothing. A SQLite file on a full disk,
+or one this user may not write, raises it at once: waiting does not help.
 
 What was stored before stays stored. A step whose tool had run and whose result could not
 be stored has no outcome on record, as after a crash at that point: the next start asks
@@ -211,7 +212,8 @@ from keel import UnknownStore
 class UnknownStore(store: str)
 ```
 
-The SQLite file is not there. Nothing was created.
+The SQLite file is not there, or, for a decision on an approval, the Postgres
+schema has no Keel tables. Nothing was created.
 
 Starting a run creates its store, and so do `keel migrate` and a `signal` stored ahead
 of a run. Every call that reads or steers stored runs raises this instead, so a mistyped

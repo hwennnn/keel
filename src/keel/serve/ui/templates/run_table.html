@@ -1,6 +1,6 @@
 {# The run list's table: ``lines`` as (line, what it was given, a note). #}
 {% import "parts.html" as p %}
-<table><thead><tr><th>Run</th><th>Tenant</th><th>Status</th><th class='num'>Spend</th><th class='num'>Last activity</th></tr></thead><tbody>
+<div class='wide'><table class='runs'><thead><tr><th>Run</th><th>Tenant</th><th>Status</th><th class='num'>Spend</th><th class='num'>Last activity</th></tr></thead><tbody>
 {% for line, given, note in lines %}
   <tr><td>{{ p.run_link(line.run_id) }}<div class='small'>{{ given }}</div></td>
   <td class='keep'>{{ line.tenant or "—" }}</td>
@@ -14,4 +14,4 @@
   <td class='num' title='{{ line.charged_usd|usd }}'>{{ line.charged_usd|usd_cell(line.spend_cap) }}<span class='small'>{% if line.spend_cap is not none %} of {{ line.spend_cap|usd }}{% endif %}</span></td>
   <td class='num'>{% if line.last %}{{ p.time(line.last, now) }}{% endif %}</td></tr>
 {% endfor %}
-</tbody></table>
+</tbody></table></div>

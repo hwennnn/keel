@@ -37,7 +37,7 @@ Rules for every request:
 - A request says its body's length once, as `Content-Length: <digits>`. A second `Content-Length`, one under another spelling such as `Content_Length`, or a header folded over two lines is `400`, and the connection closes. The `error` names which it was.
 - The operator routes (approve, deny, retry, cancel, pause, resume, label, release) take `"by"`, required, and `"note"`, optional. `by` is the name the caller gives, not a checked identity.
 - An error body is `{"error", "detail"?}`. `detail` says what to do next where there is something to do. It is the error's message, masked broadly ([Masking](/docs/reference/masking)).
-- A run the store does not hold answers `404` `{"error": "not found"}` on every route under `/runs/<id>`. A store that does not exist is `404` too.
+- A run the store does not hold answers `404` `{"error": "not found"}` on every route under `/runs/<id>`. For a run that was pruned the body also has `pruned_at`, when, and `detail`, which says so. A store that does not exist is `404` too.
 
 The responses on this page are the output of a tested script, `docs/snippets/http_api.py`, that sends each request to a real `keel serve`. Its tasks are in `docs/snippets/my_tasks.py`: `greet` has one model step at a flat $0.01, and `review` waits for an approval.
 
@@ -68,7 +68,7 @@ It needs no token and makes no `Host` check, and `HEAD` works too. Nothing about
 | Field | Meaning |
 | --- | --- |
 | `ok` | `false` when any of the conditions below holds; the answer is then `503`. |
-| `store` | `ok`. `missing` when the store does not exist yet: healthy on a server whose first run creates it, and `503` under a policy (only `keel migrate` creates a store then) or once the server has read the store and it is gone. `no catalog` when it has no Keel tables and nothing here creates them, `503`. `read-only` when the SQLite file or its folder cannot be written: `503` on a server that runs tasks. |
+| `store` | `ok`. `missing` when the store does not exist yet: healthy on a server whose first run creates it, and `503` when an `App` in the task table has a `policy` (only `keel migrate` creates a store then) or once the server has read the store and it is gone. `no catalog` when it has no Keel tables and nothing here creates them, `503`. `read-only` when the SQLite file or its folder cannot be written: `503` on a server that runs tasks. |
 | `store_detail` | What to do about it, or `null`. |
 | `last_tick`, `tick_age_minutes` | When `keel runs tick` last read the store; `null` until it has. |
 | `tick_stale`, `stale_after_minutes`, `ready_runs` | `tick_stale` is true, and the answer `503`, when the last tick is older than the threshold, or tick never ran, while `ready_runs` is above 0. |
@@ -111,8 +111,9 @@ Without `--queue`. For a status word (`done`, `waiting`, `denied`, `failed`, `ca
 | `404` | `unknown task`: the name is not in the task table. |
 | `408` | `Request Timeout`: the request stalled for 2 seconds, or took longer than `--request-seconds`. |
 | `409` | `failed` (a check failed or a wait timed out) or `cancelled`. Also `LeaseHeld` (the id is running or its lease is live: post again later; `detail` says until when, where that is known), `Fenced` (another process took the run over; this start stored nothing), `Conflict` (the id was cancelled, or the queue holds another task, input or tenant for it), `InputMismatch` (another input or tenant than the run started with) and `TaskChanged` (nothing changed). |
+| `411`, `501` | No `Content-Length`; a `Transfer-Encoding`, such as a chunked body, which the server does not read. |
 | `413`, `415` | A body larger than 65536 bytes; a `Content-Type` that is not `application/json`. |
-| `422` | `PolicyError`: the policy rejected the run, or a cap is set under a variable Keel no longer reads. |
+| `422` | `PolicyError`: the policy rejected the run, or a cap is not a number of dollars. Also `WrapError`: the task cannot run as it was started, such as a wrapped loop under `--schema`. |
 | `429` | `LoopLimit`: a wrapped or SDK run reached `max_turns`, `max_tool_calls` or `max_repeats`. Nothing was sent. `keel runs tick` does not start it again. |
 | `500` | `InternalError`, with `run_id` and a `detail` that names `GET /runs/<id>`. A step that raised is also `500`, and `GET /runs/<id>` then reads `failed` with the step and the error. The traceback is on the server's stderr, with no timestamp or request id: see [Operating it](/docs/guides/production#operating-it). |
 | `503` | `interrupted`: the server began draining, or the run is paused. Also `Busy` (no free worker, a full queue, or `--max-requests` reached; `detail` says which) and `SchemaMismatch` (run `keel migrate`). `Retry-After: 1`. Also `StoreUnavailable`, with `Retry-After: 5`: the store is away, locked, read-only or refuses the server's database role, on any route. A SQLite fault is worded in `detail`; for Postgres the reason is in the server log. A paused run stays paused until someone resumes it, so back off instead of posting it every second. |
@@ -215,7 +216,7 @@ curl -X POST http://127.0.0.1:8000/runs/review-1/approve \
 | Code | When |
 | --- | --- |
 | `200` | The decision is stored. The body has `decision`, `by`, `at`, `note` and `step`. The same decision by the same `by` again is `200` and adds no event. |
-| `400` | `step`, `by` or `request` is missing. |
+| `400` | `step`, `by` or `request` is missing. A field these routes do not take is `400` `unknown field`. |
 | `409` `StaleRequest` | `request` is not the request asked now: it was asked again since, or it is another run's. Nothing is stored. |
 | `409` `Refused` | The run's state does not allow the decision, as below. |
 
@@ -269,7 +270,7 @@ The retry's event also has `was`, `{status, step, error, message, at}`: why the 
 
 ### Release a stuck hold
 
-`POST /holds/<id>/release`, with the body `{"by", "note"?}`, releases a stuck hold as `keel runs release-hold` does. `<id>` is the hold's spend row id from `GET /health`.
+`POST /holds/<id>/release`, with the body `{"by", "note"?}`, releases a stuck hold as `keel runs release-hold` does. `<id>` is the hold's spend row id from `GET /health`. A field it does not take is `400` `unknown field`.
 
 | Code | When |
 | --- | --- |
@@ -310,6 +311,8 @@ The dashboard pages answer `200` with HTML. [The dashboard](/docs/guides/dashboa
 
 {/* tests/docs/test_docs.py checks that this page names exactly the flags `keel serve --help` prints. */}
 
+`keel serve` checks its flags, its policy file and `KEEL_ACCOUNT_CAP`, `KEEL_DRAIN_SECONDS` and `KEEL_STORE_WAIT_SECONDS` before it listens. One it cannot use is one line on stderr. A number out of range exits 1 or 2.
+
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--store` | `KEEL_STORE` | SQLite path or `postgresql://` URL. Required from one of the two. |
@@ -321,8 +324,8 @@ The dashboard pages answer `200` with HTML. [The dashboard](/docs/guides/dashboa
 | `--spend-cap` | `1.0` | The spend cap each task gets. Negative, NaN and infinite values are refused at startup. |
 | `--account-cap` | none | A cap across every run in the store. With no account cap given here or anywhere else, $10 per UTC day holds. |
 | `--policy` | `KEEL_POLICY` | The policy file your runs use. The dashboard shows the tenant caps it sets; without it, a tenant a code cap stopped reads "cap set in code". |
-| `--workers` | `8` | Runs this process executes at once. |
-| `--lease-seconds` | `30` | Step lease. With `--queue`, how long a worker skips a queued run another server holds. |
+| `--workers` | `8` | Runs this process executes at once, 1 to 256. |
+| `--lease-seconds` | `30` | Step lease in seconds, 2 to 3600. With `--queue`, how long a worker skips a queued run another server holds. |
 | `--queue` | off | Store each `POST /runs` and return `202`; a worker runs it. |
 | `--queue-size` | `256` | Queued jobs, 1 to 10000. Needs `--queue`. |
 | `--request-seconds` | `10` | How long a client has to send one whole request, 0.1 to 3600. It does not limit a run. |

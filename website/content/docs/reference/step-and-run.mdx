@@ -111,7 +111,7 @@ For tests, `FakeLLM` and `keel.testing.fake_clock()` call no provider and move n
 | `tool_allow` | `None` | Systems this call may use. It can only narrow the operator list and the policy. Omitted, with no policy, it refuses every system. |
 | `tenant_id`, `credentials` | `""`, `None` | The tenant the run belongs to, and `resolve(tenant_id, system) -> str`, read by `current_credential()` in a tool. |
 | `input` | `None` | This run's own data, a dict of JSON values. Stored on the first start and shown as given: no secrets. |
-| `lease_seconds` | `30.0` | How long a step's claim stays live after a crash. |
+| `lease_seconds` | `30.0` | How long a step's claim stays live after a crash. Above 0, and at most a year. |
 | `schema`, `connection` | `None` | A Postgres schema (`keel` when omitted), and a DB-API connection you opened, which `run` does not close. |
 | `thread_hook` | `True` | `False` stops a thread a `model=` function starts from inheriting the step. See [Lower-level API](/docs/reference/lower-level). |
 
@@ -127,6 +127,8 @@ For tests, `FakeLLM` and `keel.testing.fake_clock()` call no provider and move n
 | `approval_when` | A function of those `args` (and `prior`, `input`) that returns True for the calls that need the approval. |
 
 A decision holds only for the arguments shown.
+
+The result is stored as JSON, and the steps after it read it as stored from the first start on: a tuple is a list, and a dict key is text (`1` is `"1"`). A value JSON cannot hold raises `ToolResultError`. Of two keys that are one in JSON, such as `1` and `"1"`, the last value stays: a warning is logged, and the report has it on the step.
 
 ### Run input
 

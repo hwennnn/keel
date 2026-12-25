@@ -10,7 +10,6 @@ import re
 import subprocess
 import sys
 import threading
-import time
 import zlib
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -580,15 +579,16 @@ def test_a_model_step_s_prompt_and_reply_are_captured_when_asked(
 
 
 class _Exporter(SpanExporter):
-    def __init__(self, *, raises: bool = False, seconds: float = 0.0) -> None:
-        self.raises, self.seconds = raises, seconds
+    def __init__(self, *, raises: bool = False, until: threading.Event | None = None) -> None:
+        self.raises, self.until = raises, until
         self.calls = self.exported = 0
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         self.calls += 1
         if self.raises:
             raise ConnectionError("the collector is down")
-        time.sleep(self.seconds)
+        if self.until is not None and not self.until.wait(20):
+            self.until.set()  # one long wait is enough to show the caller waited
         self.exported += len(spans)
         return SpanExportResult.SUCCESS
 
@@ -655,15 +655,18 @@ def test_an_exporter_or_tracer_that_raises_changes_neither_the_run_nor_its_spend
 
 
 def test_a_slow_collector_does_not_slow_a_run(tmp_path: Path) -> None:
-    slow = _Exporter(seconds=1.0)
+    answers = threading.Event()
+    slow = _Exporter(until=answers)
 
     with _instrumented(BatchSpanProcessor(slow, schedule_delay_millis=50)) as provider:
-        began = time.perf_counter()
-        assert _whole_run(_store(tmp_path)) == ["waiting", "done"]
-        took = time.perf_counter() - began
+        outcome = _whole_run(_store(tmp_path))
+        # The collector answers nothing until the run is over: a run that waited for it for
+        # even one span would have had that span exported by now.
+        exported = slow.exported
+        answers.set()
 
-    # Fourteen spans at a second each would take fourteen seconds on the run's thread.
-    assert took < 1.0
+    assert outcome == ["waiting", "done"]
+    assert exported == 0
     provider.force_flush(10_000)
     provider.shutdown()
     assert slow.exported >= 14

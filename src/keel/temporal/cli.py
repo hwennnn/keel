@@ -21,7 +21,7 @@ import sys
 
 from keel.cli import temporal_parser
 from keel.errors import MissingExtra, PolicyError
-from keel.runtime.drain import request_drain
+from keel.runtime.drain import drain_seconds, request_drain
 from keel.runtime.run import App
 from keel.runtime.tasks import load_tasks
 
@@ -33,16 +33,27 @@ def load_apps(spec: str) -> dict[str, App]:
     return {name: task for name, task in tasks.items() if isinstance(task, App)}
 
 
+class _NoServer(Exception):
+    """The Temporal server did not answer; the message is for the person at the shell."""
+
+
 async def _serve(apps: dict[str, App], task_queue: str) -> None:
     from temporalio.client import Client
 
     from keel.temporal.worker import build_worker
 
-    client = await Client.connect(
-        os.environ.get("TEMPORAL_ADDRESS", "localhost:7233"),
-        namespace=os.environ.get("TEMPORAL_NAMESPACE", "default"),
-    )
+    address = os.environ.get("TEMPORAL_ADDRESS", "localhost:7233")
+    try:
+        client = await Client.connect(
+            address, namespace=os.environ.get("TEMPORAL_NAMESPACE", "default")
+        )
+    except RuntimeError as exc:  # what the SDK raises for a server that is not there
+        raise _NoServer(
+            f"cannot connect to the Temporal server {address}. Start it, or set "
+            f"TEMPORAL_ADDRESS. {exc}"
+        ) from exc
     worker = build_worker(client, apps, task_queue=task_queue)
+    print(f"keel temporal: {', '.join(apps)} on {task_queue}", flush=True)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT):
@@ -70,9 +81,14 @@ def run_worker(args: argparse.Namespace) -> int:
         apps = load_apps(args.app)
         # Before the worker says it is up: a Postgres store with no driver fails every run.
         need_store_drivers(apps)
+        # Read on SIGTERM: a bad value would fail the drain.
+        drain_seconds()
     except (ValueError, PolicyError, MissingExtra) as exc:
         print(f"keel temporal: {exc}", file=sys.stderr)
         return 1
-    print(f"keel temporal: {', '.join(apps)} on {args.task_queue}", flush=True)
-    asyncio.run(_serve(apps, args.task_queue))
+    try:
+        asyncio.run(_serve(apps, args.task_queue))
+    except _NoServer as exc:
+        print(f"keel temporal: {exc}", file=sys.stderr)
+        return 1
     return 0

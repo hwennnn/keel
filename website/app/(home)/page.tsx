@@ -17,7 +17,8 @@ with wrap_messages(
     answer = agent_loop(guarded, tools)  # your loop, unchanged
 `;
 
-const installCommand = 'pip install keel-runtime';
+// `python3 -m pip`: a Mac has no command named pip.
+const installCommand = 'python3 -m pip install keel-runtime';
 
 // The dashboard `keel serve` serves, on the store examples/email_agent/demo.py seeds.
 const dashboardImage = {

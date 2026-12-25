@@ -32,7 +32,8 @@ class FakeClock(start: datetime | None = None)
 The clock inside a `fake_clock` block: read it with `now`, move it with `advance`.
 
 It keeps ticking at the speed of the wall clock from where it was last set, so two things
-Keel records a moment apart stay in order. `advance` and `move_to` jump it at once.
+Keel records a moment apart stay in order, also when the machine's own clock is set back.
+`advance` and `move_to` jump it at once.
 
 ### `FakeLLM`
 

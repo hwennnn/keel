@@ -118,6 +118,15 @@ def test_stored_text_cannot_add_a_line_or_a_section_to_the_report(tmp_path: Path
     assert "<h4>Approvals</h4>" not in report and "<li><b>Approved</b>" not in report
 
 
+def test_a_note_ends_in_one_full_stop_in_the_report(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    _forged_run(store)
+    for note_, line in (("Reads well.", "Reads well."), ("no stop", "no stop.")):
+        label(store, "f1", "hit", by="ana", note=note_)
+        lines = render_report(run_report(store, "f1")).splitlines()
+        assert f"- whole run: **hit** by ana. Note: {line}" in lines
+
+
 def test_an_error_message_cannot_add_a_line_to_show_report_or_traces(tmp_path: Path) -> None:
     store = str(tmp_path / "s.sqlite")
 
@@ -291,6 +300,19 @@ def test_a_copy_of_the_password_in_the_store_url_is_not_printed(coded: str) -> N
         printed = cli(*argv, "--store", store, main=keel_main)
         assert "cannot connect to the store postgresql://app:***@127.0.0.1:1/db" in printed, argv
         assert SECRET not in printed and coded not in printed, argv
+
+
+def test_a_role_that_cannot_use_the_schema_is_told_about_the_grants() -> None:
+    """A worker started before ``keel grants --apply`` printed the server's own error."""
+
+    psycopg = pytest.importorskip("psycopg")
+    from keel.store.dialect import store_failure
+
+    raised = psycopg.errors.InvalidSchemaName("no schema has been selected to create in")
+    said = store_failure("postgresql://writer:pw@db/app", raised)
+    assert said is not None and "pw" not in said.replace("postgresql://writer:***@db/app", "")
+    assert "cannot use the schema" in said and "keel grants --apply" in said
+    assert "keel migrate" in said and "no schema has been selected" in said
 
 
 def test_a_store_url_the_driver_cannot_read_is_printed_without_its_password() -> None:

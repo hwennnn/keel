@@ -1,0 +1,64 @@
+name: pages
+
+# Runs the tests that read a page, a picture or a workflow file, when one of those changes:
+# one job of a few minutes, not ci.yml's six. A change to the code runs ci.yml, whose jobs
+# hold these tests too. tests/docs/test_docs.py fails when a test file that names a page is
+# not in the command below. The agent SDKs are installed so that no page's test skips.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**/*.md"
+      - "docs/**"
+      - "website/**"
+      - ".github/**"
+      - "!docs/snippets/**"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "**/*.md"
+      - "docs/**"
+      - "website/**"
+      - ".github/**"
+      - "!docs/snippets/**"
+
+permissions:
+  contents: read
+
+# Drafts get their own group, as in ci.yml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event.pull_request.draft || false }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pages:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: pip install -e ".[dev,serve,temporal,postgres,anthropic,otel,pydantic-ai,langgraph,openai-agents]"
+      - name: Test
+        run: >-
+          pytest -n 4 --dist worksteal
+          tests/docs tests/examples tests/masking tests/packaging
+          tests/loop/test_integrations.py
+          tests/ops/test_feature_interactions.py
+          tests/ops/test_telemetry.py
+          tests/run/test_pause_cancel.py
+          tests/run/test_run_api.py
+          tests/serve/test_store_faults.py
+          tests/tools/test_approvals.py
+      # PyPI shows PACKAGE.md: its program and the documented ones run from an installed wheel.
+      - name: Packaging
+        run: pytest -m packaging
+        env:
+          KEEL_TEST_PACKAGING: "1"

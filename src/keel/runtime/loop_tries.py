@@ -16,7 +16,7 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from keel.runtime.keys import attempts_key, is_tool_call
+from keel.runtime.keys import attempts_key, charged_name, is_tool_call
 from keel.spend.ledger import BILLED_TAIL, ESTIMATE_TAIL
 from keel.store.types import Row
 
@@ -65,7 +65,9 @@ def loop_tries(
     write already made has the outcome ``reconciled``. A call whose function ran again after
     an earlier call stopped inside it lists that call first, with the outcome ``unrecorded``,
     and its own try with the cause ``run_again``. What the step's spend rows settled is
-    charged to its last try.
+    charged to its last try. A settled row of a tool call that stored no outcome (its worker
+    died, or ``retry=True`` keeps no failure) is on a try with the cause and outcome
+    ``unrecorded``.
     """
 
     head = run_id + ":"
@@ -78,7 +80,7 @@ def loop_tries(
     for row in paid:
         key = str(row["step_key"] or "")
         if key.startswith(head):
-            spent.setdefault(key[len(head) :].partition("#")[0], []).append(row)
+            spent.setdefault(charged_name(key[len(head) :]), []).append(row)
     found: dict[str, list[dict[str, Any]]] = {}
     for tail, row in stored.items():
         if tail in marks or tail.endswith(_OTHER_ROWS) or row["status"] != "completed":
@@ -131,7 +133,59 @@ def loop_tries(
         if failed:
             _charge_failed(failed, spent.get(base, []))
             found[base] = failed
+    for tail, charged in spent.items():
+        paid_out = [row for row in charged if float(row["cost_usd"] or 0.0)]
+        if tail in found or not paid_out or not (tail.startswith("tool:") and is_tool_call(tail)):
+            continue
+        lost = {"at": str(paid_out[0]["at"]), "cause": "unrecorded", "outcome": "unrecorded"}
+        total = round(sum(float(row["cost_usd"]) for row in paid_out), 8)
+        found[tail] = [{**lost, "charge_usd": total}]
     return found
+
+
+def call_tries(
+    run_id: str, rows: Iterable[Row], paid: Iterable[Row]
+) -> dict[str, list[dict[str, Any]]]:
+    """The tries of each ``durable_tool`` call a step-list run's own code made outside the steps,
+    between two starts: ``tool:{name}:{n}``. ``rows`` and ``paid`` are as in ``loop_tries``."""
+
+    charged = [row for row in paid if outside_call(run_id, row["step_key"]) is not None]
+    return {
+        name: tries
+        for name, tries in loop_tries(run_id, rows, charged).items()
+        if name.startswith("tool:") and is_tool_call(name)
+    }
+
+
+def outside_call(run_id: str, step_key: object) -> str | None:
+    """The ``durable_tool`` call, ``tool:{name}:{n}``, a spend row under ``step_key`` paid for,
+    or None for a row of a step or of anything else."""
+
+    head = f"{run_id}:tool:"
+    key = str(step_key or "")
+    if not key.startswith(head):
+        return None
+    name = charged_name(key[len(run_id) + 1 :])
+    return name if is_tool_call(name) else None
+
+
+def own_charge(tried: Mapping[str, Any], calls: Mapping[int, float]) -> dict[str, Any]:
+    """A step's try as stored, less the spend rows of ``calls``, ``{row id: dollars}``.
+
+    The try stored for a step lists every settled row of no step since the try before it, so
+    the rows of a ``durable_tool`` called between two starts are among them (``steps._Tries``).
+    ``call_tries`` lists those under the call. The stored event is left as it is: every
+    released Keel wrote it so, and reads it so.
+    """
+
+    kept = dict(tried)
+    listed = [int(row_id) for row_id in tried.get("spend_rows") or ()]
+    taken = [row_id for row_id in listed if row_id in calls]
+    if taken:
+        kept["spend_rows"] = [row_id for row_id in listed if row_id not in calls]
+        less = sum(calls[row_id] for row_id in taken)
+        kept["charge_usd"] = max(0.0, round(float(tried.get("charge_usd") or 0.0) - less, 8))
+    return kept
 
 
 def _failed_call_row(row: Row) -> bool:
@@ -156,8 +210,8 @@ def _charge_failed(tries: list[dict[str, Any]], rows: Iterable[Row]) -> float:
         if not tries:
             left += cost
             continue
-        at = _moment(row["at"] if _has(row, "at") else None)
-        before = [one for one in tries if at is not None and (_moment(one.get("at")) or at) <= at]
+        at = moment(row["at"] if _has(row, "at") else None)
+        before = [one for one in tries if at is not None and (moment(one.get("at")) or at) <= at]
         mine = before[-1] if before else tries[0]
         mine["charge_usd"] = round(float(mine.get("charge_usd") or 0.0) + cost, 8)
         if str(row["step_key"] or "").endswith(ESTIMATE_TAIL) and _has(row, "id"):
@@ -165,7 +219,9 @@ def _charge_failed(tries: list[dict[str, Any]], rows: Iterable[Row]) -> float:
     return left
 
 
-def _moment(raw: object) -> datetime | None:
+def moment(raw: object) -> datetime | None:
+    """A stored time, in UTC when it names no zone, or None for what is not one."""
+
     try:
         at = datetime.fromisoformat(str(raw))
     except ValueError:
@@ -232,6 +288,9 @@ def _tool_tries(
             one["started_at"] = body["started_at"]
         if last and ok:
             one["outcome"] = "reconciled" if body.get("reconciled") else "done"
+            if isinstance(body.get("warning"), str):
+                # What the stored form of the result lost.
+                one["warning"] = body["warning"]
         elif last and not ok:
             one.update(failure)
         else:

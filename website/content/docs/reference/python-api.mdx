@@ -187,7 +187,7 @@ Public means a name listed here, and [Compatibility](/docs/reference/compatibili
 | `ToolCall` | [Testing](/docs/reference/api/testing#toolcall) | One request from the model. |
 | `ToolCost` | [Durable tools](/docs/reference/api/tools#toolcost) | Return from a priced tool to settle at `cost_usd` instead of the reserved estimate. |
 | `ToolFn` (`keel.api`) | [Types and constants](/docs/reference/api/types-and-constants#toolfn) | A tool function. |
-| `ToolResultError` | [Errors](/docs/reference/api/errors#toolresulterror) | The tool returned a value that cannot be stored. |
+| `ToolResultError` | [Errors](/docs/reference/api/errors#toolresulterror) | The tool returned a value that is not JSON, so it cannot be stored. |
 | `ToolSpec` (`keel.llm.types`) | [Model calls](/docs/reference/api/model-calls#toolspec) | One tool as the model sees it: a name, a description, a JSON schema. |
 | `ToolsRefused` | [Model calls](/docs/reference/api/model-calls#toolsrefused) | The request has tools, and OpenAI takes them for that model on the Responses API only. |
 | `trace` (`keel.wrappers.middleware`) | [Middleware](/docs/reference/api/middleware#trace) | Build the trace layer, which records one span per attempt. |
@@ -197,7 +197,7 @@ Public means a name listed here, and [Compatibility](/docs/reference/compatibili
 | `UnknownPrice` | [Spend and policy](/docs/reference/api/spend-and-policy#unknownprice) | A model has no price here: its id is not in the table and no rate was given for it. |
 | `UnknownRun` | [Errors](/docs/reference/api/errors#unknownrun) | The store has no evidence that the run started. |
 | `UnknownStep` | [Errors](/docs/reference/api/errors#unknownstep) | The run has no step of that name, so nothing about it was stored. |
-| `UnknownStore` | [Stores](/docs/reference/api/stores#unknownstore) | The SQLite file is not there. |
+| `UnknownStore` | [Stores](/docs/reference/api/stores#unknownstore) | The SQLite file is not there, or, for a decision on an approval, the Postgres schema has no Keel tables. |
 | `Usage` (`keel.llm.adapters`) | [Model calls](/docs/reference/api/model-calls#usage) | Token counts and the dollars they cost. |
 | `wait_for` | [Waits and signals](/docs/reference/api/waits#wait_for) | Return the payload bound to the next `name` occurrence, or make the run wait for one. |
 | `wait_for_approval` | [Approvals](/docs/reference/api/approvals#wait_for_approval) | Return the approval a person gave for `name`, or leave the run waiting for one. |

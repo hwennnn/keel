@@ -19,6 +19,8 @@ import random
 import string
 import time
 import urllib.parse
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -708,16 +710,23 @@ def test_a_chain_of_sk_words_that_are_no_keys_is_read_once_each(key_reads: list[
 # --- Linear time --------------------------------------------------------------------------------
 
 
+def _own_seconds(work: Callable[[], object]) -> float:
+    """The processor time ``work`` takes on this thread: waiting for a busy machine is not in it.
+
+    Each bound below sits between a linear rule, well under a second, and a quadratic one,
+    minutes.
+    """
+
+    started = time.thread_time()
+    work()
+    return time.thread_time() - started
+
+
 def test_the_rule_reads_a_long_text_in_linear_time() -> None:
     """A long base64 run after a strong name is read once, not once per character."""
 
-    times = {}
-    for size in (50_000, 200_000):
-        text = "token=" + ("Ab3/" * (size // 4)) + " and " + "x" * size
-        started = time.perf_counter()
-        mask_secrets(text)
-        times[size] = time.perf_counter() - started
-    assert times[200_000] < max(0.05, times[50_000]) * 12, times
+    text = "token=" + "Ab3/" * 50_000 + " and " + "x" * 200_000
+    assert _own_seconds(lambda: mask_secrets(text)) < 10.0
 
 
 def _long_texts(n: int) -> list[str]:
@@ -775,11 +784,7 @@ def test_the_text_rules_stay_linear_on_long_input(n: int) -> None:
     )
     for text in _long_texts(n):
         for rule in rules:
-            started = time.perf_counter()
-            rule(text)
-            # A linear rule takes well under a second here, and a quadratic one minutes.
-            # The bound sits between, so a stalled machine does not fail it.
-            assert time.perf_counter() - started < 10.0, text[:30]
+            assert _own_seconds(partial(rule, text)) < 10.0, text[:30]
 
 
 # --- URL credentials: masked broadly, shown by the approval view --------------------------------
@@ -1101,9 +1106,10 @@ def test_a_large_output_page_loads_fast(tmp_path: Path) -> None:
         tool_allow={"crm:read"},
     )
     with serving(store) as base:
-        started = time.perf_counter()
+        # The server is in this process, on a thread of its own.
+        started = time.process_time()
         page(base + "/ui/runs/img")
-        assert time.perf_counter() - started < 3.0
+        assert time.process_time() - started < 10.0
 
 
 def test_the_status_route_and_the_report_serve_the_message_without_the_password(

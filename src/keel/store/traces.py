@@ -459,16 +459,28 @@ class TraceLog:
         """Every try of each step of the run, oldest first, keyed by step name.
 
         A later try of a step writes over the span of an earlier one, so the spans alone
-        do not say how often a step ran. The run appends one event per try.
+        do not say how often a step ran. The run appends one event per try. A
+        ``durable_tool`` called between two starts is not on the next step's try: its cost is
+        on its own (``_loop_tries``).
         """
+
+        from keel.runtime.loop_tries import outside_call, own_charge
 
         rows = self.store.fetchall(
             "SELECT value FROM events WHERE entity = ? AND field = 'step_attempt' ORDER BY seq",
             (trace_id,),
         )
+        calls = {
+            int(row["id"]): float(row["cost_usd"])
+            for row in self.store.fetchall(
+                "SELECT id, step_key, cost_usd FROM spend WHERE run_id = ? AND status = 'settled'",
+                (trace_id,),
+            )
+            if outside_call(trace_id, row["step_key"]) is not None
+        }
         found: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
-            body = json.loads(row["value"])
+            body = own_charge(json.loads(row["value"]), calls)
             found.setdefault(str(body.get("step")), []).append(body)
         return found
 
@@ -476,11 +488,12 @@ class TraceLog:
         """The tries of a wrapped loop's model turns and tool calls, oldest step first.
 
         Such a run appends no try events: its tries are read from its checkpoints, its tool
-        rows and its spend rows (``keel.runtime.loop_tries``). A run with a step list has none.
+        rows and its spend rows (``keel.runtime.loop_tries``). A run with a step list has only
+        the ``durable_tool`` calls its own code made between two starts.
         """
 
         from keel.runtime.control import task_view
-        from keel.runtime.loop_tries import loop_tries
+        from keel.runtime.loop_tries import call_tries, loop_tries
         from keel.store.dialect import KEY_STARTS, prefix_range
 
         try:
@@ -492,14 +505,16 @@ class TraceLog:
         except ValueError:
             return {}
         task = next((row for row in rows if row["key"] == f"{trace_id}:task"), None)
-        if task_view(json.loads(task["result"]) if task is not None else None)["steps"]:
-            return {}
+        step_list = task_view(json.loads(task["result"]) if task is not None else None)["steps"]
         paid = self.store.fetchall(
             "SELECT id, step_key, cost_usd, at, model FROM spend "
             "WHERE run_id = ? AND status = 'settled' ORDER BY id",
             (trace_id,),
         )
-        found = loop_tries(trace_id, rows, paid, marks=CONTROL_SUFFIXES)
+        if step_list:
+            found = call_tries(trace_id, rows, paid)
+        else:
+            found = loop_tries(trace_id, rows, paid, marks=CONTROL_SUFFIXES)
         return dict(sorted(found.items(), key=lambda item: str(item[1][-1].get("at") or "")))
 
     def render(self, trace_id: str) -> str:
@@ -627,6 +642,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("run_id", metavar="RUN_ID", help="The run. Its trace id is the run id.")
     add_store(parser)
+    parser.add_argument("--schema", default=None, help="Postgres schema the run was stored in.")
     return parser
 
 
@@ -640,7 +656,7 @@ def main(argv: list[str] | None = None) -> int:
         print(printable(f"no such store: {shown_store(store)}"), file=sys.stderr)
         return 1
     try:
-        with Store(store, migrate="off", policy=Policy.dashboard()) as db:
+        with Store(store, migrate="off", policy=Policy.dashboard(), schema=args.schema) as db:
             refuse_unreadable(db, postgres=is_postgres(db.path), schema=db.schema)
             rendered = TraceLog(db).render(args.run_id)
     except SchemaMismatch as err:

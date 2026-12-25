@@ -131,7 +131,8 @@ run_pytest() {
   else
     unset_args+=(-u KEEL_TEST_PACKAGING)
   fi
-  env "${unset_args[@]}" "${set_args[@]}" "$py" "$@" >"$log" 2>&1 || rc=$?
+  # The + form: bash 3.2, which macOS ships, calls an empty array unbound under set -u.
+  env ${unset_args[@]+"${unset_args[@]}"} "${set_args[@]}" "$py" "$@" >"$log" 2>&1 || rc=$?
   local parsed="$log.counts"
   parse_log "$log" "$parsed"
   local passed skipped failed reasons

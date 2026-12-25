@@ -75,7 +75,7 @@ Point the OpenTelemetry SDK at the backend; Keel needs nothing more. Langfuse, P
 | [Langfuse](https://langfuse.com/integrations/native/opentelemetry) | `https://cloud.langfuse.com/api/public/otel` (HTTP only) | `Authorization=Bearer sk-lf-...`, `langfuse-project-id`, `x-langfuse-ingestion-version=4` |
 | [Phoenix](https://arize.com/docs/phoenix/release-notes/05-2026/05-15-2026-otel-semconv-conversion) | `http://localhost:6006/v1/traces`, gRPC on 4317 | none locally. It converts `gen_ai.*` to OpenInference at ingest (15.10.0 and later). |
 | [LangSmith](https://docs.langchain.com/langsmith/trace-with-opentelemetry) | `https://api.smith.langchain.com/otel` | `x-api-key`, `Langsmith-Project` |
-| [Datadog LLM Observability](https://docs.datadoghq.com/llm_observability/instrumentation/otel_instrumentation/) | `https://otlp.<DD_SITE>`, or a Datadog Agent or Collector | `dd-api-key`, `dd-otlp-source=llmobs` |
+| [Datadog LLM Observability](https://docs.datadoghq.com/llm_observability/instrument/otel_instrumentation/) | `https://otlp.<DD_SITE>`, or a Datadog Agent or Collector | `dd-api-key`, `dd-otlp-source=llmobs` |
 
 All four read the run's model, tokens and messages from the convention names. What they do not get:
 
@@ -88,7 +88,7 @@ Datadog shows spans three to five minutes late and stores links between traces w
 
 Under [`keel.temporal`](/docs/guides/temporal) each attempt is a start, so it has the same spans, events and metrics as any other start: `invoke_agent`, `chat`, `execute_tool`, `keel.replay` and the refusals.
 
-- **One trace for the workflow.** By itself Keel does not join Temporal's spans: every attempt is its own trace, and the delivery of a signal has no span. Connect the client with Temporal's `TracingInterceptor` and pass it to `build_worker` ([the worker with your own client](/docs/guides/temporal#connect-with-tls-an-api-key-or-tracing)). Then one trace reads `StartWorkflow > RunWorkflow > StartActivity:keel.attempt > RunActivity > invoke_agent > chat / execute_tool`.
+- **One trace for the workflow.** By itself Keel does not join Temporal's spans: every attempt is its own trace, and the delivery of a signal has no span. Connect the client with Temporal's `TracingInterceptor` and pass it to `build_worker` ([the worker with your own client](/docs/guides/temporal#connect-with-tls-an-api-key-or-tracing)). Then one trace reads `StartWorkflow > StartActivity:keel.attempt > RunActivity > invoke_agent > chat / execute_tool`, with `RunWorkflow` beside the activities.
 - **`keel.attempt` is not Temporal's attempt.** It counts Keel's own tries of a step inside one start (`Step(retry=)`), so it is 1 on every Temporal retry. Temporal's attempt number is on its `RunActivity` span.
 
 ## Keel's own attributes and events

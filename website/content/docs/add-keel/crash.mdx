@@ -9,7 +9,7 @@ Keel stores each model turn and tool call as it finishes. A restart reads those 
 
 ## Before
 
-`agent_loop` is a loop of two model turns. A crash after the first turn loses it. The next start calls the model from the top and pays for that turn again:
+`agent_loop` is a loop of two model turns, and `anthropic_client()` builds its client: [the names these pages use](/docs/add-keel#the-names-these-pages-use). A crash after the first turn loses it. The next start calls the model from the top and pays for that turn again:
 
 <include cwd lang="python" meta='title="docs/snippets/add_crash.py (before)"'>../docs/snippets/add_crash.py#before</include>
 

@@ -20,7 +20,7 @@ import math
 import os
 import shlex
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -56,6 +56,7 @@ from keel.runtime.control import (
     recorded_tenant,
     run_known,
     stored_task,
+    unknown_run,
 )
 from keel.runtime.credentials import known_secrets, public_message, scrub_result
 from keel.runtime.held import moment
@@ -92,7 +93,12 @@ class _Fail(Exception):
     the error's name for ``--json``, ``Refused`` when the refusal has no class of its own."""
 
     def __init__(
-        self, message: str, code: int = 1, error: str = "Refused", detail: str | None = None
+        self,
+        message: str,
+        code: int = 1,
+        error: str = "Refused",
+        detail: str | None = None,
+        more: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -100,10 +106,25 @@ class _Fail(Exception):
         self.error = error
         # The words for ``--json``, when ``message`` starts with the error's name.
         self.detail = message if detail is None else detail
+        # What else the ``--json`` body says.
+        self.more = dict(more or {})
+
+
+def _no_run(args: argparse.Namespace, err: UnknownRun) -> _Fail:
+    """The store has no such run; for a pruned one, that it was pruned and when."""
+
+    if err.pruned_at is None:
+        return _Fail(f"no such run: {args.run_id}")
+    return _Fail(str(err), more={"pruned_at": err.pruned_at.isoformat()})
 
 
 def _failed(
-    args: argparse.Namespace, error: str, message: str, code: int = 1, detail: str | None = None
+    args: argparse.Namespace,
+    error: str,
+    message: str,
+    code: int = 1,
+    detail: str | None = None,
+    more: Mapping[str, str] | None = None,
 ) -> int:
     """Say why a command did nothing: ``message`` on stderr, and under ``--json`` one object
     ``{"error", "detail"}`` on stdout, so a script reads the reason where it reads a result."""
@@ -112,7 +133,8 @@ def _failed(
     # printed with its control characters written out. ``json.dumps`` escapes them itself.
     print(printable(message), file=sys.stderr)
     if getattr(args, "json", False):
-        print(json.dumps({"error": error, "detail": message if detail is None else detail}))
+        said = {"error": error, "detail": message if detail is None else detail}
+        print(json.dumps({**said, **(more or {})}))
     return code
 
 
@@ -129,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
             _need_catalog(args)
         reply: Reply = args.handler(args)
     except _Fail as exc:
-        return _failed(args, exc.error, exc.message, exc.code, exc.detail)
+        return _failed(args, exc.error, exc.message, exc.code, exc.detail, exc.more)
     except FileNotFoundError:
         # A keyword DSN given as the store is no SQLite file: its password is not printed.
         return _failed(args, "UnknownStore", f"no such store: {shown_store(str(args.store))}")
@@ -155,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
 
 # The commands that would otherwise say "nothing here" about a store nobody made: a
 # mistyped --schema or path then reads as an empty, healthy store, from cron for ever.
-_NEED_CATALOG = ("list", "due", "health", "tick")
+_NEED_CATALOG = ("list", "due", "health", "tick", "approve", "deny")
 
 
 def _need_catalog(args: argparse.Namespace) -> None:
@@ -417,12 +439,12 @@ def _parser() -> argparse.ArgumentParser:
         description=(
             "Say when keel runs tick last read the store. Exit 1 when that is longer ago than "
             "--stale-minutes (KEEL_TICK_STALE_MINUTES, default 10), or tick never ran, while "
-            "tick has work: a run that is ready, or a run a spend cap stopped, which tick "
-            "starts again once the cap has room (paused runs and runs a provider cap stopped "
-            "are not counted). Exit 1 too when a run's lease ran out longer ago than that and "
-            "nothing started it again, or when a reservation with no lease was left by a "
-            "crash over an hour ago (release it with keel runs release-hold). Exit 0 "
-            "otherwise. For a cron check or an alert."
+            "a run is ready. Exit 1 too when a run's lease ran out longer ago than that and "
+            "nothing started it again, when a reservation with no lease was left by a crash "
+            "over an hour ago (release it with keel runs release-hold), or when a run keel "
+            "serve --queue accepted has had no queue server for over a minute. Exit 0 "
+            "otherwise. A run a spend cap stopped is counted and does not make it exit 1. "
+            "For a cron check or an alert."
         ),
         json="Print the check as one object.",
     )
@@ -620,8 +642,8 @@ def _ago(stamp: str, now: datetime) -> str:
 def _show(args: argparse.Namespace) -> Reply:
     try:
         body = run_view(args.store, args.run_id, schema=args.schema)
-    except UnknownRun:
-        raise _Fail(f"no such run: {args.run_id}") from None
+    except UnknownRun as err:
+        raise _no_run(args, err) from None
     out = [
         f"run {body['run_id']}",
         f"status {body['status']}"
@@ -766,8 +788,8 @@ def _early_signal(status: RunStatus, name: str) -> str:
 def _report(args: argparse.Namespace) -> Reply:
     try:
         body = run_report(args.store, args.run_id, schema=args.schema)
-    except UnknownRun:
-        raise _Fail(f"no such run: {args.run_id}") from None
+    except UnknownRun as err:
+        raise _no_run(args, err) from None
     return Reply(render_report(body).splitlines(), body)
 
 
@@ -775,7 +797,7 @@ def _decide(args: argparse.Namespace) -> Reply:
     fn = approve if args.cmd == "approve" else deny
     with open_readonly(args.store, schema=args.schema) as reader:
         if not run_known(reader, args.run_id.strip()):
-            raise _Fail(f"no such run: {args.run_id}")
+            raise _no_run(args, unknown_run(reader, args.run_id.strip()))
     stored = fn(
         args.store,
         args.run_id,

@@ -5,13 +5,15 @@ description: Keel is a Python library that puts guardrails on an AI agent. It ad
 
 Keel is a Python guardrail layer for AI agents. It wraps the model client and the tools of the agent you already have, and adds spend caps, writes that happen once, permissions, approvals and a record of every run.
 
-No server and no account: runs are stored in a SQLite file. Keel is beta (0.3.0): [Compatibility](/docs/reference/compatibility) says what a new version may change.
+No server and no account: runs are stored in a SQLite file. Keel is beta (0.4.0): [Compatibility](/docs/reference/compatibility) says what a new version may change.
 
 <RunAnimation />
 
 ## What goes wrong without it
 
 An agent that calls a paid model and writes to real systems fails in ways a chat bot does not. The model proposes each call; without a check in code, nothing decides.
+
+A run is one piece of agent work, such as one email to one contact. A tenant is the customer a run is for. Every word the docs use is in the [glossary](/docs/reference/glossary).
 
 | What goes wrong | With Keel |
 | --- | --- |
@@ -20,8 +22,6 @@ An agent that calls a paid model and writes to real systems fails in ways a chat
 | The model called a tool it should not have. | An allow list in your code decides before the tool runs. [Permissions](/docs/add-keel/permissions) |
 | Nobody can say who approved it. | Who, when and why are stored, with a deadline. [Approval](/docs/add-keel/approval) |
 | Nobody can say what a run did or cost. | Each turn, tool call, charge, approval and refusal is on the record. [The run record](/docs/add-keel/record) |
-
-A run is one piece of agent work, such as one email to one contact. A tenant is the customer a run is for. Every word the docs use is in the [glossary](/docs/reference/glossary).
 
 ## What kind of guardrails
 

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -69,6 +70,7 @@ from keel import (
     wrap_model,
     wrap_openai,
 )
+from keel._checks import MAX_LEASE_SECONDS
 from keel._money import usd
 from keel.errors import StepMismatch
 from keel.llm.fake import FakeOpenAI as PlainFakeOpenAI
@@ -270,9 +272,56 @@ def test_another_access_spelling_or_a_bad_lease_is_refused_when_the_tool_is_made
     for spelling in ("Write", "WRITE", " write", "rw", "", "admin"):
         with pytest.raises(ValueError, match="access"):
             durable_tool(lambda: None, name="x", system="hris", access=spelling)
-    for bad in (-1, float("nan"), float("inf"), True, "30"):
-        with pytest.raises((ValueError, TypeError), match="lease_seconds"):
-            durable_tool(lambda: None, name="x", lease_seconds=bad)  # type: ignore[call-overload]
+    for bad in _NO_LEASE:
+        with pytest.raises(ValueError, match="lease_seconds"):
+            durable_tool(lambda: None, name="x", lease_seconds=bad)
+
+
+# Zero is among them: a renewal with it stored no deadline, so after a crash the step was held
+# for good. A year is the most: far above it a date or a timer overflows.
+_NO_LEASE: tuple[Any, ...] = (
+    *(0, 0.0, -1, float("nan"), float("inf"), True, "30"),
+    *(MAX_LEASE_SECONDS + 1, 1e12, 10**400),
+)
+
+
+@pytest.mark.parametrize("bad", _NO_LEASE)
+def test_a_lease_that_cannot_run_out_or_never_holds_is_refused_everywhere(
+    tmp_path: Path, bad: Any
+) -> None:
+    path = tmp_path / "none.sqlite"
+    where = {"store": str(path), "run_id": "r", "spend_cap": 1.0, "lease_seconds": bad}
+    step_list = {"name": "n", "goal": "g", "steps": (Step("a"),), "model": lambda step: "x"}
+    client = FakeMessages([ScriptedTurn(content="hi")])
+    starts: list[Callable[[], object]] = [
+        lambda: App(**step_list, store=str(path), lease_seconds=bad),
+        lambda: run(**step_list, store=str(path), run_id="r", lease_seconds=bad),
+        lambda: wrap(FakeLLM([]), **where),
+        lambda: wrap_model(FakeLLM([]), **where),
+        lambda: wrap_messages(client, **where),
+        lambda: wrap_openai(PlainFakeOpenAI([]), **where),
+    ]
+    for start in starts:
+        with pytest.raises(ValueError, match="lease_seconds must be"):
+            start()
+    assert not path.exists()
+
+
+def test_the_longest_lease_works(tmp_path: Path, backend: str) -> None:
+    store, run_id = store_case(tmp_path, backend, "year")
+    held: Any = {"store": store, "spend_cap": 1.0, "lease_seconds": MAX_LEASE_SECONDS}
+    tool = durable_tool(lambda: 1, name="t", cost=0.01, run_id=f"{run_id}-tool", **held)
+    assert tool() == 1
+    done = run(
+        name="n",
+        goal="g",
+        steps=(Step("a"),),
+        model=lambda step: "x",
+        call_cost=0.01,
+        run_id=f"{run_id}-run",
+        **held,
+    )
+    assert done.status == "done"
 
 
 def test_the_wrapper_hands_out_no_bare_function(store: str, monkeypatch) -> None:

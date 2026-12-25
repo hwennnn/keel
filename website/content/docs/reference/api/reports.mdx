@@ -114,15 +114,17 @@ for the approval of one tool call (`durable_tool(approval=)`), `request` is the 
 a pending approval's request (`approve(request=...)`), and `denied` is
 `{system, access, reason, by, at, note}` for a refused step. A `durable_tool` call a
 wrapped loop made is a tool step named `tool:{name}:{n}`: `done` with the value it
-returned as `result`, or `error`. Each of `attempts` is
-`{at, cause, outcome, charge_usd}` plus what that try stored (`model`, `error` and
-`message`, `reasons`, or `from` and `by`). A try stopped because a provider's bill
-for a failed call passed a cap also has `provider_error`, `{error, message}` of the
-provider's own error with credentials redacted. A try charged at Keel's estimate for a
-failed call that may have been billed has `estimate_rows`, the ids of those spend rows:
-`keel runs void-charge ID` takes one out when the provider did not bill it. A model
-turn that settled at its estimate because the provider's token counts were not usable
-has `usage_problem`, which says what the provider reported.
+returned as `result`, or `error`. So is one your own code made for a `run()` between
+two starts: it stands after the last step that began before it, with its own cost. Each of
+`attempts` is `{at, cause, outcome, charge_usd}` plus what that try stored (`model`,
+`error` and `message`, `reasons`, or `from` and `by`). A try stopped because a
+provider's bill for a failed call passed a cap also has `provider_error`, `{error, message}`
+of the provider's own error with credentials redacted. A try charged at Keel's estimate for a
+failed call that may have been billed has `estimate_rows`, the ids of those spend rows: `keel
+runs void-charge ID` takes one out when the provider did not bill it. A try whose stored result
+lost a value, as two dict keys are one in JSON, has `warning`, which names the key. A model
+turn that settled at its estimate because the provider's token counts were not usable has
+`usage_problem`, which says what the provider reported.
 
 A settled spend row no try lists is shown on a try too, so the tries add up to the run's settled
 spend. A late bill no try lists is added to the step's last try when that try failed, and
@@ -173,9 +175,9 @@ secret's name (`db_password`, `api_key`, `x-auth-token` ...) is shown as `***`
 whatever its type, also inside text that holds JSON or a Python repr, and every text goes
 through the text patterns (`password=...`, a URL's password, provider keys). A tool's
 output is stored as the tool returned it, for the steps after it, and is cut here.
-Raises `UnknownRun`
-when the store has no evidence that the run started (a signal stored ahead of a run is not
-evidence), and `UnknownStore` for a missing SQLite file.
+Raises `UnknownRun` when the store has no evidence that the run started (a signal stored
+ahead of a run is not evidence), with the date in `pruned_at` when the run was pruned, and
+`UnknownStore` for a missing SQLite file.
 
 ### `RunReport`
 

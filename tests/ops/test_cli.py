@@ -199,6 +199,50 @@ def test_keel_traces_on_a_missing_store_creates_nothing(
     assert not missing.exists()
 
 
+def test_keel_traces_reads_a_run_in_a_named_schema(
+    layout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store, schema = layout
+    run(
+        name="t",
+        goal="g",
+        steps=(Step("draft"),),
+        model=lambda step: "x",
+        store=store,
+        run_id="r-1",
+        schema=schema,
+    )
+    named = [] if schema is None else ["--schema", schema]
+    assert keel_main(["traces", "r-1", "--store", store, *named]) == 0
+    assert "model draft [ok]" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "name", ["KEEL_DRAIN_SECONDS", "KEEL_ACCOUNT_CAP", "KEEL_STORE_WAIT_SECONDS"]
+)
+def test_keel_serve_refuses_a_setting_it_cannot_read_before_it_listens(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Read only when it was needed, a bad value failed every run, or the drain on SIGTERM.
+    def no_bind(*args: object) -> None:
+        raise OSError("the server was about to listen")
+
+    monkeypatch.setattr("keel.serve.handler.bind", no_bind)
+    monkeypatch.setattr("keel.serve.cli._install_signals", lambda: None)
+    monkeypatch.setenv(name, "abc")
+    assert keel_main(["serve", "--store", str(tmp_path / "s.sqlite")]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith(f"keel serve: {name} must be ") and err.count("\n") == 1
+
+
+def test_keel_serve_names_the_quoted_install_line_for_postgres(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setitem(sys.modules, "keel.store.pgconn", None)
+    assert keel_main(["serve", "--store", STORE]) == 1
+    assert 'pip install "keel-runtime[postgres]"' in capsys.readouterr().err
+
+
 def test_keel_temporal_prints_its_help_without_the_extra_and_says_how_to_install_it(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1771,6 +1815,18 @@ def test_the_dashboard_warns_of_a_stale_tick(tmp_path: Path) -> None:
         late = render_overview(found, [])
     assert "Last tick 4 min ago." in calm and "stale" not in calm
     assert "Last tick 24 min ago." in late and "tick stale" in late
+
+
+@pytest.mark.usefixtures("_defaults")
+def test_health_does_not_time_a_tick_that_never_ran(tmp_path: Path, capsys) -> None:
+    store = str(tmp_path / "s.sqlite")
+    steps = (Step("ship", wait=True),)
+    run(name="t", goal="g", steps=steps, store=store, run_id="w")
+    signal(store, "w", "ship", {"ok": True})
+    assert _health(store) == 1
+    said = capsys.readouterr().out
+    assert "tick is stale: it never ran on this store, and 1 run(s) are ready" in said
+    assert "over 10 min" not in said
 
 
 @pytest.mark.usefixtures("_defaults")

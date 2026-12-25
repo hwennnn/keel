@@ -202,6 +202,17 @@ def is_tool_call(tail: str) -> bool:
     return not tail.startswith(("wait:", "signal:")) and _TOOL_CALL.match(tail) is not None
 
 
+def charged_name(tail: str) -> str:
+    """The step or call a spend row paid for, given its key after ``{run}:``.
+
+    A charge's own tail (``#billed``, ``#est#billed``, ``#late``, ``#retried-{id}``) follows the
+    last ``:``. A ``#`` before it is part of a tool's name.
+    """
+
+    head, colon, last = tail.rpartition(":")
+    return head + colon + last.partition("#")[0]
+
+
 def attempts_key(key: str) -> str:
     return f"{key}:attempts"
 
@@ -241,18 +252,54 @@ def body(raw: Any) -> dict[str, Any] | None:
     return loaded if isinstance(loaded, dict) else None
 
 
-def packed(value: object, encode: Callable[[Any], Any] | None, not_json: str) -> object:
-    """``value`` as it is stored: through ``encode`` when given, then checked to be JSON.
+def packed(
+    value: object, encode: Callable[[Any], Any] | None, not_json: str
+) -> tuple[Any, str | None]:
+    """``value`` as it is stored, through ``encode`` when given, and what that lost
+    (``json_form``). Raises ``ToolResultError`` with ``not_json`` for a value ``json`` cannot
+    write."""
 
-    Raises ``ToolResultError`` with ``not_json`` for a value ``json`` cannot write.
-    """
-
-    stored = value if encode is None else encode(value)
+    formed = value if encode is None else encode(value)
     try:
-        json.dumps(stored)
+        return json_form(formed)
     except TypeError as exc:
         raise ToolResultError(not_json) from exc
-    return stored
+
+
+def json_form(value: object) -> tuple[Any, str | None]:
+    """``value`` as a read of the store gives it back, and in words what is lost by that.
+
+    A tuple is a list and a dict key is text. The start that made the value gets this form
+    too, so it goes on with what every later start reads. Of two keys that are one in JSON,
+    such as ``1`` and ``"1"``, the last value stays, as in any read of the stored text: the
+    words then name the key, and are None when nothing is lost. The caller decides whether that
+    is an error: a call that ran must still be stored. Raises a ``TypeError`` for a value
+    ``json`` cannot write.
+    """
+
+    lost: dict[str, None] = {}
+
+    def whole(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        found = dict(pairs)
+        if len(found) != len(pairs):
+            seen: set[str] = set()
+            for name, _value in pairs:
+                if name in seen:
+                    lost[name] = None
+                seen.add(name)
+        return found
+
+    formed = json.loads(json.dumps(value), object_pairs_hook=whole)
+    return formed, _lost_words(list(lost)) if lost else None
+
+
+def _lost_words(names: list[str]) -> str:
+    shown = ", ".join(repr(name[:60]) for name in names[:3])
+    more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+    return (
+        f"a dict has two keys that are both {shown}{more} in JSON, where every key is text, so "
+        "only the last value stays. Give each value a key of its own."
+    )
 
 
 def _named(head: str, key: str) -> str | None:

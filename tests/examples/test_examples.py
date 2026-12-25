@@ -636,6 +636,15 @@ def test_live_mode_refuses_without_the_spend_flag() -> None:
     assert research_main(["--live", "--i-understand-this-spends"]) == 2
 
 
+def test_live_mode_without_a_key_says_which_to_set(tmp_path, monkeypatch, capsys) -> None:
+    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "KEEL_API_KEY", "KEEL_PROVIDER"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("KEEL_ALLOW_NETWORK", "")  # main sets it: put it back afterwards
+    live = ["--live", "--i-understand-this-spends", "--spend-cap", "0.25"]
+    assert research_main([*live, "--store", str(tmp_path / "live.sqlite")]) == 2
+    assert "set ANTHROPIC_API_KEY or OPENAI_API_KEY" in capsys.readouterr().err
+
+
 def _capped(store: str, cap: float, reply) -> App:
     return App(
         name="note",

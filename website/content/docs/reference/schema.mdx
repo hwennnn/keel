@@ -55,7 +55,7 @@ Index: `CREATE INDEX IF NOT EXISTS events_field_seq ON events(field, seq)`
 | `check_failed` | `step` and `reasons`. |
 | `operator_action` | `action`, `by`, `at`, `step` and `note`. A retry also stores `was`, why the run had stopped. |
 | `label` | `verdict`, `step`, `by`, `at` and `note`. |
-| `step_attempt` | One try of a step: `step`, `kind` (`model` or `tool`), `model` for a model step, `cause` (`first`, `retry`, `run_again` or `retry_from`), `outcome`, `charge_usd`, `spend_rows` (the ids of the settled `spend` rows the charge adds up) and `started_at`. A failed try also has `error` and `message`. |
+| `step_attempt` | One try of a step: `step`, `kind` (`model` or `tool`), `model` for a model step, `cause` (`first`, `retry`, `run_again` or `retry_from`), `outcome`, `charge_usd`, `spend_rows` (the ids of the settled `spend` rows the charge adds up) and `started_at`. A failed try also has `error` and `message`, and a try whose stored result lost a value has `warning`. |
 | `step_attempt_folded` | `step` and `folded_into`: a late bill's try that was joined to the `step_attempt` event named. It is no longer a try, and the row stays because events are never deleted. |
 | `retry_started` | `step`, `by` and `steps`: a `retry_from` dropped the checkpoints of `steps`, from `step` on. |
 | `run_reopened` | `step`: a start ran this step anew in a run that was done. |
@@ -238,6 +238,8 @@ An open with no policy creates the catalog in a store that has none. With a poli
 A repair is one transaction that holds the store's write lock, so writers wait and a failed repair changes nothing. On Postgres the indexes are built first with `CREATE INDEX CONCURRENTLY`, so workers keep writing; a build that is stopped is dropped and built again by the next `keel migrate`. After a restore, run `keel migrate --mode verify`.
 
 A SQLite store uses the rollback journal, and Keel never changes a file's journal mode: one process commits at a time, and an open read transaction on another connection (a `sqlite3` shell, a database browser) stops every commit until it ends. A writer waits for the lock and asks again for up to `KEEL_STORE_WAIT_SECONDS` (30 unset), then raises [`StoreUnavailable`](/docs/reference/troubleshooting#the-store). WAL mode is not tested. For many workers, use Postgres.
+
+A process killed in a commit leaves `<store>-journal` beside the store. Whatever opens the store next, a read or a start, lets SQLite undo that commit from it, and SQLite never touches the journal of a process that is still writing. A read writes nothing else. It takes write access to the file, its folder and the journal; without it a read raises [`StoreUnavailable`](/docs/reference/troubleshooting#storeunavailable-store-path-cannot-be-read-yet-a-process-was-killed-while-it-wrote-to-it). The two files [belong together](/docs/guides/production#back-up-and-restore).
 
 ## Store size and retention
 

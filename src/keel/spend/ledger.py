@@ -19,7 +19,6 @@ from __future__ import annotations
 import logging
 import math
 import os
-import sqlite3
 import threading
 import time
 import weakref
@@ -67,13 +66,14 @@ from keel.store.idempotency import COMPLETED, WriteGuard, completed_result
 from keel.store.names import (
     SqliteConnection,
     bind_sqlite,
+    connect_sqlite,
     reopen_sqlite,
     resolve_schema,
     rollback,
     take_connection,
 )
 from keel.store.owned import OwnsConnection
-from keel.store.patience import rerun, store_wait
+from keel.store.patience import busy_wait_ms, rerun, store_wait
 from keel.store.renewal import RENEW_MARGIN, lock_busy, lock_deadline, lock_wait_until
 from keel.store.types import Conn, Cursor, Row
 from keel.telemetry import hooks as telemetry
@@ -403,15 +403,13 @@ class SpendLedger(OwnsConnection):
         # the child (``keel.store.forks``).
         with self._lock:
             if connection is None:
-                connection = sqlite3.connect(
-                    self.path, check_same_thread=False, isolation_level=None
-                )
+                connection = connect_sqlite(self.path)
             try:
                 self._conn = bind_sqlite(connection, owned=owned)
                 self.schema = None
                 # Wait on another connection's reserved lock instead of failing (the race test
                 # opens one connection per thread).
-                self._conn.execute("PRAGMA busy_timeout = 5000")
+                self._conn.execute(f"PRAGMA busy_timeout = {busy_wait_ms(5000)}")
                 migrate_conn(self._conn, mode=migrate, postgres=False)
             except Exception:
                 if owned:

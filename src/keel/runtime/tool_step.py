@@ -18,6 +18,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import inspect
+import logging
 import math
 import os
 import re
@@ -29,7 +30,7 @@ from functools import update_wrapper
 from typing import TYPE_CHECKING, Any, NoReturn, ParamSpec, TypeVar, cast, overload
 
 from keel._aio import off_loop
-from keel._checks import dollars, signature_of
+from keel._checks import check_lease, dollars, signature_of
 from keel._clock import tool_lease_seconds
 from keel.api import Clock, CostEstimate, Stored, ToolArgs, ToolKwargs
 from keel.api import Decode as Decode
@@ -76,6 +77,7 @@ from keel.runtime.credentials import (
     scope_secrets,
     scrub_error,
     scrub_result,
+    store_text,
     tool_credential,
 )
 from keel.runtime.drain import Drained, draining, exit_requested, grace_expired
@@ -142,6 +144,8 @@ from keel.telemetry import hooks as telemetry
 if TYPE_CHECKING:
     from keel.policy import Policy
     from keel.runtime.control import _FenceToken
+
+_log = logging.getLogger(__name__)
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -528,8 +532,13 @@ def durable_tool(
     Pin a run with ``store`` and ``run_id``, or call inside ``with wrap_messages(...)`` /
     ``with wrap_openai(...)``, which supplies the store, run id and call index. A raised
     exception is stored and re-raised on replay without calling ``fn``, unless ``retry=True``
-    (the same index runs again) or a ``Retry`` policy applies. ``encode`` and ``decode`` turn a
-    result into JSON and back.
+    (the same index runs again) or a ``Retry`` policy applies.
+
+    The result is stored as JSON, and every start gets it as it was stored, the one that ran
+    ``fn`` too: a tuple is a list, a dict key is text and ``1`` is ``"1"``. Of two keys that are
+    one in JSON the last value stays: a warning is logged and the report has it. ``encode``
+    turns a result into JSON and ``decode`` makes the value every start gets from what was
+    stored.
 
     ``cost`` (USD, or ``(args, kwargs) -> float``) is reserved on the model-call ledger before
     ``fn`` runs, against the run's cap and ``KEEL_ACCOUNT_CAP``; over either raises
@@ -581,7 +590,7 @@ def durable_tool(
 
     ``lease_seconds`` is how long the step stays held after a worker dies in it, 30 by
     default: a second start inside that time raises ``LeaseHeld``, and one after it runs the
-    step. It is zero or more; the hold is renewed every third of it while ``fn`` runs.
+    step. It is above 0; the hold is renewed every third of it while ``fn`` runs.
 
     Inside a ``run()`` tool step's function the tool needs no ``store`` or ``run_id``: it
     takes the step's store, run, tenant, policy and credentials, and its key is the step's
@@ -630,7 +639,7 @@ def durable_tool(
         access=_check_access(access),
         scope=run_scope(tenant_id, policy, credentials, task),
         reconcile=_check_reconcile(reconcile),
-        lease=_check_lease(lease_seconds),
+        lease=None if lease_seconds is None else check_lease(lease_seconds),
         spend_cap=None if spend_cap is None else _tool_cap(spend_cap),
         call_id=_check_call_id(call_id),
         approval=_check_approval(approval, approval_when),
@@ -718,23 +727,6 @@ def _check_reconcile(reconcile: object) -> Callable[..., Any] | None:
     if not callable(reconcile):
         raise ValueError("reconcile must be a function that takes the tool's arguments")
     return reconcile
-
-
-def _check_lease(seconds: object) -> float | None:
-    """A lease as ``run(lease_seconds=)`` takes it: a finite number of seconds, zero or more."""
-
-    if seconds is None:
-        return None
-    if (
-        isinstance(seconds, bool)
-        or not isinstance(seconds, int | float)
-        or not math.isfinite(seconds)
-        or seconds < 0
-    ):
-        raise ValueError(
-            f"lease_seconds must be a finite number of seconds, zero or more, not {seconds!r}"
-        )
-    return float(seconds)
 
 
 def _wants_key(fn: Callable[..., Any]) -> bool:
@@ -1297,19 +1289,17 @@ class _ToolBase:
             return _priced(value, bill)[0]
         value, actual = _priced(value, bill)
         try:
-            stored = packed(
+            stored, lost = packed(
                 value,
                 self._encode,
                 f"{self._name} returned a value that is not JSON. "
                 "Pass encode and decode to durable_tool, or return a JSON value.",
             )
             # By value only, as a ``run()`` step's result is: provider keys, and inside a
-            # ``run()`` tool step the tenant's secrets. A result that held one is returned
-            # as the replay returns it, so every start sees the same value.
-            clean = scrub_result(stored, scope_secrets())
-            if clean != stored:
-                stored = clean
-                value = clean if self._decode is None else self._decode(clean)
+            # ``run()`` tool step the tenant's secrets.
+            stored = scrub_result(stored, scope_secrets())
+            if lost is not None:
+                lost = store_text(lost, scope_secrets(), MESSAGE_LIMIT)
         except Exception:
             bill_noted_failure(bill)
             release_tool(bill)
@@ -1326,6 +1316,9 @@ class _ToolBase:
             payload["attempts"] = attempts
         if started:
             payload["started_at"] = started
+        if lost is not None:
+            # The call ran, so it is stored and settled; the record says what JSON dropped.
+            payload["warning"] = lost
         if reconciled:
             # ``reconcile`` found the write an earlier call made, and the function was skipped.
             payload["reconciled"] = True
@@ -1346,10 +1339,14 @@ class _ToolBase:
             return self._replay(outrun)
         if attempts:
             _stamp_count(state.db(), key, self._name, attempts, status="done")
+        if lost is not None:
+            _log.warning("run %s: the result of %s: %s", state.run_id, self._name, lost)
         # A call that outlived the drain grace is stored and billed like any other, since the
         # provider was paid; the caller then stops, and the next worker replays the result.
         _refuse_past_grace(state)
-        return value
+        # What a replay returns, so every start goes on with the same value: the JSON that was
+        # stored, or what ``decode`` makes of it.
+        return self._replay(payload)
 
     def _fail(
         self,

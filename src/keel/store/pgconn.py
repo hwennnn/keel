@@ -106,7 +106,9 @@ def _env_seconds(name: str, default: float) -> float:
 
 
 def _ms(seconds: float) -> str:
-    return f"{math.ceil(seconds * 1000)}ms"
+    """``seconds`` as a Postgres timeout, which is at most 2**31 - 1 ms (24.8 days)."""
+
+    return f"{min(math.ceil(seconds * 1000), 2**31 - 1)}ms"
 
 
 def with_dead_peer(dsn: str) -> str:

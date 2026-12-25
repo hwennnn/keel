@@ -376,18 +376,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     print(f"store: {store}")
     print(f"first start: {go()}")
-    # the call, its arguments and id
-    (asked,) = pending_approvals(store, args.run_id)
-    approve(
-        store,
-        args.run_id,
-        APPROVAL,
-        by="sam",
-        request=asked["request"],
-        note="Reads well.",
-    )
-    print("sam approved the email")
-    print(f"second start: {go()}")
+    # each request has the call, its arguments and its id; a finished run has none
+    for asked in pending_approvals(store, args.run_id):
+        approve(
+            store,
+            args.run_id,
+            APPROVAL,
+            by="sam",
+            request=asked["request"],
+            note="Reads well",
+        )
+        print("sam approved the email")
+        print(f"second start: {go()}")
     print(f"real calls: {', '.join(systems.calls())}")
     print(f"emails in the outbox: {len(systems.rows('outbox'))}")
     print()

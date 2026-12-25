@@ -95,7 +95,21 @@ aside h2 { padding: 0 8px; }
   table.asks td:nth-child(2), table.stops td.why { grid-column: 1 / -1; grid-row: 2; }
   table.asks td:nth-child(3) { text-align: right; }
   table.stops tr { grid-template-columns: auto minmax(0, 1fr) auto; }
-  table.latest .small { display: block; } }
+  table.latest .small { display: block; }
+  table.runs thead { display: none; }
+  table.runs, table.runs tbody { display: block; }
+  table.runs tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px;
+    padding: 10px 0; border-bottom: 1px solid var(--line); }
+  table.runs tr:last-child { border-bottom: 0; }
+  table.runs td { padding: 0; border: 0; min-width: 0; overflow-wrap: anywhere; }
+  table.runs td:first-child { grid-column: 1 / -1; }
+  table.runs td.keep { grid-column: 1 / -1; grid-row: 3; white-space: normal; font-size: 12px; }
+  table.runs td.keep::before { content: "tenant "; color: var(--muted); }
+  table.runs td:last-child { grid-column: 1 / -1; grid-row: 4; text-align: left; font-size: 12px; }
+  table.runs td a > b { max-width: 100%; white-space: normal; overflow-wrap: anywhere; } }
+/* Between a phone and a wide window the run list scrolls in its card, not the page. */
+.wide { overflow-x: auto; }
+table.runs td.keep { white-space: normal; }
 .card .lead { margin: -4px 0 12px; }
 .card .foot { margin: 12px 0 0; }
 .ask code { font-weight: 600; }
