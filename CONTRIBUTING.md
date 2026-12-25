@@ -20,6 +20,14 @@ Use a fresh virtual environment for the checkout, so the editable
 install does not mix with another copy of the package:
 
 ```bash
+uv venv --seed
+uv pip install -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
+```
+
+[uv](https://docs.astral.sh/uv/) does this in a few seconds, and its environments share
+their files on disk. `--seed` puts pip in too. Without uv, pip takes about half a minute:
+
+```bash
 python -m venv .venv
 .venv/bin/pip install -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
 ```
@@ -34,7 +42,7 @@ The agent SDKs (`pydantic-ai`, `langgraph`, `openai-agents`) are optional.
 install its extra as well:
 
 ```bash
-.venv/bin/pip install -e ".[dev,serve,temporal,postgres,anthropic,otel,pydantic-ai,langgraph,openai-agents]"
+uv pip install -e ".[dev,serve,temporal,postgres,anthropic,otel,pydantic-ai,langgraph,openai-agents]"
 ```
 
 No API key is required. Tests and the examples use a scripted
