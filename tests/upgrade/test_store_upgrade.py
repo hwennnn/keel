@@ -38,7 +38,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 _SCENARIO = Path(__file__).with_name("scenario.py")
 
 # Every version on PyPI. The release checklist adds each one here once it is released.
-RELEASED = ("0.1.0", "0.1.1", "0.2.0", "0.3.0")
+RELEASED = ("0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.4.0")
 
 
 def _from_0_1(version: str) -> bool:
@@ -603,6 +603,51 @@ def test_the_old_version_goes_on_in_an_upgraded_store_and_its_spend_counts(
     assert keel.act("read", old) == old.read
     assert keel.act("spend", old)["later"]["status"] == "done"
     assert _holds_an_account_cap(old) == pytest.approx(before + 2 * CALL_COST)
+
+
+_CUSTOM_CALL = """
+import json, sys
+import openai
+from openai import _base_client
+from keel import wrap_openai
+
+sent = []
+call = {"id": "c1", "type": "custom", "custom": {"name": "sql", "input": "select 1"}}
+message = {"role": "assistant", "content": "Let me look.", "tool_calls": [call]}
+body = {
+    "id": "c", "object": "chat.completion", "created": 1, "model": "gpt-5-mini",
+    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": message}],
+    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+}
+lib = getattr(_base_client, "httpx2", None) or _base_client.httpx
+def answer(request):
+    sent.append(1)
+    return lib.Response(200, json=body)
+client = openai.OpenAI(
+    api_key="sk-test", http_client=lib.Client(transport=lib.MockTransport(answer))
+)
+asked = [{"role": "user", "content": "hi"}]
+with wrap_openai(client, store=sys.argv[1], spend_cap=1.0, run_id="r") as wrapped:
+    reply = wrapped.chat.completions.create(model="gpt-5-mini", messages=asked)
+same = reply.model_dump(mode="json", exclude_none=True, warnings=False) == body
+print(json.dumps({"as sent": same, "calls": len(sent)}))
+"""
+
+
+@_needs_pypi
+@pytest.mark.parametrize("version", ["0.2.0", "0.3.0", "0.4.0"])
+def test_after_a_rollback_a_custom_tool_call_is_replayed_as_openai_sent_it(
+    version: str, released, tmp_path: Path
+) -> None:
+    """Those versions raise on such a reply when it is new. One this version stored they read."""
+
+    store = str(tmp_path / "s.sqlite")
+    found = []
+    for keel in (CHECKOUT, released(version)):
+        ran = keel.run("-c", _CUSTOM_CALL, store)
+        assert ran.returncode == 0, ran.stderr
+        found.append(json.loads(ran.stdout))
+    assert found == [{"as sent": True, "calls": 1}, {"as sent": True, "calls": 0}]
 
 
 @pytest.fixture

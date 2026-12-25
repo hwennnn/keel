@@ -255,20 +255,24 @@ def rates_for(
     input_tokens: int,
     env: Mapping[str, str] | None = None,
 ) -> tuple[float, float]:
-    """Input and output dollars per million tokens for this request."""
+    """Input and output dollars per million tokens for this request.
 
-    if env is not None:
-        raw_in = env.get("KEEL_PRICE_IN_PER_MTOK", "").strip()
-        raw_out = env.get("KEEL_PRICE_OUT_PER_MTOK", "").strip()
-        if raw_in or raw_out:
-            if not raw_in or not raw_out:
-                raise UnknownPrice(
-                    "Set both KEEL_PRICE_IN_PER_MTOK and KEEL_PRICE_OUT_PER_MTOK, or neither."
-                )
-            return (
-                _env_rate("KEEL_PRICE_IN_PER_MTOK", raw_in),
-                _env_rate("KEEL_PRICE_OUT_PER_MTOK", raw_out),
+    ``env`` defaults to ``os.environ``, as in ``require_price``: a price that lets a call pass
+    there is the price it is charged at.
+    """
+
+    source = os.environ if env is None else env
+    raw_in = source.get("KEEL_PRICE_IN_PER_MTOK", "").strip()
+    raw_out = source.get("KEEL_PRICE_OUT_PER_MTOK", "").strip()
+    if raw_in or raw_out:
+        if not raw_in or not raw_out:
+            raise UnknownPrice(
+                "Set both KEEL_PRICE_IN_PER_MTOK and KEEL_PRICE_OUT_PER_MTOK, or neither."
             )
+        return (
+            _env_rate("KEEL_PRICE_IN_PER_MTOK", raw_in),
+            _env_rate("KEEL_PRICE_OUT_PER_MTOK", raw_out),
+        )
     listed = table_id(model)
     if listed is None:
         return _UNKNOWN

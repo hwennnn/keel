@@ -72,8 +72,9 @@ a real provider's model and the SDKs' own session resume are not covered.
   (`KEEL_DRAIN_SECONDS`). A call that returns after the grace is still stored and billed, and
   the next worker replays it. Once the grace is over no `durable_tool` call starts: it raises
   `Drained`, calls nothing and reserves nothing.
-- A tool function that noted a cost with `note_tool_cost` and then failed is billed that cost,
-  on a row keyed `{step}#billed`.
+- A tool function that noted a cost with `note_tool_cost` and then failed, or asked for a wait
+  or an approval, is billed that cost, on a row keyed `{step}#billed`
+  (`tests/money/test_holds.py::test_a_cost_noted_before_a_wait_is_billed_on_every_start_that_spent_it`).
 
 Limits:
 
@@ -243,8 +244,15 @@ Limits:
   (`tests/run/test_retry_from.py::test_an_approval_keeps_its_decision_when_every_step_behind_it_is_kept`).
 - `durable_tool(approval=)` and `wait_for_approval` in a loop ask once per call, and bind the
   decision to the exact arguments the call runs with, defaults filled in. A value with no exact
-  form is refused before anything is asked. The arguments are stored as the call runs with
-  them, less the secrets Keel knows.
+  form is refused before anything is asked. A value its own type leaves out or changes
+  (pydantic's `exclude=True`, a subclass's fields, a serializer) is covered too: the approver
+  sees its name, not its value, and the store keeps only a hash
+  (`tests/tools/test_hidden_fields.py::test_an_approval_holds_for_a_value_its_type_hides`).
+  The request lists each by place in `hidden`, apart from the arguments, so text in an
+  argument cannot pass for one (`::test_every_view_names_the_marks_that_are_real`).
+  Not covered: an attribute that is not a field, such as a private one, and what a serializer
+  leaves out of a class Keel cannot write, which the request says at that value. The arguments are stored as the call runs with them,
+  less the secrets Keel knows.
 - The approval view (`pending_approvals`, `keel runs show`, `waiting_on` in
   `GET /runs/<id>`, the run page's approval panel) shows the arguments as the call will run
   them, less exact registered secrets and whole tokens of a known credential format. It parses

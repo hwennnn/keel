@@ -758,19 +758,30 @@ class ApprovedForOtherArguments(StepMismatch):
     between starts: they were read fresh (the time, a database, a list fetched again) instead
     of from a stored step, or new code was deployed while the run waited. A call that differs
     only in a default, or in the earlier steps' outputs a tool step reads, is asked again
-    instead (``check_asked_arguments``).
+    instead (``check_asked_arguments``). ``hidden`` names the values the approver was told of
+    and not shown, when only one of those can have changed.
     """
 
-    def __init__(self, run_id: str, name: str) -> None:
+    def __init__(self, run_id: str, name: str, hidden: Sequence[str] = ()) -> None:
         self.run_id = run_id
         self.step = name
         self.billed = False
+        self.hidden = tuple(hidden)
+        why = (
+            "The arguments the approver saw are in the run report. Keep a call's arguments the "
+            "same from one start to the next, or start a new run."
+        )
+        if hidden:
+            why = (
+                f"What the approver was shown is the same, so a hidden value changed: "
+                f"{'; '.join(hidden)}. If it is new on each start (a default_factory, a rotated "
+                "token), pass a fixed value or leave it out of the tool's arguments, or start a "
+                "new run."
+            )
         KeelError.__init__(
             self,
             f"run {run_id} approval {name} was asked for this call with other arguments, and "
-            "the decision stands for those. The call was not run. The arguments the approver "
-            "saw are in the run report. Keep a call's arguments the same from one start to the "
-            "next, or start a new run.",
+            f"the decision stands for those. The call was not run. {why}",
         )
 
 

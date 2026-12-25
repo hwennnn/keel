@@ -420,8 +420,8 @@ class ToolRunScope:
             beat.stop()
         tool_run.reset(token)
         self._tool_token = None
-        end_work()
         if self._tool_pid == os.getpid():
+            end_work()
             self._tool_held.close()
 
     async def __aenter__(self) -> Self:
