@@ -1,7 +1,7 @@
 """Cut the suite into parts that take the same time, for ``KEEL_TEST_SHARD`` in ci.yml.
 
 ``tests/seconds.json`` has the seconds each test file took on a CI runner, and each test that
-took half a second or more. ``scripts/test_seconds.py`` writes it from the logs of a CI run. It
+took a second or more. ``scripts/test_seconds.py`` writes it from the logs of a CI run. It
 only says where a test runs, never whether: a file or a test it does not name is run too.
 
 A shard opens only its own files, since reading all of them takes a worker 10 to 20 seconds. A

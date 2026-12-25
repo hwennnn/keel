@@ -61,7 +61,7 @@ jobs:
         run: timeout 60 sh -c 'until docker exec pg pg_isready -q -h 127.0.0.1; do sleep 0.3; done'
       # Each worker installs the released versions it needs, a second or two each.
       - name: Test
-        run: pytest -n 4 --dist worksteal -m upgrade tests/upgrade
+        run: pytest -n 4 --dist worksteal -m upgrade tests/upgrade --durations=0 --durations-min=0.03
         env:
           KEEL_TEST_SHARD: ${{ matrix.shard }}
           KEEL_TEST_UPGRADE: "1"
