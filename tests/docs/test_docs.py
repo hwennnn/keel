@@ -365,7 +365,7 @@ def test_every_shard_of_a_sharded_job_runs() -> None:
         for name, block in _jobs(workflow).items()
         if "matrix.shard" in block
     ]
-    assert [name for _, name, _ in sharded] == ["postgres", "test", "upgrade", "pages"]
+    assert [name for _, name, _ in sharded] == ["postgres", "test", "pages"]
     for _, name, listed in sharded:
         assert listed == [f"{n}/{len(listed)}" for n in range(1, len(listed) + 1)], name
 
@@ -454,7 +454,7 @@ def test_lint_runs_once_and_no_job_waits_for_another() -> None:
             _UPGRADE,
             "upgrade",
             "3.12",
-            ["-m upgrade tests/upgrade", 'KEEL_TEST_UPGRADE: "1"'],
+            ['-m upgrade -k "${{ matrix.version }}" tests/upgrade', 'KEEL_TEST_UPGRADE: "1"'],
         ),
         (_LOWEST, "lowest", "3.11", ["--resolution lowest-direct", "tests/docs"]),
     ],

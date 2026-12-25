@@ -1,7 +1,8 @@
 name: upgrade
 
 # Continues stores written by the released versions of Keel, installed from PyPI, with this
-# checkout's code, on SQLite and Postgres, in four shards. It runs only when the store,
+# checkout's code, on SQLite and Postgres: one job for each version, which writes its
+# stores once. It runs only when the store,
 # the test or the dependencies change, so it has a workflow of its own: ci.yml's jobs share
 # one path list. The manual trigger is for the release checklist, docs/RELEASING.md.
 on:
@@ -37,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/4", "2/4", "3/4", "4/4"]
+        version: ["0.1.0", "0.1.1", "0.2.0", "0.3.0"]
     steps:
       # In the background and in memory: it is up when the install is done. A service container
       # holds the job up for 13 seconds.
@@ -59,10 +60,9 @@ jobs:
           uv pip install --system -e ".[dev,postgres,openai]"
       - name: Postgres is ready
         run: timeout 60 sh -c 'until docker exec pg pg_isready -q -h 127.0.0.1; do sleep 0.3; done'
-      # Each worker installs the released versions it needs, a second or two each.
+      # tests/upgrade holds that this list is the versions it knows and each test names one.
       - name: Test
-        run: pytest -n 4 --dist worksteal -m upgrade tests/upgrade --durations=0 --durations-min=0.03
+        run: pytest -n 4 --dist worksteal -m upgrade -k "${{ matrix.version }}" tests/upgrade
         env:
-          KEEL_TEST_SHARD: ${{ matrix.shard }}
           KEEL_TEST_UPGRADE: "1"
           KEEL_TEST_POSTGRES: postgresql://postgres@localhost:5432/postgres

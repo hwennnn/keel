@@ -253,6 +253,17 @@ def old_0_1(old: Case) -> Case:
     return old
 
 
+def test_upgrade_yml_has_a_job_for_each_version_and_each_test_runs_in_one() -> None:
+    workflow = (_ROOT / ".github" / "workflows" / "upgrade.yml").read_text(encoding="utf-8")
+    (listed,) = (line for line in workflow.splitlines() if line.startswith("        version: ["))
+    assert tuple(json.loads(listed.partition(": ")[2])) == RELEASED
+    collect = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-m", "upgrade", __file__]
+    found = subprocess.run(collect, cwd=_ROOT, capture_output=True, text=True, timeout=60).stdout
+    tests = [line for line in found.splitlines() if "::" in line]
+    assert len(tests) > 100
+    assert [test for test in tests if sum(version in test for version in RELEASED) != 1] == []
+
+
 @_needs_pypi
 def test_every_run_reads_the_same_status_spend_and_waits(old: Case) -> None:
     assert {run: found["status"] for run, found in old.read.items()} == _RUNS

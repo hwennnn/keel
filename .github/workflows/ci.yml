@@ -114,7 +114,7 @@ jobs:
       # Four workers, on a runner with four cores. worksteal hands a worker that ran out of
       # tests the ones queued behind another's slow test.
       - name: Test
-        run: pytest -n 4 --dist worksteal --durations=0 --durations-min=0.03
+        run: pytest -n 4 --dist worksteal --durations=0 --durations-min=0.01
         env:
           KEEL_TEST_SHARD: ${{ matrix.shard }}
           KEEL_TEST_POSTGRES: postgresql://postgres@localhost:5432/postgres
@@ -142,7 +142,7 @@ jobs:
           pip install uv
           uv pip install --system -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
       - name: Test
-        run: pytest -n 4 --dist worksteal --durations=0 --durations-min=0.03
+        run: pytest -n 4 --dist worksteal --durations=0 --durations-min=0.01
         env:
           KEEL_TEST_SHARD: ${{ matrix.shard }}
 
