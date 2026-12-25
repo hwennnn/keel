@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from datetime import datetime
@@ -861,7 +862,8 @@ def test_a_task_function_gets_the_tenant_its_run_was_started_for(tmp_path: Path)
 
 def test_a_store_with_no_tables_yet_starts_a_task_function(tmp_path: Path) -> None:
     store = str(tmp_path / "bare.sqlite")
-    sqlite3.connect(store).execute("VACUUM")
+    with contextlib.closing(sqlite3.connect(store)) as db:
+        db.execute("VACUUM")
     call = serve.Call(store=store, run_id="r1", input={}, spend_cap=1.0, account_cap=None)
     assert call_task(lambda given: _app(store).run(given.run_id), call).status == "done"
 
@@ -985,7 +987,7 @@ def test_a_statement_the_store_does_not_know_ends_the_run(
     store, run_id = store_case(tmp_path, "sqlite", "unknown")
 
     def wrong(task: Any, call: Any) -> Any:
-        with sqlite3.connect(":memory:") as db:
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
             db.execute("SELECT nothing FROM nowhere")
 
     monkeypatch.setattr(serve, "call_task", wrong)
