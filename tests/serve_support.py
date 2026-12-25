@@ -21,10 +21,12 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
+import pytest
 from tests.serve_tasks import DemoService as Service
 
 import keel.serve.app as serve
 from keel.runtime.drain import clear_drain
+from keel.serve.cli import main as serve_main
 
 _APP = ("--app", "tests.serve_tasks:TASKS")
 
@@ -113,9 +115,6 @@ _HOOKED = Path(__file__).resolve().parent / "hooked.py"
 _NOT_HELD = serve._claims_held
 
 
-_HELD: dict[str, Path] = {}
-
-
 def _until_file(gate: Path | str):
     path = Path(gate)
     return lambda: not path.is_file()
@@ -125,10 +124,8 @@ def _hold_claims(gate: Path | str | None) -> None:
     """Hold queue claims in this process until ``gate`` is a file; ``None`` lets them run."""
 
     if gate is None:
-        _HELD.pop("gate", None)
         serve._claims_held = _NOT_HELD
         return
-    _HELD["gate"] = Path(gate)
     serve._claims_held = _until_file(gate)
 
 
@@ -222,6 +219,24 @@ def _serve_cli(
         env=env or _serve_env(),
         cwd=cwd,
     )
+
+
+def _serve_refuses(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], *args: str
+) -> str:
+    """What ``keel serve`` with ``args`` says on stderr when it refuses to start, in this
+    process. One that would go on to listen fails here instead of serving."""
+
+    def bind(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError(f"keel serve went on to listen: {args}")
+
+    monkeypatch.setattr("keel.serve.handler.bind", bind)
+    monkeypatch.delenv("KEEL_SERVE_TOKEN", raising=False)
+    capfd.readouterr()
+    assert serve_main(list(args)) == 1, args
+    shown = capfd.readouterr()
+    assert "keel serve http://" not in shown.out
+    return shown.err
 
 
 @contextlib.contextmanager

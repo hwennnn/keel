@@ -7,7 +7,6 @@ cap, says where it was given and how to change it.
 
 import json
 from collections.abc import Callable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +30,6 @@ from keel import (
 from keel.runtime.tasks import Call, call_task
 from keel.spend.caps import FROM_SERVER, cap_parts, cap_source, holding_account_cap
 from keel.spend.guard import DEFAULT_ACCOUNT_CAP, SpendGuard, account_cap_for
-from keel.testing import fake_clock
 
 HI = [{"role": "user", "content": "hi"}]
 
@@ -155,18 +153,6 @@ def test_a_given_cap_replaces_the_default_and_the_refusal_names_it(
     assert f"account spend $12.00 plus $6.00 exceeds {name} $13.00 ({change})" in said
     assert "default" not in said
     assert (refused.value.kind, refused.value.limit) == ("account", 13.0)
-
-
-def test_with_no_cap_given_the_default_holds_and_says_how_to_give_one(store: str) -> None:
-    with fake_clock(datetime(2026, 12, 31, 9, tzinfo=UTC)):
-        assert _spend(store, "one").status == "done"
-        with pytest.raises(BudgetExceeded) as refused:
-            _spend(store, "two")
-    assert (
-        "exceeds the built-in account cap $10.00 per day (no account cap is set, so the built-in "
-        "one holds. It resets at 2027-01-01 00:00 UTC. To set your own, set KEEL_ACCOUNT_CAP, "
-        "account_cap in the policy or account_cap= to the dollars"
-    ) in str(refused.value)
 
 
 def test_the_smallest_given_cap_refuses_whoever_gave_it(

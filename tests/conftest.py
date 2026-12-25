@@ -27,35 +27,26 @@ class _BlockedClient:
 _SESSION_DB_PREFIX = "keel_test_"
 
 
-def reset_shared_postgres_spend(dsn: str | None = None) -> None:
+def reset_shared_postgres_spend() -> None:
     """Delete spend rows in the database this test session created.
 
     The account cap sums every non-released row in that database, so a
-    charge left by one test would refuse a later one. Only the
-    ``keel`` schema's ``spend`` table is
-    cleared, and only in a database named ``keel_test_*``.
+    charge left by one test would refuse a later one. Only ``keel.spend`` is cleared, and only
+    in a database named ``keel_test_*``.
     """
 
-    if dsn is None:
-        dsn = os.environ.get("KEEL_TEST_POSTGRES", "").strip()
+    dsn = os.environ.get("KEEL_TEST_POSTGRES", "").strip()
     if not dsn:
         return
     import psycopg
-    from psycopg import sql
 
     with psycopg.connect(dsn, autocommit=True, connect_timeout=2) as conn:
         (name,) = conn.execute("SELECT current_database()").fetchone()
         if not str(name).startswith(_SESSION_DB_PREFIX):
             raise RuntimeError(f"refusing to clear spend in {name!r}: not a session test database")
-        tables = conn.execute(
-            """
-            SELECT table_name FROM information_schema.tables
-            WHERE table_type = 'BASE TABLE' AND table_schema = 'keel'
-              AND right(table_name, 5) = 'spend'
-            """
-        ).fetchall()
-        for (table,) in tables:
-            conn.execute(sql.SQL("DELETE FROM keel.{}").format(sql.Identifier(table)))
+        (table,) = conn.execute("SELECT to_regclass('keel.spend')").fetchone()
+        if table is not None:
+            conn.execute("DELETE FROM keel.spend")
 
 
 @pytest.fixture(scope="session", autouse=True)

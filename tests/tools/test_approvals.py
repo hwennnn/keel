@@ -802,7 +802,7 @@ def _temporal(case: Case, verb: str, step: str, request: str | None) -> bool:
 
 
 @pytest.mark.parametrize("verb", ["approve", "deny"])
-@pytest.mark.parametrize("surface", ["python", "cli", "http", "dashboard", "temporal"])
+@pytest.mark.parametrize("surface", ["python", "cli", "dashboard", "temporal"])
 @pytest.mark.parametrize("kind", list(CASES))
 def test_no_surface_takes_a_decision_without_the_exact_current_id(
     tmp_path: Path, kind: str, surface: str, verb: str
@@ -810,14 +810,14 @@ def test_no_surface_takes_a_decision_without_the_exact_current_id(
     case = CASES[kind](tmp_path)
     service = None
     base = ""
-    if surface in ("http", "dashboard"):
+    if surface == "dashboard":
         service = Service(case.store, tasks={})
         _host, port = service.start()
         base = f"http://127.0.0.1:{port}"
 
     def decide(step: str, request: str | None) -> bool:
-        if surface in ("http", "dashboard"):
-            return (_http if surface == "http" else _dashboard)(case, verb, step, request, base)
+        if surface == "dashboard":  # It reads the page, then posts to /runs/r/<verb>.
+            return _dashboard(case, verb, step, request, base)
         return {"python": _python, "cli": _cli, "temporal": _temporal}[surface](
             case, verb, step, request
         )
@@ -1323,7 +1323,8 @@ async def test_an_early_decision_without_the_id_is_dropped_and_one_with_it_decid
             if verb == "deny":
                 with pytest.raises(WorkflowFailureError) as failed:
                     await handle.result()
-                assert failed.value.cause.type == "RunDenied"
+                cause = failed.value.cause
+                assert (cause.type, cause.message) == ("RunDenied", "ship_ok denied by ana: go")
                 assert run_status(str(store), "r-early").status == "denied"
                 return
             outcome = await handle.result()

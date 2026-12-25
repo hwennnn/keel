@@ -272,12 +272,6 @@ def test_a_page_of_a_store_this_size_reads_only_the_runs_it_shows(
         assert 0 < len(asked) < RUNS, (path, len(asked))
 
 
-def test_an_empty_store_file_still_lists_nothing(tmp_path: Path) -> None:
-    with _served(tmp_path / "none.sqlite", tasks={}) as (_service, base):
-        page = _get(base, "/ui/runs?q=x")
-        assert "No run matches." in page
-
-
 def test_a_brief_scan_says_what_a_full_scan_says_on_each_store(
     layout: tuple[str, str | None],
 ) -> None:

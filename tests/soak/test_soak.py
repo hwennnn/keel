@@ -4,8 +4,10 @@ invariant of its audit can fail."""
 
 from __future__ import annotations
 
+import copy
 import json
 import os
+import shutil
 import signal as signals
 import sqlite3
 import subprocess
@@ -105,6 +107,35 @@ def _finished(tmp_path: Path) -> Evidence:
         _finish(store, external, record)
         records.append(record)
     return _evidence(store, external, records)
+
+
+@pytest.fixture(scope="module")
+def _made() -> list[Evidence]:
+    return []
+
+
+@pytest.fixture
+def finished(_made: list[Evidence], tmp_path_factory: pytest.TempPathFactory) -> Evidence:
+    """Clean evidence, made once: a test takes its own copy with ``_copy``.
+
+    The first test makes it, and not the module's setup, which runs before ``conftest.py`` has
+    cleared the operator's settings.
+    """
+
+    if not _made:
+        _made.append(_finished(tmp_path_factory.mktemp("finished")))
+    return _made[0]
+
+
+def _copy(finished: Evidence, folder: Path) -> Evidence:
+    shutil.copytree(Path(finished.store).parent, folder)
+    return replace(
+        finished,
+        store=str(folder / "store.sqlite"),
+        external=External(folder / "external.sqlite"),
+        runs=copy.deepcopy(finished.runs),
+        actions=[],
+    )
 
 
 def _finish(store: str, external: External, record: RunRecord) -> None:
@@ -376,16 +407,19 @@ _TAMPERS = [
 ]
 
 
-def test_the_audit_passes_runs_that_finished_cleanly(tmp_path: Path) -> None:
-    checks, hits = audit(_finished(tmp_path))
+def test_the_audit_passes_runs_that_finished_cleanly(finished: Evidence, tmp_path: Path) -> None:
+    # The copy, as the broken ones are: what fails there is the break, not the copying.
+    checks, hits = audit(_copy(finished, tmp_path / "copy"))
 
     assert [(check.name, check.problems) for check in checks if not check.ok] == []
     assert hits["died_in_a_call"] == 0
 
 
 @pytest.mark.parametrize(("name", "tamper"), _TAMPERS, ids=[name for name, _ in _TAMPERS])
-def test_each_invariant_fails_when_its_evidence_is_broken(tmp_path: Path, name, tamper) -> None:
-    checks, _ = audit(tamper(_finished(tmp_path)))
+def test_each_invariant_fails_when_its_evidence_is_broken(
+    finished: Evidence, tmp_path: Path, name, tamper
+) -> None:
+    checks, _ = audit(tamper(_copy(finished, tmp_path / "copy")))
 
     failed = {check.name: check.problems for check in checks if not check.ok}
     assert name.partition("-")[0] in failed, failed

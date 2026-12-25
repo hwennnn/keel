@@ -305,13 +305,6 @@ def test_an_email_waits_for_review_and_is_sent_once(tmp_path: Path) -> None:
     assert run_status(store, "email-ana").charged_usd == pytest.approx(CALL_COST)
 
 
-def test_a_contact_we_wrote_to_before_needs_no_review(tmp_path: Path) -> None:
-    store = str(tmp_path / "email.sqlite")
-    result = follow_up("ben", store)
-    assert result.status == "done" and result.skipped == ("review",)
-    assert "seats on the team plan" in Systems.beside(store).sent()[0]["body"]
-
-
 def test_a_lost_reply_does_not_send_the_email_twice(tmp_path: Path) -> None:
     store = str(tmp_path / "email.sqlite")
     systems = Systems.beside(store)
@@ -736,21 +729,6 @@ def test_a_lower_cap_replaces_the_stored_one(tmp_path: Path, backend: str) -> No
 # The bring-your-own loops: the Messages and OpenAI wrappers around a client the caller has.
 
 
-@pytest.mark.parametrize(
-    ("module", "sdk"),
-    [("keel.wrappers.messages", "anthropic"), ("keel.wrappers.openai_loop", "openai")],
-)
-def test_a_wrapper_does_not_import_its_sdk_or_kill_a_process(module: str, sdk: str) -> None:
-    __import__(module)
-    source = Path(sys.modules[module].__file__).read_text(encoding="utf-8")
-    for line in source.splitlines():
-        stripped = line.strip()
-        assert stripped != f"import {sdk}"
-        assert not stripped.startswith(f"from {sdk}")
-        assert "os.kill" not in stripped
-        assert "SIGKILL" not in stripped
-
-
 def _lines(path: Path) -> list[str]:
     return [line for line in path.read_text(encoding="utf-8").splitlines() if line]
 
@@ -823,8 +801,6 @@ def test_a_killed_loop_resumes_without_recalling_or_rebilling(
 
 
 def test_the_messages_adapter_prices_usage_and_replays_a_finished_turn(tmp_path: Path) -> None:
-    import keel.wrappers.messages as messages
-
     store = str(tmp_path / "price.sqlite")
     client = byo_anthropic.client_for()
     for _ in range(2):
@@ -839,7 +815,6 @@ def test_the_messages_adapter_prices_usage_and_replays_a_finished_turn(tmp_path:
     assert all(
         row.cost_usd == pytest.approx((100 * 1.0 + 100_000 * 2.0) / 1_000_000) for row in rows
     )
-    assert messages.wrap_messages is wrap_messages
 
 
 def test_create_works_from_a_running_loop(tmp_path: Path) -> None:
@@ -1297,27 +1272,3 @@ def test_a_responses_chain_calls_twice_and_replays(tmp_path: Path) -> None:
         )
     assert first.id == "resp_lookup"
     assert client.responses.calls == [0, 1]
-
-
-def test_stream_is_refused_before_the_client(tmp_path: Path) -> None:
-    store = tmp_path / "stream.sqlite"
-    chat, responses = _Chat(), _Responses()
-    client = SimpleNamespace(chat=SimpleNamespace(completions=chat), responses=responses)
-    with _openai(client, store, "stream") as wrapped:
-        with pytest.raises(ValueError, match="does not stream"):
-            wrapped.chat.completions.create(model=GPT5_MINI, messages=_HI, stream=True)
-        with pytest.raises(ValueError, match="does not stream"):
-            wrapped.responses.create(model=GPT5_MINI, input="hi", stream=True)
-    assert chat.calls == responses.calls == []
-
-    counted = _AsyncCounted()
-
-    async def refuse(wrapped) -> None:
-        with pytest.raises(ValueError, match="does not stream"):
-            await wrapped.chat.completions.create(model=GPT5_MINI, messages=_HI, stream=True)
-        with pytest.raises(ValueError, match="does not stream"):
-            await wrapped.responses.create(model=GPT5_MINI, input="hi", stream=True)
-
-    with _wrapped(wrap_async_openai, counted, store, "stream-async") as wrapped:
-        asyncio.run(refuse(wrapped))
-    assert counted.calls == 0

@@ -101,7 +101,7 @@ Limits:
   checked again, so a resumed run needs only the grants of the steps it has left, and a grant
   taken away while a run waits refuses the next start.
 - A denial sticks. It stays after the allow list grows, until `retry_from` opens the step again
-  (`tests/tools/test_permissions.py::test_a_denial_stays_denied_after_the_allow_list_grows`).
+  (`tests/tools/test_permissions.py::test_a_stored_denial_refuses_the_start_until_the_step_is_retried`).
 - The operator's lists only narrow. A policy passed in code cannot widen `KEEL_TOOL_ALLOW`.
   `keel serve` answers a refusal with `403`, and under `keel.temporal` the workflow fails and
   the tool never runs.

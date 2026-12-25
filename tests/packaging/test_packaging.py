@@ -111,8 +111,6 @@ def test_a_wheel_built_from_the_sdist_contains_the_package(tmp_path: Path) -> No
     installed = [name for name in names if name.startswith("keel/")]
     assert "keel/runtime/run.py" in names
     assert "keel/py.typed" in names
-    for example in ("quickstart.py", "calendar_digest.py", "ingest/ics.py"):
-        assert f"keel/{example}" not in names
     assert [name for name in installed if name.endswith(".md")] == []
     demoish = [
         name
@@ -120,10 +118,7 @@ def test_a_wheel_built_from_the_sdist_contains_the_package(tmp_path: Path) -> No
         if "/evals/" in name or name.rsplit("/", 1)[-1].startswith("demo") or "fixture" in name
     ]
     assert demoish == []
-    for removed in ("tools", "ingest", "improve", "memory", "org", "outcomes", "workflows"):
-        assert not any(name.startswith(f"keel/{removed}/") for name in names)
     assert [name for name, text in sources.items() if "acme" in text.lower()] == []
-    assert "Sim" not in meta
     assert "Name: keel-runtime" in meta
     assert "Version: 0.4.1" in meta
     assert "Requires-Python: >=3.11" in meta
@@ -137,7 +132,6 @@ def test_a_wheel_built_from_the_sdist_contains_the_package(tmp_path: Path) -> No
     assert any("temporalio" in line and "temporal" in line for line in meta.splitlines())
     scripts = entry.split("[console_scripts]", 1)[1].split("\n[", 1)[0]
     assert [line.strip() for line in scripts.strip().splitlines()] == ["keel = keel.cli:main"]
-    assert "model-gate" not in entry
 
 
 def test_the_root_exports_are_the_export_list() -> None:

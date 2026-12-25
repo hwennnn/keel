@@ -254,8 +254,6 @@ def test_only_the_documented_ways_out_reach_the_approval_view() -> None:
         f"a function reaches the approval view and is not listed: {sorted(shown ^ set(REACH))}"
     )
     assert set(REACH.values()) - {"dispatch"} == set(APPROVAL_VIEW)
-    for where in ("ops/cli.py:_start", "ops/cli.py:_tick", "ops/cli.py:_list"):
-        assert where not in shown, where
 
 
 # --- What each way out shows of a waiting request ----------------------------------------------

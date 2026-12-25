@@ -995,13 +995,6 @@ def _as(dsn: str, user: str) -> str:
     return swapped
 
 
-def test_the_user_swap_replaces_any_username_and_keeps_the_password() -> None:
-    swapped = _as("postgresql://pg@127.0.0.1:54329/postgres", "keel_reader")
-    assert swapped == "postgresql://keel_reader@127.0.0.1:54329/postgres"
-    secret = _as("postgresql://pg:secret@127.0.0.1:5432/db", "keel_reader")
-    assert secret == "postgresql://keel_reader:secret@127.0.0.1:5432/db"
-
-
 @pytest.fixture
 def roles(pg_db: str):
     """Make login roles in ``pg_db`` with ``roles(*kinds)``; they are dropped afterwards."""

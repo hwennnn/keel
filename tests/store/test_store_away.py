@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.chaos_run import expire_leases
 
 from keel import (
     KeelError,
@@ -413,7 +414,7 @@ def test_a_store_locked_past_the_wait_fails_the_step_and_the_next_start_reconcil
     assert run_status(store, "mail-1").status != "done"
 
     # The step's lease is its worker's until it runs out, as after a crash.
-    time.sleep(1.2)
+    expire_leases(store, "mail-1")
     step, tool = _write_step(calls, found, lambda: None)
     result = _start(store, step, tool, lease=1.0)
     assert result.status == "done"

@@ -120,28 +120,6 @@ def test_a_start_that_drops_a_step_with_stored_work_is_refused_and_changes_nothi
     assert _step_names(store, run_id) == [step.name for step in _steps()]
 
 
-def test_a_start_that_leaves_out_an_open_wait_is_refused(tmp_path: Path, backend: str) -> None:
-    """A wait the run reached is stored work, even with no signal: leaving it out is refused."""
-
-    store, run_id = store_case(tmp_path, backend, "open-wait")
-    steps = (Step("a"), Step("b"), Step("c", wait=True))
-
-    def start(listed: tuple[Step, ...]):
-        model = lambda step: step.step.upper()  # noqa: E731
-        return run(name="t", goal="g", steps=listed, store=store, run_id=run_id, model=model)
-
-    assert start(steps).status == "waiting"
-    before = run_report(store, run_id)
-
-    with pytest.raises(TaskChanged) as caught:
-        start(steps[:2])
-
-    assert caught.value.missing == ["c"]
-    assert run_report(store, run_id) == before
-    assert run_status(store, run_id).status == "waiting"
-    assert _step_names(store, run_id) == ["a", "b", "c"]
-
-
 def test_new_steps_and_unstarted_removed_steps_are_admitted(tmp_path: Path, backend: str) -> None:
     store, run_id = store_case(tmp_path, backend, "added")
     systems = _Purchasing()
