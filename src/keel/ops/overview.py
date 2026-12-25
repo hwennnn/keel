@@ -181,7 +181,7 @@ def scan(
 
     ``limit`` keeps only that many runs, the ones with the newest activity; ``Scan.total``
     still counts them all. ``brief=True`` reads the store in a few statements for all runs
-    instead of several for each (``RunLine.brief``), which is what a page over a store of
+    instead of a few for each hundred (``RunLine.brief``), which is what a page over a store of
     thousands of runs needs: it then calls ``detail`` for the lines it shows.
     """
 

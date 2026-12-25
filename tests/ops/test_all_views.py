@@ -12,12 +12,13 @@ import pytest
 from keel import RunSuspended, Step, list_runs, run
 from keel import signal as send_signal
 from keel.ops.actions import cancel_run
-from keel.ops.all_views import all_views
+from keel.ops.all_views import all_views, views_of
 from keel.ops.overview import brief_lines, run_lines
 from keel.ops.pause import pause_run
-from keel.ops.readmodel import all_run_ids
+from keel.ops.readmodel import all_run_ids, run_money, run_outcome, waiting_on_listed
 from keel.ops.tick import ready_runs
 from keel.runtime.control import stored_task, view_run
+from keel.runtime.status import run_totals
 from keel.store.db import Store
 from keel.store.readonly import open_readonly
 from keel.testing import fake_clock
@@ -131,6 +132,45 @@ def test_every_run_has_the_view_it_has_when_read_alone(shapes: tuple[str, str | 
     }
     assert found["asks"].waits["asks:wait:review:0"]["approval"]
     assert found["tenant-paused"].view.paused and found["paused"].view.paused
+
+
+def test_a_line_read_with_others_is_the_line_read_alone(
+    shapes: tuple[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``run_lines`` reads a hundred runs together, and says of each what the readers of one
+    run say, a run with child runs too."""
+
+    store, schema = shapes
+    with closing(Store(store, schema=schema)) as opened, opened.transaction() as conn:
+        for child, parent in (("done_2", "done-1"), ("holds", "done_2")):
+            conn.execute(
+                "INSERT INTO run_parent(run_id, parent_run_id) VALUES (?, ?)", (child, parent)
+            )
+    with open_readonly(store, schema=schema) as reader:
+        ids = all_run_ids(reader)
+        everything = all_views(reader)
+        assert views_of(reader, ids[::2]) == {run: everything[run] for run in ids[::2]}
+        assert views_of(reader, []) == {} and views_of(reader, ["gone"])["gone"].view.status is None
+        lines = run_lines(reader, [*ids, "gone"])
+        for run_id, line in zip([*ids, "gone"], lines, strict=True):
+            money, status = run_money(reader, run_id), run_outcome(reader, run_id)
+            task = stored_task(reader, run_id)
+            assert (line.run_id, line.status) == (run_id, status.status or "")
+            assert (line.task, line.tenant, line.input) == (
+                task["name"],
+                task["tenant"],
+                task["input"],
+            )
+            assert (line.reserved_usd, line.settled_usd, line.spend_cap) == money
+            assert line.totals == run_totals(reader, run_id)
+            assert line.waiting_on == waiting_on_listed(reader, run_id)
+            assert line.paused == view_run(reader, run_id).paused
+        found = {line.run_id: line for line in lines}
+        assert found["done-1"].totals.child_runs == 2 and found["asks"].waiting_on is not None
+        monkeypatch.setattr("keel.ops.overview._TOGETHER", 1)
+        assert run_lines(reader, [*ids, "gone"]) == lines
+        # One asked for twice is there twice.
+        assert run_lines(reader, ["asks", "asks"]) == [found["asks"]] * 2
 
 
 def test_runs_come_in_id_order_whatever_the_database_sorts_by(
