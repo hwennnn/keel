@@ -44,6 +44,7 @@ from keel.spend.caps import (
     cap_window,
     exceeds_cap,
     provider_cap_name,
+    refused_for,
     usd,
     window_params,
     window_since,
@@ -287,6 +288,22 @@ def _remember_hold(path: str, run_id: str, token: str | None, fence: int) -> Non
 
 # Stores this process already said have no totals (``SpendLedger._say_slow``).
 _SAID_SLOW: set[tuple[str, str | None]] = set()
+
+
+@dataclass
+class OldStop:
+    """The cap stop an earlier start stored on a run's failed mark, as this start found it.
+
+    The first reservation that fits the caps drops it. It names the exact row, so a refusal
+    stored since stays. ``gone`` is True once that has been done. ``amount`` is what the refused
+    call asked for, None when the stop names none or a provider's cap refused it.
+    """
+
+    key: str
+    result: str
+    at: str
+    amount: float | None = None
+    gone: bool = False
 
 
 class ModelCall(NamedTuple):
@@ -571,6 +588,7 @@ class SpendLedger(OwnsConnection):
         guard: WriteGuard | None = None,
         keep_alive: object = None,
         replacing: tuple[int, str] | None = None,
+        old_stop: OldStop | None = None,
     ) -> int:
         """Insert a reservation only if the caps still have room. Every reservation goes here.
 
@@ -587,7 +605,8 @@ class SpendLedger(OwnsConnection):
         that token no longer holds it. The insert carries ``guard`` in its own statement:
         when it does not hold, nothing is written and ``guard.refuse`` raises. ``keep_alive``
         is for a loose reservation (no step, no lease): an object the call holds while it
-        runs, which ``keep_loose`` ties the reservation's renewal to.
+        runs, which ``keep_loose`` ties the reservation's renewal to. ``old_stop`` is dropped in
+        the same transaction: the run got past the cap that stopped it.
         """
 
         self._require_write()
@@ -651,7 +670,10 @@ class SpendLedger(OwnsConnection):
                     guard.refuse()
                 row_id = _new_id(cursor)
                 _remember_hold(self.path, run_id, owner_token, 0)
+                self._drop_stop(old_stop)
                 self._conn.execute("COMMIT")
+                if old_stop is not None:
+                    old_stop.gone = True
                 if replacing is not None:
                     self._forget(replacing[0])
                 if not settled:
@@ -670,6 +692,15 @@ class SpendLedger(OwnsConnection):
             )
         return row_id
 
+    def _drop_stop(self, stop: OldStop | None) -> None:
+        """Delete ``stop``'s mark if it is still the one stored. Caller holds the lock."""
+
+        if stop is not None and not stop.gone:
+            self._conn.execute(
+                "DELETE FROM idempotency WHERE key = ? AND result = ? AND lease_expires_at = ?",
+                (stop.key, stop.result, stop.at),
+            )
+
     def _check_caps(
         self,
         run_id: str,
@@ -681,11 +712,24 @@ class SpendLedger(OwnsConnection):
     ) -> None:
         """Raise ``BudgetExceeded`` when ``cost_usd`` does not fit. Caller holds the lock."""
 
-        self._check_account(cost_usd, account_cap)
-        root = self._root_id(run_id)
-        self._check_run(root, self._sum_tree(root), cost_usd, spend_cap)
-        self._check_tenant(cost_usd)
-        self._check_provider(provider, cost_usd, provider_cap)
+        with self._refusing(run_id):
+            self._check_account(cost_usd, account_cap)
+            root = self._root_id(run_id)
+            self._check_run(root, self._sum_tree(root), cost_usd, spend_cap)
+            self._check_tenant(cost_usd)
+            self._check_provider(provider, cost_usd, provider_cap)
+
+    @contextmanager
+    def _refusing(self, run_id: str) -> Iterator[None]:
+        """Note on a refusal raised in the block that the call was ``run_id``'s, and what the
+        run's own calls held then. Caller holds the lock."""
+
+        try:
+            yield
+        except BudgetExceeded as refused:
+            refused_for(refused, self.path, self.schema, run_id)
+            refused._keel_held = self._held_in_tree(self._root_id(run_id))
+            raise
 
     def _check_provider(self, provider: str, cost_usd: float, provider_cap: float | None) -> None:
         if provider_cap is None:
@@ -1380,6 +1424,17 @@ class SpendLedger(OwnsConnection):
         rows = self._conn.execute(sql, (root, HOLD_PROVIDER, *due_params)).fetchall()
         return Spent(int(rows[0]["n"]))
 
+    def _held_in_tree(self, root: str) -> tuple[tuple[str, float], ...]:
+        """``(step key, dollars)`` of each reservation of ``root`` and the runs below it."""
+
+        rows = self._conn.execute(
+            subtree_sql() + "SELECT step_key, cost_usd FROM spend WHERE status = 'reserved' "
+            "AND cost_usd > 0 AND step_key IS NOT NULL AND provider <> ? "
+            "AND run_id IN (SELECT run_id FROM subtree) ORDER BY id",
+            (root, HOLD_PROVIDER),
+        ).fetchall()
+        return tuple((str(row["step_key"]), float(row["cost_usd"])) for row in rows)
+
     def _sum_tenant(self, tenant_id: str, since: str | None = None) -> Spent:
         """``_sum`` over every run marked with this tenant, in the window from ``since`` when
         given (``counted_since``). Caller holds the connection."""
@@ -1456,6 +1511,7 @@ class SpendLedger(OwnsConnection):
         tool_cost: float | None = None,
         call: ModelCall | None = None,
         replaced_at: float | None = None,
+        old_stop: OldStop | None = None,
     ) -> bool:
         """Take a reserved row once the database clock says its lease expired.
 
@@ -1469,7 +1525,7 @@ class SpendLedger(OwnsConnection):
         crashed: the caps are checked at its estimate, and the row takes its model and amounts.
         ``replaced_at`` is what the reservation that replaces this row will hold, when no reply
         is stored for it: the caps are checked at that, and the row keeps its own amount, which
-        is the charge of a reply stored meanwhile.
+        is the charge of a reply stored meanwhile. ``old_stop`` is as in ``reserve_within``.
         """
 
         self._require_write()
@@ -1530,7 +1586,10 @@ class SpendLedger(OwnsConnection):
                 )
                 self._remember_fence(row_id)
                 self._note_claimed(row_id, token)
+                self._drop_stop(old_stop)
                 self._conn.execute("COMMIT")
+                if old_stop is not None:
+                    old_stop.gone = True
                 self._caps[row_id] = account_cap, spend_cap, call.provider_cap if call else None
                 self._revived.discard(row_id)
                 return True
@@ -1562,15 +1621,16 @@ class SpendLedger(OwnsConnection):
             amount = float(row["cost_usd"])
         if amount <= 0:
             return
-        if account_cap is not None:
-            self._check_account(amount, account_cap)
-        if spend_cap is not None:
-            root = self._root_id(run_id)
-            self._check_run(root, self._sum_tree(root), amount, spend_cap)
-        # The expired row left the tenant's sum, and the tenant's other runs may have spent since.
-        self._check_tenant(amount)
-        if call is not None:
-            self._check_provider(call.provider, amount, call.provider_cap)
+        with self._refusing(run_id):
+            if account_cap is not None:
+                self._check_account(amount, account_cap)
+            if spend_cap is not None:
+                root = self._root_id(run_id)
+                self._check_run(root, self._sum_tree(root), amount, spend_cap)
+            # The expired row left the tenant's sum, and its other runs may have spent since.
+            self._check_tenant(amount)
+            if call is not None:
+                self._check_provider(call.provider, amount, call.provider_cap)
 
     def _check_account(self, amount: float, cap: float) -> None:
         """Raise when ``amount`` does not fit the account's cap. Caller holds the lock.
