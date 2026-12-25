@@ -48,6 +48,4 @@ if __name__ == "__main__":
     _keel("runs", "cancel", "email-ben", "--by", "dana")
     print("::part signal")
     _keel("runs", "signal", "email-fay", "reply", "--payload", '{"ok": true}')
-    print("::part missing")
-    _keel("runs", "show", "email-zed")
     print("::end")

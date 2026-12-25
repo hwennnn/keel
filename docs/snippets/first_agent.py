@@ -1,6 +1,5 @@
 """Your first agent: steps that build on each other, an approval and a restart."""
 
-# region agent
 from keel import Step, StepInput, Tool, run, run_status
 
 STORE = "my-agent.sqlite"
@@ -51,9 +50,7 @@ result = run(
     call_cost=0.01,
     tool_allow={"directory", "notes"},
 )
-# endregion
 
-# region report
 print("status:", result.status)
 if result.waiting_on is not None:
     print("waiting on:", result.waiting_on.step)
@@ -68,4 +65,3 @@ print(
 )
 if result.status == "done":
     print(open("sent.txt", encoding="utf-8").read(), end="")
-# endregion

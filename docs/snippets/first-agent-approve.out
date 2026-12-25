@@ -1,2 +1,0 @@
-approve note-1 send_ok by dana
-The run is ready and continues the next time it is started: run `keel runs tick --app MODULE:ATTR`, or start it again from your code. If a Temporal workflow runs it, send the workflow its `resume` signal instead.
