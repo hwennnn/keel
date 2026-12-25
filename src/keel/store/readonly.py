@@ -72,12 +72,6 @@ class ReadStore(OwnsConnection):
     def __repr__(self) -> str:
         return f"ReadStore({redact_dsn(self.path)!r})"
 
-    def __enter__(self) -> ReadStore:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.close()
-
     def _close_connection(self) -> None:
         self._owns_open = False
         self._conn.close()

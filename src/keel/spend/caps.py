@@ -299,13 +299,10 @@ def bind_tenant_cap(tenant_id: str, cap: float | None) -> Token[tuple[str, float
     ``None`` clears it, so a nested run for an uncapped tenant is not held to the outer tenant.
     """
 
-    return _TENANT_CAP.set(None if cap is None else (tenant_id, _kept(cap)))
-
-
-def _kept(cap: float) -> float:
-    """``cap`` as a cap check reads it: a ``Cap`` keeps its window, anything else a float."""
-
-    return cap if isinstance(cap, Cap) else float(cap)
+    if cap is None:
+        return _TENANT_CAP.set(None)
+    # A ``Cap`` keeps its window, anything else is a float.
+    return _TENANT_CAP.set((tenant_id, cap if isinstance(cap, Cap) else float(cap)))
 
 
 def bound_tenant_cap() -> tuple[str, float] | None:

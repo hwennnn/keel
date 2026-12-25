@@ -157,12 +157,6 @@ class Store(OwnsConnection):
     def __repr__(self) -> str:
         return f"Store({redact_dsn(self.path)!r})"
 
-    def __enter__(self) -> Store:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.close()
-
     def _close_connection(self) -> None:
         with self._lock:
             self._owns_open = False

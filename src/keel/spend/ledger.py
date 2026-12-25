@@ -264,10 +264,7 @@ def bill_late(ledger: SpendLedger, bill: LateBill, record: RecordLate | None) ->
 def held_holds(path: str, run_id: str) -> list[tuple[str, int]]:
     """``(owner_token, fence)`` pairs this task still owns for ``run_id``."""
 
-    found = local_table(_HELD_HOLDS, _HELD_STAMP).get((str(path), run_id))
-    if not found:
-        return []
-    return list(found.items())
+    return list(local_table(_HELD_HOLDS, _HELD_STAMP).get((str(path), run_id), {}).items())
 
 
 def forget_holds(path: str, run_id: str) -> None:
@@ -278,12 +275,7 @@ def _remember_hold(path: str, run_id: str, token: str | None, fence: int) -> Non
     if not token:
         return
     table = local_table(_HELD_HOLDS, _HELD_STAMP)
-    key = (str(path), run_id)
-    owned = table.get(key)
-    if owned is None:
-        owned = {}
-        table[key] = owned
-    owned[token] = int(fence)
+    table.setdefault((str(path), run_id), {})[token] = int(fence)
 
 
 # Stores this process already said have no totals (``SpendLedger._say_slow``).
@@ -454,12 +446,6 @@ class SpendLedger(OwnsConnection):
 
     def __repr__(self) -> str:
         return f"SpendLedger({redact_dsn(self.path)!r})"
-
-    def __enter__(self) -> SpendLedger:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.close()
 
     def _close_connection(self) -> None:
         self._beats.stop()
