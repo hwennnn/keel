@@ -451,7 +451,7 @@ def _full_lines(reader: ReadStore, runs: Sequence[str], midnight: datetime) -> d
     for run_id, (view, task, waits) in views_of(reader, runs).items():
         status, failed, ready = view.status, view.failed, view.ready
         if status not in OPERATOR_STATUSES:
-            status, failed, ready = run_outcome(reader, run_id)
+            status, failed, ready, _paused = run_outcome(reader, run_id)
         first, last, title = bounds.get(run_id, (None, None, ""))
         kind, problem, problem_at = _problem(status, failed, view.marked_at, events.get(run_id, []))
         waiting = status == "waiting" and bool(view.wait_name)
@@ -563,7 +563,7 @@ def _brief_lines(reader: ReadStore, now: datetime, texts: dict[str, str]) -> lis
     for run_id, (view, task, waits) in all_views(reader, now).items():
         status, failed, ready = view.status, view.failed, view.ready
         if status not in OPERATOR_STATUSES:
-            status, failed, ready = run_outcome(reader, run_id)
+            status, failed, ready, _paused = run_outcome(reader, run_id)
         first, last, title = bounds.get(run_id, (None, None, ""))
         kind, problem, problem_at = _problem(status, failed, view.marked_at, events.get(run_id, []))
         waiting = status == "waiting" and bool(view.wait_name)

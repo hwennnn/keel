@@ -22,6 +22,7 @@ from tests.serve_support import _OPENER, _exchange, _get
 from tests.support import asked_request, request_of, store_case, wait_until
 
 import keel
+import keel.ops.report as report
 import keel.runtime.control as control
 import keel.runtime.model_step as model_step
 import keel.runtime.run as run_module
@@ -1297,6 +1298,54 @@ def test_a_step_in_flight_reads_started(tmp_path: Path, backend: str) -> None:
     assert [(step["name"], step["status"], step["attempts"]) for step in during] == [
         ("answer", "started", [])
     ]
+
+
+def test_the_run_view_opens_the_store_once_and_reads_the_status_once(
+    layout: tuple[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, schema = layout
+    _run(store, "ends", (Step("answer"),), schema=schema)
+    _run(store, "asks", _APPROVAL, schema=schema)
+    opened: list[object] = []
+    reads: list[str] = []
+    real_open, real_read = report.open_readonly, control._status_rows
+    monkeypatch.setattr(
+        report, "open_readonly", lambda *a, **k: opened.append(a) or real_open(*a, **k)
+    )
+    monkeypatch.setattr(
+        control, "_status_rows", lambda reader, run: reads.append(run) or real_read(reader, run)
+    )
+    for run_id, status in (("ends", "done"), ("asks", "waiting")):
+        opened.clear()
+        reads.clear()
+        assert report.run_view(store, run_id, schema=schema)["status"] == status
+        assert (len(opened), reads) == (1, [run_id])
+
+
+def test_the_parts_of_a_run_view_are_from_one_moment(
+    layout: tuple[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, schema = layout
+    _run(store, "r", _APPROVAL, schema=schema)
+    real_close, moved = ReadStore.close, []
+
+    def close(self: ReadStore) -> None:
+        real_close(self)
+        if not moved:
+            # The run goes on, and pays for a step, as soon as the view has let go of the store.
+            moved.append(True)
+            approve(store, "r", "ok", by="ops", schema=schema, request=request)
+            _run(store, "r", _APPROVAL, schema=schema)
+
+    request = asked_request(store, "r", schema=schema)
+    before = report.run_view(store, "r", schema=schema)
+    monkeypatch.setattr(ReadStore, "close", close)
+    view = report.run_view(store, "r", schema=schema)
+    monkeypatch.undo()
+    assert moved and view == before
+    after = report.run_view(store, "r", schema=schema)
+    assert (before["status"], before["settled"]) == ("waiting", 1)
+    assert (after["status"], after["settled"]) == ("done", 2)
 
 
 def test_a_pause_is_not_listed_as_a_step(
