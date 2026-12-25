@@ -35,6 +35,7 @@ from keel.wrappers.byo import (
     call_kwargs_var,
     check_no_stream,
     cost_fields,
+    is_sdk_object,
     is_unset,
     named_model,
     open_wrapped,
@@ -64,8 +65,12 @@ class OpenAIModel:
         rates: tuple[float, float] | None,
         kind: str,
         client: object = None,
+        hands_back: bool = False,
     ) -> None:
         self._create = create
+        # Whether the caller gets the SDK's own reply, so a tool call that is no function call
+        # reaches it. ``run()`` and ``live_complete`` read text only, and still raise on one.
+        self._hands_back = hands_back
         # The SDK client and the resource ``create`` belongs to, read for keys at every call.
         self._client = client
         self._resource = getattr(create, "__self__", None)
@@ -104,7 +109,8 @@ class OpenAIModel:
             mapped = openai_responses_completion(response, rates=self._rates, model=named)
             stop = _responses_stop(response)
         else:
-            mapped = openai_completion(response, rates=self._rates, model=named)
+            readable = _any_tool_call(response) if self._hands_back else response
+            mapped = openai_completion(readable, rates=self._rates, model=named)
             stop = _chat_stop(response)
         completion = mapped.as_completion()
         if isinstance(stop, str) and stop.strip():
@@ -259,10 +265,11 @@ def wrap_openai(
     ``spend_cap``, ``rates``, ``after_turn``, ``lease_seconds``, ``tenant_id``, ``policy``,
     ``credentials``, ``task``, ``input``, ``max_turns``, ``max_tool_calls`` and ``max_repeats``
     mean what they do in ``wrap_messages``. ``create`` returns the SDK's own
-    ``ChatCompletion`` or ``Response``, live and on a replay; from a client that is not the
-    SDK's, such as ``FakeOpenAI``, a ``keel.llm.types.Reply`` with the same fields a loop
-    reads and ``model_dump()``. A model with no price raises ``UnknownPrice`` unless
-    ``rates`` is given. ``FakeOpenAI`` is a scripted client for offline use.
+    ``ChatCompletion`` or ``Response``, live and on a replay, with every tool call in it,
+    ``custom`` ones too; from a client that is not the SDK's, such as ``FakeOpenAI``, a
+    ``keel.llm.types.Reply`` with the same fields a loop reads and ``model_dump()``. A model
+    with no price raises ``UnknownPrice`` unless ``rates`` is given. ``FakeOpenAI`` is a
+    scripted client for offline use.
 
     ``model`` is the model of a call that names none; None is ``gpt-6-luna``. It was
     ``gpt-5-mini`` in 0.1, and a turn stored then is replayed as it was. A Chat Completions
@@ -455,7 +462,9 @@ def _step(
     create = getattr(resource, "create", None)
     if not callable(create):
         raise ValueError(f"wrap_openai needs {kind}.create. Got {type(resource).__name__}.")
-    model_client = OpenAIModel(create, model=model, rates=rates, kind=kind, client=client)
+    model_client = OpenAIModel(
+        create, model=model, rates=rates, kind=kind, client=client, hands_back=True
+    )
     db, wrapped = open_wrapped(
         model_client,
         store=store,
@@ -529,6 +538,43 @@ def _responses_request(kwargs: Mapping[str, SdkValue], model: str) -> Completion
         # ``instructions=``, tool schemas, files and pictures are not in the messages.
         input_estimate=payload_tokens(kwargs, ignored=_IGNORED),
     )
+
+
+def _any_tool_call(response: Any) -> Any:
+    """``response`` for ``openai_completion``, which reads function calls only, with each other
+    tool call (``custom``, or a kind that came later) in the shape of one.
+
+    Only the SDK's own reply is changed: it is stored whole (``sdk_raw``), and that is what the
+    caller gets, live and on a replay. This shape is what the report and telemetry show.
+    """
+
+    choices = getattr(response, "choices", None)
+    if not is_sdk_object(response) or not isinstance(choices, list) or not choices:
+        return response
+    message = getattr(choices[0], "message", None)
+    calls = getattr(message, "tool_calls", None)
+    if not isinstance(calls, list) or all(getattr(call, "function", None) for call in calls):
+        return response
+    shown = SimpleNamespace(
+        content=getattr(message, "content", None), tool_calls=[_as_function(call) for call in calls]
+    )
+    choice = SimpleNamespace(message=shown, error=getattr(choices[0], "error", None))
+    return SimpleNamespace(
+        choices=[choice],
+        model=getattr(response, "model", None),
+        usage=getattr(response, "usage", None),
+    )
+
+
+def _as_function(call: Any) -> Any:
+    if getattr(call, "function", None):
+        return call
+    kind = str(getattr(call, "type", None) or "")
+    custom = getattr(call, "custom", None)
+    function = SimpleNamespace(
+        name=getattr(custom, "name", None) or kind, arguments=getattr(custom, "input", None) or ""
+    )
+    return SimpleNamespace(id=getattr(call, "id", None) or "", function=function)
 
 
 def _chat_stop(response: object) -> str | None:

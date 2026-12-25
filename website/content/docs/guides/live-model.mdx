@@ -23,7 +23,7 @@ In a loop, `client` is `anthropic.Anthropic()` or `openai.OpenAI()`, and nothing
 
 Offline, that line is the stand-in's reply. With the key set, it is the model's.
 
-For OpenAI, wrap `openai.OpenAI()` with `wrap_openai`; the call is `wrapped.chat.completions.create(...)` or `wrapped.responses.create(...)`.
+For OpenAI, wrap `openai.OpenAI()` with `wrap_openai`; the call is `wrapped.chat.completions.create(...)` or `wrapped.responses.create(...)`. You get the SDK's own reply, with every tool call in it. A Chat Completions `custom` tool call works only here: `run()`, `live_complete`, `wrap` on a function of your own, and the Pydantic AI and LangChain adapters raise on one after the call is paid, and the OpenAI Agents SDK adapter drops it.
 
 Each call is reserved against the caps before it is sent, and settled at the usage the provider reports.
 

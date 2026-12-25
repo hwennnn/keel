@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **`wrap_openai` hands back a Chat Completions reply with a `custom` tool call, and pays for it once.** The reply raised `AttributeError` after OpenAI was paid and before it was stored, so every start paid again and none could finish. It is now stored, billed for the tokens it used and returned as OpenAI sent it, on the first start and on a replay, by `wrap_openai` and `wrap_async_openai` around the `openai` SDK's client. Not covered: in `run()`, `live_complete` and `wrap` on a function of your own such a reply still raises, and the next start pays again. Pydantic AI and LangChain raise in their own code before Keel gets the reply.
+
 ## 0.4.0 - 2026-12-25
 
 Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.
