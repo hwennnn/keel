@@ -174,6 +174,32 @@ def _queue_claims_released():
         _hold_claims(None)
 
 
+_loops: list[asyncio.BaseEventLoop] = []
+_make_loop = asyncio.BaseEventLoop.__init__
+
+
+def _noted_loop(self: asyncio.BaseEventLoop, *args, **kwargs) -> None:
+    _make_loop(self, *args, **kwargs)
+    _loops.append(self)
+
+
+asyncio.BaseEventLoop.__init__ = _noted_loop  # type: ignore[method-assign]
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_teardown(item: pytest.Item) -> None:
+    """Fail the test that left an event loop open. Without this the warning comes when the loop
+    is collected, and fails whichever later test runs then."""
+
+    left = [loop for loop in _loops if not loop.is_closed()]
+    _loops.clear()
+    if left:
+        for loop in left:
+            if not loop.is_running():
+                loop.close()
+        pytest.fail(f"{item.name} left {len(left)} event loop(s) open: use asyncio.run()")
+
+
 @pytest.fixture(autouse=True)
 def _provider_clients_closed(monkeypatch: pytest.MonkeyPatch):
     """Close the SDK clients Keel built in the test. The SDK closes one that was dropped open

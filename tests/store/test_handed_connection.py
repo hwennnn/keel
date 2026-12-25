@@ -243,18 +243,37 @@ def test_a_renewal_leaves_the_transactions_of_a_step_alone(
 ) -> None:
     # Each outlasts its lease, so the step's lease or the call's hold is renewed four times.
     kept: list[int] = []
-    held: list[int] = []
+    renewed: list[bool] = []
 
     def body(*_: Any) -> str:
+        first = _deadline(mine)
         kept.extend(work(mine))
-        held.extend(row[0] for row in mine.execute(HELD))
+        renewed.append(_comes(lambda: _deadline(mine) > first))
         return "sent"
 
     options = {"model": body} if kind == "model" else {}
     assert _job(pg_db, mine, body, lease_seconds=1.0, **options).status == "done"
     assert _stored(pg_db) == kept
-    # And it was renewed: the lease still had time left at the end.
-    assert held == [1]
+    # And it was renewed: its stored end moved on.
+    assert renewed == [True]
+
+
+def _comes(what: Callable[[], bool]) -> bool:
+    until = time.monotonic() + 10
+    while not what() and time.monotonic() < until:
+        time.sleep(0.01)
+    return what()
+
+
+def _deadline(mine: Any) -> float:
+    """When the lease of the running step ends, as epoch seconds: the step's or the call's."""
+
+    ((at,),) = mine.execute(
+        "SELECT greatest((SELECT max(extract(epoch FROM lease_expires_at::timestamptz)) "
+        "FROM keel.idempotency WHERE status = 'in_progress' AND key LIKE '%:send'), "
+        "(SELECT max(lease_expires_at::float8) FROM keel.spend WHERE status = 'reserved'))"
+    )
+    return float(at)
 
 
 # How many leases of a running step have time left.
@@ -559,20 +578,19 @@ def _settles(conn: Any, count: int) -> bool:
 def test_a_run_opens_one_session_beside_yours_and_only_while_a_step_is_long(
     pg_db: str, mine: Any
 ) -> None:
-    seen: list[tuple[bool, int]] = []
+    seen: list[tuple[bool, bool]] = []
 
     def long(*_: Any) -> str:
         # None is left of the step before, and none is opened before a renewal is due.
         early = _settles(mine, 1)
-        time.sleep(1.0)
-        seen.append((early, _sessions(mine)))
+        seen.append((early, _settles(mine, 2)))
         return "ok"
 
     steps = (FIRST, Step("think"), SECOND)
     tools = (Tool("first", long), Tool("second", long))
-    done = _job(pg_db, mine, long, steps=steps, tools=tools, model=long, lease_seconds=1.5)
+    done = _job(pg_db, mine, long, steps=steps, tools=tools, model=long, lease_seconds=5.0)
     assert done.status == "done"
-    assert seen == [(True, 2)] * 3
+    assert seen == [(True, True)] * 3
     assert _settles(mine, 1)
 
 
@@ -699,7 +717,8 @@ def test_a_server_that_does_not_say_which_database_it_is_gets_one_warning(
     monkeypatch.setattr(pgconn, "_HOME", "SELECT not_allowed()")
 
     def long(*_: Any) -> str:
-        time.sleep(0.8)
+        # Until a renewal has asked which database it is.
+        assert _comes(lambda: any(r.levelname == "WARNING" for r in caplog.records))
         return "ok"
 
     steps, tools = (FIRST, Step("think")), (Tool("first", long),)

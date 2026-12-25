@@ -31,7 +31,16 @@ import pytest
 from tests.chaos_run import expire_leases
 from tests.left_by_0_1 import outcome_alone, store_reply
 from tests.race import Killed
-from tests.support import empty_store, expire_spend, reserve_hold, store_case, wait_until
+from tests.support import (
+    FakeClock,
+    empty_store,
+    expire_spend,
+    hold_deadline,
+    outlive_lease,
+    reserve_hold,
+    store_case,
+    wait_until,
+)
 
 from keel import (
     App,
@@ -313,40 +322,38 @@ def test_a_thread_that_died_is_started_again_by_the_next_hold(
 
 
 def test_a_hold_keeps_its_lease_while_a_reserve_holds_the_ledger_lock_past_it(
-    tmp_path: Path,
+    tmp_path: Path, clock: FakeClock
 ) -> None:
     path = tmp_path / "spend.sqlite"
     ledger = SpendLedger(path)
     row = _hold(ledger)
     real_execute = ledger._conn.execute
-    slowed = threading.Event()
+    slowed, go_on = threading.Event(), threading.Event()
 
     def slow_execute(sql: str, *args: Any, **kwargs: Any) -> Any:
         if threading.current_thread().name == "other-call" and not slowed.is_set():
             slowed.set()
-            time.sleep(3.0)
+            assert go_on.wait(60)
         return real_execute(sql, *args, **kwargs)
 
     ledger._conn.execute = slow_execute  # type: ignore[method-assign]
 
     def other_call() -> None:
         threading.current_thread().name = "other-call"
-        time.sleep(0.3)
         _hold(ledger, "r:b")
 
-    peer_took: list[bool] = []
-
-    def peer() -> None:
-        time.sleep(2.0)
-        with SpendLedger(path) as other:
-            peer_took.append(other.claim(row, "r:a", "peer", LEASE))
-
-    with ledger.holding(row, "owner", LEASE) as lost, _running(other_call, peer):
-        time.sleep(3.5)
+    # Only a renewal moves the stored deadline, and the clock passes the first one.
+    clock.freeze()
+    with ledger.holding(row, "owner", LEASE) as lost, _running(other_call):
+        try:
+            assert slowed.wait(30)
+            outlive_lease(clock, LEASE, lambda: hold_deadline(str(path), "r"))
+            # The peer finds the lease live, so the owner still holds the row and settles it.
+            with SpendLedger(path) as other:
+                assert other.claim(row, "r:a", "peer", LEASE) is False
+        finally:
+            go_on.set()
         assert not lost.is_set()
-    assert slowed.is_set()
-    # The peer found the lease live, so the owner still holds the row and settles it.
-    assert peer_took == [False]
     ledger.settle(row, input_tokens=0, output_tokens=0, cost_usd=0.0, owner_token="owner")
     ledger.close()
 

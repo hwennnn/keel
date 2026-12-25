@@ -1004,9 +1004,11 @@ async def test_an_attempt_waits_for_a_held_step_instead_of_failing(tmp_path: Pat
 async def test_a_step_held_past_the_wait_is_handed_back_and_not_counted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A one-second lease that its holder keeps renewing, and a wait of 1.3 s for it.
-    monkeypatch.setattr(worker, "LEASE_MARGIN", 0.3)
-    held = _Held(tmp_path / "run.sqlite", "r-long-hold", lease_seconds=1.0)
+    # A lease that its holder keeps renewing, and a wait of 1.3 s for it: the wait is the lease
+    # plus the margin. The lease itself is long, or a pause of the machine would end it, and the
+    # attempt would take the run over.
+    monkeypatch.setattr(worker, "LEASE_MARGIN", -28.7)
+    held = _Held(tmp_path / "run.sqlite", "r-long-hold", lease_seconds=30.0)
     held.start()
     try:
         async with await WorkflowEnvironment.start_time_skipping() as env:
