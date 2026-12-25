@@ -258,7 +258,8 @@ class RunView:
     ``failed``. ``wait_name`` is the first pending wait, or ``""``, and ``wait_deadline`` is
     that wait's deadline, None when it has none. ``ready`` is True when a start now would
     move the run on, as ``RunStatus.ready`` says. ``leased`` is True while a
-    worker holds a live lease on the run: a step, a spend hold, or the open mark. ``paused``
+    worker holds a live lease on the run: a step, a spend hold, or the open mark. ``held``
+    leaves the open mark out: a start may take over a run that is only open. ``paused``
     says who paused the run or its tenant (``keel.ops.pause``), ``""`` when neither is.
     """
 
@@ -273,6 +274,7 @@ class RunView:
     leased: bool = False
     paused: str = ""
     held_by_pause: bool = False
+    held: bool = False
 
 
 def wait_due(
@@ -536,6 +538,7 @@ def _view(run: str, rows: list[Row], now: datetime) -> RunView:
             leased,
             paused,
             movable and bool(paused),
+            held,
         )
 
     if "cancel" in marks:

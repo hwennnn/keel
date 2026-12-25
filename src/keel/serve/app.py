@@ -36,7 +36,7 @@ from keel._checks import dollars
 from keel._clock import utcnow
 from keel.errors import Fenced, HoldLost, LeaseHeld
 from keel.ops.pause import is_paused
-from keel.runtime.control import fence_number, recorded_tenant
+from keel.runtime.control import fence_number, recorded_tenant, view_run
 from keel.runtime.drain import Drained, clear_drain, drain_seconds, draining, request_drain
 from keel.runtime.queue import (
     REFUSALS,
@@ -430,7 +430,7 @@ class Service:
                 with self._skip_guard:
                     ended = self._ended.get(job.run_id)
                 if ended is not None and ended.job == job:
-                    if ended.error is not None and not claimed:
+                    if ended.error is not None and (not claimed or self._running(job.run_id)):
                         # Another process started it, or the mark of the start that failed has
                         # not run out: its outcome is not known yet.
                         store_failed = True
@@ -556,6 +556,10 @@ class Service:
     def _fence(self, run_id: str) -> int:
         with open_readonly(self.store, schema=self.schema) as reader:
             return fence_number(reader, run_id)
+
+    def _running(self, run_id: str) -> bool:
+        with open_readonly(self.store, schema=self.schema) as reader:
+            return view_run(reader, run_id).status == "running"
 
     def _store_end(self, task: Task, ended: _Ended) -> bool:
         """Store why a start ended, so its job may be dropped. False when the store failed

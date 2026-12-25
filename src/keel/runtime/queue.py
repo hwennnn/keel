@@ -442,7 +442,7 @@ class Claims:
 
     def take(self, job: Job) -> bool | None:
         """Claim ``job``. None when it is off the queue, or was queued anew. False while another
-        process has it: its claim, or a lease on the run itself, has not run out."""
+        process has it: its claim, or its lease on a step of the run, has not run out."""
 
         taken = self._take(job)
         if taken:
@@ -462,7 +462,8 @@ class Claims:
                 return None
             if found.claimed_by not in ("", self.token):
                 return False
-            if view_run("", job.run_id.strip(), conn=conn).leased:
+            # A start would be refused until the lease of the step has ended (``LeaseHeld``).
+            if view_run("", job.run_id.strip(), conn=conn).held:
                 return False
             conn.execute(
                 "UPDATE idempotency SET token = ?, lease_expires_at = ? WHERE key = ?",

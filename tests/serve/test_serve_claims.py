@@ -20,6 +20,7 @@ from keel.runtime.control import open_attempt
 from keel.runtime.queue import CLAIM_SECONDS, Claims, drop, enqueue, queued
 from keel.serve.app import Service
 from keel.store.db import Store
+from keel.store.idempotency import Idempotency
 
 Layout = tuple[str, str | None]
 _Make = Callable[..., Claims]
@@ -192,17 +193,28 @@ def test_a_server_that_lost_its_claim_does_not_end_the_next_ones(
         assert _claimed_by(layout) == next_one.token
 
 
-def test_a_job_whose_run_another_process_holds_is_not_claimed(
+def test_a_job_whose_run_is_in_a_step_elsewhere_is_not_claimed(
     layout: Layout, claims: _Make
 ) -> None:
     store, schema = layout
     with _clock() as clock:
         job = _accept(layout)
-        open_attempt(store, "r", None, 30.0, schema=schema)
+        with Store(store, schema=schema, policy=None) as db:
+            assert Idempotency(db).claim("r:answer", timedelta(seconds=30)).owner
         mine = claims()
         assert mine.take(job) is False and _claimed_by(layout) == ""
         clock.advance(31)
         assert mine.take(job) is True
+
+
+def test_a_job_whose_run_is_open_but_in_no_step_is_claimed(layout: Layout, claims: _Make) -> None:
+    """``run()`` lets a second start go on there, so its server need not wait."""
+
+    store, schema = layout
+    with _clock():
+        job = _accept(layout)
+        open_attempt(store, "r", None, 30.0, schema=schema)
+        assert claims().take(job) is True
 
 
 def test_a_job_off_the_queue_or_queued_anew_is_not_claimed(layout: Layout, claims: _Make) -> None:

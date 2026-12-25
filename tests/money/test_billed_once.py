@@ -3137,7 +3137,7 @@ def test_keel_serve_puts_back_a_queued_turn_another_worker_holds(
 
     holder = Worker(_turn, "messages", client, store, run_id)
     pause.wait()
-    # A worker that meets LeaseHeld skips the run for --lease-seconds, then tries it again.
+    # A worker that finds a step of the run held calls no task, and looks at the job again.
     service = Service(
         store, queue=True, workers=1, schema=schema, tasks={"turn": turn}, lease_seconds=2
     )
@@ -3147,9 +3147,14 @@ def test_keel_serve_puts_back_a_queued_turn_another_worker_holds(
             _post(f"http://127.0.0.1:{port}", {"task": "turn", "run_id": run_id, "input": {}})[0]
             == 202
         )
-        # Started, refused with LeaseHeld and kept, and started again.
-        assert _until_served(lambda: tried.count("LeaseHeld") >= 2, 10), tried
-        assert set(tried) == {"LeaseHeld"}
+        looked: set[float] = set()
+
+        def looked_twice() -> bool:
+            looked.update(service._not_before.values())
+            return len(looked) >= 2
+
+        assert _until_served(looked_twice, 10), looked
+        assert tried == []
         assert job_view(store, run_id, schema=schema) is not None
         pause.release()
         holder.join()
@@ -3158,7 +3163,7 @@ def test_keel_serve_puts_back_a_queued_turn_another_worker_holds(
         pause.release()
         service.stop()
     assert holder.raised is None
-    assert tried[-1] == "done" and set(tried[:-1]) == {"LeaseHeld"}
+    assert tried == ["done"]
     assert calls == [1]
     assert not _failed_mark(store, run_id, schema)
 
