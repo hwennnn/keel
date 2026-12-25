@@ -26,14 +26,24 @@ import json
 import os
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from types import TracebackType
 from typing import Any, Literal
 
-from keel.integrations._guard import as_sent, guard, missing, refuse_stream, sdk_call
+from keel.integrations._guard import (
+    as_sent,
+    asks_cache,
+    guard,
+    long_cache,
+    missing,
+    refuse_stream,
+    sdk_call,
+)
 
 try:
     from pydantic_ai import RunContext, Tool
     from pydantic_ai.messages import (
+        CachePoint,
         ModelMessage,
         ModelMessagesTypeAdapter,
         ModelRequest,
@@ -241,9 +251,14 @@ class _Inner:
         with sending(counted=counted):
             response = await self._model.request(messages, settings, parameters)
         usage = response.usage
-        # Of the tokens written to the cache, the 1-hour ones and the rest (5 minutes).
+        name = request.model or self.model
+        # Of the tokens written to the cache, the ones for the long-lived cache and the rest.
+        # Pydantic AI has a count for Anthropic's 1-hour cache only. From any other provider the
+        # reply does not say, so the request does.
         written = attr_count(usage, "cache_write_tokens") or 0
         long = min(written, attr_count(usage, "cache_write_1h_tokens") or 0)
+        if written and not long and self.provider != "anthropic":
+            long = written if _asks_long_cache(self._model, name, messages, merged) else 0
         completion = Completion(
             content=ModelMessagesTypeAdapter.dump_json([response]).decode(),
             tool_calls=[
@@ -258,16 +273,36 @@ class _Inner:
         )
         return checked_counts(
             completion,
-            request.model or self.model,
+            name,
             replied=any(isinstance(part, (TextPart, ToolCallPart)) for part in response.parts),
             cache_writes=(written - long, long),
             # Tokens read from the cache, at Anthropic's read rate when the model is Claude.
             cache_reads=anthropic_cache_reads(
-                str(self.provider),
-                request.model or self.model,
-                attr_count(usage, "cache_read_tokens"),
+                str(self.provider), name, attr_count(usage, "cache_read_tokens")
             ),
         )
+
+
+def _asks_long_cache(
+    model: Model, name: str, messages: list[ModelMessage], settings: Mapping[str, Any]
+) -> bool:
+    """Whether the request may write to the long-lived cache of the model priced as ``name``."""
+
+    ttl = long_cache(name)
+    # Pydantic AI's own reading of ``cache`` and of the provider's cache settings.
+    kept = model.resolve_cache_retention(ModelSettings(**settings))  # type: ignore[typeddict-item]
+    if kept is not None and kept >= timedelta(hours=int(ttl.removesuffix("h"))):
+        return True
+    if asks_cache(_as_named_by_the_api(settings, model.system), ttl):
+        return True
+    # A ``CachePoint``'s own lifetime. OpenAI ignores it, and it is never "12h".
+    return any(
+        isinstance(item, CachePoint) and item.ttl == ttl
+        for message in messages
+        for part in message.parts
+        if isinstance(content := getattr(part, "content", None), (list, tuple))
+        for item in content
+    )
 
 
 def _as_named_by_the_api(settings: Mapping[str, Any], system: str) -> dict[str, Any]:

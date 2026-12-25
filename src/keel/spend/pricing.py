@@ -22,7 +22,8 @@ input token. A cache write costs a multiple of the input price: 1.25 for Anthrop
 and 2 for its 1-hour cache, 1.25 for OpenAI's 30-minute and 2.5 for its 12-hour cache on the
 models that charge for writes. An Anthropic reply that says how many tokens it wrote without
 saying for how long is billed at the 1-hour rate; an OpenAI one at the 30-minute rate, the
-default, since only the Responses API writes for 12 hours and it says so.
+default, since only the Responses API writes for 12 hours and it says so. An agent SDK may drop
+that from the reply; its adapter then reads the lifetime from the request.
 
 One rule says which ids have a price (``table_id``): an id the table lists, or one the
 table lists followed by a snapshot date or ``latest`` (``claude-sonnet-4-5-20250929``,
