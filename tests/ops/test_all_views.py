@@ -146,10 +146,19 @@ def test_a_line_read_with_others_is_the_line_read_alone(
             conn.execute(
                 "INSERT INTO run_parent(run_id, parent_run_id) VALUES (?, ?)", (child, parent)
             )
+        # Its step's lease ran out, and a call it reserved money for is still under way.
+        conn.execute(
+            "INSERT INTO spend(at, run_id, provider, model, input_tokens, output_tokens, "
+            "cost_usd, status, lease_expires_at) "
+            "VALUES (?, 'died', 'fake', 'm', 1, 1, 0.01, 'reserved', ?)",
+            (PAST, str((NOON + timedelta(minutes=5)).timestamp())),
+        )
     with open_readonly(store, schema=schema) as reader:
         ids = all_run_ids(reader)
         everything = all_views(reader)
-        assert views_of(reader, ids[::2]) == {run: everything[run] for run in ids[::2]}
+        for some in (ids[::2], ids[1::2]):
+            assert views_of(reader, some) == {run: everything[run] for run in some}
+        assert everything["died"].view.status == "running"
         assert views_of(reader, []) == {} and views_of(reader, ["gone"])["gone"].view.status is None
         lines = run_lines(reader, [*ids, "gone"])
         for run_id, line in zip([*ids, "gone"], lines, strict=True):
