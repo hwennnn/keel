@@ -71,6 +71,9 @@ from keel.store.readonly import open_readonly
 # queue is empty.
 _BUSY_POLL_SECONDS = 0.05
 _IDLE_POLL_SECONDS = 0.8
+# How often the listener and its watchdog look whether to stop. ``serve_forever`` takes half a
+# second when it is given none, and every stop waits for up to one.
+_STOP_POLL_SECONDS = 0.05
 
 
 def _claims_held() -> bool:
@@ -154,7 +157,9 @@ class Service:
         require_public(self.host, self.token, self.allowed_hosts)
         self.httpd = bind(self.host, self.port, self._handler(), self)
         self._start_dispatcher()
-        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self.httpd.serve_forever, args=(_STOP_POLL_SECONDS,), daemon=True
+        )
         self._thread.start()
         bound = self.httpd.server_address
         return str(bound[0]), int(bound[1])
@@ -170,7 +175,7 @@ class Service:
         watchdog = threading.Thread(target=self._stop_when_draining, daemon=True)
         watchdog.start()
         try:
-            self.httpd.serve_forever()
+            self.httpd.serve_forever(_STOP_POLL_SECONDS)
         finally:
             self._stop_dispatcher()
 
@@ -207,7 +212,7 @@ class Service:
 
     def _stop_when_draining(self) -> None:
         while not draining():
-            time.sleep(0.05)
+            time.sleep(_STOP_POLL_SECONDS)
         # Reads stay up until in-flight runs finish; then the listener closes so the process exits.
         # ``server_close`` gives a request still being read until the grace ends, then closes it.
         deadline = time.monotonic() + drain_seconds()
@@ -216,7 +221,7 @@ class Service:
                 busy = self._busy
             if busy == 0:
                 break
-            time.sleep(0.05)
+            time.sleep(_STOP_POLL_SECONDS)
         if self.httpd is not None:
             self.httpd.shutdown()
             self.httpd.server_close()
