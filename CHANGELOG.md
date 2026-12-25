@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **A new SQLite store is readable by its owner only, whichever call creates it.** A store first created by `wrap()`, `SpendGuard.from_env` or a `SpendLedger` got the process umask, so with the usual `022` every user on the host could read it, and the model replies stored in it later. So did a store created through a symbolic link to a missing file, or by a `file:` URI. The `-journal`, `-wal` and `-shm` files have the store's mode. A file that exists keeps its mode: check a store an earlier version made with `ls -l`, and `chmod 600` it unless it is shared on purpose.
+- **A spend ledger with a writer or reader policy leaves no empty file behind** when its SQLite store does not exist. It raises `NoCatalog`, which says to run `keel migrate`, before it creates anything. With a reader policy it opened the empty file and failed at the first read. A `Store` or a `run()` with a policy raises `NoCatalog` for a missing file too; it is a `SchemaMismatch`, so code that caught that still does.
+
 ## 0.4.0 - 2026-12-25
 
 Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.

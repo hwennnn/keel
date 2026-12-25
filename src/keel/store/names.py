@@ -6,11 +6,14 @@ unless ``schema=`` names another; a SQLite store is the whole file.
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import time
 from collections.abc import Callable, Iterable
+from functools import cache
 from typing import Any
+from urllib.parse import parse_qs, unquote
 
 from keel.errors import StoreUnavailable
 from keel.store.patience import STORE_WAIT_ENV, Patience, busy_wait_ms
@@ -132,9 +135,63 @@ def worded(store: str, err: sqlite3.OperationalError) -> sqlite3.OperationalErro
     return err if words is None else SqliteRefused(store, words, err)
 
 
-def connect_sqlite(path: str) -> sqlite3.Connection:
-    """Open the file as every store connection of Keel's is opened."""
+@cache
+def _reads_uris() -> bool:
+    """Whether this SQLite reads a ``file:`` name as a URI. A build that does not makes a file
+    of that very name."""
 
+    conn = sqlite3.connect(":memory:")
+    try:
+        return any(row[0].startswith("USE_URI") for row in conn.execute("PRAGMA compile_options"))
+    finally:
+        conn.close()
+
+
+def sqlite_file(path: str) -> tuple[str | None, bool]:
+    """The file SQLite opens for ``path``, and whether it creates a missing one.
+
+    The file is None for a database in memory.
+    """
+
+    if path == ":memory:":
+        return None, False
+    if not path.startswith("file:") or not _reads_uris():
+        return path, True
+    name, _, query = path.removeprefix("file:").partition("#")[0].partition("?")
+    if name.startswith("//"):
+        name = "/" + name[2:].partition("/")[2]
+    name = unquote(name)
+    mode = parse_qs(query).get("mode", ["rwc"])[-1]
+    if mode == "memory" or name in {"", ":memory:"}:
+        return None, False
+    return name, mode == "rwc"
+
+
+def _create_private(path: str) -> None:
+    """Create the SQLite file for its owner only (``0600``) when it does not exist yet.
+
+    The store holds every step's input and result unmasked, and ``sqlite3.connect`` would
+    create it with the process umask, world-readable by default. SQLite gives its journal
+    the mode of the database file, and a WAL file and its index too. A file that exists keeps
+    its mode: it may be shared with a group on purpose.
+    """
+
+    file, creates = sqlite_file(path)
+    if file is None or not creates:
+        return
+    try:
+        # SQLite follows a link to a missing file and creates that; ``O_EXCL`` alone would not.
+        os.close(os.open(os.path.realpath(file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except OSError:
+        # The file is there, or ``sqlite3.connect`` says why it cannot be created.
+        pass
+
+
+def connect_sqlite(path: str) -> sqlite3.Connection:
+    """Open the file as every store connection of Keel's is opened. A missing one is created
+    for its owner only."""
+
+    _create_private(path)
     try:
         return sqlite3.connect(path, check_same_thread=False, isolation_level=None)
     except sqlite3.OperationalError as err:

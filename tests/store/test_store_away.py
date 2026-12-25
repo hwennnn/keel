@@ -6,8 +6,10 @@ raises ``StoreUnavailable``, and the next start asks the tool's ``reconcile`` fi
 
 import os
 import sqlite3
+import stat
 import threading
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,8 @@ import pytest
 
 from keel import (
     KeelError,
+    NoCatalog,
+    Policy,
     Retry,
     Step,
     StoreUnavailable,
@@ -23,9 +27,14 @@ from keel import (
     run,
     run_report,
     run_status,
+    wrap,
 )
-from keel.store.db import Store
-from keel.store.names import SqliteConnection
+from keel.llm.fake import FakeLLM, ScriptedTurn
+from keel.spend.guard import SpendGuard
+from keel.spend.ledger import SpendLedger
+from keel.store.db import Store, open_store
+from keel.store.migrate import main as migrate_main
+from keel.store.names import SqliteConnection, reopen_sqlite
 from keel.store.patience import STORE_WAIT_ENV, Patience, store_wait
 
 _INSERT = (
@@ -551,26 +560,134 @@ def test_a_borrowed_postgres_session_that_is_lost_raises_one_keel_error_at_once(
         assert caught.value.waited == 0
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
-def test_a_new_sqlite_store_is_for_its_owner_only_and_an_old_one_keeps_its_mode(tmp_path) -> None:
-    import stat
-
-    from keel.store.db import Store
+@pytest.fixture
+def open_umask() -> Iterator[None]:
+    """The usual umask, under which a plain ``open`` makes a file every local user can read."""
 
     old_mask = os.umask(0o022)
     try:
-        new = tmp_path / "new.sqlite"
-        with Store(str(new)) as db, db.transaction() as conn:
-            conn.execute(
-                "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
-                "VALUES ('k', 't', 'completed', NULL, 'x')"
-            )
-        assert stat.S_IMODE(new.stat().st_mode) == 0o600
-        # A file that was there, shared with a group on purpose, is left as it is.
-        shared = tmp_path / "shared.sqlite"
-        shared.touch(mode=0o640)
-        os.chmod(shared, 0o640)
-        Store(str(shared)).close()
-        assert stat.S_IMODE(shared.stat().st_mode) == 0o640
+        yield
     finally:
         os.umask(old_mask)
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def _by_wrap(path: str) -> None:
+    with wrap(FakeLLM([ScriptedTurn(content="hi")]), spend_cap=1, store=path, run_id="r"):
+        pass
+
+
+def _by_reopening(path: str) -> None:
+    """A store whose file was moved away while it was open, opened again."""
+
+    reopen_sqlite(path).close()
+
+
+_CREATORS = {
+    "store": lambda path: Store(path).close(),
+    "ledger": lambda path: SpendLedger(path).close(),
+    "from_env": lambda path: SpendGuard.from_env({"KEEL_LEDGER_PATH": path}).ledger.close(),
+    "wrap": _by_wrap,
+    "migrate": lambda path: migrate_main(["migrate", "--store", path]),
+    "reopen": _by_reopening,
+}
+_POSIX = pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+
+
+@_POSIX
+@pytest.mark.parametrize("create", _CREATORS.values(), ids=_CREATORS.keys())
+def test_every_way_to_create_a_sqlite_store_makes_it_for_its_owner_only(
+    tmp_path: Path, open_umask: None, create: Callable[[str], None]
+) -> None:
+    new = tmp_path / "new.sqlite"
+    create(str(new))
+    assert _mode(new) == 0o600
+
+    # SQLite follows a link to a file that is not there yet, and creates that file.
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    link = tmp_path / "link.sqlite"
+    link.symlink_to(folder / "target.sqlite")
+    create(str(link))
+    assert link.is_symlink()
+    assert _mode(folder / "target.sqlite") == 0o600
+
+    # A file that was there, shared on purpose, is left as it is.
+    for mode in (0o640, 0o644):
+        shared = tmp_path / f"shared-{mode:o}.sqlite"
+        shared.touch()
+        shared.chmod(mode)
+        create(str(shared))
+        assert _mode(shared) == mode
+
+
+@_POSIX
+@pytest.mark.parametrize("opener", [Store, SpendLedger])
+def test_a_store_named_by_a_file_uri_is_for_its_owner_only(
+    tmp_path: Path, open_umask: None, monkeypatch: pytest.MonkeyPatch, opener: Any
+) -> None:
+    """``file:`` is a URI or a plain file name, as this Python's SQLite was built."""
+
+    monkeypatch.chdir(tmp_path)
+    opener("file:a%20b.sqlite?cache=private").close()
+    (made,) = tmp_path.iterdir()
+    assert _mode(made) == 0o600
+    if made.name != "a b.sqlite":
+        return
+    opener(f"file://{tmp_path}/whole.sqlite").close()
+    assert _mode(tmp_path / "whole.sqlite") == 0o600
+    # A policy that only checks the catalog opens a store that is there.
+    opener(f"file://{tmp_path}/whole.sqlite", policy=Policy(spend_cap=1), **_verify(opener)).close()
+    # These modes never create a file, so Keel does not either.
+    for mode in ("ro", "rw"):
+        with pytest.raises(StoreUnavailable):
+            opener(f"file:none.sqlite?mode={mode}")
+    opener("file:none.sqlite?mode=memory").close()
+    assert not (tmp_path / "none.sqlite").exists()
+
+
+def _verify(opener: Any) -> dict[str, str]:
+    # A ledger takes the mode from its policy.
+    return {"migrate": "verify"} if opener is Store else {}
+
+
+@_POSIX
+@pytest.mark.parametrize("opener", [Store, SpendLedger])
+@pytest.mark.parametrize("shared", [None, 0o644], ids=["new", "shared"])
+def test_the_files_sqlite_keeps_beside_a_store_have_the_stores_mode(
+    tmp_path: Path, open_umask: None, opener: Any, shared: int | None
+) -> None:
+    path = tmp_path / "new.sqlite"
+    if shared is not None:
+        path.touch()
+        path.chmod(shared)
+    expected = shared or 0o600
+    with opener(str(path)) as db:
+        db._conn.execute("BEGIN IMMEDIATE")
+        db._conn.execute(_INSERT)
+        assert _mode(tmp_path / "new.sqlite-journal") == expected
+        db._conn.execute("COMMIT")
+        # Keel does not turn WAL on; someone else can.
+        db._conn.execute("PRAGMA journal_mode = WAL").fetchone()
+        db._conn.execute(_INSERT)
+        assert {file.name: _mode(file) for file in tmp_path.iterdir()} == {
+            "new.sqlite": expected,
+            "new.sqlite-wal": expected,
+            "new.sqlite-shm": expected,
+        }
+
+
+@pytest.mark.parametrize(
+    "policy", [Policy(spend_cap=1), Policy.dashboard()], ids=["writer", "reader"]
+)
+@pytest.mark.parametrize("opener", [open_store, SpendLedger])
+def test_a_policy_that_only_checks_the_catalog_leaves_no_file_behind(
+    tmp_path: Path, opener: Any, policy: Policy
+) -> None:
+    path = tmp_path / "missing.sqlite"
+    with pytest.raises(NoCatalog, match="keel migrate --store"):
+        opener(str(path), policy=policy)
+    assert list(tmp_path.iterdir()) == []
