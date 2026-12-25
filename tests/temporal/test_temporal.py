@@ -32,10 +32,11 @@ import psycopg
 import pytest
 from examples.production_quickstart import TASKS, main
 from temporalio.activity import ActivityCancellationDetails
-from temporalio.client import WorkflowExecutionStatus, WorkflowFailureError
+from temporalio.client import WorkflowExecutionStatus, WorkflowFailureError, WorkflowHistory
 from temporalio.exceptions import ApplicationError, CancelledError
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
+from temporalio.workflow import NondeterminismError
 from tests.support import request_of, store_case
 from tests.temporal_sandbox_probe import Probe
 from tests.temporal_support import (
@@ -52,7 +53,7 @@ from tests.temporal_support import (
 
 import keel
 from keel import App, BudgetExceeded, Step, Tool, approve, run_report, run_status, signal
-from keel.errors import KeelError, MissingExtra
+from keel.errors import KeelError, MissingExtra, SignalConflict
 from keel.llm.retry import CallError
 from keel.ops.cli import main as runs_main
 from keel.runtime.credentials import REDACTED, SCRUB_HEAD, remember_key
@@ -121,7 +122,7 @@ def _slow_app(store, slow: _Slow, model=None, *, drafts=("draft",), **more) -> A
     return make_app(store, steps, tools=(Tool("send", slow),), model=model, **more)
 
 
-def _unsandboxed(env, app: App, task_queue: str) -> Worker:
+def _unsandboxed(env, app: App, task_queue: str, **more) -> Worker:
     """A worker whose workflow reads module limits a test has patched."""
 
     acts = Activities({"greet": app})
@@ -131,6 +132,7 @@ def _unsandboxed(env, app: App, task_queue: str) -> Worker:
         workflows=[RunWorkflow],
         activities=[acts.attempt, acts.deliver],
         workflow_runner=UnsandboxedWorkflowRunner(),
+        **more,
     )
 
 
@@ -1043,6 +1045,631 @@ async def test_a_history_this_code_wrote_replays_with_no_version_marker(tmp_path
     await Replayer(workflows=[RunWorkflow]).replay_workflow(history)
 
 
+_EARLY_THEN_ASKED = (Step("reply", wait=True), Step("ship_ok", approval=True))
+
+
+def _fail_deliveries(
+    monkeypatch, store, by: str, kind: str, times: int, *, on: str = "ship_ok"
+) -> list[str]:
+    """Fail the first ``times`` deliveries of ``by``'s decision while the run waits on ``on``.
+
+    ``kind`` is the error type the workflow gets. Returns who each delivery that reached the
+    store was from. Every request is ``req-1``, so a test can name it before the run asks it.
+    """
+
+    monkeypatch.setattr("keel.runtime.waits.new_request_id", lambda: "req-1")
+    real, left, stored = worker._deliver, [1] * times, []
+
+    def deliver(app, item, *rest) -> None:
+        if item.by == by and left and run_status(str(store), item.run_id).wait_name == on:
+            left.pop()
+            raise ApplicationError("odd", type=kind, non_retryable=True)
+        real(app, item, *rest)
+        if item.by:
+            stored.append(item.by)
+
+    monkeypatch.setattr(worker, "_deliver", deliver)
+    return stored
+
+
+async def _keep_early(handle, store, *decisions: tuple[str, str]) -> None:
+    """Send ``(verb, by)`` decisions for ``ship_ok`` while the run waits on ``reply``, then
+    answer ``reply``. Signals are delivered in order, so the decisions are kept by then."""
+
+    await parked(handle, store, on="reply")
+    for verb, by in decisions:
+        await handle.signal(getattr(RunWorkflow, verb), Decision("ship_ok", by=by, request="req-1"))
+    await handle.signal(RunWorkflow.signal, WaitSignal("reply", {}))
+
+
+@pytest.mark.parametrize("long_history", [False, True], ids=["one-run", "continued-as-new"])
+@pytest.mark.asyncio
+async def test_a_kept_decision_whose_delivery_failed_is_delivered_once_later(
+    tmp_path, monkeypatch, long_history: bool
+) -> None:
+    if long_history:
+        monkeypatch.setattr(workflow_module, "HISTORY_BYTES", 1_000)
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, _EARLY_THEN_ASKED)
+    stored = _fail_deliveries(monkeypatch, store, "ana", workflow_module.DELIVERY_DEFERRED, 2)
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = queue()
+        async with _unsandboxed(env, app, task_queue):
+            handle = await start_task(env.client, "greet", "r-kept", task_queue=task_queue)
+            await _keep_early(env.client.get_workflow_handle("r-kept"), store, ("approve", "ana"))
+            assert (await asyncio.wait_for(handle.result(), 60)).status == "done"
+            latest = env.client.get_workflow_handle("r-kept")
+            assert await latest.query(RunWorkflow.refused_decisions) == []
+            first = env.client.get_workflow_handle("r-kept", run_id=handle.first_execution_run_id)
+            continued = (await first.describe()).status == WorkflowExecutionStatus.CONTINUED_AS_NEW
+            await Replayer(workflows=[RunWorkflow]).replay_workflow(await latest.fetch_history())
+    assert continued == long_history
+    assert stored == ["ana"]
+    assert _outputs(app, "r-kept")["ship_ok"]["by"] == "ana"
+
+
+@pytest.mark.asyncio
+async def test_a_kept_deny_that_failed_once_still_comes_before_a_later_approve(
+    tmp_path, monkeypatch
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, _EARLY_THEN_ASKED)
+    _fail_deliveries(monkeypatch, store, "ana", workflow_module.DELIVERY_DEFERRED, 2)
+    async with _started(app, "r-first") as handle:
+        await _keep_early(handle, store, ("deny", "ana"), ("approve", "bo"))
+        with pytest.raises(WorkflowFailureError) as failed:
+            await asyncio.wait_for(handle.result(), 60)
+        refused = await handle.query(RunWorkflow.refused_decisions)
+    assert failed.value.cause.message == "ship_ok denied by ana"
+    assert [r["by"] for r in refused] == ["bo"]
+
+
+@pytest.mark.asyncio
+async def test_a_kept_decision_that_keeps_failing_is_listed_and_the_run_waits_on(
+    tmp_path, monkeypatch
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, _EARLY_THEN_ASKED)
+    stored = _fail_deliveries(monkeypatch, store, "ana", workflow_module.DELIVERY_DEFERRED, 99)
+    async with _started(app, "r-given-up") as handle:
+        await _keep_early(handle, store, ("approve", "ana"))
+        for _ in range(400):
+            if refused := await handle.query(RunWorkflow.refused_decisions):
+                break
+            await asyncio.sleep(0.05)
+        assert [(r["by"], r["why"]) for r in refused] == [("ana", "kept failing")]
+        await handle.signal(RunWorkflow.approve, Decision("ship_ok", by="bo", request="req-1"))
+        assert (await asyncio.wait_for(handle.result(), 60)).status == "done"
+    assert stored == ["bo"]
+
+
+@pytest.mark.asyncio
+async def test_a_kept_decision_that_is_still_early_stays_kept(tmp_path, monkeypatch) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, _EARLY_THEN_ASKED)
+    stored = _fail_deliveries(monkeypatch, store, "ana", workflow_module.EARLY_DECISION, 1)
+    async with _started(app, "r-still-early") as handle:
+        await _keep_early(handle, store, ("approve", "ana"))
+        await parked(handle, store, on="ship_ok")
+        # The next attempt returns waiting on the step again, and the decision goes in.
+        await handle.signal(RunWorkflow.resume)
+        assert (await asyncio.wait_for(handle.result(), 60)).status == "done"
+    assert stored == ["ana"]
+
+
+@pytest.mark.asyncio
+async def test_a_deny_that_failed_once_is_not_passed_by_an_approve_sent_after_it(
+    tmp_path, monkeypatch
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (Step("ship_ok", approval=True),))
+    _fail_deliveries(monkeypatch, store, "ana", workflow_module.DELIVERY_DEFERRED, 1)
+    assert app.run("r-order").status == "waiting"
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = queue()
+        # Both signals are in the history before a worker polls, so one turn reads both.
+        handle = await start_task(env.client, "greet", "r-order", task_queue=task_queue)
+        for verb, by in (("deny", "ana"), ("approve", "bo")):
+            decision = Decision("ship_ok", by=by, request="req-1")
+            await handle.signal(getattr(RunWorkflow, verb), decision)
+        async with build_worker(env.client, {"greet": app}, task_queue=task_queue):
+            with pytest.raises(WorkflowFailureError) as failed:
+                await asyncio.wait_for(handle.result(), 60)
+            history = await handle.fetch_history()
+    assert failed.value.cause.message == "ship_ok denied by ana"
+    await Replayer(workflows=[RunWorkflow]).replay_workflow(history)
+
+
+@pytest.mark.asyncio
+async def test_a_signal_that_failed_once_does_not_hold_up_one_for_another_step(
+    tmp_path, monkeypatch
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (Step("reply", wait=True), Step("second", wait=True)))
+    real, tried = worker._deliver, []
+
+    def deliver(app, item, *rest) -> None:
+        tried.append(item.name)
+        if tried == ["reply"]:
+            raise ApplicationError("odd", type=_DEFERRED, non_retryable=True)
+        real(app, item, *rest)
+
+    monkeypatch.setattr(worker, "_deliver", deliver)
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = queue()
+        handle = await start_task(env.client, "greet", "r-two", task_queue=task_queue)
+        for name in ("reply", "second"):
+            await handle.signal(RunWorkflow.signal, WaitSignal(name, {}))
+        async with build_worker(env.client, {"greet": app}, task_queue=task_queue):
+            assert (await asyncio.wait_for(handle.result(), 60)).status == "done"
+    # Neither names a request, which does not make them belong together.
+    assert tried == ["reply", "second", "reply"]
+
+
+_DEFERRED = workflow_module.DELIVERY_DEFERRED
+_HELD = workflow_module._DENIED_BEFORE
+
+
+async def _refusals(handle, count: int) -> list[tuple[str, str]]:
+    """Who sent each refused decision and why, once there are ``count``."""
+
+    for _ in range(400):
+        refused = await handle.query(RunWorkflow.refused_decisions)
+        if len(refused) >= count:
+            break
+        await asyncio.sleep(0.05)
+    return [(r["by"], r["why"]) for r in refused]
+
+
+async def _decide(handle, verb: str, by: str, step: str = "ship_ok") -> None:
+    await handle.signal(getattr(RunWorkflow, verb), Decision(step, by=by, request="req-1"))
+
+
+async def _only_a_deny_goes_in(handle, store) -> None:
+    """The run waits on ``ship_ok``. A new approve is refused, and a new deny ends the run."""
+
+    before = len(await handle.query(RunWorkflow.refused_decisions))
+    await _decide(handle, "approve", "cy")
+    assert (await _refusals(handle, before + 1))[before:] == [("cy", _HELD)]
+    await parked(handle, store, on="ship_ok")
+    await _decide(handle, "deny", "ana2")
+    with pytest.raises(WorkflowFailureError) as failed:
+        await asyncio.wait_for(handle.result(), 60)
+    assert failed.value.cause.message == "ship_ok denied by ana2"
+
+
+@pytest.mark.asyncio
+async def test_a_deny_given_up_holds_back_every_approve_and_nothing_else(
+    tmp_path, monkeypatch
+) -> None:
+    store = tmp_path / "run.sqlite"
+    steps = (Step("ship_ok", approval=True), Step("pay_ok", approval=True), Step("go", wait=True))
+    app = make_app(store, steps)
+    stored = _fail_deliveries(monkeypatch, store, "ana", _DEFERRED, 99)
+    assert app.run("r-both").status == "waiting"
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = queue()
+        # In the history before a worker polls, so all of them wait in the inbox together.
+        handle = await start_task(env.client, "greet", "r-both", task_queue=task_queue)
+        await _decide(handle, "deny", "ana")
+        await _decide(handle, "approve", "bo")
+        # Its request id is another one, so ana's deny says nothing about it.
+        later = Decision("pay_ok", by="dan", request="req-2")
+        await handle.signal(RunWorkflow.approve, later)
+        await handle.signal(RunWorkflow.signal, WaitSignal("go", {"text": "yes"}))
+        async with build_worker(env.client, {"greet": app}, task_queue=task_queue):
+            assert await _refusals(handle, 2) == [("ana", "kept failing"), ("bo", _HELD)]
+            await _only_a_deny_goes_in(handle, store)
+            history = await handle.fetch_history()
+    assert stored == ["ana2"]
+    # The signal for another step went in as sent, so another payload conflicts with it.
+    with pytest.raises(SignalConflict):
+        signal(str(store), "r-both", "go", {"text": "no"})
+    await Replayer(workflows=[RunWorkflow]).replay_workflow(history)
+
+
+@pytest.mark.asyncio
+async def test_a_deny_behind_an_approve_that_is_given_up_still_goes_in(
+    tmp_path, monkeypatch
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (Step("ship_ok", approval=True),))
+    stored = _fail_deliveries(monkeypatch, store, "ana", _DEFERRED, 99)
+    assert app.run("r-behind").status == "waiting"
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = queue()
+        handle = await start_task(env.client, "greet", "r-behind", task_queue=task_queue)
+        await _decide(handle, "approve", "ana")
+        await _decide(handle, "deny", "bo")
+        async with build_worker(env.client, {"greet": app}, task_queue=task_queue):
+            with pytest.raises(WorkflowFailureError) as failed:
+                await asyncio.wait_for(handle.result(), 60)
+    assert failed.value.cause.message == "ship_ok denied by bo"
+    assert stored == ["bo"]
+
+
+@pytest.mark.asyncio
+async def test_an_approve_sent_during_the_last_try_of_a_deny_is_held_back(
+    tmp_path, monkeypatch
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (Step("ship_ok", approval=True),))
+    stored = _fail_deliveries(monkeypatch, store, "ana", _DEFERRED, 99)
+    failing, tries = worker._deliver, []
+    inside, release = threading.Event(), threading.Event()
+
+    def last_try_is_slow(app, item, *rest) -> None:
+        if item.by == "ana":
+            tries.append(1)
+            if len(tries) == workflow_module.DEFER_LIMIT:
+                inside.set()
+                release.wait(20)
+        failing(app, item, *rest)
+
+    monkeypatch.setattr(worker, "_deliver", last_try_is_slow)
+    async with _started(app, "r-last") as handle:
+        await parked(handle, store)
+        await _decide(handle, "deny", "ana")
+        try:
+            assert await asyncio.to_thread(inside.wait, 20)
+            await _decide(handle, "approve", "bo")
+        finally:
+            release.set()
+        assert await _refusals(handle, 2) == [("ana", "kept failing"), ("bo", _HELD)]
+        await _only_a_deny_goes_in(handle, store)
+    assert stored == ["ana2"]
+
+
+@pytest.mark.parametrize("on", ["ship_ok", "reply"], ids=["both-kept", "one-kept-one-in-inbox"])
+@pytest.mark.asyncio
+async def test_a_kept_approve_is_held_back_by_a_deny_given_up_for_its_step(
+    tmp_path, monkeypatch, on: str
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, _EARLY_THEN_ASKED)
+    stored = _fail_deliveries(monkeypatch, store, "ana", _DEFERRED, 99, on=on)
+    # On ``ship_ok`` the deny is kept first and fails there. On ``reply`` the approve is
+    # already kept when the deny fails.
+    sent = [("deny", "ana"), ("approve", "bo")]
+    async with _started(app, "r-kept-both") as handle:
+        await _keep_early(handle, store, *(sent if on == "ship_ok" else reversed(sent)))
+        assert await _refusals(handle, 2) == [("ana", "kept failing"), ("bo", _HELD)]
+        await _only_a_deny_goes_in(handle, store)
+    assert stored == ["ana2"]
+
+
+@pytest.mark.parametrize("long_history", [False, True], ids=["one-run", "continued-as-new"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"step": "ship_ok", "by": "ana"}, id="no-request"),
+        pytest.param({"by": "ana"}, id="no-step"),
+        pytest.param({"step": "ship_ok", "by": "", "request": "req-1"}, id="no-name"),
+        pytest.param({"step": "shp_ok", "by": "ana", "request": " req-1"}, id="misspelled-step"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_deny_keel_cannot_store_still_holds_back_a_later_approve(
+    tmp_path, monkeypatch, payload: dict[str, str], long_history: bool
+) -> None:
+    if long_history:
+        # Continue as new once, right after the deny was refused.
+        full = lambda self: bool(self._refused) and not self._req.refused  # noqa: E731
+        monkeypatch.setattr(RunWorkflow, "_history_full", full)
+    monkeypatch.setattr("keel.runtime.waits.new_request_id", lambda: "req-1")
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (Step("ship_ok", approval=True), Step("draft")))
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = queue()
+        async with _unsandboxed(env, app, task_queue):
+            handle = await start_task(env.client, "greet", "r-unread", task_queue=task_queue)
+            latest = env.client.get_workflow_handle("r-unread")
+            await parked(latest, store, on="ship_ok")
+            await latest.signal("deny", payload)
+            assert len(await _refusals(latest, 1)) == 1
+            await _only_a_deny_goes_in(latest, store)
+            await Replayer(workflows=[RunWorkflow]).replay_workflow(await latest.fetch_history())
+            first = env.client.get_workflow_handle("r-unread", run_id=handle.first_execution_run_id)
+            continued = (await first.describe()).status == WorkflowExecutionStatus.CONTINUED_AS_NEW
+    assert continued == long_history
+
+
+@pytest.mark.parametrize("asked", [True, False], ids=["after-the-ask", "before-the-ask"])
+@pytest.mark.parametrize("given_up", [False, True], ids=["kept", "tried-again"])
+@pytest.mark.asyncio
+async def test_a_deny_with_the_name_of_a_later_step_holds_back_the_approve_of_its_request(
+    tmp_path, monkeypatch, asked: bool, given_up: bool
+) -> None:
+    """A request belongs to one step, so the deny is of ``ship_ok`` whatever step it names."""
+
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (*_EARLY_THEN_ASKED, Step("pay_ok", approval=True)))
+    on = "ship_ok" if asked else "reply"
+    failures = 99 if given_up else 0
+    _fail_deliveries(monkeypatch, store, "ana", _DEFERRED, failures, on=on)
+    async with _started(app, "r-other-step") as handle:
+        await parked(handle, store, on="reply")
+        if asked:
+            await handle.signal(RunWorkflow.signal, WaitSignal("reply", {}))
+            await parked(handle, store, on="ship_ok")
+        await _decide(handle, "deny", "ana", "pay_ok")
+        await _decide(handle, "approve", "bo")
+        if not asked:
+            await handle.signal(RunWorkflow.signal, WaitSignal("reply", {}))
+        refused = await _refusals(handle, 2 if given_up else 1)
+        assert refused[-1] == ("bo", _HELD)
+        await parked(handle, store, on="ship_ok")
+        await _only_a_deny_goes_in(handle, store)
+        await Replayer(workflows=[RunWorkflow]).replay_workflow(await handle.fetch_history())
+
+
+@pytest.mark.asyncio
+async def test_an_approve_sent_while_a_kept_deny_fails_once_does_not_pass_it(
+    tmp_path, monkeypatch
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, _EARLY_THEN_ASKED)
+    stored = _fail_deliveries(monkeypatch, store, "ana", _DEFERRED, 1)
+    failing, inside, release = worker._deliver, threading.Event(), threading.Event()
+
+    def first_try_is_slow(app, item, *rest) -> None:
+        waits = run_status(str(store), item.run_id).wait_name
+        if item.by == "ana" and waits == "ship_ok" and not inside.is_set():
+            inside.set()
+            release.wait(20)
+        failing(app, item, *rest)
+
+    monkeypatch.setattr(worker, "_deliver", first_try_is_slow)
+    async with _started(app, "r-during") as handle:
+        await _keep_early(handle, store, ("deny", "ana"))
+        try:
+            assert await asyncio.to_thread(inside.wait, 20)
+            await _decide(handle, "approve", "bo")
+        finally:
+            release.set()
+        with pytest.raises(WorkflowFailureError) as failed:
+            await asyncio.wait_for(handle.result(), 60)
+    assert failed.value.cause.message == "ship_ok denied by ana"
+    assert stored[0] == "ana"
+
+
+@pytest.mark.parametrize("verb", ["approve", "deny"])
+@pytest.mark.asyncio
+async def test_a_decision_signal_with_no_payload_is_refused_and_the_run_goes_on(
+    tmp_path, verb: str
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (Step("ship_ok", approval=True),))
+    async with _started(app, "r-empty") as handle:
+        await parked(handle, store, on="ship_ok")
+        await handle.signal(verb)
+        assert [by for by, _why in await _refusals(handle, 1)] == [""]
+        asked = request_of(store, "r-empty", "ship_ok")
+        if verb == "deny":  # It names nothing, so it holds back every approve of the run.
+            await handle.signal(RunWorkflow.approve, Decision("ship_ok", by="bo", request=asked))
+            assert (await _refusals(handle, 2))[1] == ("bo", _HELD)
+            approve(str(store), "r-empty", "ship_ok", by="cy", request=asked)
+            await handle.signal(RunWorkflow.resume)
+        else:
+            await handle.signal(RunWorkflow.approve, Decision("ship_ok", by="bo", request=asked))
+        assert (await asyncio.wait_for(handle.result(), 60)).status == "done"
+
+
+@pytest.mark.asyncio
+async def test_a_wait_signal_with_no_payload_is_dropped_and_the_run_waits_on(tmp_path) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (Step("reply", wait=True),))
+    async with _started(app, "r-no-item") as handle:
+        await parked(handle, store, on="reply")
+        await handle.signal("signal")
+        await handle.signal(RunWorkflow.signal, WaitSignal("reply", {"text": "yes"}))
+        done = await asyncio.wait_for(handle.result(), 60)
+    assert done.status == "done"
+
+
+@pytest.mark.asyncio
+async def test_a_deny_past_the_early_ones_kept_still_holds_back_a_later_approve(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr("keel.runtime.waits.new_request_id", lambda: "req-1")
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (*_EARLY_THEN_ASKED, Step("later", approval=True)))
+    async with _started(app, "r-full") as handle:
+        await parked(handle, store, on="reply")
+        for n in range(workflow_module.KEPT_LIMIT):
+            await _decide(handle, "approve", f"p{n}", "later")
+        await _decide(handle, "deny", "ana")
+        assert await _refusals(handle, 1) == [("ana", "too many early decisions")]
+        await handle.signal(RunWorkflow.signal, WaitSignal("reply", {}))
+        await parked(handle, store, on="ship_ok")
+        await _only_a_deny_goes_in(handle, store)
+
+
+@pytest.mark.asyncio
+async def test_a_deny_of_a_request_asked_again_since_does_not_hold_back_the_new_one(
+    tmp_path,
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (Step("ship_ok", approval=True),))
+    async with _started(app, "r-old-ask") as handle:
+        await parked(handle, store, on="ship_ok")
+        await handle.signal(RunWorkflow.deny, Decision("ship_ok", by="ana", request="gone"))
+        assert "StaleApproval" in (await _refusals(handle, 1))[0][1]
+        asked = request_of(store, "r-old-ask", "ship_ok")
+        await handle.signal(RunWorkflow.approve, Decision("ship_ok", by="bo", request=asked))
+        assert (await asyncio.wait_for(handle.result(), 60)).status == "done"
+
+
+@pytest.mark.parametrize(
+    ("recorded", "refused"),
+    [
+        pytest.param("kept_deferred", [("ana", "not delivered")], id="kept-deferred"),
+        pytest.param("kept_early", [("ana", "not delivered")], id="kept-early"),
+        # Keel 0.4 let bo's approve pass ana's deny, and a replay must not say otherwise.
+        pytest.param("inbox_order", [("ana", "ApprovalRefused")], id="inbox-order"),
+        # Keel 0.4 stored the approve that arrived during the deny's last try.
+        pytest.param("given_up", [("ana", "kept failing")], id="given-up"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_history_keel_0_4_wrote_replays_and_lists_the_decision_it_lost(
+    monkeypatch, recorded: str, refused: list[tuple[str, str]]
+) -> None:
+    """The files are histories the 0.4.0 workflow wrote on the test server, with the worker's
+    identity and the stack traces taken out."""
+
+    path = Path(__file__).parents[1] / "data" / f"temporal_0_4_{recorded}.json"
+    history = WorkflowHistory.from_json("r-old", path.read_text(encoding="utf-8"))
+    real, seen = RunWorkflow._refuse, []
+
+    def refuse(self, item, why: str) -> None:
+        seen.append((item.by, why.split(":")[0]))
+        real(self, item, why)
+
+    monkeypatch.setattr(RunWorkflow, "_refuse", refuse)
+    replayer = Replayer(workflows=[RunWorkflow], workflow_runner=UnsandboxedWorkflowRunner())
+    await replayer.replay_workflow(history)
+    assert seen == refused
+
+
+_THREE = tuple(Step(name, approval=True) for name in ("ship_ok", "pay_ok", "last_ok"))
+
+
+async def _over_an_upgrade(env, app, store, monkeypatch, before, after, *, lost=0) -> Any:
+    """Send ``before`` to a worker that decides as Keel 0.4 did, until the run waits on
+    ``pay_ok`` and that worker has refused ``lost`` decisions. Then stop it, send ``after`` and
+    start a worker of this Keel, which replays."""
+
+    asked = iter(f"req-{n}" for n in range(1, 9))
+    monkeypatch.setattr("keel.runtime.waits.new_request_id", lambda: next(asked))
+    assert app.run("r-open").status == "waiting"
+    task_queue = queue()
+    handle = await start_task(env.client, "greet", "r-open", task_queue=task_queue)
+    for verb, decision in before:
+        await handle.signal(verb, decision)
+    with monkeypatch.context() as earlier:
+        # Every question is answered as in a history with no marker, and none is written.
+        earlier.setattr(RunWorkflow, "_as_now", lambda self: False)
+        # With no cache the server does not go on asking this worker once it is gone.
+        async with _unsandboxed(env, app, task_queue, max_cached_workflows=0):
+            await parked(handle, store, on="pay_ok")
+            await _refusals(handle, lost)
+    for verb, decision in after:
+        await handle.signal(verb, decision)
+    return handle, _unsandboxed(env, app, task_queue)
+
+
+def _named(step: str, by: str, request: str) -> dict[str, str]:
+    return {"step": step, "by": by, "request": request}
+
+
+@pytest.mark.asyncio
+async def test_an_open_workflow_in_which_an_approve_passed_a_deny_holds_the_next_one(
+    tmp_path, monkeypatch
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, _THREE)
+    before = [
+        ("deny", {"step": "ship_ok", "by": "ana"}),
+        ("approve", _named("ship_ok", "bo", "req-1")),
+    ]
+    after = [
+        ("deny", {"step": "pay_ok", "by": "dee"}),
+        ("approve", _named("pay_ok", "eve", "req-2")),
+    ]
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        handle, new = await _over_an_upgrade(env, app, store, monkeypatch, before, after)
+        async with new:
+            assert (await _refusals(handle, 3))[2] == ("eve", _HELD)
+            assert run_status(str(store), "r-open").wait_name == "pay_ok"
+            await Replayer(workflows=[RunWorkflow]).replay_workflow(await handle.fetch_history())
+
+
+@pytest.mark.asyncio
+async def test_an_open_workflow_in_which_an_approve_passed_a_try_keeps_the_next_order(
+    tmp_path, monkeypatch
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, _THREE)
+    _fail_deliveries(monkeypatch, store, "ana", _DEFERRED, 1)
+    stored = _fail_deliveries(monkeypatch, store, "dee", _DEFERRED, 1, on="pay_ok")
+    before = [(v, _named("ship_ok", by, "req-1")) for v, by in (("deny", "ana"), ("approve", "bo"))]
+    after = [(v, _named("pay_ok", by, "req-2")) for v, by in (("deny", "dee"), ("approve", "eve"))]
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        handle, new = await _over_an_upgrade(env, app, store, monkeypatch, before, after)
+        assert stored == ["bo"]
+        async with new:
+            with pytest.raises(WorkflowFailureError) as failed:
+                await asyncio.wait_for(handle.result(), 60)
+            await Replayer(workflows=[RunWorkflow]).replay_workflow(await handle.fetch_history())
+    assert failed.value.cause.message == "pay_ok denied by dee"
+
+
+@pytest.mark.asyncio
+async def test_an_open_workflow_that_lost_a_kept_decision_does_not_lose_the_next_one(
+    tmp_path, monkeypatch
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, _THREE)
+    _fail_deliveries(monkeypatch, store, "ana", _DEFERRED, 1, on="pay_ok")
+    stored = _fail_deliveries(monkeypatch, store, "dee", _DEFERRED, 1, on="last_ok")
+    before = [
+        ("approve", _named("pay_ok", "ana", "req-2")),
+        ("approve", _named("last_ok", "dee", "req-3")),
+        ("approve", _named("ship_ok", "bo", "req-1")),
+    ]
+    after = [("approve", _named("pay_ok", "eve", "req-2"))]
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        handle, new = await _over_an_upgrade(env, app, store, monkeypatch, before, after, lost=1)
+        async with new:
+            assert (await asyncio.wait_for(handle.result(), 60)).status == "done"
+            assert await _refusals(handle, 1) == [("ana", "not delivered")]
+            await Replayer(workflows=[RunWorkflow]).replay_workflow(await handle.fetch_history())
+    assert stored == ["bo", "eve", "dee"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_deny_leaves_a_marker_that_an_earlier_keel_cannot_replay(
+    tmp_path, monkeypatch
+) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (Step("ship_ok", approval=True),))
+    async with _started(app, "r-marked") as handle:
+        await parked(handle, store, on="ship_ok")
+        await handle.signal("deny", {"step": "ship_ok", "by": "ana"})
+        assert len(await _refusals(handle, 1)) == 1
+        history = await handle.fetch_history()
+    await Replayer(workflows=[RunWorkflow]).replay_workflow(history)
+    monkeypatch.setattr(RunWorkflow, "_as_now", lambda self: False)
+    replayer = Replayer(workflows=[RunWorkflow], workflow_runner=UnsandboxedWorkflowRunner())
+    with pytest.raises(NondeterminismError):
+        await replayer.replay_workflow(history)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_deny_marks_the_workflow_that_continues_as_new_too(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(workflow_module, "HISTORY_BYTES", 1_000)
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (Step("ship_ok", approval=True),))
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = queue()
+        handle = await start_task(env.client, "greet", "r-carried", task_queue=task_queue)
+        await handle.signal("deny", {"step": "ship_ok", "by": "ana"})
+        async with _unsandboxed(env, app, task_queue):
+            await parked(handle, store, on="ship_ok")
+            latest = env.client.get_workflow_handle("r-carried")
+            assert (await latest.describe()).run_id != handle.first_execution_run_id
+            assert len(await _refusals(latest, 1)) == 1
+            history = await latest.fetch_history()
+    replayer = Replayer(workflows=[RunWorkflow], workflow_runner=UnsandboxedWorkflowRunner())
+    await replayer.replay_workflow(history)
+    monkeypatch.setattr(RunWorkflow, "_as_now", lambda self: False)
+    with pytest.raises(NondeterminismError):
+        await replayer.replay_workflow(history)
+
+
 def _watch(monkeypatch: pytest.MonkeyPatch, pool: ThreadPoolExecutor, now: list[float]) -> Any:
     """A lease watch on the clock ``now``: a grace of 35 seconds and a look every 10."""
 
@@ -1185,6 +1812,88 @@ def test_the_request_keeps_only_the_latest_refusals() -> None:
     ]
     workflow = RunWorkflow(RunRequest(task="greet", run_id="r", refused=many))
     assert workflow.refused_decisions() == many[-REFUSED_KEPT:]
+    # A deny is never forgotten, since it holds back an approve. Sent again, it is listed once.
+    denies = [{**many[0], "kind": "deny", "by": by} for by in ("ana", "ana", "bo")]
+    workflow = RunWorkflow(RunRequest(task="greet", run_id="r", refused=[*denies, *many]))
+    workflow._refuse(Delivery("greet", "r", "approve", "s0"), "y")
+    assert workflow.refused_decisions()[0] == denies[-1]
+    assert len(workflow.refused_decisions()) == REFUSED_KEPT + 1
+    assert workflow._denied(Delivery("greet", "r", "approve", "s0", request="any"))
+    assert not workflow._denied(Delivery("greet", "r", "approve", "s1", request="any"))
+
+
+def test_every_old_deny_of_a_step_is_remembered_with_its_own_request() -> None:
+    row = {"kind": "deny", "step": "s", "by": "ana", "why": "x"}
+    denies = [{**row, "request": f"req-{n}"} for n in range(REFUSED_KEPT + 3)]
+    workflow = RunWorkflow(RunRequest(task="greet", run_id="r", refused=denies))
+    for n in range(REFUSED_KEPT + 3):
+        # A request with a space around it is the same one to the store too.
+        assert workflow._denied(Delivery("greet", "r", "approve", "s", request=f" req-{n} "))
+    assert not workflow._denied(Delivery("greet", "r", "approve", "s", request="req-x"))
+
+
+_SPACED = "a" * 299 + " b"
+
+
+@pytest.mark.parametrize(
+    ("step", "deny"),
+    [
+        pytest.param(_SPACED, {"name": _SPACED}, id="a-space-at-the-cut"),
+        pytest.param("ship_ok", {"name": "x", "request": " " * 296 + "req-1"}, id="request"),
+        pytest.param("ship_ok", {"name": " " * 296 + "ship_ok"}, id="step"),
+    ],
+)
+def test_spaces_around_the_cut_do_not_let_an_approve_pass_a_deny(
+    step: str, deny: dict[str, str]
+) -> None:
+    workflow = RunWorkflow(RunRequest(task="greet", run_id="r"))
+    workflow._marked = True
+    workflow._refuse(Delivery("greet", "r", "deny", **deny), "x")
+    assert workflow._denied(Delivery("greet", "r", "approve", step, request="req-1"))
+    # As it is after it was carried to a new workflow.
+    carried = RunWorkflow(
+        RunRequest(task="greet", run_id="r", refused=workflow.refused_decisions())
+    )
+    assert carried._denied(Delivery("greet", "r", "approve", step, request="req-1"))
+
+
+@pytest.mark.parametrize("named", ["step", "request"])
+def test_a_deny_with_a_text_past_the_cut_holds_back_its_approve(named: str) -> None:
+    long = "n" * 310
+    workflow = RunWorkflow(RunRequest(task="greet", run_id="r"))
+    workflow._marked = True
+    deny = {"name": long} if named == "step" else {"name": "x", "request": long}
+    workflow._refuse(Delivery("greet", "r", "deny", **deny), "x")
+    step, request = (long, "req-1") if named == "step" else ("ship_ok", long)
+    assert workflow._denied(Delivery("greet", "r", "approve", step, request=request))
+
+
+def test_a_kept_deny_holds_back_only_an_approve_of_its_own_request() -> None:
+    kept = [Delivery("greet", "r", "deny", "later_ok", by="ana", request="req-2")]
+    workflow = RunWorkflow(RunRequest(task="greet", run_id="r", kept=kept))
+    assert workflow._denied(Delivery("greet", "r", "approve", "ship_ok", request="req-2"))
+    assert not workflow._denied(Delivery("greet", "r", "approve", "ship_ok", request="req-1"))
+
+
+@pytest.mark.parametrize(
+    ("step", "request_id", "together"),
+    [("ship_ok", "req-9", True), ("x", "req-1", True), ("x", "req-9", False), ("x", None, False)],
+)
+def test_two_decisions_keep_their_order_when_the_step_or_the_request_is_the_same(
+    step: str, request_id: str | None, together: bool
+) -> None:
+    one = Delivery("greet", "r", "deny", "ship_ok", request="req-1" if request_id else None)
+    other = Delivery("greet", "r", "approve", step, request=request_id)
+    assert workflow_module._go_together(one, other) is together
+
+
+def test_a_refused_decision_keeps_a_bounded_length_of_each_text() -> None:
+    workflow, long = RunWorkflow(RunRequest(task="greet", run_id="r")), "n" * 60_000
+    workflow._refuse(Delivery("greet", "r", "approve", long, by=long, request=long), long)
+    [kept] = workflow.refused_decisions()
+    assert {name: len(text) for name, text in kept.items() if name != "kind"} == dict.fromkeys(
+        ("step", "by", "request", "why"), workflow_module.REFUSED_TEXT
+    )
 
 
 def _keel_errors() -> dict[str, type[Exception]]:
