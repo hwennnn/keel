@@ -52,6 +52,7 @@ from keel.spend.ledger import OldStop, SpendLedger
 from keel.store.db import Store
 from keel.store.forks import begin_work, end_work, working
 from keel.store.idempotency import renewing
+from keel.store.patience import opens_wait
 from keel.telemetry import hooks as telemetry
 
 # Another process holds the step, or took it over while this one was stalled. The run's outcome
@@ -222,7 +223,7 @@ class ToolRun:
             self._users += 1
         pid = os.getpid()
         try:
-            with working():
+            with working(), opens_wait():
                 if begin:
                     self.begin()
                 yield self
