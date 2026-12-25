@@ -50,7 +50,7 @@ REFUSED_KEPT = 50
 # Characters of each text of a refused decision that are kept: the list rides along too.
 REFUSED_TEXT = 300
 # Head of the patch ids (``RunWorkflow._as_now``). It is asked only where the commands differ from
-# Keel 0.4 and earlier, and when a deny is refused. So another history has no marker, and one that
+# Keel 0.4.2 and earlier, and when a deny is refused. So another history has no marker, and one that
 # an earlier Keel recorded there replays as it ran.
 _DECISIONS_KEPT = "keel-decisions-kept"
 # Why an approve was dropped after a deny that never reached the store.
@@ -190,9 +190,10 @@ class Decision:
 
 
 def _text(value: str | None) -> str:
-    """``value`` as a refused decision keeps it and as two are compared: trimmed and cut."""
+    """``value`` as a refused decision keeps it and as two are compared: trimmed and cut, and
+    trimmed where it was cut, so a kept text gives itself again."""
 
-    return (value or "").strip()[:REFUSED_TEXT]
+    return (value or "").strip()[:REFUSED_TEXT].strip()
 
 
 def _go_together(one: Delivery, other: Delivery) -> bool:
@@ -229,7 +230,7 @@ class RunWorkflow:
     A ``deny`` that was refused or dropped, for any reason, holds back every later ``approve``
     of the request it named: the workflow refuses that approve. One that named no request holds
     back every approve of its step, and one that named no step either, every approve of the
-    run. This needs every worker of the task queue on a Keel that does it: one on 0.4 or
+    run. This needs every worker of the task queue on a Keel that does it: one on 0.4.2 or
     earlier lets the approve pass. The run waits on for a deny it can store. Someone who still
     wants to approve stores that outside the workflow (CLI, HTTP or Python) and sends
     ``resume``.
@@ -273,6 +274,9 @@ class RunWorkflow:
     async def run(self, req: RunRequest) -> RunOutcome:
         # Tries that raised before the run was handed back, and hand-backs in a row.
         spent = handbacks = 0
+        if any(one["kind"] == "deny" for one in self._refused):
+            # The marker of ``_refuse`` stayed behind in the workflow that continued as this one.
+            self._as_now()
         try:
             while True:
                 await self._deliver_inbox()
@@ -307,7 +311,11 @@ class RunWorkflow:
             raise
 
     @workflow.signal
-    def signal(self, item: WaitSignal) -> None:
+    def signal(self, item: WaitSignal | None = None) -> None:
+        if item is None:
+            # It names no wait. Without the default it would fail every workflow task.
+            workflow.logger.warning("a signal with no payload was dropped")
+            return
         self._inbox.append(self._delivery("signal", item.name, payload=item.payload))
 
     # A payload that is not a ``Decision`` (an older client's, with no request) still arrives as
@@ -371,9 +379,9 @@ class RunWorkflow:
         self._refused.append(
             {
                 "kind": item.kind,
-                "step": item.name[:REFUSED_TEXT],
-                "by": item.by[:REFUSED_TEXT],
-                "request": item.request and item.request[:REFUSED_TEXT],
+                "step": _text(item.name),
+                "by": _text(item.by),
+                "request": _text(item.request) or None,
                 "why": why[:REFUSED_TEXT],
             }
         )

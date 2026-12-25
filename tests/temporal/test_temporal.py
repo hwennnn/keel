@@ -1456,6 +1456,18 @@ async def test_a_decision_signal_with_no_payload_is_refused_and_the_run_goes_on(
 
 
 @pytest.mark.asyncio
+async def test_a_wait_signal_with_no_payload_is_dropped_and_the_run_waits_on(tmp_path) -> None:
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (Step("reply", wait=True),))
+    async with _started(app, "r-no-item") as handle:
+        await parked(handle, store, on="reply")
+        await handle.signal("signal")
+        await handle.signal(RunWorkflow.signal, WaitSignal("reply", {"text": "yes"}))
+        done = await asyncio.wait_for(handle.result(), 60)
+    assert done.status == "done"
+
+
+@pytest.mark.asyncio
 async def test_a_deny_past_the_early_ones_kept_still_holds_back_a_later_approve(
     tmp_path, monkeypatch
 ) -> None:
@@ -1634,6 +1646,30 @@ async def test_a_refused_deny_leaves_a_marker_that_an_earlier_keel_cannot_replay
         await replayer.replay_workflow(history)
 
 
+@pytest.mark.asyncio
+async def test_a_refused_deny_marks_the_workflow_that_continues_as_new_too(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(workflow_module, "HISTORY_BYTES", 1_000)
+    store = tmp_path / "run.sqlite"
+    app = make_app(store, (Step("ship_ok", approval=True),))
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = queue()
+        handle = await start_task(env.client, "greet", "r-carried", task_queue=task_queue)
+        await handle.signal("deny", {"step": "ship_ok", "by": "ana"})
+        async with _unsandboxed(env, app, task_queue):
+            await parked(handle, store, on="ship_ok")
+            latest = env.client.get_workflow_handle("r-carried")
+            assert (await latest.describe()).run_id != handle.first_execution_run_id
+            assert len(await _refusals(latest, 1)) == 1
+            history = await latest.fetch_history()
+    replayer = Replayer(workflows=[RunWorkflow], workflow_runner=UnsandboxedWorkflowRunner())
+    await replayer.replay_workflow(history)
+    monkeypatch.setattr(RunWorkflow, "_as_now", lambda self: False)
+    with pytest.raises(NondeterminismError):
+        await replayer.replay_workflow(history)
+
+
 def _watch(monkeypatch: pytest.MonkeyPatch, pool: ThreadPoolExecutor, now: list[float]) -> Any:
     """A lease watch on the clock ``now``: a grace of 35 seconds and a look every 10."""
 
@@ -1794,6 +1830,61 @@ def test_every_old_deny_of_a_step_is_remembered_with_its_own_request() -> None:
         # A request with a space around it is the same one to the store too.
         assert workflow._denied(Delivery("greet", "r", "approve", "s", request=f" req-{n} "))
     assert not workflow._denied(Delivery("greet", "r", "approve", "s", request="req-x"))
+
+
+_SPACED = "a" * 299 + " b"
+
+
+@pytest.mark.parametrize(
+    ("step", "deny"),
+    [
+        pytest.param(_SPACED, {"name": _SPACED}, id="a-space-at-the-cut"),
+        pytest.param("ship_ok", {"name": "x", "request": " " * 296 + "req-1"}, id="request"),
+        pytest.param("ship_ok", {"name": " " * 296 + "ship_ok"}, id="step"),
+    ],
+)
+def test_spaces_around_the_cut_do_not_let_an_approve_pass_a_deny(
+    step: str, deny: dict[str, str]
+) -> None:
+    workflow = RunWorkflow(RunRequest(task="greet", run_id="r"))
+    workflow._marked = True
+    workflow._refuse(Delivery("greet", "r", "deny", **deny), "x")
+    assert workflow._denied(Delivery("greet", "r", "approve", step, request="req-1"))
+    # As it is after it was carried to a new workflow.
+    carried = RunWorkflow(
+        RunRequest(task="greet", run_id="r", refused=workflow.refused_decisions())
+    )
+    assert carried._denied(Delivery("greet", "r", "approve", step, request="req-1"))
+
+
+@pytest.mark.parametrize("named", ["step", "request"])
+def test_a_deny_with_a_text_past_the_cut_holds_back_its_approve(named: str) -> None:
+    long = "n" * 310
+    workflow = RunWorkflow(RunRequest(task="greet", run_id="r"))
+    workflow._marked = True
+    deny = {"name": long} if named == "step" else {"name": "x", "request": long}
+    workflow._refuse(Delivery("greet", "r", "deny", **deny), "x")
+    step, request = (long, "req-1") if named == "step" else ("ship_ok", long)
+    assert workflow._denied(Delivery("greet", "r", "approve", step, request=request))
+
+
+def test_a_kept_deny_holds_back_only_an_approve_of_its_own_request() -> None:
+    kept = [Delivery("greet", "r", "deny", "later_ok", by="ana", request="req-2")]
+    workflow = RunWorkflow(RunRequest(task="greet", run_id="r", kept=kept))
+    assert workflow._denied(Delivery("greet", "r", "approve", "ship_ok", request="req-2"))
+    assert not workflow._denied(Delivery("greet", "r", "approve", "ship_ok", request="req-1"))
+
+
+@pytest.mark.parametrize(
+    ("step", "request_id", "together"),
+    [("ship_ok", "req-9", True), ("x", "req-1", True), ("x", "req-9", False), ("x", None, False)],
+)
+def test_two_decisions_keep_their_order_when_the_step_or_the_request_is_the_same(
+    step: str, request_id: str | None, together: bool
+) -> None:
+    one = Delivery("greet", "r", "deny", "ship_ok", request="req-1" if request_id else None)
+    other = Delivery("greet", "r", "approve", step, request=request_id)
+    assert workflow_module._go_together(one, other) is together
 
 
 def test_a_refused_decision_keeps_a_bounded_length_of_each_text() -> None:

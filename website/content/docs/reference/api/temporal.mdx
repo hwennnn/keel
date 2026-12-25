@@ -163,7 +163,7 @@ lists each decision that was refused or dropped.
 A `deny` that was refused or dropped, for any reason, holds back every later `approve`
 of the request it named: the workflow refuses that approve. One that named no request holds
 back every approve of its step, and one that named no step either, every approve of the
-run. This needs every worker of the task queue on a Keel that does it: one on 0.4 or
+run. This needs every worker of the task queue on a Keel that does it: one on 0.4.2 or
 earlier lets the approve pass. The run waits on for a deny it can store. Someone who still
 wants to approve stores that outside the workflow (CLI, HTTP or Python) and sends
 `resume`.
