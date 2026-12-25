@@ -21,6 +21,10 @@ case "$1 $2" in
   "-c import"*) echo VERSION.0 ;;
   "-m venv") mkdir -p "$3/bin"
     for name in python pip ruff mypy; do cp "$0" "$3/bin/$name"; done ;;
+  "venv -q")
+    [ "$3" = --python ] || exit 1
+    "$4" -m venv "$5" && rm "$5/bin/pip" ;;
+  "pip install") [ "$4" = --python ] && [ -x "$5" ] || exit 1 ;;
   "-m pytest"|"-X "*) echo "3 passed in 0.10s" ;;
 esac
 """
@@ -29,13 +33,19 @@ esac
 @pytest.mark.skipif(sys.platform == "win32", reason="a bash script")
 @pytest.mark.parametrize("postgres", ["postgresql://example/db", ""], ids=["postgres", "blank"])
 @pytest.mark.parametrize("packaging", ["1", ""], ids=["packaging", "no-packaging"])
-def test_the_gate_reports_every_run(tmp_path: Path, postgres: str, packaging: str) -> None:
+@pytest.mark.parametrize("uv", [True, False], ids=["uv", "pip"])
+def test_the_gate_reports_every_run(
+    tmp_path: Path, postgres: str, packaging: str, uv: bool
+) -> None:
     programs = tmp_path / "bin"
     programs.mkdir()
     for version in _VERSIONS:
         stub = programs / f"python{version}"
         stub.write_text(_STUB.replace("VERSION", version))
         stub.chmod(0o755)
+    if uv:  # one with no pip in it, as uv makes them
+        (programs / "uv").write_text(_STUB)
+        (programs / "uv").chmod(0o755)
     (programs / "python3").symlink_to(sys.executable)
     bash = "/bin/bash" if os.path.exists("/bin/bash") else shutil.which("bash")
     ran = subprocess.run(

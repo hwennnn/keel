@@ -20,6 +20,14 @@ Use a fresh virtual environment for the checkout, so the editable
 install does not mix with another copy of the package:
 
 ```bash
+uv venv --seed
+uv pip install --python .venv -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
+```
+
+[uv](https://docs.astral.sh/uv/) does this in a few seconds, and its environments share
+their files on disk. `--seed` puts pip in too. Without uv, pip takes about half a minute:
+
+```bash
 python -m venv .venv
 .venv/bin/pip install -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
 ```

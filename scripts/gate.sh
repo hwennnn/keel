@@ -3,7 +3,8 @@
 #
 # A shell script, not nox or tox: those are another package to install
 # before the gate can run. This uses interpreters already on PATH (or
-# uv's) and the stdlib venv module.
+# uv's). uv makes the environments when it is installed, in seconds;
+# without it the stdlib venv module and pip do.
 #
 # For each of Python 3.11, 3.12, 3.13, and 3.14 that is installed, it
 # builds an isolated venv, installs the test extras, and runs pytest.
@@ -67,6 +68,24 @@ find_python() {
     fi
   fi
   return 1
+}
+
+make_venv() {
+  if [[ -n "$UV" ]]; then
+    "$UV" venv -q --python "$1" "$2"
+  else
+    "$1" -m venv "$2" && "$2/bin/pip" install -q -U pip
+  fi
+}
+
+install() {
+  local venv="$1"
+  shift
+  if [[ -n "$UV" ]]; then
+    "$UV" pip install -q --python "$venv/bin/python" "$@"
+  else
+    "$venv/bin/pip" install -q "$@"
+  fi
 }
 
 parse_log() {
@@ -162,17 +181,12 @@ for ver in 3.11 3.12 3.13 3.14; do
   shown="$("$py" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')"
   venv="$WORK/venv-${ver}"
   echo "installing $shown into $venv"
-  if ! "$py" -m venv "$venv"; then
+  if ! make_venv "$py" "$venv"; then
     printf '%s\t%s\t%s\t%s\t%s\n' "$shown" "0" "0" "1" "venv creation failed" >>"$WORK/rows.tsv"
     STATUS=1
     continue
   fi
-  if ! "$venv/bin/pip" install -q -U pip; then
-    printf '%s\t%s\t%s\t%s\t%s\n' "$shown" "0" "0" "1" "pip upgrade failed" >>"$WORK/rows.tsv"
-    STATUS=1
-    continue
-  fi
-  if ! "$venv/bin/pip" install -q -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"; then
+  if ! install "$venv" -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"; then
     printf '%s\t%s\t%s\t%s\t%s\n' "$shown" "0" "0" "1" "install failed" >>"$WORK/rows.tsv"
     STATUS=1
     continue
