@@ -653,7 +653,8 @@ from keel.ops.tick import tick
 from keel.runtime import queue
 from keel.serve.queue import enqueue
 
-STORE, RUN, FROM, HOW, LOG = sys.argv[1:6]
+STORE, SCHEMA, RUN, FROM, HOW, LOG = sys.argv[1:7]
+SCHEMA = SCHEMA or None
 FIRST, SECOND = RUN + "-1", RUN + "-2"
 seen = {}
 cap = 1.0
@@ -661,7 +662,7 @@ forks = False
 queue.UNSERVED_SECONDS = -1
 
 def rows():
-    db = Store(STORE, policy=None)
+    db = Store(STORE, policy=None, schema=SCHEMA)
     try:
         return [
             [tuple(row[i] for i in range(len(row))) for row in db.fetchall(sql, params)]
@@ -711,6 +712,7 @@ def notify(call):
         ),
         tools=(Tool("send", send),),
         store=call.store,
+        schema=SCHEMA,
         model=lambda step: "thought",
         run_id=call.run_id,
         spend_cap=cap,
@@ -722,20 +724,20 @@ def notify(call):
     return result
 
 TASKS = {"notify": notify}
-Store(STORE).close()
+Store(STORE, schema=SCHEMA).close()
 for each in (FIRST, SECOND):
     if FROM == "queued":
-        enqueue(STORE, task="notify", run_id=each, data={}, limit=10)
+        enqueue(STORE, task="notify", run_id=each, data={}, limit=10, schema=SCHEMA)
         continue
     try:
         notify(type("Call", (), {"store": STORE, "run_id": each})())
     except BudgetExceeded:
         pass
     if FROM == "ready":
-        answer(STORE, each, "ok", {})
+        answer(STORE, each, "ok", {}, schema=SCHEMA)
 cap, forks = 5.0, True
 try:
-    ticked = tick(TASKS, STORE)
+    ticked = tick(TASKS, STORE, schema=SCHEMA)
 except BaseException as exc:
     in_child(exc, f"{type(exc).__name__} context={type(exc.__context__).__name__}")
 if os.getpid() != PARENT:
@@ -760,11 +762,14 @@ print("log:", open(LOG).read().split("\\n")[:-1], flush=True)
     ],
 )
 def test_a_child_forked_in_a_task_does_not_go_on_as_a_second_tick(
-    tmp_path: Path, backend: str, ready: str, how: str, child: str
+    tmp_path: Path, layout: tuple[str, str | None], ready: str, how: str, child: str
 ) -> None:
-    store, run_id = store_case(tmp_path, backend, "fork-tick")
+    # A schema of its own: tick starts every ready run it finds, also what another test left.
+    store, schema = layout
 
-    done = _run_script(_TICKED_SCRIPT, store, run_id, ready, how, str(tmp_path / "log"))
+    done = _run_script(
+        _TICKED_SCRIPT, store, schema or "", "fork-tick", ready, how, str(tmp_path / "log")
+    )
 
     # The child of a tool returns from that one call. It never makes the other run's.
     sent = ["child sent"] * (how == "in a tool") + ["parent sent", "parent sent"]
