@@ -20,11 +20,13 @@ from keel.ops.pause import is_paused
 from keel.runtime.cap_gate import probing
 from keel.runtime.control import (
     HOST_TEMPORAL,
+    RunView,
     TaskView,
     fence_number,
     recorded_tenant,
     stopped_by_cap,
     stored_task,
+    view_run,
 )
 from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained
@@ -112,11 +114,14 @@ def _startable(
                 # Listed so tick says why it did not start the run (``keel.ops.pause``).
                 found.append((run_id, task["name"], False, view.paused))
                 continue
-            capped = view.status == "failed" and stopped_by_cap(view.failed) and not view.paused
-            if view.ready or capped:
+            if view.ready or _capped(view):
                 owned = _TEMPORAL_OWNS.format(run=run_id) if _temporal(task) else ""
                 found.append((run_id, task["name"], not view.ready, owned))
     return found
+
+
+def _capped(view: RunView) -> bool:
+    return view.status == "failed" and stopped_by_cap(view.failed) and not view.paused
 
 
 def _temporal(task: TaskView) -> bool:
@@ -312,6 +317,14 @@ def _start_ready(
     # job's, so the job goes with it once the run has stopped for good, as a worker drops it.
     try:
         job = job_view(store, run_id, schema=schema)
+        if job is None:
+            # A server may have finished the run since ``tick`` listed it. It drops the job only
+            # after it stored the end, so this look, after the one for the job, sees that end.
+            with open_readonly(store, schema=schema) as reader:
+                view = view_run(reader, run_id)
+            if not (_capped(view) if capped else view.ready):
+                said = "another process has changed this run since tick listed it"
+                return Ticked(run_id, name, "skipped", said)
     except Exception as exc:
         return _not_started(run_id, name, exc)
     if job is None:

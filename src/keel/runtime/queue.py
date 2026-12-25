@@ -442,7 +442,8 @@ class Claims:
 
     def take(self, job: Job) -> bool | None:
         """Claim ``job``. None when it is off the queue, or was queued anew. False while another
-        process has it: its claim, or its lease on a step of the run, has not run out."""
+        process has it: its claim, or its lease on a step or a tool of the run, has not
+        run out."""
 
         taken = self._take(job)
         if taken:
@@ -462,7 +463,9 @@ class Claims:
                 return None
             if found.claimed_by not in ("", self.token):
                 return False
-            # A start would be refused until the lease of the step has ended (``LeaseHeld``).
+            # A start that comes to the held step or tool would be refused (``LeaseHeld``), after
+            # the task's own code had run once more. Nothing here says whether this one would
+            # come to it, so a run that would not waits too.
             if view_run("", job.run_id.strip(), conn=conn).held:
                 return False
             conn.execute(

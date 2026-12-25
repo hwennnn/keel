@@ -13,11 +13,13 @@ from tests.serve_cases import _job_row
 from tests.serve_support import _served, _until
 
 import keel.runtime.queue as queue
-from keel import Step, run, run_status
+from keel import Step, Tool, durable_tool, run, run_status
 from keel._clock import override_clock
+from keel.errors import BudgetExceeded
 from keel.ops.tick import tick
 from keel.runtime.control import open_attempt
 from keel.runtime.queue import CLAIM_SECONDS, Claims, drop, enqueue, queued
+from keel.runtime.tasks import Call
 from keel.serve.app import Service
 from keel.store.db import Store
 from keel.store.idempotency import Idempotency
@@ -83,6 +85,13 @@ def _accept(layout: Layout, run_id: str = "r") -> queue.Job:
     said = enqueue(store, task="t", run_id=run_id, data={}, schema=schema, limit=99)
     assert said == "accepted"
     return _queued(layout, run_id)
+
+
+def _open(layout: Layout, run_id: str, name: str) -> None:
+    """A run of the task ``name`` whose server was killed before its first step."""
+
+    task: Any = {"name": name, "tenant": "", "input": {}, "steps": ["answer"], "waits": []}
+    open_attempt(layout[0], run_id, None, 1.0, task=task, schema=layout[1])
 
 
 def _queued(layout: Layout, run_id: str = "r") -> queue.Job:
@@ -287,8 +296,7 @@ def test_tick_leaves_a_ready_run_whose_job_a_server_has_claimed(
     called: list[str] = []
     with _clock() as clock:
         job = _accept(layout)
-        task: Any = {"name": "t", "tenant": "", "input": {}, "steps": ["answer"], "waits": []}
-        open_attempt(store, "r", None, 1.0, task=task, schema=schema)
+        _open(layout, "r", "t")
         clock.advance(2)
         server = claims()
         assert server.take(job) is True
@@ -297,6 +305,61 @@ def test_tick_leaves_a_ready_run_whose_job_a_server_has_claimed(
         server.release(job)
         (found,) = tick({"t": _task(called)}, store, schema=schema)
         assert (found.outcome, called) == ("done", ["r"])
+
+
+@pytest.mark.parametrize("stopped", ["killed", "by-a-cap"])
+def test_tick_does_not_call_the_task_of_a_run_that_ended_after_it_was_listed(
+    layout: Layout, claims: _Make, stopped: str
+) -> None:
+    store, schema = layout
+    called: list[str] = []
+    cap = 0.5
+    start = Call(store=store, run_id="r", input={}, spend_cap=1.0, account_cap=None, schema=schema)
+
+    def paid(call: Any) -> Any:
+        called.append(call.run_id)
+        return run(
+            name="paid",
+            goal="g",
+            steps=[Step("s", tool="t", system="crm")],
+            tools=[Tool("t", durable_tool(lambda: "ok", name="in", cost=0.6, system="crm"))],
+            tool_allow=["crm"],
+            store=store,
+            schema=schema,
+            run_id=call.run_id,
+            spend_cap=cap,
+        )
+
+    def a_server_ends_r() -> None:
+        nonlocal cap
+        cap = 5.0
+        server = claims()
+        assert server.take(job) is True
+        tasks[name](start)
+        drop(store, job, schema=schema, token=server.token)
+        server.let_go(job)
+
+    # ``tick`` lists both runs and starts "a" first. "r" ends while "a" runs.
+    tasks = {"first": _task(called, a_server_ends_r), "t": _task(called), "paid": paid}
+    name = "t" if stopped == "killed" else "paid"
+    with _clock() as clock:
+        _open(layout, "a", "first")
+        if stopped == "killed":
+            _open(layout, "r", "t")
+        else:
+            with pytest.raises(BudgetExceeded):
+                paid(start)
+            called.clear()
+        job = _accept(layout)
+        clock.advance(2)
+        first, second = tick(tasks, store, schema=schema)
+    assert (first.run_id, first.outcome) == ("a", "done")
+    assert (second.outcome, second.detail, called) == (
+        "skipped",
+        "another process has changed this run since tick listed it",
+        ["a", "r"],
+    )
+    assert run_status(store, "r", schema=schema).status == "done"
 
 
 def test_tick_gives_back_the_claim_on_a_run_it_left_queued(layout: Layout) -> None:

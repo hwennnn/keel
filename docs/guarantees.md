@@ -426,10 +426,10 @@ Limits:
   With more than one `--queue` server, one of them claims a job in the store before it calls the
   task function, and renews the claim while the function runs, so the others do not call it
   (`tests/serve/test_serve_claims.py::test_two_servers_call_a_task_function_once`). The claim ends
-  by itself within 5 seconds of its server's death. The function's own code before `run()` can
-  still run again: after its server died or stalled for longer than the claim, or when
-  `keel runs tick` or another server takes a job before the end of the first start is stored. Put
-  effects in a step of `run()`, a `durable_tool` or an `App`: those are not repeated so.
+  by itself within 5 seconds of its server's death, when the servers' clocks agree. The function's
+  own code before `run()` can still run again: after its server died or stalled for longer than the
+  claim, or when `keel runs tick` or another server takes a job before the end of the first start is
+  stored. Put effects in a step of `run()`, a `durable_tool` or an `App`: those are not repeated so.
   Any other job is dropped only once the run says why it ended
   (`tests/serve/test_serve_store_errors.py::test_a_job_stays_until_why_it_ended_is_stored`).
   Under Temporal, a delivery that cannot apply never blocks the ones behind it.
