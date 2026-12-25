@@ -3313,8 +3313,10 @@ def test_a_turn_taken_over_mid_call_whose_stored_reply_cannot_be_read_raises(
     store, run_id = store_case(tmp_path, backend, f"unread-{kind}")
     real = middleware._stored_checkpoint
 
-    def stored_checkpoint(where: Any, key: str) -> Any:
-        return real(where, key) if threading.current_thread() is threading.main_thread() else None
+    def stored_checkpoint(where: Any, key: str, **more: Any) -> Any:
+        if threading.current_thread() is not threading.main_thread():
+            return None
+        return real(where, key, **more)
 
     monkeypatch.setattr(middleware, "_stored_checkpoint", stored_checkpoint)
     second, calls, _client_used = _taken_over_mid_call(

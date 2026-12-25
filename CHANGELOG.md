@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **A loop wrapped with `schema=` on Postgres goes on after a restart.** Starting it again raised `WrapError` `already charged and has no stored completion` at its first paid step, though the reply was stored, so the run could not finish. The wrapper looked for the reply in the default schema, created Keel's tables there, and kept the notes of failed tries there. This affected `wrap` and `wrap_model` with a `schema=` other than `keel`, in every release up to 0.4.0; `run()` and SQLite were not affected. A stopped run goes on with the same `run_id` and `schema=`, and no finished step is paid again. Earlier notes of failed tries stay in the schema `keel`. If no other run or app of yours uses that schema, you can drop it.
+
 ## 0.4.0 - 2026-12-25
 
 Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.
