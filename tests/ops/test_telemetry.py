@@ -55,8 +55,6 @@ from keel.runtime.credentials import remember_key
 from keel.spend.ledger import SpendLedger
 from keel.telemetry import names as n
 
-pytest.importorskip("opentelemetry.sdk")
-
 RUN = "email-ana"
 ROOT = "invoke_agent follow_up"
 MODEL = email_loop.MODEL

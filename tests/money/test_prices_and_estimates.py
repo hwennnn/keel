@@ -399,6 +399,7 @@ def test_only_a_listed_id_or_a_dated_snapshot_of_one_has_a_price() -> None:
         "gpt-5-mini-high",
         "claude-opus-5-5x",
         "gpt-5",
+        "fake",
         "",
     ):
         assert not known_model(guessed), guessed

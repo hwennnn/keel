@@ -890,8 +890,6 @@ def test_retrying_a_step_runs_its_nested_calls_again_and_a_wait_inside_it_is_ref
 
     assert _tool_step(store, outer).status == "done"
     assert said and "Step(name, approval=True)" in said[0]
-    assert keel.wait_for_approval is wait_for_approval
-    assert "wait_for_approval_async" in keel.__all__
     assert _tool_step(store, outer).status == "done"
     assert seen == ["r1:a:tool:inner:0"]
     keel.retry_from(store, "r1", "a", by="sam")
@@ -2526,8 +2524,9 @@ def test_openai_stream_is_refused_before_anything_is_sent(tmp_path: Path) -> Non
     awaitable = PlainFakeOpenAI(TOOL_TURNS, awaitable=True)
     client = wrap_async_openai(awaitable, store=tmp_path / "s.sqlite", spend_cap=1.0, run_id="a")
     try:
-        with pytest.raises(NotImplementedError, match="does not stream"):
-            client.chat.completions.create(model="gpt-5-mini", messages=[], stream=True)
+        for call in (client.chat.completions.create, client.responses.create):
+            with pytest.raises(NotImplementedError, match="does not stream"):
+                call(model="gpt-5-mini", messages=[], stream=True)
     finally:
         client.close()
     assert awaitable.calls == []

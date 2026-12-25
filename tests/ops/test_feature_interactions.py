@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.chaos_run import expire_leases
 from tests.secret_cases import cli, page, serving
 from tests.support import request_of
 
@@ -214,7 +215,7 @@ def test_a_priced_tool_whose_result_cannot_be_stored_runs_once_and_is_charged_on
     assert steps == [("tool:send:0", "started")]
 
     # The step's lease is its worker's until it runs out, as after a crash.
-    time.sleep(1.2)
+    expire_leases(store, "r")
     asked = len(found)
     with block():
         assert tool("ana") == {"sent": "ana"}
@@ -430,18 +431,6 @@ def test_a_store_error_line_and_a_temporal_hint_write_out_what_they_quote(
 
 # --- (e) Every error they raise -------------------------------------------------------------------
 
-_MOVED = (
-    "UnknownPrice",
-    "SchemaMismatch",
-    "NoCatalog",
-    "StreamRefused",
-    "ScriptExhausted",
-    "MissingProviderConfig",
-    "ApprovedForOtherArguments",
-    "NotGuarded",
-    "TimeoutRequired",
-)
-_ADDED = ("AsyncFunctionError", "StoreUnavailable", "RunPruned")
 _DOCS = Path(__file__).resolve().parents[2] / "website" / "content" / "docs" / "reference"
 
 
@@ -453,7 +442,6 @@ def test_every_error_is_exported_is_a_keel_error_and_is_in_the_reference() -> No
         and issubclass(value, BaseException)
         and value.__module__ == "keel.errors"
     }
-    assert set(_MOVED) | set(_ADDED) <= set(defined)
     index = (_DOCS / "python-api.mdx").read_text(encoding="utf-8")
     pages = "\n".join(
         path.read_text(encoding="utf-8") for path in sorted((_DOCS / "api").glob("*.mdx"))

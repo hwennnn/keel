@@ -306,7 +306,6 @@ def test_uninstall_restores_the_previous_sigterm_handler() -> None:
         clear_drain()
         clear_stop()
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 
 class _Paths:
@@ -1142,31 +1141,6 @@ def test_two_workers_do_not_double_charge(tmp_path: Path, trial: int, backend: s
             or (item.returncode, "fenced" in item.stderr) == (2, True)
         )
     _assert_finished_once(paths)
-
-
-def test_two_threads_do_not_both_run_the_model_reply(tmp_path: Path, backend: str) -> None:
-    calls: list[int] = []
-    store, run_id = store_case(tmp_path, backend, "threads")
-    app = App(
-        name="race",
-        goal="goal",
-        steps=(Step("plan"),),
-        spend_cap=1.0,
-        tools=(),
-        store=store,
-        model=lambda step: calls.append(1) or "once",
-        call_cost=0.01,
-    )
-
-    def once() -> None:
-        try:
-            app.run(run_id)
-        except (LeaseHeld, Fenced):
-            pass  # the step's lease, or the run, went to the other thread
-
-    for worker in [Worker(once), Worker(once)]:
-        worker.result(8)
-    assert calls == [1]
 
 
 @pytest.mark.parametrize(

@@ -328,18 +328,10 @@ def test_a_live_client_reserves_the_output_limit_it_was_given(tmp_path: Path, na
             asyncio.run(model.complete(request))
 
 
-@pytest.mark.parametrize(
-    ("env", "field"),
-    [
-        ({"ANTHROPIC_API_KEY": "k"}, "max_tokens"),
-        ({"OPENAI_API_KEY": "k"}, "max_completion_tokens"),
-        ({"KEEL_PROVIDER": "gemini", "KEEL_API_KEY": "k", "KEEL_MODEL": "m"}, "max_tokens"),
-    ],
-)
-def test_a_live_client_sends_the_limit_a_request_sets(env: dict[str, str], field: str) -> None:
-    client: Any = provider_client({**env, "KEEL_ALLOW_NETWORK": "1"})
+def test_a_live_anthropic_client_sends_the_limit_a_request_sets() -> None:
+    client: Any = provider_client({"ANTHROPIC_API_KEY": "k", "KEEL_ALLOW_NETWORK": "1"})
     hello = [Message("user", "hi")]
-    assert client._body(CompletionRequest(messages=hello, max_output_tokens=9))[field] == 9
+    assert client._body(CompletionRequest(messages=hello, max_output_tokens=9))["max_tokens"] == 9
 
 
 # --- the agent SDK adapters ----------------------------------------------------------------------

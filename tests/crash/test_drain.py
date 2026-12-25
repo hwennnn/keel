@@ -213,7 +213,8 @@ def test_sigterm_hands_the_run_on_and_the_next_worker_continues(
     assert effects == ["one"]
     _assert_handed_off(store, run_id)
     clear_drain()
-    assert _app(store, reply).run(run_id).status == "done"
+    again = _app(store, reply).run(run_id)
+    assert (again.status, again.replayed) == ("done", ("one",))
     assert effects == ["one", "two"]
     _assert_spend(store, run_id, clean_id)
 

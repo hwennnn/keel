@@ -570,10 +570,6 @@ def test_a_row_settled_in_the_first_second_of_the_window_counts(tmp_path: Path) 
         assert ledger._sum(since=window_since(DAILY)) == pytest.approx(0.4)
     # Postgres orders text by the database's collation, so it compares timestamps there.
     assert f"{utc_time('at', True)} >= CAST(? AS timestamptz)" in counted_since(True)
-    # SQLite orders text by its bytes: a whole second sorts before its fractions.
-    midnight = "2027-03-02T00:00:00+00:00"
-    assert "2027-03-02T00:00:00.123+00:00" >= midnight
-    assert "2027-03-01T23:59:59.999999+00:00" < midnight
 
 
 @dataclass

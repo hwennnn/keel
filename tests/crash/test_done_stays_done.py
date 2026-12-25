@@ -19,7 +19,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from scripts.gen_api_mdx import public_names, render
 from temporalio.exceptions import ApplicationError
 from tests.race import Killed, Worker, before, until
 from tests.secret_cases import page, serving
@@ -786,11 +785,6 @@ def test_a_reopen_names_the_step_that_caused_it_wherever_the_run_is_read(
     assert ("run_reopened", {"step": "follow_up"}) in fields
 
 
-def test_reopening_a_run_is_not_on_the_api_page() -> None:
-    assert not [name for name in public_names() if "reopen" in name]
-    assert "reopen_run" not in render()
-
-
 def test_two_starts_reaching_the_new_step_at_once_record_one_reopen(
     tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
@@ -1241,6 +1235,8 @@ def test_a_stale_idempotency_owner_cannot_finish(tmp_path: Path, backend: str) -
         idem = Idempotency(db)
         first = idem.claim(key, timedelta(seconds=30))
         assert first.owner is True
+        busy = idem.claim(key, timedelta(seconds=30))
+        assert (busy.owner, busy.completed) == (False, False)
         _expire_key(store, key)
         with Store(store, policy=None) as taker:
             second = Idempotency(taker).claim(key, timedelta(seconds=30))
@@ -1248,7 +1244,8 @@ def test_a_stale_idempotency_owner_cannot_finish(tmp_path: Path, backend: str) -
             Idempotency(taker).finish(key, second.token, {"ok": True})
         with pytest.raises(StaleToken):
             idem.finish(key, first.token, {"ok": False})
-        assert Idempotency(db).completed(key) == {"ok": True}
+        late = idem.claim(key, timedelta(seconds=30))
+        assert (late.owner, late.completed, late.result) == (False, True, {"ok": True})
 
 
 def test_no_drainer_marks_a_done_run_queued_or_draining(tmp_path: Path, backend: str) -> None:
@@ -1856,19 +1853,6 @@ def test_a_permission_refusal_stays_denied_and_the_retry_works(tmp_path: Path) -
     result = _mail(store, log, allow={"crm", "mail"}).run("r")
 
     assert (result.status, log) == ("done", ["note", "send"])
-
-
-def test_cancelling_a_waiting_run_only_cancels_it(tmp_path: Path) -> None:
-    store = str(tmp_path / "s.sqlite")
-    log: list[str] = []
-    app = _mail(store, log, allow={"crm"}, approval=True)
-    assert app.run("r").status == "waiting"
-
-    cancel_run(store, "r", by="ops")
-
-    assert run_status(store, "r").status == "cancelled"
-    assert tick({"mail": app}) == []
-    assert log == ["note"]
 
 
 def test_an_approval_asked_for_inside_a_tools_function_continues_after_the_decision(

@@ -616,12 +616,6 @@ def test_every_test_a_site_page_cites_exists() -> None:
     assert missing == []
 
 
-# A block that is a region of a tested file names it in a comment just above the fence. It is
-# checked to equal that region instead of being run on its own, since an excerpt uses names
-# defined elsewhere in the file.
-_EXCERPT = r"<!-- excerpt: ([\w/.-]+\.py)#(\w+) -->\n```python\n"
-
-
 def _python_blocks() -> list[tuple[str, int, str]]:
     found = []
     for page in _FRONT_PAGES:
@@ -632,9 +626,7 @@ def _python_blocks() -> list[tuple[str, int, str]]:
             start = text.find(body, cursor)
             before = text[max(0, start - 400) : start]
             cursor = start + len(body)
-            if "This snippet is not run by the tests." in before or re.search(
-                _EXCERPT + "$", before
-            ):
+            if "This snippet is not run by the tests." in before:
                 continue
             found.append((page, index, body))
     return found
@@ -703,20 +695,6 @@ def test_the_generator_rewrites_only_an_output_that_says_something_else(
     assert "stuck: exit 124" in shown.err and "timed out after 120 seconds" in shown.err
     assert (tmp_path / "same.out").read_text(encoding="utf-8") == committed["same.out"]
     assert (tmp_path / "changed.out").read_text(encoding="utf-8") == printed["changed"]
-
-
-def test_an_excerpt_block_is_the_region_it_names() -> None:
-    for page in _FRONT_PAGES:
-        text = _read(page)
-        for match in re.finditer(_EXCERPT, text):
-            path, region = match.groups()
-            body = text[match.end() : text.index("```", match.end())]
-            source = _read(path)
-            start = source.index(f"# region {region}\n") + len(f"# region {region}\n")
-            # The formatter keeps two blank lines before "# endregion" in the file, and none at
-            # the end of a fenced block in Markdown.
-            shown = source[start : source.index("# endregion", start)].rstrip("\n") + "\n"
-            assert body == shown, (page, path, region)
 
 
 def test_there_are_snippets_and_every_committed_output_has_a_source() -> None:

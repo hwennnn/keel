@@ -821,7 +821,8 @@ def test_a_label_from_the_page_shows_on_its_step(traced: tuple[str, str]) -> Non
         )
     assert "data-verb='label' data-verdict='hit'>" in _panel(page, "n-run")  # the run's own
     # The page posts what the API takes.
-    assert _label(base, {"by": "sam", "verdict": "miss", "step": "draft", "note": "too short"})
+    sent = {"by": "sam", "verdict": "miss", "step": "draft", "note": "too short"}
+    assert _label(base, sent) == 200
     page = _fetch(base, "/ui/runs/trace-1")[1]
     assert "<span class='mk mk-miss'>miss</span>" in _row(page, "n-draft")
     draft = _panel(page, "n-draft")

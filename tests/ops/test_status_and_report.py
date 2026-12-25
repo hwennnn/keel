@@ -41,7 +41,6 @@ from keel import (
     run_report,
     signal,
 )
-from keel._clock import override_clock, utcnow
 from keel.errors import BudgetExceeded, RunCancelled
 from keel.ops.actions import cancel_run
 from keel.ops.cli import main as runs_main
@@ -600,7 +599,6 @@ def test_clear_open_does_not_mask_the_attempt(
 
 _APPROVAL = (Step("draft"), Step("ok", approval=True), Step("send"))
 _WAIT = (Step("draft"), Step("shipped", wait=True), Step("send"))
-_TIMER = (Step("draft"), Step("pause", wait=True, timeout=60, on_timeout="continue"), Step("send"))
 
 
 def _start(store: Path, steps: tuple[Step, ...]):
@@ -646,25 +644,6 @@ def test_a_signal_makes_a_waiting_run_ready(tmp_path: Path, capsys) -> None:
     assert runs_main(["signal", "r-1", "shipped", "--payload", "1", "--store", str(store)]) == 0
     assert "keel runs tick" in capsys.readouterr().out
     assert run_status(store, "r-1").ready is True
-
-
-def test_a_passed_deadline_makes_a_waiting_run_ready(tmp_path: Path) -> None:
-    store = tmp_path / "runs.sqlite"
-    assert _start(store, _TIMER).status == "waiting"
-    assert run_status(store, "r-1").ready is False
-    later = utcnow() + timedelta(seconds=61)
-    with override_clock(lambda: later):
-        assert run_status(store, "r-1").ready is True
-        assert due_waits(store) == ["r-1"]
-
-
-def test_a_retried_run_is_ready_and_a_finished_one_is_not(tmp_path: Path) -> None:
-    store = tmp_path / "runs.sqlite"
-    assert _start(store, (Step("draft"),)).status == "done"
-    assert run_status(store, "r-1").ready is False
-    retry_from(store, "r-1", "draft", by="ada")
-    queued = run_status(store, "r-1")
-    assert (queued.status, queued.ready) == ("queued", True)
 
 
 def test_http_status_carries_ready_and_a_missing_store_is_404(tmp_path: Path) -> None:

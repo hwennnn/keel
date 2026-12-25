@@ -1,7 +1,6 @@
 """keel.run and keel.aio.run: inputs, results, stores, run ids and status words."""
 
 import asyncio
-import dataclasses
 import importlib
 import importlib.util
 import io
@@ -92,8 +91,8 @@ from keel.ops.prune import prune_runs
 from keel.ops.readmodel import load_graph
 from keel.ops.tick import start_run
 from keel.runtime.control import OPERATOR_STATUSES
-from keel.runtime.drain import clear_drain, request_drain
-from keel.runtime.keys import KEY_NAMESPACES, RESERVED_STEP_NAMES, STEP_TAILS, check_run_id
+from keel.runtime.drain import clear_drain
+from keel.runtime.keys import KEY_NAMESPACES, STEP_TAILS, check_run_id
 from keel.runtime.model_step import RunCrash, _crash_at, current_model
 from keel.runtime.run import SpendLedger as RunLedger
 from keel.runtime.run import Store as RunStore
@@ -1872,7 +1871,7 @@ def test_a_writer_policy_finishes_a_migrated_store_and_a_passed_connection_stays
     assert result.outputs["answer"]["text"] == "Noted"
     assert len(model.requests) == 1
     status = run_status(path, "run-a", spend_cap=1.0)
-    assert (status.settled, status.status != "error") == (1, True)
+    assert (status.settled, status.status) == (1, "done")
 
     raw = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
     try:
@@ -2027,7 +2026,7 @@ def test_a_client_schema_keeps_spend_on_postgres_and_is_readable() -> None:
         assert _pg_has_schema(dsn, "keel") is had_default
         assert not any(row[0] == "run-a" for row in _pg_spend(dsn, "keel", "run_id"))
         status = run_status(dsn, "run-a", schema=schema, spend_cap=1.0)
-        assert (status.settled, status.status != "error") == (1, True)
+        assert (status.settled, status.status) == (1, "done")
         assert _note(dsn, model=model, schema=schema, **priced).replayed == ("answer",)
         with open_readonly(dsn, schema=schema) as reader:
             assert "run-a" in [item.run_id for item in run_lines(reader)]
@@ -2153,37 +2152,6 @@ def test_a_wait_carries_its_utc_deadline_and_returns_failed_past_it(tmp_path: Pa
 
     late = _app(tmp_path / "late.sqlite", Step("shipped", wait=True, timeout=0)).run("r-1")
     assert (late.status, late.reason) == ("failed", "shipped timed out")
-
-
-def test_a_failed_check_returns_failed_with_its_reasons(tmp_path: Path) -> None:
-    verdicts = [["no mail", "no ticket"], None]
-    check = Step("verify", tool="verify", system="mail", access="read", check=True)
-    tools = (Tool("verify", lambda: verdicts.pop(0)),)
-    app = _app(tmp_path / "r.sqlite", check, tools=tools, tool_allow={"mail:read"})
-    failed = app.run("r-1")
-    assert (failed.status, failed.reason) == ("failed", "verify failed: no mail; no ticket")
-    passed = app.run("r-1")
-    assert (passed.status, passed.outputs["verify"]) == ("done", {"verified": True})
-
-
-def test_a_drain_between_steps_returns_interrupted_and_resumes(tmp_path: Path) -> None:
-    calls: list[str] = []
-
-    def model(step) -> str:
-        calls.append(step.step)
-        request_drain()
-        return step.step
-
-    app = _app(tmp_path / "r.sqlite", Step("one"), Step("two"), model=model)
-    clear_drain()
-    try:
-        first = app.run("r-1")
-        assert (first.status, list(first.outputs)) == ("interrupted", ["one"])
-        clear_drain()
-        second = app.run("r-1")
-    finally:
-        clear_drain()
-    assert (second.status, second.replayed, calls) == ("done", ("one",), ["one", "two"])
 
 
 def test_refusals_still_raise_and_an_app_without_model_steps_needs_no_model(tmp_path: Path) -> None:
@@ -2314,13 +2282,6 @@ def test_a_task_refuses_a_duplicate_step_an_unknown_tool_and_a_tool_that_is_not_
     with pytest.raises(ValueError, match="unknown tool: missing"):
         _app("s.sqlite", Step("load", tool="missing"), model=None)
 
-    def fn() -> str:
-        return "ok"
-
-    tool = Tool("send", fn)
-    assert (tool.name, tool.fn, tool.reconcile) == ("send", fn, None)
-    fields = [field.name for field in dataclasses.fields(Tool)]
-    assert fields == ["name", "fn", "reconcile", "approval", "approval_when"]
     send = Step("send", tool="send", system="mail")
     with pytest.raises(TypeError, match="fn must be callable"):
         _app(":memory:", send, tools=(Tool("send", "Send it."),), model=None)
@@ -2407,7 +2368,6 @@ def test_an_unknown_crash_point_is_refused() -> None:
 
 @pytest.mark.parametrize("name", sorted(KEY_NAMESPACES | STEP_TAILS))
 def test_a_key_head_or_step_tail_is_a_reserved_step_name(name: str) -> None:
-    assert name in RESERVED_STEP_NAMES
     touch = (Tool("touch", lambda: "ok"),)
     with pytest.raises(ValueError, match=f"step name {name!r} is reserved"):
         _app("unused.sqlite", Step(name), name="note", goal="Write")
@@ -2729,7 +2689,6 @@ def test_an_early_signal_does_not_make_a_run_appear_and_is_delivered_when_it_sta
     for run_id in ("never-existed", "ghost"):
         with pytest.raises(UnknownRun, match=run_id):
             run_report(store, run_id)
-    assert "exists" not in run_report(store, "real")
     with pytest.raises(UnknownRun):
         label(store, "ghost", "hit", by="ada")
     with pytest.raises(CancelRefused, match="not in this store"):

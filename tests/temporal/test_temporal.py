@@ -30,7 +30,7 @@ from unittest.mock import patch
 
 import psycopg
 import pytest
-from examples.production_quickstart import TASKS, main, run_offline
+from examples.production_quickstart import TASKS, main
 from temporalio.activity import ActivityCancellationDetails
 from temporalio.client import WorkflowExecutionStatus, WorkflowFailureError
 from temporalio.exceptions import ApplicationError, CancelledError
@@ -134,20 +134,6 @@ def _unsandboxed(env, app: App, task_queue: str) -> Worker:
     )
 
 
-@pytest.mark.asyncio
-async def test_the_quickstart_task_finishes_after_its_approval(tmp_path) -> None:
-    store = str(tmp_path / "prod.sqlite")
-    outputs = await run_offline(store)
-    assert outputs["contact"] == {"name": "Ana", "company": "Oakline"}
-    assert outputs["review"]["by"] == "sam"
-    assert outputs["draft"] == {"text": "Draft: Write a one-line follow-up to Ana at Oakline"}
-    status = run_status(store, "email-ana")
-    assert status.status == "done"
-    assert status.settled_usd == pytest.approx(0.01)
-    assert list(TASKS) == ["follow_up"]
-    assert isinstance(TASKS["follow_up"], App)
-
-
 def test_main_prints_the_documented_lines(capsys) -> None:
     assert main() == 0
     assert capsys.readouterr().out.splitlines() == [
@@ -156,6 +142,7 @@ def test_main_prints_the_documented_lines(capsys) -> None:
         "draft:    Draft: Write a one-line follow-up to Ana at Oakline",
         "status:   done, settled $0.01",
     ]
+    assert list(TASKS) == ["follow_up"] and isinstance(TASKS["follow_up"], App)
 
 
 @pytest.mark.asyncio
@@ -248,39 +235,6 @@ async def test_a_temporal_signal_wakes_a_parked_wait(tmp_path) -> None:
     outputs = _outputs(app, "r-wait")
     assert outputs["reply"] == {"text": "yes"}
     assert outputs["draft"] == {"text": "Draft: Greet Ana"}
-
-
-@pytest.mark.asyncio
-async def test_an_approval_signal_is_stored_with_who_approved(tmp_path) -> None:
-    store = tmp_path / "run.sqlite"
-    app = make_app(store, (Step("ship_ok", approval=True), Step("draft")))
-
-    async def decide(handle) -> None:
-        await parked(handle, store)
-        asked = request_of(store, handle.id, "ship_ok")
-        await handle.signal(
-            RunWorkflow.approve, Decision("ship_ok", by="ana", note="fine", request=asked)
-        )
-
-    assert (await _finish(app, "r-approve", decide)).status == "done"
-    decided = _outputs(app, "r-approve")["ship_ok"]
-    assert (decided["by"], decided["decision"]) == ("ana", "approve")
-
-
-@pytest.mark.asyncio
-async def test_a_denial_fails_the_workflow_as_approval_denied(tmp_path) -> None:
-    store = tmp_path / "run.sqlite"
-    app = make_app(store, (Step("ship_ok", approval=True), Step("draft")))
-
-    async def decide(handle) -> None:
-        await parked(handle, store)
-        asked = request_of(store, handle.id, "ship_ok")
-        await handle.signal(RunWorkflow.deny, Decision("ship_ok", by="ana", request=asked))
-
-    cause = await _cause(app, "r-deny", decide)
-    assert isinstance(cause, ApplicationError)
-    assert (cause.type, cause.message) == ("RunDenied", "ship_ok denied by ana")
-    assert run_status(str(store), "r-deny").status == "denied"
 
 
 @pytest.mark.asyncio

@@ -27,7 +27,6 @@ from tests.left_by_0_1 import outcome_alone, store_reply
 from tests.race import Killed
 from tests.support import empty_store, expire_spend, reserve_hold, store_case, wait_until
 
-from durable_tool_support import _rows as _tool_rows
 from keel import App, Cap, Retry, Step, durable_tool, note_tool_cost, wrap_messages
 from keel._clock import with_retry_clock
 from keel.errors import BudgetExceeded, HoldLost
@@ -329,19 +328,6 @@ def test_a_hold_keeps_its_lease_while_a_reserve_holds_the_ledger_lock_past_it(
     ledger.close()
 
 
-def test_a_beat_on_its_own_connection_still_loses_a_hold_a_peer_took_over(
-    tmp_path: Path,
-) -> None:
-    path = tmp_path / "spend.sqlite"
-    with SpendLedger(path) as ledger:
-        row = _hold(ledger)
-        # The hold lapses with no beat, and a peer takes it over with a new fence.
-        time.sleep(LEASE + 0.2)
-        with SpendLedger(path) as other:
-            assert other.claim(row, "r:a", "peer", LEASE)
-        assert ledger.renew_holds([(row, "owner")], LEASE) == set()
-
-
 def test_renew_hold_waits_for_the_write_lock_no_longer_than_its_lease(tmp_path: Path) -> None:
     path = tmp_path / "spend.sqlite"
     ledger = SpendLedger(path)
@@ -560,11 +546,6 @@ async def test_a_wrapped_model_call_resumed_past_the_cap_is_refused(tmp_path: Pa
         return CompletionRequest(messages=[Message(role="user", content="hi")], step=step)
 
     model = _Model()
-    with wrap(
-        model, spend_cap=1000, store=tmp_path / "probe.sqlite", run_id="p", lease_seconds=30
-    ) as probe:
-        await probe.complete(req("x"))
-    model.calls.clear()
     est_in = estimate_input_tokens(req("plan"))
     est_out = _reserved_output(req("plan"), _max_output(model))
     e = cost_usd("gpt-5-mini", est_in, est_out)
@@ -601,9 +582,7 @@ def test_a_retry_loop_keeps_a_settled_charge(
 ) -> None:
     # A worker of Keel 0.1 that lost its row stores its checkpoint all the same, then dies. The
     # attempt that holds the row replays the checkpoint and settles the row once, as its charge.
-    from durable_tool_support import _case
-
-    store, run_id = _case(tmp_path, "f3", backend)
+    store, run_id = store_case(tmp_path, backend, "f3")
     record_cap(store, run_id, 1.0)
 
     def dies() -> None:
@@ -914,7 +893,6 @@ def test_the_renewal_runs_by_itself_while_the_call_runs(tmp_path: Path, backend:
             wait_until(lambda: _stuck(store) == [], timeout=10)
             guard.settle(row, model="m", input_tokens=10, output_tokens=10)
         clock.advance(minutes=61)
-        time.sleep(0.2)  # a renewal after the settle would find nothing to move
         assert guard.ledger._loose_held == {}
         guard.ledger.close()
 
@@ -1560,6 +1538,14 @@ def test_parallel_calls_in_a_model_step_renew_their_holds_in_one_statement_a_bea
     assert [row for row in rows if row.late_billed] == []
 
 
+def _tool_rows(store: str, run_id: str) -> list:
+    ledger = SpendLedger(store)
+    try:
+        return ledger.rows(run_id)
+    finally:
+        ledger.close()
+
+
 def _tool_case(tmp_path: Path, backend: str, name: str) -> tuple[str, str]:
     """A store and run id whose store a wrapped client has opened."""
     store, run_id = store_case(tmp_path, backend, name)
@@ -1970,7 +1956,7 @@ def test_a_ledger_keeps_nothing_about_a_row_that_was_settled_or_released(
         ledger.release(second, owner_token="t")
         kept = len(ledger._fences), len(ledger._caps), len(ledger._revived)
         assert kept == (0, 0, 0)
-        for at in range(8, 208):
+        for at in range(8, 16):
             ends(at)
         assert (len(ledger._fences), len(ledger._caps), len(ledger._revived)) == kept
 

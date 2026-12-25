@@ -1,9 +1,10 @@
-"""Kill a forked process before or after its n-th store statement, on SQLite and Postgres.
+"""Kill a forked process after each write it sends to the store, on SQLite and Postgres.
 
-``every_statement(work)`` yields once for each statement ``work`` sends, with a process killed
-there: ``os._exit`` runs no ``finally`` and commits nothing, as ``SIGKILL`` does. The caller
-then goes on in its own process and checks what the store holds. It ends at the first point
-past the last statement, where ``work`` ran to its end.
+``every_write(work)`` yields once for each statement of ``work`` that is not a read, with a
+process killed after it: ``os._exit`` runs no ``finally`` and commits nothing, as ``SIGKILL``
+does. The caller then goes on in its own process and checks what the store holds. It ends past
+the last write, where ``work`` ran to its end. A kill after a read, or before the next write,
+leaves the store as the write before it did, so it is not a point of its own.
 """
 
 from __future__ import annotations
@@ -14,31 +15,29 @@ import signal
 import traceback
 from collections.abc import Callable, Iterator
 from itertools import count
-from typing import Any, Literal
+from typing import Any
 
 _KILLED = 9
-_KILLED_AT_A_READ = 10
 _ENDED = 0
 _BROKEN = 1
 
 
-def _arm(at: int, when: Literal["before", "after"]) -> None:
-    """Make this process exit at its ``at``-th store statement, counted from one."""
+def _arm(at: int) -> None:
+    """Make this process exit after its ``at``-th write, or before its first statement."""
 
     from keel.store.names import SqliteConnection
 
-    sent = [0]
+    writes = [0]
 
     def killing(real: Callable[..., Any]) -> Callable[..., Any]:
         def execute(self: Any, *args: Any, **kwargs: Any) -> Any:
-            sent[0] += 1
-            now = sent[0] == at
-            if now and when == "before":
-                read = str(args[0]).lstrip()[:6].upper() in ("SELECT", "PRAGMA")
-                os._exit(_KILLED_AT_A_READ if read else _KILLED)
-            answer = real(self, *args, **kwargs)
-            if now:
+            if at == 0:
                 os._exit(_KILLED)
+            answer = real(self, *args, **kwargs)
+            if str(args[0]).lstrip()[:6].upper() not in ("SELECT", "PRAGMA"):
+                writes[0] += 1
+                if writes[0] == at:
+                    os._exit(_KILLED)
             return answer
 
         return execute
@@ -51,11 +50,11 @@ def _arm(at: int, when: Literal["before", "after"]) -> None:
     PgConnection._dispatch = killing(PgConnection._dispatch)  # type: ignore[method-assign]
 
 
-def _in_child(work: Callable[[], object], at: int, when: Literal["before", "after"]) -> int:
+def _in_child(work: Callable[[], object], at: int) -> int:
     pid = os.fork()
     if pid == 0:
         try:
-            _arm(at, when)
+            _arm(at)
             work()
         except BaseException:
             traceback.print_exc()
@@ -65,23 +64,20 @@ def _in_child(work: Callable[[], object], at: int, when: Literal["before", "afte
     return os.waitstatus_to_exitcode(status)
 
 
-def every_statement(
+def every_write(
     fresh: Callable[[], Callable[[], object]], *, part: int = 0, parts: int = 1
-) -> Iterator[str]:
-    """Yield ``"before 1"``, ``"after 1"``, ``"before 2"`` ... with ``fresh()``'s work killed
-    there. ``fresh`` makes a new case and returns the work to kill in it. ``part`` of ``parts``
-    takes every ``parts``-th statement, so that tests can share the points out."""
+) -> Iterator[int]:
+    """Yield 0, 1, 2 ... with ``fresh()``'s work killed after that many writes. ``fresh`` makes
+    a new case and returns the work to kill in it. ``part`` of ``parts`` takes every
+    ``parts``-th write, so that tests can share the points out."""
 
-    for at in count(part + 1, parts):
-        for when in ("before", "after"):
-            code = _in_child(fresh(), at, when)  # type: ignore[arg-type]
-            if code == _ENDED:
-                assert at > parts, "the work sent too few statements to kill"
-                return
-            assert code in (_KILLED, _KILLED_AT_A_READ), f"the work raised at {when} {at}"
-            yield f"{when} {at}"
-            if code == _KILLED_AT_A_READ:
-                break  # A read changes nothing: after it is before the next statement.
+    for at in count(part, parts):
+        code = _in_child(fresh(), at)  # type: ignore[arg-type]
+        if code == _ENDED:
+            assert at > parts, "the work sent too few writes to kill"
+            return
+        assert code == _KILLED, f"the work raised at write {at}"
+        yield at
 
 
 def in_a_commit(work: Callable[[], object], store: str, *, room: int = 200_000) -> None:

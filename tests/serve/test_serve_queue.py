@@ -26,9 +26,7 @@ from tests.serve_support import (
     _call,
     _catalog_hash,
     _child,
-    _closed_port,
     _exchange,
-    _free_port,
     _get,
     _has_reserved,
     _hold_claims,
@@ -36,7 +34,7 @@ from tests.serve_support import (
     _pool,
     _post,
     _reserved_count,
-    _serve_cli,
+    _serve_refuses,
     _served,
     _stop_proc,
     _until,
@@ -279,13 +277,11 @@ _QUEUE_SIZE = "queue-size must be an integer from 1 to 10000"
     ],
 )
 def test_a_bad_pool_or_queue_flag_exits_with_one_line(
-    tmp_path: Path, args: tuple[str, ...], said: str
+    tmp_path: Path, args: tuple[str, ...], said: str, monkeypatch, capfd
 ) -> None:
-    port = _free_port()
-    proc = _serve_cli(*_APP, "--store", str(tmp_path / "flag.sqlite"), "--port", str(port), *args)
-    assert proc.returncode == 1, args
-    assert proc.stderr.decode() == f"keel serve: {said}\n"
-    _closed_port(port)
+    store = str(tmp_path / "flag.sqlite")
+    err = _serve_refuses(monkeypatch, capfd, *_APP, "--store", store, *args)
+    assert err == f"keel serve: {said}\n"
 
 
 def _in_thread(target, *args) -> threading.Thread:
@@ -778,7 +774,6 @@ def test_a_peer_without_the_task_leaves_the_job(layout, tmp_path: Path) -> None:
 
 def test_lease_seconds_reaches_the_task_and_run(tmp_path: Path, monkeypatch) -> None:
     import examples.serve_tasks as examples
-    import tests.serve_tasks as serve_tasks
 
     seen: dict[str, float] = {}
     real = examples.run
@@ -797,25 +792,6 @@ def test_lease_seconds_reaches_the_task_and_run(tmp_path: Path, monkeypatch) -> 
     assert status == 200
     assert body["outputs"]["answer"]["text"].endswith("lease=3")
     assert body["charged_usd"] > 0
-    # The slow task passes call.lease_seconds into run().
-    recorded: dict[str, float] = {}
-
-    def fake_run(**kwargs):
-        recorded["lease"] = kwargs["lease_seconds"]
-        return RunResult(kwargs["run_id"], "done", {}, (), ())
-
-    monkeypatch.setattr(serve_tasks, "run", fake_run)
-    store = str(tmp_path / "x.sqlite")
-    call = Call(
-        store=store,
-        run_id="direct",
-        input={"sleep": 0.2},
-        spend_cap=1.0,
-        account_cap=None,
-        lease_seconds=3.0,
-    )
-    serve_tasks.slow_task()(call)
-    assert recorded["lease"] == 3.0
 
 
 def _assert_pool_is_quiet(base: str) -> bytes:

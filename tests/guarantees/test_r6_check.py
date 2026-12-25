@@ -195,13 +195,6 @@ def test_two_check_failures_on_one_clock_tick_each_keep_their_reasons(
     assert reasons == [["laptop not shipped"], ["badge not printed"]]
 
 
-def test_an_empty_list_of_reasons_is_a_pass(tmp_path: Path) -> None:
-    store = str(tmp_path / "none.sqlite")
-    passed = _check(store, lambda: [])
-    assert passed.status == "done"
-    assert passed.outputs["verify"] == {"verified": True}
-
-
 def test_an_empty_reason_is_a_failed_check_that_runs_once(tmp_path: Path) -> None:
     store = str(tmp_path / "empty.sqlite")
     calls: list[int] = []

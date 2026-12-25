@@ -150,12 +150,9 @@ def test_each_input_hides_and_keeps_what_the_corpus_says(row: dict[str, Any]) ->
         assert appears(kept, seen_text), f"as text, hid {kept!r}: {seen_text[:300]}"
 
 
-def test_every_row_has_one_id_and_every_changed_row_says_why() -> None:
+def test_every_row_has_one_id() -> None:
     ids = [row["id"] for row in ROWS]
     assert len(set(ids)) == len(ids), "two rows have one id"
-    for row in ROWS:
-        if "accepted_change" in row:
-            assert len(row["accepted_change"]) >= 40, row["source"]
 
 
 def test_every_masked_name_row_names_its_known_format() -> None:

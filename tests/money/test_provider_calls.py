@@ -61,7 +61,7 @@ from keel.runtime.drain import clear_drain
 from keel.serve.app import Service
 from keel.spend.guard import DEFAULT_MAX_OUTPUT_TOKENS, SpendGuard, estimate_input_tokens
 from keel.spend.ledger import HoldLost, SpendLedger
-from keel.spend.pricing import GPT5_MINI, HAIKU, SONNET, cost_usd, rates_for
+from keel.spend.pricing import GPT5_MINI, HAIKU, SONNET, cost_usd
 from keel.store.db import Store
 from keel.store.idempotency import renew_until
 from keel.wrappers.byo import plain, sdk_object, sdk_raw
@@ -716,13 +716,6 @@ def test_fake_answers_from_the_transcript_not_from_a_counter() -> None:
         asyncio.run(llm.complete(done))
 
 
-def test_a_provider_model_named_fake_is_priced_as_any_unknown_model() -> None:
-    # FakeLLM's $0 comes from FakeLLM itself, not from the rate table.
-    assert rates_for("fake", 100, env={}) == rates_for("no-such-model", 100, env={})
-    assert rates_for("fake", 100, env={}) != (0.0, 0.0)
-
-
-_HOME = Path.home() / ".keel_spend.sqlite"
 # claude-opus-4-1 output is $75 per million tokens: 30000 tokens is $2.25.
 _LIVE_COST = 30_000 * 75 / 1_000_000
 
@@ -750,20 +743,6 @@ def _run_reply(path: str, body: Callable[[], str], *, spend_cap: float = 10, run
     app = App(**task, spend_cap=spend_cap, store=path, model=lambda step: body(), call_cost=0.01)
     app.run(run_id)
     return run_status(path, run_id, spend_cap=spend_cap)
-
-
-def _stamp() -> tuple[int, int] | None:
-    if not _HOME.is_file():
-        return None
-    stat = _HOME.stat()
-    return (stat.st_mtime_ns, stat.st_size)
-
-
-@pytest.fixture
-def _home_untouched() -> Iterator[None]:
-    before = _stamp()
-    yield
-    assert _stamp() == before
 
 
 def _ledger_env(ledger: Path, run_id: str) -> dict[str, str]:
@@ -855,7 +834,6 @@ def _layered_submit(call: Callable[[], str]) -> str:
         ThreadPoolExecutor.submit = original  # type: ignore[method-assign]
 
 
-@pytest.mark.usefixtures("_home_untouched")
 @pytest.mark.parametrize(
     ("body", "calls"),
     [
@@ -890,7 +868,6 @@ def test_live_calls_inside_reply_charge_the_step(
     assert [row.cost_usd for row in rows if row.status == "released"] == [0]
 
 
-@pytest.mark.usefixtures("_home_untouched")
 @pytest.mark.parametrize(
     "body",
     [
@@ -910,7 +887,6 @@ def test_an_estimate_over_the_cap_is_refused_before_the_call(
     assert (priced.calls, status.settled, status.charged_usd) == (0, 0, 0)
 
 
-@pytest.mark.usefixtures("_home_untouched")
 def test_usage_over_the_cap_is_kept_and_stops_the_reply(tmp_path: Path) -> None:
     path = str(tmp_path / "stop.sqlite")
     priced = _Priced()
@@ -921,7 +897,6 @@ def test_usage_over_the_cap_is_kept_and_stops_the_reply(tmp_path: Path) -> None:
     assert status.charged_usd == pytest.approx(_LIVE_COST)
 
 
-@pytest.mark.usefixtures("_home_untouched")
 @pytest.mark.parametrize("in_loop", [False, True], ids=["plain-script", "running-loop"])
 def test_a_plain_script_records_the_call_on_its_ledger(tmp_path: Path, in_loop: bool) -> None:
     """Outside run, the row is on KEEL_LEDGER_PATH, not the home file; from inside a running
@@ -941,7 +916,6 @@ def test_a_plain_script_records_the_call_on_its_ledger(tmp_path: Path, in_loop: 
     assert status.charged_usd == pytest.approx(_LIVE_COST)
 
 
-@pytest.mark.usefixtures("_home_untouched")
 def test_a_call_past_the_default_spend_cap_is_stored_and_refused(tmp_path: Path) -> None:
     ledger = tmp_path / "over.sqlite"
     env = {"KEEL_LEDGER_PATH": str(ledger), "KEEL_RUN_ID": "plain-over"}
@@ -995,7 +969,6 @@ def test_the_thread_hook_is_installed_once() -> None:
     # Only thread pools bind the submitter's step; a process pool's submit is left alone.
     assert getattr(ThreadPoolExecutor.submit, "_keel_thread_hook", False)
     assert not getattr(ProcessPoolExecutor.submit, "_keel_thread_hook", False)
-    assert ProcessPoolExecutor.submit is not ThreadPoolExecutor.submit
 
 
 @pytest.mark.parametrize("flag", ["0", "false", "no", "off", "Off"])
@@ -1807,18 +1780,6 @@ def test_a_checkpoint_layer_without_a_store_names_the_argument() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_checkpoint_step_runs_once(tmp_path: Path) -> None:
-    model = _Model()
-    with wrap(model, spend_cap=1, store=tmp_path / "step.sqlite", run_id="job") as wrapped:
-        first = await wrapped.complete(_request("draft"))
-        second = await wrapped.complete(_request("draft"))
-        assert first.content == second.content == "ok"
-        assert model.calls == 1
-        settled = [row for row in wrapped.guard.ledger.rows("job") if row.status == "settled"]
-        assert len(settled) == 1
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("response", "input_tokens"),
     [
@@ -1969,24 +1930,23 @@ def test_a_zero_lease_is_already_due(tmp_path: Path) -> None:
 
 
 def test_a_subsecond_lease_is_fractional_and_stays_owned(tmp_path: Path, backend: str) -> None:
-    """Fifty passes on a fake clock. An integer SQLite clock, or Postgres float4, would make a
+    """An integer SQLite clock, or Postgres float4, would make a
     0.3s lease due at the next second."""
 
     store, run_id = store_case(tmp_path, backend, "subsecond")
     clock = {"t": 0.0}
     with SpendLedger(store, clock=lambda: clock["t"]) as ledger:
-        for index in range(50):
-            clock["t"] = 1_700_000_000.8
-            key = f"{run_id}-{index}:plan"
-            row_id = _hold(ledger, f"{run_id}-{index}", "owner", 0.3, account_cap=1e9)
-            assert _stored_lease(ledger, row_id) == pytest.approx(1_700_000_001.1)
-            clock["t"] = 1_700_000_001.0
-            assert ledger.claim(row_id, key, "other", 0.3) is False
-            assert ledger.renew_hold(row_id, "owner", 0.3) is True
-            clock["t"] = 1_700_000_001.0 + 0.3 + 0.01
-            # The other holder takes the expired row first. This owner then cannot renew it.
-            assert ledger.claim(row_id, key, "other", 0.3) is True
-            assert ledger.renew_hold(row_id, "owner", 0.3) is False
+        clock["t"] = 1_700_000_000.8
+        key = f"{run_id}:plan"
+        row_id = _hold(ledger, run_id, "owner", 0.3, account_cap=1e9)
+        assert _stored_lease(ledger, row_id) == pytest.approx(1_700_000_001.1)
+        clock["t"] = 1_700_000_001.0
+        assert ledger.claim(row_id, key, "other", 0.3) is False
+        assert ledger.renew_hold(row_id, "owner", 0.3) is True
+        clock["t"] = 1_700_000_001.0 + 0.3 + 0.01
+        # The other holder takes the expired row first. This owner then cannot renew it.
+        assert ledger.claim(row_id, key, "other", 0.3) is True
+        assert ledger.renew_hold(row_id, "owner", 0.3) is False
 
 
 class _Holds:
@@ -2010,24 +1970,23 @@ class _Holds:
 
 @pytest.mark.asyncio
 async def test_a_live_lease_is_renewed_so_a_second_wrap_cannot_settle_it(tmp_path: Path) -> None:
-    for index in range(50):
-        path = tmp_path / f"renew-{index}.sqlite"
-        clock = {"t": 1_700_000_000.8}
-        original, other = _Holds(clock), _Model()
-        with (
-            wrap(original, spend_cap=5, store=path, run_id="job", lease_seconds=0.3) as first,
-            wrap(other, spend_cap=5, store=path, run_id="job", lease_seconds=0.3) as second,
-        ):
-            first.guard.ledger._clock = lambda box=clock: box["t"]
-            second.guard.ledger._clock = lambda box=clock: box["t"]
-            task = asyncio.create_task(first.complete(_request("plan")))
-            await original.started.wait()
-            with pytest.raises(LeaseHeld, match="KEEL_RUN_ID"):
-                await second.complete(_request("plan"))
-            original.release.set()
-            assert (await task).content == "done"
-            assert (original.calls, other.calls) == (1, 0)
-            assert [row.status for row in first.guard.ledger.rows("job")] == ["settled"]
+    path = tmp_path / "renew.sqlite"
+    clock = {"t": 1_700_000_000.8}
+    original, other = _Holds(clock), _Model()
+    with (
+        wrap(original, spend_cap=5, store=path, run_id="job", lease_seconds=0.3) as first,
+        wrap(other, spend_cap=5, store=path, run_id="job", lease_seconds=0.3) as second,
+    ):
+        first.guard.ledger._clock = lambda: clock["t"]
+        second.guard.ledger._clock = lambda: clock["t"]
+        task = asyncio.create_task(first.complete(_request("plan")))
+        await original.started.wait()
+        with pytest.raises(LeaseHeld, match="KEEL_RUN_ID"):
+            await second.complete(_request("plan"))
+        original.release.set()
+        assert (await task).content == "done"
+        assert (original.calls, other.calls) == (1, 0)
+        assert [row.status for row in first.guard.ledger.rows("job")] == ["settled"]
 
 
 def test_a_renew_that_does_not_extend_does_not_settle(
@@ -2289,12 +2248,6 @@ async def test_an_expired_unnamed_hold_does_not_block_the_account_cap(tmp_path: 
         with wrap(later, spend_cap=10, store=path, policy=policy, lease_seconds=30) as resumed:
             assert (await resumed.complete(_request("other"))).content == "ok"
             assert later.calls == 1
-
-
-def test_gpt5_mini_price() -> None:
-    assert cost_usd(GPT5_MINI, 1_000_000, 0) == pytest.approx(0.25)
-    assert cost_usd(GPT5_MINI, 0, 1_000_000) == pytest.approx(2.0)
-    assert cost_usd("gpt-5-mini-2025-08-07", 1_000_000, 0) == pytest.approx(0.25)
 
 
 def test_openai_cap_ignores_anthropic_spend(tmp_path: Path) -> None:

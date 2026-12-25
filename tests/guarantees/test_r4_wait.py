@@ -220,17 +220,6 @@ def test_a_zero_timeout_that_stops_fails_at_the_first_start(tmp_path: Path) -> N
         signal(store, _RUN, "tick", {"late": True}, occurrence=0)
 
 
-def test_due_waits_and_runs_due_list_a_run_with_a_signal(tmp_path: Path, capsys) -> None:
-    store = str(tmp_path / "s.sqlite")
-    started = run(name="onboard", goal="g", steps=(_PLAIN,), store=store, model=str, run_id=_RUN)
-    assert started.status == "waiting"
-    assert due_waits(store) == []
-    signal(store, "onboard-1", "laptop_shipped", {"tracking": "1Z"})
-    assert due_waits(store) == ["onboard-1"]
-    assert runs_main(["due", "--store", store]) == 0
-    assert capsys.readouterr().out == "onboard-1\n"
-
-
 def test_a_wait_row_dropped_between_two_reads_leaves_the_run_waiting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

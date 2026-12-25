@@ -1708,7 +1708,7 @@ def test_a_long_error_message_is_cut_in_the_mark_and_in_the_try(
     verify = Step("verify", tool="verify", system="hr", access="read", check=True)
     tools = (Tool("verify", lambda: reasons),)
     result = _tickets(store, f"{run_id}-reasons", verify, tools=tools, allow={"hr:read"})
-    assert result.status == "failed"
+    assert (result.status, result.reason) == ("failed", "verify failed: " + "; ".join(reasons))
     failed = _failed_mark(store, f"{run_id}-reasons")
     assert failed["message"] == ("verify failed: " + "; ".join(reasons))[:1000]
     assert failed["reasons"] == reasons

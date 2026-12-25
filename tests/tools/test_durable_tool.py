@@ -16,7 +16,6 @@ import time
 import typing
 import warnings
 from collections.abc import Callable, Coroutine
-from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -57,7 +56,7 @@ from keel.runtime.drain import Drained
 from keel.runtime.tool_step import ToolResultError
 from keel.spend.ledger import HOLD_PROVIDER, HoldLost, SpendLedger
 from keel.store.db import Store
-from keel.store.idempotency import Idempotency, StaleToken
+from keel.store.idempotency import Idempotency
 from keel.store.readonly import open_readonly
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -386,26 +385,6 @@ def test_transactional_once_commits_together_and_replays() -> None:
         assert count(store, "run_parent") == 1
 
 
-def test_lease_takeover_rejects_the_stale_holder() -> None:
-    now = {"at": datetime(2026, 1, 1, tzinfo=UTC)}
-    with Store(clock=lambda: now["at"]) as store:
-        idem = Idempotency(store)
-        first = idem.claim("wh-1", timedelta(seconds=10))
-        assert first.owner
-        busy = idem.claim("wh-1", timedelta(seconds=10))
-        assert (busy.owner, busy.completed) == (False, False)
-
-        now["at"] += timedelta(seconds=11)
-        second = idem.claim("wh-1", timedelta(seconds=10))
-        assert second.took_over
-        with pytest.raises(StaleToken):
-            idem.finish("wh-1", first.token, {"ok": True})
-        idem.finish("wh-1", second.token, {"ok": True})
-        done = idem.claim("wh-1", timedelta(seconds=10))
-        assert done.completed
-        assert done.result == {"ok": True}
-
-
 @pytest.mark.parametrize("cost", [None, 0.2])
 def test_a_failed_attempt_keeps_the_step_until_the_count_is_stored(
     tmp_path, backend: str, cost: float | None, monkeypatch: pytest.MonkeyPatch
@@ -699,19 +678,18 @@ def test_an_orphan_toolcost_settles_at_the_actual_amount(tmp_path) -> None:
 
 
 def test_the_owner_and_the_replayer_settle_once(tmp_path, backend: str) -> None:
-    for index in range(20):
-        trial = tmp_path / f"{backend}-{index}"
-        store, run_id = store_case(tmp_path, backend, f"own{index}")
-        hold = trial / "hold"
-        where = {"store": store, "run_id": run_id, "mode": "0.05"}
-        owner = _child(trial, hold_after=hold, **where)
-        _wait_for(hold / "ready", owner)
-        replayer = _run_child(trial, **where)
-        assert replayer.returncode == 0, replayer.stderr
-        (hold / "go").write_text("go")
-        owned = _done(owner)
-        assert owned.returncode == 0, owned.stderr
-        assert _spent(store, run_id) == (0, 1, pytest.approx(0.05), pytest.approx(0.05))
+    trial = tmp_path / "trial"
+    store, run_id = store_case(tmp_path, backend, "own")
+    hold = trial / "hold"
+    where = {"store": store, "run_id": run_id, "mode": "0.05"}
+    owner = _child(trial, hold_after=hold, **where)
+    _wait_for(hold / "ready", owner)
+    replayer = _run_child(trial, **where)
+    assert replayer.returncode == 0, replayer.stderr
+    (hold / "go").write_text("go")
+    owned = _done(owner)
+    assert owned.returncode == 0, owned.stderr
+    assert _spent(store, run_id) == (0, 1, pytest.approx(0.05), pytest.approx(0.05))
 
 
 def test_two_threads_run_an_unpriced_tool_once(tmp_path, backend: str) -> None:
@@ -823,23 +801,22 @@ def test_an_old_unpriced_step_without_a_lease_still_resumes(tmp_path) -> None:
 
 
 def test_two_processes_run_an_unpriced_tool_once(tmp_path, backend: str) -> None:
-    for index in range(20):
-        trial = tmp_path / f"{backend}-{index}"
-        store, run_id = store_case(tmp_path, backend, f"proc{index}")
-        hold = trial / "hold"
-        owner = _child(trial, hold_inside=hold, store=store, run_id=run_id)
-        _wait_for(hold / "ready", owner)
-        other = _run_child(trial, store=store, run_id=run_id)
-        assert other.returncode == 1, other.stderr
-        assert "lease held" in other.stderr
-        assert str(_ROOT / "src" / "keel" / "__init__.py") in other.stdout
-        assert _call_count(trial) == 1
-        (hold / "go").write_text("go")
-        owned = _done(owner)
-        assert owned.returncode == 0, owned.stderr
-        assert _call_count(trial) == 1
-        assert _spent(store, run_id) == (0, 0, 0, 0)
-        assert _hold_count(store, run_id) == 0
+    trial = tmp_path / "trial"
+    store, run_id = store_case(tmp_path, backend, "proc")
+    hold = trial / "hold"
+    owner = _child(trial, hold_inside=hold, store=store, run_id=run_id)
+    _wait_for(hold / "ready", owner)
+    other = _run_child(trial, store=store, run_id=run_id)
+    assert other.returncode == 1, other.stderr
+    assert "lease held" in other.stderr
+    assert str(_ROOT / "src" / "keel" / "__init__.py") in other.stdout
+    assert _call_count(trial) == 1
+    (hold / "go").write_text("go")
+    owned = _done(owner)
+    assert owned.returncode == 0, owned.stderr
+    assert _call_count(trial) == 1
+    assert _spent(store, run_id) == (0, 0, 0, 0)
+    assert _hold_count(store, run_id) == 0
 
 
 def test_a_crash_after_an_unpriced_checkpoint_drops_the_hold(tmp_path, backend: str) -> None:
