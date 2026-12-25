@@ -643,6 +643,144 @@ def test_a_child_forked_in_a_queued_task_neither_fails_the_run_nor_finishes_the_
     assert lines[4] == "job left: []", lines
 
 
+# ``tick`` starts two ready runs, and the first one's task forks. HOW says what the child does
+# there; FROM is "ready" for two runs that wait on a signal, "queued" for two whose queue server
+# is gone, "capped" for two that a spend cap stopped and that now fit.
+_TICKED_SCRIPT = """
+from keel import Step, Tool, run, signal as answer
+from keel.errors import BudgetExceeded, LeaseHeld
+from keel.ops.tick import tick
+from keel.runtime import queue
+from keel.serve.queue import enqueue
+
+STORE, SCHEMA, RUN, FROM, HOW, LOG = sys.argv[1:7]
+SCHEMA = SCHEMA or None
+FIRST, SECOND = RUN + "-1", RUN + "-2"
+seen = {}
+cap = 1.0
+forks = False
+queue.UNSERVED_SECONDS = -1
+
+def rows():
+    db = Store(STORE, policy=None, schema=SCHEMA)
+    try:
+        return [
+            [tuple(row[i] for i in range(len(row))) for row in db.fetchall(sql, params)]
+            for sql, params in [
+                ("SELECT key, token, status, result FROM idempotency WHERE key LIKE ? "
+                 "ORDER BY key", ("%" + RUN + "%",)),
+                ("SELECT event_id, field, value FROM events WHERE entity LIKE ? ORDER BY seq",
+                 (RUN + "%",)),
+                ("SELECT id, status, cost_usd, step_key FROM spend WHERE run_id LIKE ? "
+                 "ORDER BY id", (RUN + "%",)),
+            ]
+        ]
+    finally:
+        db.close()
+
+def fork():
+    global forks
+    forks = False
+    seen["before"] = rows()
+    pid = os.fork()
+    if pid:
+        os.waitpid(pid, 0)
+        seen["after"] = rows()
+        return
+    if HOW == "raises":
+        raise ChildFailed("the child's own")
+    if HOW == "held":
+        raise LeaseHeld("the child's own")
+    if HOW == "over cap":
+        raise BudgetExceeded("the child's own")
+
+def send():
+    if forks and HOW == "in a tool":
+        fork()
+    with open(LOG, "a") as log:
+        log.write(f"{'parent' if os.getpid() == PARENT else 'child'} sent\\n")
+    return {"sent": True}
+
+def notify(call):
+    result = run(
+        name="notify",
+        goal="Tell the team",
+        steps=(
+            *([Step("ok", wait=True)] if FROM == "ready" else []),
+            *([Step("think")] if FROM == "capped" else []),
+            Step("send", tool="send", system="chat"),
+        ),
+        tools=(Tool("send", send),),
+        store=call.store,
+        schema=SCHEMA,
+        model=lambda step: "thought",
+        run_id=call.run_id,
+        spend_cap=cap,
+        call_cost=2.0 if FROM == "capped" else 0.01,
+        tool_allow={"chat"},
+    )
+    if forks:
+        fork()
+    return result
+
+TASKS = {"notify": notify}
+Store(STORE, schema=SCHEMA).close()
+for each in (FIRST, SECOND):
+    if FROM == "queued":
+        enqueue(STORE, task="notify", run_id=each, data={}, limit=10, schema=SCHEMA)
+        continue
+    try:
+        notify(type("Call", (), {"store": STORE, "run_id": each})())
+    except BudgetExceeded:
+        pass
+    if FROM == "ready":
+        answer(STORE, each, "ok", {}, schema=SCHEMA)
+cap, forks = 5.0, True
+try:
+    ticked = tick(TASKS, STORE, schema=SCHEMA)
+except BaseException as exc:
+    in_child(exc, f"{type(exc).__name__} context={type(exc.__context__).__name__}")
+if os.getpid() != PARENT:
+    print("child: went on with", [(one.outcome, one.detail) for one in ticked], flush=True)
+    os._exit(0)
+print("parent:", [(one.run_id == FIRST, one.outcome) for one in ticked], flush=True)
+print("child wrote nothing:", seen["before"] == seen["after"], flush=True)
+print("log:", open(LOG).read().split("\\n")[:-1], flush=True)
+"""
+
+
+@needs_fork
+@pytest.mark.parametrize("ready", ["ready", "queued", "capped"])
+@pytest.mark.parametrize(
+    ("how", "child"),
+    [
+        ("in a tool", "ForkedStore"),
+        ("returns", "ForkedStore"),
+        ("raises", "ChildFailed"),
+        ("held", "LeaseHeld"),
+        ("over cap", "BudgetExceeded"),
+    ],
+)
+def test_a_child_forked_in_a_task_does_not_go_on_as_a_second_tick(
+    tmp_path: Path, layout: tuple[str, str | None], ready: str, how: str, child: str
+) -> None:
+    # A schema of its own: tick starts every ready run it finds, also what another test left.
+    store, schema = layout
+
+    done = _run_script(
+        _TICKED_SCRIPT, store, schema or "", "fork-tick", ready, how, str(tmp_path / "log")
+    )
+
+    # The child of a tool returns from that one call. It never makes the other run's.
+    sent = ["child sent"] * (how == "in a tool") + ["parent sent", "parent sent"]
+    assert done.stdout.splitlines() == [
+        f"child: {child} context=NoneType",
+        "parent: [(True, 'done'), (False, 'done')]",
+        "child wrote nothing: True",
+        f"log: {sent}",
+    ], done.stderr
+
+
 @needs_fork
 @pytest.mark.parametrize(
     ("script", "where", "parent"),
