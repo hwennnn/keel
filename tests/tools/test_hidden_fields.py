@@ -548,6 +548,16 @@ def _asked(value: object) -> dict[str, Any]:
     return tool_call_asked(lambda p: None, (value,), {}, "t", injected=(), secrets=[])
 
 
+def test_a_parameter_named_like_a_secret_is_asked_for_and_not_stored() -> None:
+    def pay(password: Send) -> None:
+        """Never called."""
+
+    card = Send(to="a", client=[1])
+    asked = tool_call_asked(pay, (card,), {}, "t", injected=(), secrets=["password"])
+    assert asked["hidden"] == ["[redacted].client"]
+    assert "password" not in json.dumps(asked)
+
+
 def test_a_place_never_holds_the_text_of_a_key() -> None:
     key = Frozen(to="bob", cvv=1234501)
     for client in ({key: Send(to="a", client=Client())}, {key: Client()}):

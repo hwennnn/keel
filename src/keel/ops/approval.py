@@ -325,17 +325,15 @@ def tool_call_asked(
     if step:
         asked["step"] = step
     cut: list[str] = []
-    asked["arguments"] = scrub_result(
-        shown_arguments(bound, args, kwargs, form, looks, secrets=secrets, cut=cut), secrets
-    )
+    shown: Any = shown_arguments(bound, args, kwargs, form, looks, secrets=secrets, cut=cut)
+    asked["arguments"] = scrub_result(shown, secrets)
     if reads:
         call["reads"] = canonical(reads, strict=False)
         asked["reads"] = scrub_result(shown_value(call["reads"], secrets, "reads", cut), secrets)
     if cut:
         asked["cut"] = cut
-    asked |= _places(
-        seen for name, seen in looks.items() if asked["arguments"][name] != "[default]"
-    )
+    places = _places(seen for name, seen in looks.items() if shown[name] != "[default]")
+    asked |= scrub_result(places, secrets)
     asked["args_hash"] = seal({**call, "whole": found}) if found else digest(call)
     asked["given_hash"] = given = arguments_digest(bound, args, kwargs)
     given_found = {name: value for name, value in found.items() if name not in filled_in}
