@@ -1,6 +1,7 @@
 """keel.run and keel.aio.run: inputs, results, stores, run ids and status words."""
 
 import asyncio
+import dataclasses
 import importlib
 import importlib.util
 import io
@@ -2282,6 +2283,9 @@ def test_a_task_refuses_a_duplicate_step_an_unknown_tool_and_a_tool_that_is_not_
     with pytest.raises(ValueError, match="unknown tool: missing"):
         _app("s.sqlite", Step("load", tool="missing"), model=None)
 
+    # Tool("send", fn, undo) must not take the undo as its approval.
+    fields = [field.name for field in dataclasses.fields(Tool)]
+    assert fields == ["name", "fn", "reconcile", "approval", "approval_when"]
     send = Step("send", tool="send", system="mail")
     with pytest.raises(TypeError, match="fn must be callable"):
         _app(":memory:", send, tools=(Tool("send", "Send it."),), model=None)
