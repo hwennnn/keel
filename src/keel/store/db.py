@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from keel._clock import utcnow
+from keel.errors import StoreUnavailable
 from keel.policy import Policy
 from keel.store.catalog import Changes, NoCatalog, migrate_conn
 from keel.store.dialect import is_postgres, redact_dsn, refuse_keyword_dsn
@@ -36,6 +37,9 @@ from keel.store.types import Conn, Params, Row
 if TYPE_CHECKING:
     # psycopg is an optional extra, so the Postgres module is imported only when a URL asks.
     from keel.store.pgconn import PgConnection
+
+# Seconds the end of a step waits for a renewal still on its way.
+_LAST_RENEWAL = 1.0
 
 
 class Store(OwnsConnection):
@@ -72,8 +76,10 @@ class Store(OwnsConnection):
         self.policy = policy
         self._conn: SqliteConnection | PgConnection
         self.schema: str | None
-        # ``beside``, once it was asked for, and whether ``close`` ran.
+        # ``beside``, once it was asked for, the steps that may ask, and whether ``close`` ran.
         self._beside: Store | None = None
+        self._beside_users = 0
+        self._users_lock = threading.Lock()
         self._beside_lock = threading.Lock()
         self._closed = False
         # What the last catalog step changed in the store, for ``keel migrate`` to print.
@@ -172,9 +178,9 @@ class Store(OwnsConnection):
         """The store for a write Keel makes while the caller's code runs, as a renewal is.
 
         It is this one, unless this one is on a Postgres connection the caller gave. Then it is
-        a store on a connection of Keel's own, opened by ``path`` when first asked for and
-        closed with this one. When that cannot be opened this raises, and does not go back to
-        the caller's connection (``keel.store.pgconn.open_beside``).
+        a store on a connection of Keel's own, opened by ``path`` when first asked for inside
+        ``lending`` and closed at its end. When that cannot be opened this raises, and does not
+        go back to the caller's connection (``keel.store.pgconn.open_beside``).
         """
 
         handed = self._conn
@@ -183,8 +189,8 @@ class Store(OwnsConnection):
         from keel.store.pgconn import open_beside
 
         with self._beside_lock:
-            if self._closed:
-                raise RuntimeError("the store is closed")
+            if self._closed or not self._beside_users:
+                raise RuntimeError("the store is closed, or the step that asks is over")
             if self._beside is None:
                 self._beside = Store(
                     self.path,
@@ -195,6 +201,63 @@ class Store(OwnsConnection):
                     policy=self.policy,
                 )
             return self._beside
+
+    @contextmanager
+    def lending(self) -> Iterator[None]:
+        """Let ``beside`` be asked for in this block, and close what it opened at the end.
+
+        Steps that run at once share one. A database has few sessions, and the run itself opens
+        one by the URL between two steps, so none is kept for the next step.
+        """
+
+        with self._users_lock:
+            self._beside_users += 1
+        try:
+            yield
+        finally:
+            # In a child forked inside the block both are the parent's.
+            if not self.forked():
+                with self._users_lock:
+                    self._beside_users -= 1
+                self._return_beside()
+
+    def _return_beside(self) -> None:
+        """Close ``beside`` unless a step uses it. A renewal still waiting for the server keeps
+        it until the next step's end, or this store's: the step waits no longer than
+        ``_LAST_RENEWAL``."""
+
+        if self._beside is None and not self._beside_lock.locked():
+            return
+        if not self._beside_lock.acquire(timeout=_LAST_RENEWAL):
+            return
+        try:
+            beside = self._beside
+            if beside is None or self._beside_users:
+                return
+            with beside._lock.within(_LAST_RENEWAL) as quiet:
+                if quiet and not isinstance(beside._conn, SqliteConnection):
+                    beside._conn.shut()
+            if quiet:
+                self._beside = None
+                beside.close()
+        finally:
+            self._beside_lock.release()
+
+    def no_such_lease(self, what: str) -> StoreUnavailable:
+        """The error for a renewal over ``beside`` that found no row of ``what``. A warning says
+        so once: the URL may lead to a copy of the database, which calls itself the same."""
+
+        if not isinstance(self._conn, SqliteConnection):
+            self._conn.tell(
+                "no such lease",
+                "Keel found no lease of %s at %s, where it renews leases while your code runs. "
+                "Unless the step was reset or cancelled meanwhile, that is not the database of "
+                "the connection you gave Keel, but perhaps a copy of it, and a step that takes "
+                "longer than its lease may be started again elsewhere. Check the store's URL.",
+                what,
+                redact_dsn(self.path),
+            )
+        return StoreUnavailable(f"no lease of {what} at {redact_dsn(self.path)}")
 
     def require_free(self) -> None:
         """Raise ``CallersTransaction`` when the caller left a transaction open on the Postgres

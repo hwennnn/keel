@@ -880,7 +880,8 @@ def _step(
         except CallersTransaction as exc:
             # Nothing can be stored on the run's own connection now, and no try could be either.
             if not store.forked():
-                _err(TraceLog(store.beside()), run_id, span_id, step, _error_name(app, exc))
+                with store.lending():
+                    _err(TraceLog(store.beside()), run_id, span_id, step, _error_name(app, exc))
             raise
         except Exception as exc:
             if store.forked():
@@ -1020,8 +1021,9 @@ def _tool_step(
     inner = tool_run.set(_inner_run(app, run_id, key))
     try:
         with (
+            idem.store.lending(),
             renewing(
-                lambda: idem.beside().renew(key, claim.token, lease),
+                lambda: idem.renew_beside(key, claim.token, lease),
                 interval,
                 name="keel-tool-lease",
                 lease=app.lease_seconds,
@@ -1051,7 +1053,8 @@ def _tool_step(
         try:
             # In a child os.fork made inside the tool the claim is the parent's.
             if not idem.store.forked():
-                _drop_claim(_usable(idem), key, claim.token)
+                with idem.store.lending():
+                    _drop_claim(_usable(idem), key, claim.token)
         except Exception as dropped:
             if replaced is exc:
                 raise

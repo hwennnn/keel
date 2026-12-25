@@ -7,13 +7,16 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from datetime import timedelta
 from typing import Any
 
 import pytest
 
 from keel import Step, Tool, run
+from keel.errors import StoreUnavailable
 from keel.spend.ledger import SpendLedger
 from keel.store.db import Store
+from keel.store.idempotency import Idempotency
 from keel.store.readonly import open_readonly
 
 THEIRS = "in a transaction of yours"
@@ -292,6 +295,7 @@ def test_a_renewal_that_cannot_open_its_own_connection_leaves_yours_alone(
     with (
         Store(url, connection=mine, schema=THERE) as store,
         SpendLedger(url, connection=mine, schema=THERE) as ledger,
+        store.lending(),
     ):
         row = _reserve(ledger, "r:s")
         before = mine.execute(f'SELECT lease_expires_at FROM "{THERE}".spend').fetchone()
@@ -458,3 +462,246 @@ def test_ctrl_c_at_the_end_of_a_write_frees_the_connection(
         assert free
         _write(store)
     assert _stored(pg_db) == []
+
+
+def _commits(mine: Any) -> None:
+    mine.autocommit = False
+    mine.execute("INSERT INTO public.mine VALUES (15)")
+    mine.commit()
+
+
+def _rolls_back(mine: Any) -> None:
+    mine.autocommit = False
+    mine.execute("INSERT INTO public.mine VALUES (15)")
+    mine.rollback()
+
+
+def _puts_back(mine: Any) -> None:
+    _commits(mine)
+    mine.autocommit = True
+
+
+FIRST = Step("first", tool="first", system="crm")
+SECOND = Step("second", tool="second", system="crm")
+
+
+@pytest.mark.parametrize(
+    "work, steps",
+    [
+        (_puts_back, (FIRST, SECOND)),
+        (_commits, (FIRST, SECOND)),
+        (_commits, (FIRST, Step("think"), SECOND)),
+        (_rolls_back, (FIRST, SECOND)),
+        (_commits, (FIRST,)),
+    ],
+    ids=["put back", "then a tool", "then a model step", "rolled back", "alone"],
+)
+def test_a_tool_that_turns_autocommit_off_and_ends_its_own_work(
+    pg_db: str, mine: Any, work: Callable[[Any], None], steps: tuple[Step, ...]
+) -> None:
+    calls: list[str] = []
+
+    def first() -> str:
+        calls.append("first")
+        work(mine)
+        return "ok"
+
+    def second() -> str:
+        # As the first one left it: this one may count on it to undo.
+        calls.append("second")
+        assert mine.autocommit == (work is _puts_back)
+        mine.execute("INSERT INTO public.mine VALUES (16)")
+        mine.rollback()
+        return "ok"
+
+    tools = (Tool("first", first), Tool("second", second))
+    for _ in range(3):
+        assert _job(pg_db, mine, first, steps=steps, tools=tools).status == "done"
+        assert mine.info.transaction_status.name == "IDLE" and mine.autocommit
+    assert calls == ["first", "second"][: 1 + (SECOND in steps)]
+    kept = [] if work is _rolls_back else [15]
+    assert _stored(pg_db) == kept + ([16] if work is _puts_back else [])
+
+
+SESSIONS = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+
+
+def _sessions(conn: Any) -> int:
+    return int(conn.execute(SESSIONS).fetchone()[0])
+
+
+def _settles(conn: Any, count: int) -> bool:
+    """Whether the database comes to ``count`` sessions: the server ends one a moment late."""
+
+    until = time.monotonic() + 5
+    while _sessions(conn) != count and time.monotonic() < until:
+        time.sleep(0.01)
+    return _sessions(conn) == count
+
+
+def test_a_run_opens_one_session_beside_yours_and_only_while_a_step_is_long(
+    pg_db: str, mine: Any
+) -> None:
+    seen: list[tuple[bool, int]] = []
+
+    def long(*_: Any) -> str:
+        # None is left of the step before, and none is opened before a renewal is due.
+        early = _settles(mine, 1)
+        time.sleep(1.0)
+        seen.append((early, _sessions(mine)))
+        return "ok"
+
+    steps = (FIRST, Step("think"), SECOND)
+    tools = (Tool("first", long), Tool("second", long))
+    done = _job(pg_db, mine, long, steps=steps, tools=tools, model=long, lease_seconds=0.6)
+    assert done.status == "done"
+    assert seen == [(True, 2)] * 3
+    assert _settles(mine, 1)
+
+
+def test_steps_at_once_share_the_connection_beside_yours(pg_db: str, mine: Any) -> None:
+    with Store(pg_db, connection=mine) as store:
+        with store.lending():
+            with store.lending():
+                shared = store.beside()
+            assert store.beside() is shared
+            _write(shared)
+            assert _sessions(mine) == 2
+        assert _settles(mine, 1)
+        # A renewal that comes after its step opens nothing, by the store or by what it held.
+        with pytest.raises(RuntimeError, match="is over"):
+            store.beside()
+        with pytest.raises(Exception, match="closed"):
+            _write(shared)
+        assert _settles(mine, 1)
+
+
+def test_a_step_does_not_wait_long_for_a_renewal_that_hangs(pg_db: str, mine: Any) -> None:
+    held, free = threading.Event(), threading.Event()
+    with Store(pg_db, connection=mine) as store:
+        with store.lending():
+            beside = store.beside()
+
+            def hangs() -> None:
+                with beside._lock:
+                    held.set()
+                    free.wait(10)
+
+            thread = threading.Thread(target=hangs)
+            thread.start()
+            assert held.wait(10)
+            ended = time.monotonic()
+        assert time.monotonic() - ended < 5
+        free.set()
+        thread.join(10)
+        # The next step takes it over, and closes it.
+        with store.lending():
+            assert store.beside() is beside
+        assert _settles(mine, 1)
+
+
+def test_a_server_that_does_not_say_which_database_it_is_gets_one_warning(
+    pg_db: str, mine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from keel.store import pgconn
+
+    # As for a role that may not call pg_control_system().
+    monkeypatch.setattr(pgconn, "_HOME", "SELECT not_allowed()")
+
+    def long(*_: Any) -> str:
+        time.sleep(0.5)
+        return "ok"
+
+    steps, tools = (FIRST, Step("think")), (Tool("first", long),)
+    with caplog.at_level(logging.WARNING):
+        done = _job(pg_db, mine, long, steps=steps, tools=tools, model=long, lease_seconds=0.6)
+    assert done.status == "done"
+    (told,) = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert "could not check that this is the database" in told
+
+
+@pytest.mark.parametrize("kind", ["tool", "model"])
+@pytest.mark.usefixtures("there")
+def test_a_copy_of_the_database_that_has_no_such_lease_gets_one_warning(
+    pg_db: str,
+    mine: Any,
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from keel.store import pgconn
+
+    # A copy restored from a snapshot says that it is the same database.
+    monkeypatch.setattr(pgconn, "_HOME", "SELECT 'the same', 'one'")
+    copy = _elsewhere(pg_db, "postgres")
+    lease = timedelta(seconds=60)
+    with (
+        Store(copy, connection=mine, schema=THERE) as store,
+        SpendLedger(copy, connection=mine, schema=THERE) as ledger,
+        store.lending(),
+    ):
+        ledger.renew_over(store)
+        idem = Idempotency(store)
+        token = idem.claim("r:s", lease).token
+        row = _reserve(ledger, "r:s")
+        for _ in range(2):
+            # An error, not False: that store does not know who holds the lease.
+            with pytest.raises(StoreUnavailable, match="no lease of"):
+                if kind == "tool":
+                    idem.renew_beside("r:s", token, lease)
+                else:
+                    ledger.renew_holds([(row, "t")], 60.0)
+    (told,) = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert "perhaps a copy of it" in told
+
+
+def test_a_lease_another_start_took_is_lost_without_a_warning(
+    pg_db: str, mine: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    with (
+        Store(pg_db, connection=mine) as store,
+        SpendLedger(pg_db, connection=mine) as ledger,
+        store.lending(),
+    ):
+        ledger.renew_over(store)
+        idem = Idempotency(store)
+        idem.claim("r:s", timedelta(seconds=60))
+        row = _reserve(ledger, "r:s")
+        assert idem.renew_beside("r:s", "another", timedelta(seconds=60)) is False
+        assert ledger.renew_holds([(row, "another"), (row, "t")], 60.0) == {(row, "t")}
+    assert caplog.records == []
+
+
+class _FailsBeforeCommit(_Slots):
+    """A connection on which a read of someone else fails just before the first COMMIT."""
+
+    __slots__ = ("armed",)
+
+    def execute(self, sql: Any, *args: Any, **options: Any) -> Any:
+        if sql == "COMMIT" and self.armed:
+            self.armed.pop()
+            with pytest.raises(Exception, match="nothing_here"):
+                self.raw.execute("SELECT * FROM nothing_here")
+        return self.raw.execute(sql, *args, **options)
+
+
+def test_a_commit_that_postgres_answers_with_rollback_is_no_commit(pg_db: str, mine: Any) -> None:
+    given = _FailsBeforeCommit(mine)
+    armed: list[int] = []
+    object.__setattr__(given, "armed", armed)
+    with Store(pg_db, connection=given) as store:
+        armed.append(1)
+        with (
+            pytest.raises(StoreUnavailable, match="COMMIT with ROLLBACK, and nothing"),
+            store.transaction() as conn,
+        ):
+            conn.execute("INSERT INTO public.mine VALUES (17)")
+        assert _stored(pg_db) == []
+        # A write of Keel's own is made again, as after a lost connection.
+        armed.append(1)
+        assert Idempotency(store).claim("r:s", timedelta(seconds=60)).owner
+        assert armed == []
+        assert mine.execute("SELECT key FROM keel.idempotency").fetchall() == [("r:s",)]
+        with store.transaction() as conn:
+            conn.execute("INSERT INTO public.mine VALUES (18)")
+        assert _stored(pg_db) == [18]

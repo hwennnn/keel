@@ -888,6 +888,7 @@ def _execute(app: RunConfig, run_id: str, given: Stored) -> RunResult:
             connection=app.connection,
             policy=app.policy,
         )
+        ledger.renew_over(store)
 
         stored = stored_task(store, run_id)
         # open_attempt reopens a done run whose newest step list has a step left: this start
@@ -979,7 +980,8 @@ def _attempt(app: RunConfig, store: Store, ledger: SpendLedger, start: Start) ->
         if not start.replay.done and not store.forked():
             # The caller's transaction is still open on the connection they gave.
             left_open = isinstance(exc, CallersTransaction)
-            _record_error(app, store.beside() if left_open else store, run_id, exc)
+            with store.lending():
+                _record_error(app, store.beside() if left_open else store, run_id, exc)
         raise
     return replace(result, charged_usd=ledger.total(run_id))
 

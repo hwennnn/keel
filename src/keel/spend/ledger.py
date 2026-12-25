@@ -81,6 +81,7 @@ from keel.telemetry import hooks as telemetry
 
 if TYPE_CHECKING:
     from keel.policy import Policy
+    from keel.store.db import Store
 
     # psycopg is an optional extra, so the Postgres module is imported only when a URL asks.
     from keel.store.pgconn import PgConnection
@@ -374,6 +375,8 @@ class SpendLedger(OwnsConnection):
         self._beat_pid = 0
         self._beat_lock = threading.Lock()
         self._own_beat_conn = False
+        # The run's store, when its connection is the caller's (``renew_over``).
+        self._over: Store | None = None
         self._conn: SqliteConnection | PgConnection
         self.schema: str | None
         # What this ledger knows of each row it holds reserved, dropped once the row is
@@ -1904,11 +1907,35 @@ class SpendLedger(OwnsConnection):
         """
 
         self._require_write()
+        if self._over is not None:
+            return self._renew_holds_over(self._over, holds, lease_seconds)
         if not self._own_beat_conn:
             with self._lock:
                 return self._renew_holds_on(self._conn, holds, lease_seconds)
         with self._beat_lock:
             return self._renew_holds_on(self._beat_connection(), holds, lease_seconds)
+
+    def renew_over(self, store: Store) -> None:
+        """Renew holds over ``store.beside()`` when the caller gave this ledger its connection,
+        so that the run and its ledger open one connection beside it, not two."""
+
+        if not isinstance(self._conn, SqliteConnection) and self._conn.handed:
+            self._over = store
+
+    def _renew_holds_over(
+        self, store: Store, holds: list[tuple[int, str]], lease_seconds: float
+    ) -> set[tuple[int, str]]:
+        beside = store.beside()
+        with beside._lock:
+            kept = self._renew_holds_on(beside._conn, holds, lease_seconds)
+        lost = [row_id for row_id, token in holds if (row_id, token) not in kept]
+        if lost:
+            marks = ", ".join("?" for _ in lost)
+            there = beside.fetchall(f"SELECT id FROM spend WHERE id IN ({marks})", lost)
+            if len(there) < len(lost):
+                # Not "the row is no longer yours": that store does not know the row.
+                raise store.no_such_lease("a model call")
+        return kept
 
     def _beat_connection(self) -> SqliteConnection | PgConnection:
         if self._beat_conn is not None and self._beat_pid == os.getpid():

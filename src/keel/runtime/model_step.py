@@ -507,6 +507,8 @@ def _call(
     The hold is renewed with every other hold of ``ledger`` in one statement a beat
     (``SpendLedger.holding``), on a thread of its own: the hold decides whether the call is
     lost, so neither the open mark nor a parallel call's hold may hold it up past its lease.
+    On a connection the caller gave, both go over one of Keel's own (``Store.beside``), and the
+    hold may wait there for the open mark, which is one beat.
     The heartbeat waits for the lock at most one beat. A zero lease, the reclaim seam, is
     renewed by the heartbeat.
     """
@@ -547,7 +549,7 @@ def _call(
             if _heartbeat_wait(stop, min(0.05, interval)):
                 return
 
-    with ledger.holding(row_id, token, app.lease_seconds) as lost:
+    with db.lending(), ledger.holding(row_id, token, app.lease_seconds) as lost:
         thread = threading.Thread(target=beat, args=(lost,), daemon=True)
         thread.start()
         try:
