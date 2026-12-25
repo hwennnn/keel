@@ -189,12 +189,27 @@ def _no_http(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def pytest_report_header(config) -> str:
-    """Which stores this run will execute. Postgres is opt-in."""
+    """Which stores this run will execute, and which part. Postgres is opt-in."""
 
     del config
-    if os.environ.get("KEEL_TEST_POSTGRES", "").strip():
-        return "stores: sqlite, postgres"
-    return "stores: sqlite"
+    stores = "sqlite, postgres" if os.environ.get("KEEL_TEST_POSTGRES", "").strip() else "sqlite"
+    return f"stores: {stores}, shard: {os.environ.get('KEEL_TEST_SHARD', '').strip() or 'all'}"
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Keep the tests of ``KEEL_TEST_SHARD`` only, when it is set: ci.yml splits the suite."""
+
+    shard = os.environ.get("KEEL_TEST_SHARD", "").strip()
+    if not shard:
+        return
+    from tests.support import in_shard
+
+    kept = set(in_shard([item.nodeid for item in items], shard))
+    config.hook.pytest_deselected(
+        items=[item for place, item in enumerate(items) if place not in kept]
+    )
+    items[:] = [item for place, item in enumerate(items) if place in kept]
 
 
 @pytest.fixture(autouse=True)

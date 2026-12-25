@@ -49,7 +49,7 @@ from scripts.gen_snippet_outputs import (
 from scripts.gen_spend_svg import OUTPUT as SPEND_SVG
 from scripts.gen_spend_svg import ledger
 from scripts.gen_spend_svg import render as render_spend_svg
-from tests.support import request_of
+from tests.support import in_shard, request_of
 
 import keel
 from examples import note_agent
@@ -314,33 +314,63 @@ def test_every_job_has_a_time_limit_and_runs_on_linux() -> None:
             assert re.search(r"^    timeout-minutes: \d+$", block, re.MULTILINE), name
             runs_on = re.findall(r"^    runs-on: (.+)$", block, re.MULTILINE)
             assert runs_on == ["ubuntu-latest"], name
-            if (workflow, name) != (_CI, "test"):
-                assert "matrix:" not in block, f"{name}: only the test job has a matrix"
+            if (workflow, name) not in ((_CI, "test"), (_CI, "postgres")):
+                assert "matrix:" not in block, f"{name}: only the two suite jobs have a matrix"
 
 
-def test_the_test_job_runs_every_claimed_python_and_postgres_on_one() -> None:
-    test = _jobs(_CI)["test"]
+def _shards(job: str) -> list[str]:
+    listed = re.search(r"^        shard: (\[.*\])$", job, re.MULTILINE)
+    assert listed is not None
+    return json.loads(listed.group(1))
+
+
+def test_main_runs_every_claimed_python_and_a_pull_request_the_newest_and_postgres() -> None:
+    test, postgres = _jobs(_CI)["test"], _jobs(_CI)["postgres"]
     project = tomllib.loads(_read("pyproject.toml"))["project"]
     prefix = "Programming Language :: Python :: 3."
     claimed = [
         "3." + c.removeprefix(prefix) for c in project["classifiers"] if c.startswith(prefix)
     ]
-    listed = re.search(r"^        python: \[(.*)\]$", test, re.MULTILINE)
-    assert listed is not None
     assert claimed == ["3.11", "3.12", "3.13", "3.14"]
-    assert [version.strip().strip('"') for version in listed.group(1).split(",")] == claimed
+    listed = re.search(
+        r"^        python: \$\{\{ fromJSON\(github.event_name == 'pull_request' && "
+        r"'(\[.*?\])' \|\| '(\[.*?\])'\) \}\}$",
+        test,
+        re.MULTILINE,
+    )
+    assert listed is not None
+    assert json.loads(listed.group(1)) == claimed[-1:]
+    assert sorted([*json.loads(listed.group(2)), "3.12"]) == claimed
     assert "python-version: ${{ matrix.python }}" in test
-    assert "image: ${{ matrix.python == '3.12' && 'postgres:16' || '' }}" in test
-    assert (
-        "KEEL_TEST_POSTGRES: ${{ matrix.python == '3.12' && "
-        "'postgresql://postgres@localhost:5432/postgres' || '' }}"
-    ) in test
-    # The suite step has no condition: every version runs it, on SQLite at least.
-    suite = test[test.index("- name: Test") :].split("\n      - ", 1)[0]
-    assert "if:" not in suite
-    assert "pytest -n 4 --dist worksteal" in suite
-    assert 'pip install -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"' in test
-    assert "pytest -m packaging" in test
+    assert 'python-version: "3.12"' in postgres and "image: postgres:16" in postgres
+    assert "KEEL_TEST_POSTGRES: postgresql://postgres@localhost:5432/postgres" in postgres
+    for job in (test, postgres):
+        # The suite step has no condition: every version and every shard runs it.
+        suite = job[job.index("- name: Test") :].split("\n      - ", 1)[0]
+        assert "if:" not in suite
+        assert "pytest -n 4 --dist worksteal" in suite
+        assert "KEEL_TEST_SHARD: ${{ matrix.shard }}" in suite
+        extras = '".[dev,serve,temporal,postgres,anthropic,openai,otel]"'
+        assert f"uv pip install --system -e {extras}" in job
+        count = len(_shards(job))
+        assert _shards(job) == [f"{number}/{count}" for number in range(1, count + 1)]
+    assert "if: matrix.shard == '1/4'\n        run: pytest -m packaging" in postgres
+    assert "if: matrix.python == '3.14' && matrix.shard == '1/2'" in test
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 4, 7])
+def test_the_shards_run_every_test_once_and_share_the_postgres_ones(count: int) -> None:
+    tests = [f"t.py::test_{n}[{store}]" for n in range(25) for store in ("sqlite", "postgres")]
+    shards = [in_shard(tests, f"{number}/{count}") for number in range(1, count + 1)]
+    assert sorted(place for shard in shards for place in shard) == list(range(len(tests)))
+    slow = [sum("postgres" in tests[place] for place in shard) for shard in shards]
+    assert max(slow) - min(slow) <= 1
+
+
+@pytest.mark.parametrize("shard", ["0/4", "5/4"])
+def test_a_shard_that_is_not_there_is_an_error_not_an_empty_run(shard: str) -> None:
+    with pytest.raises(ValueError, match="KEEL_TEST_SHARD"):
+        in_shard(["a"], shard)
 
 
 def test_workflows_cancel_a_superseded_pull_request_run_only_and_tests_only_read() -> None:
@@ -371,11 +401,11 @@ def test_a_pull_request_from_a_fork_gets_a_read_only_token_and_pinned_actions() 
 
 def test_lint_runs_once_and_the_other_jobs_wait_for_it() -> None:
     jobs = _jobs(_CI)
-    assert list(jobs) == ["lint", "test", "adapters"]
+    assert list(jobs) == ["lint", "test", "postgres", "adapters"]
     for command in ("ruff check .", "ruff format --check .", "run: mypy\n"):
         assert command in jobs["lint"], command
-        assert command not in jobs["test"], command
-    for name in ("test", "adapters"):
+        assert command not in jobs["test"] + jobs["postgres"], command
+    for name in ("test", "postgres", "adapters"):
         assert "    needs: lint\n" in jobs[name], name
     for name, block in jobs.items():
         draft = "if: github.event_name != 'pull_request' || !github.event.pull_request.draft"
@@ -389,7 +419,7 @@ def test_lint_runs_once_and_the_other_jobs_wait_for_it() -> None:
             _UPGRADE,
             "upgrade",
             "3.12",
-            ["pytest -m upgrade tests/upgrade", 'KEEL_TEST_UPGRADE: "1"'],
+            ["-m upgrade tests/upgrade", 'KEEL_TEST_UPGRADE: "1"'],
         ),
         (_LOWEST, "lowest", "3.11", ["--resolution lowest-direct", "tests/docs"]),
     ],
@@ -406,7 +436,7 @@ def test_a_side_workflow_is_one_job_that_runs_only_for_the_paths_it_checks(
     assert list(_jobs(workflow)) == [job]
     assert "!github.event.pull_request.draft" in block
     assert f'python-version: "{python}"' in block
-    assert "cache: pip" in block or "actions/cache@" in block
+    assert "uv pip install --system" in block
     for text in needs:
         assert text in block, text
 
@@ -415,7 +445,7 @@ def test_the_adapters_job_installs_the_sdks_and_checks_their_types() -> None:
     adapters = _jobs(_CI)["adapters"]
     exclude = tomllib.loads(_read("pyproject.toml"))["tool"]["mypy"]["exclude"]
     extras = "dev,serve,temporal,postgres,anthropic,otel,pydantic-ai,langgraph,openai-agents"
-    assert f'pip install -e ".[{extras}]"' in adapters
+    assert f'uv pip install --system -e ".[{extras}]"' in adapters
     for module in ("pydantic_ai", "langgraph", "openai_agents"):
         # The plain mypy run leaves the module out; this job names it on the command line.
         path = f"src/keel/integrations/{module}.py"
