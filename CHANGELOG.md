@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- **Opening a Postgres store that is up to date takes no lock.** Every open checked the catalog while it held the store's write lock, so all other writers of the store waited for it, and a `durable_tool` call opens the store twice. One statement now asks whether the catalog is exactly the one this version makes: its tables, columns, indexes, constraints and triggers, and the version. Only if it is not does the open take the locks and check, as before, so a missing or changed part, another version and a running upgrade get the same answer. An open takes about half the time, and loops that share a store wait less for each other. SQLite does not change.
+
 ## 0.4.1 - 2026-12-25
 
 Fixes only. The store does not change: catalog 19, no new table, nothing to migrate.

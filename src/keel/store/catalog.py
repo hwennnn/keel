@@ -23,6 +23,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from keel.errors import NoCatalog as NoCatalog
 from keel.errors import SchemaMismatch as SchemaMismatch
+from keel.errors import StoreUnavailable
 from keel.store.dialect import units_sql, utc_day
 from keel.store.names import check_ident, quote_ident
 from keel.store.patience import busy_wait_ms
@@ -615,6 +616,8 @@ def _create_sqlite(conn: Conn, changes: Changes, *, repair: bool, new: bool) -> 
 def _create_postgres(conn: Conn, schema: str, changes: Changes, *, repair: bool, new: bool) -> None:
     if not isinstance(conn, CatalogConn):
         raise TypeError("a Postgres catalog is applied on a keel.store.pgconn.PgConnection")
+    if not repair and _is_whole(conn, schema):
+        return
     built = _build_indexes_first(conn, schema) if repair else []
     # One transaction holds the schema lock and the store's write lock, as on SQLite: every
     # Keel writer waits for the whole change, a failure leaves nothing half made, and both
@@ -637,6 +640,77 @@ def _create_postgres(conn: Conn, schema: str, changes: Changes, *, repair: bool,
         raise
     conn.execute("COMMIT")
     changes.indexes[:0] = built
+
+
+# Everything the catalog is made of in one Postgres schema, a line for each part, as one hash:
+# tables, columns, indexes, constraints, and triggers with the function behind them. The schema's
+# name is taken out, and so are the constraints Postgres 18 lists for NOT NULL, which the
+# columns' lines say. It reads Postgres's own tables only, which every role may.
+_SHAPE_SQL = f"""
+WITH mine AS (
+    SELECT c.oid, c.relname, quote_ident(n.nspname) || '.' AS prefix,
+        concat_ws(' ', c.relkind, c.relpersistence, c.relrowsecurity) AS kind
+    FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE n.nspname = ? AND c.relname IN
+        ({", ".join(f"'{name}'" for name in ("schema_migrations", *TABLES, TOTALS_TABLE))})
+), part(line) AS (
+    SELECT concat_ws(' ', relname, kind) FROM mine
+    UNION ALL
+    SELECT concat_ws(' ', m.relname, a.attname, format_type(a.atttypid, a.atttypmod),
+        a.attnotnull, a.attidentity, a.attgenerated, pg_get_expr(d.adbin, d.adrelid))
+    FROM mine AS m JOIN pg_attribute AS a ON a.attrelid = m.oid
+    LEFT JOIN pg_attrdef AS d ON d.adrelid = m.oid AND d.adnum = a.attnum
+    WHERE a.attnum > 0 AND NOT a.attisdropped
+    UNION ALL
+    SELECT concat_ws(' ', replace(pg_get_indexdef(i.indexrelid), m.prefix, ''),
+        i.indisvalid AND i.indisready)
+    FROM mine AS m JOIN pg_index AS i ON i.indrelid = m.oid
+    UNION ALL
+    SELECT concat_ws(' ', m.relname, k.conname, pg_get_constraintdef(k.oid))
+    FROM mine AS m JOIN pg_constraint AS k ON k.conrelid = m.oid WHERE k.contype <> 'n'
+    UNION ALL
+    SELECT concat_ws(' ', replace(pg_get_triggerdef(t.oid), m.prefix, ''), t.tgenabled,
+        p.prosecdef, p.proconfig, p.prosrc)
+    FROM mine AS m JOIN pg_trigger AS t ON t.tgrelid = m.oid
+    JOIN pg_proc AS p ON p.oid = t.tgfoid WHERE NOT t.tgisinternal
+)
+SELECT encode(sha256(convert_to(
+    string_agg(line, chr(10) ORDER BY line COLLATE "C"), 'UTF8')), 'hex')
+FROM part
+"""
+# What it answers for the catalog of this version with its totals. A test makes a new store and
+# compares, so a change to either shows there and prints the new value.
+_SHAPE = "f776efee1a51f4d6b2ce57ca3a31ac189a706b11a31ab866c31598316d60d9f6"
+
+
+def _is_whole(conn: Conn, schema: str) -> bool:
+    """True when this Postgres store has exactly this version's catalog, asked in one statement.
+
+    A worker opens a store for every tool call, and nearly every open finds it so. It is asked
+    with no lock held: the check that can change the store holds its write lock for a dozen
+    round trips, and every other writer waits for them. False for anything else, which that check
+    then settles or refuses as if this had not been asked: a part that is missing, changed or
+    not in the catalog, another version, a store this role may not read, and an upgrade that is
+    running, which holds the schema lock until it commits.
+    """
+
+    quoted = quote_ident(schema, "schema")
+    try:
+        rows = conn.execute(
+            f"SELECT version, applied_at, ({_SHAPE_SQL}) AS shape, "
+            "to_regclass(?) IS NULL AND pg_try_advisory_xact_lock_shared(?, ?) AS settled "
+            f"FROM {quoted}.schema_migrations",
+            (schema, f"{quoted}.keel_schema_migrations", *schema_lock_args(schema)),
+        ).fetchall()
+    except Exception as err:
+        # The database's own answer, such as no such table or no right to it, is for the locked
+        # check to give. A server that is away is not asked again.
+        if isinstance(err, StoreUnavailable) or not getattr(err, "sqlstate", None):
+            raise
+        return False
+    return [(row["version"], row["shape"], row["settled"]) for row in rows] == [
+        (LATEST, _SHAPE, True)
+    ]
 
 
 def _apply(
