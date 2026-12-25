@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from email.message import Message
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 from urllib.parse import parse_qs, unquote, urlparse
 
 from keel.api import RunResult
@@ -99,7 +99,7 @@ from keel.runtime.keys import check_name, check_run_id, refuse_dots
 from keel.runtime.permissions import resolve_tenant_cap
 from keel.runtime.queue import enqueue, job_view
 from keel.runtime.run import App
-from keel.runtime.tasks import Task, call_task, result_body
+from keel.runtime.tasks import Call, Task, call_task, result_body
 from keel.serve.options import ServeError, log_internal, log_store_error
 from keel.serve.page import (
     LIST_LIMIT,
@@ -378,7 +378,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 slot = True
             try:
-                result = call_task(task, service._call(call.run_id, call.payload, call.tenant))
+                result = _in_parent(task, service._call(call.run_id, call.payload, call.tenant))
             except _RUN_ERRORS as exc:
                 raise _run_error(exc, task, service, call.run_id) from None
             except Drained:
@@ -1619,6 +1619,45 @@ def _client_gone(exc: BaseException) -> bool:
     if isinstance(exc, (ConnectionError, TimeoutError, BrokenPipeError)):
         return True
     return isinstance(exc, OSError) and exc.errno in _DISCONNECT_ERRNOS
+
+
+def _in_parent(task: Task, call: Call) -> RunResult:
+    """``call_task``, which only this process comes back from.
+
+    A child ``os.fork`` made inside the task has a copy of the client's connection. Above here
+    it would answer the client before its parent does, and close the connection. So it ends
+    here: nothing but this server is above the task. It logs why, and touches no lock.
+    """
+
+    parent = os.getpid()
+    try:
+        result = call_task(task, call)
+    except BaseException as exc:
+        if os.getpid() != parent:
+            _end_child(exc)
+        raise
+    if os.getpid() != parent:
+        _end_child(None)
+    return result
+
+
+def _end_child(exc: BaseException | None) -> NoReturn:
+    code: object = 1
+    try:
+        if isinstance(exc, SystemExit):
+            code = exc.code or 0
+        else:
+            came = f"raised {type(exc).__name__}" if exc is not None else "returned"
+            os.write(2, _CHILD_ENDED.format(came=came).encode())
+    finally:
+        os._exit(code if isinstance(code, int) else 1)
+
+
+_CHILD_ENDED = (
+    "keel serve: a process forked inside a task {came} there and was ended. The run and the "
+    "reply are its parent's. End the child inside the task, with os._exit(), or start it with "
+    'multiprocessing\'s "spawn" or "forkserver" method.\n'
+)
 
 
 def bind(

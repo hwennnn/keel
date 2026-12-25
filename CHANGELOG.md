@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **A child process forked in a task of a plain `keel serve` no longer answers the client.** If a task or one of its tools forked during `POST /runs`, and the child came back from it instead of exiting, the child sent its own reply on the parent's connection, often a `500`, while the parent finished the run as `done`. The client then read an error for a run that went through, and might send it again. The child is now ended where it comes back from the task, and one line on stderr says so. A server with `--queue` was not affected.
+
 ## 0.4.2 - 2026-12-26
 
 Fixes, and long run lists read faster. The store does not change: catalog 19, no new table, nothing to migrate.
