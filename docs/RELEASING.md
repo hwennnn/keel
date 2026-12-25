@@ -207,7 +207,7 @@ at the first one that fails.
 ### 7. CI is green on the release commit
 
 The release commit changes the version, code and pages, so it has a `ci` run
-(all three jobs: `lint`, the four `test` versions and `adapters`), and a
+(all four jobs: `lint`, `postgres`, the three `test` versions and `adapters`), and a
 `lowest`, an `upgrade`, a `pages` and a `docs` run. All five must be green
 before it is tagged. The release workflow checks this again. If Actions cannot
 run at all, no tag can publish: verify everything locally (step 3), say so in
