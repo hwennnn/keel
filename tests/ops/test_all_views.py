@@ -21,6 +21,7 @@ from keel.runtime.control import stored_task, view_run
 from keel.runtime.status import run_totals
 from keel.store.db import Store
 from keel.store.readonly import open_readonly
+from keel.store.types import Conn
 from keel.testing import fake_clock
 
 NOON = datetime(2026, 3, 2, 12, tzinfo=UTC)
@@ -134,6 +135,14 @@ def test_every_run_has_the_view_it_has_when_read_alone(shapes: tuple[str, str | 
     assert found["tenant-paused"].view.paused and found["paused"].view.paused
 
 
+def _mark(conn: Conn, key: str, body: dict[str, object]) -> None:
+    conn.execute(
+        "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
+        "VALUES (?, 't', 'completed', ?, ?)",
+        (key, json.dumps(body), PAST),
+    )
+
+
 def test_a_line_read_with_others_is_the_line_read_alone(
     shapes: tuple[str, str | None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -146,6 +155,10 @@ def test_a_line_read_with_others_is_the_line_read_alone(
             conn.execute(
                 "INSERT INTO run_parent(run_id, parent_run_id) VALUES (?, ?)", (child, parent)
             )
+        # ``run()`` gave "nested" no cap, which stands over that of a plain wrapper.
+        for key, cap in (("nested:spend_cap", {}), ("nested:wrapped_cap", {"cap": 2.0})):
+            _mark(conn, key, cap)
+        _mark(conn, "died:wrapped_cap", {"cap": 3.0})
         # Its step's lease ran out, and a call it reserved money for is still under way.
         conn.execute(
             "INSERT INTO spend(at, run_id, provider, model, input_tokens, output_tokens, "
@@ -175,6 +188,7 @@ def test_a_line_read_with_others_is_the_line_read_alone(
             assert line.waiting_on == waiting_on_listed(reader, run_id)
             assert line.paused == view_run(reader, run_id).paused
         found = {line.run_id: line for line in lines}
+        assert (found["nested"].spend_cap, found["died"].spend_cap) == (None, 3.0)
         assert found["done-1"].totals.child_runs == 2 and found["asks"].waiting_on is not None
         monkeypatch.setattr("keel.ops.overview._TOGETHER", 1)
         assert run_lines(reader, [*ids, "gone"]) == lines
