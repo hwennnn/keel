@@ -251,6 +251,7 @@ A store records the catalog version (the version of its table layout) that creat
 - **0.2.0 adds the table `spend_total` to it,** and on SQLite a helper table, `spend_total_replaced`. SQLite adds both on open. On Postgres run `keel migrate` as the owner, then `keel grants --apply`. Until then caps are right but slower.
 - **0.3.0 changes nothing in the store.** [Upgrade](/docs/guides/upgrade#from-02-to-03) lists what it changes in your code.
 - **0.4.0 changes nothing in the store.** [Upgrade](/docs/guides/upgrade#from-03-to-04) lists what it changes in your code.
+- **0.4.1 changes nothing in the store.** Stop every 0.4.0 worker before you start it: [Upgrade](/docs/guides/upgrade#from-040-to-041) says why.
 - **From 0.1.x, read [Upgrade](/docs/guides/upgrade#from-01-to-02) first.** The account cap now holds model calls, and a few kinds of unfinished run need care before you upgrade.
 - **A release that changes the catalog must convert the older store,** and its changelog will say what to run. No release has needed to, so there is no converter today. [Compatibility](/docs/reference/compatibility#your-store) has the whole rule and its exceptions.
 - **An older Keel refuses a newer catalog** with `SchemaMismatch` and changes nothing.

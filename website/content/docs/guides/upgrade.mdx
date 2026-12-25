@@ -1,9 +1,28 @@
 ---
 title: Upgrade
-description: What to check before you move Keel to a new minor release, how to upgrade, and every change you may have to act on. From 0.3 to 0.4, from 0.2 to 0.3, and from 0.1 to 0.2.
+description: What to check before you move Keel to a new release, how to upgrade, and every change you may have to act on. From 0.4.0 to 0.4.1, from 0.3 to 0.4, from 0.2 to 0.3, and from 0.1 to 0.2.
 ---
 
 After this page your agent runs on the new release, with its store and its runs. Read the section for the release you leave, then each one above it. From 0.1.x, do [0.1 to 0.2](#from-01-to-02) first.
+
+## From 0.4.0 to 0.4.1
+
+0.4.1 only fixes. The store does not change: catalog 19, no new table, nothing to migrate. The [changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md) has every fix.
+
+1. Finish the open approvals of the calls in the first row below, if you have any.
+2. Stop every 0.4.0 worker. Do not run both versions on one store.
+3. Run `pip install --upgrade "keel-runtime>=0.4.1,<0.5"` for every worker, and start them.
+
+| If you have | What changes, and what to do |
+| --- | --- |
+| A tool with an approval, or `wait_for_approval(shows=)`, that takes a pydantic model with a hidden field (`exclude=True`, or a field a subclass adds) | The approval now covers that field. An approval 0.4.0 asked for is asked again once, and a tool that pays before it asks pays once more. Pass the same value on each start: another one is refused. When the approval is asked inside the tool's function, that refusal ends the run for good. A start by 0.4.0 after 0.4.1 has asked does the same. |
+| A tool with `cost=` that calls `note_tool_cost` and then waits inside its function | Each start is charged what it noted. Leave room under the cap for one call per start. |
+| A tool that notes the sum of what its child tasks or threads paid, while they note their own | Remove one of the two notes, or the call is charged twice. |
+| A `durable_tool` outside a wrapped block that a cap stopped | Start it with a higher `spend_cap=`. If 0.4.0 stored the cap, call it inside `with wrap_messages(..., run_id=..., spend_cap=...)`. |
+
+**Do not use `keel runs retry` on a turn of a wrapped client.** It ends the run, in 0.4.0 too. Start a new run id.
+
+To go back, install 0.4.0 again: it continues the same store. It refuses an approval that 0.4.1 asked for a call with a hidden field, and when that approval is asked inside the tool's function, the refusal ends the run. Finish those approvals before you go back.
 
 ## From 0.3 to 0.4
 
