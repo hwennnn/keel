@@ -289,8 +289,8 @@ python -m scripts.gen_snippet_outputs
 pytest tests/docs/test_docs.py
 ```
 
-The script runs every snippet, so a few outputs change only in a time or an id.
-Do not commit those.
+The script runs every snippet, or the ones you name, and rewrites an output only when more
+than a time or an id in it changed. Commit what it rewrote.
 
 In a page, the title of an included block is the file's path in the
 repository. When the block is one region of the file, add the part's name in

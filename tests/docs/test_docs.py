@@ -630,6 +630,42 @@ def test_readme_and_package_python_blocks_run(tmp_path: Path) -> None:
         assert ran.returncode == 0, f"{page} block {index}\n{ran.stdout}\n{ran.stderr}"
 
 
+def test_the_generator_rewrites_only_an_output_that_says_something_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from scripts import gen_snippet_outputs
+
+    printed = {
+        "same": "approved 2026-12-24 09:15 UTC request aaaaaaaaaaaa\n",
+        "stuck": None,
+        "changed": "approved 2026-12-24 09:15 UTC by kim\n",
+        "new": "hello\n",
+    }
+    committed = {
+        "same.out": "approved 2020-01-01 00:00 UTC request 5f0c2a9e41b7\n",
+        "changed.out": "approved 2020-01-01 00:00 UTC by sam\n",
+    }
+    for name, text in committed.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    monkeypatch.setattr(gen_snippet_outputs, "ROOT", tmp_path)
+    monkeypatch.setattr(gen_snippet_outputs, "SNIPPETS", tmp_path)
+    monkeypatch.setattr(gen_snippet_outputs, "names", lambda: list(printed))
+
+    def output(name: str) -> subprocess.CompletedProcess[str]:
+        if printed[name] is None:
+            raise subprocess.TimeoutExpired("snippet", 120)
+        return subprocess.CompletedProcess([], 0, printed[name], "")
+
+    monkeypatch.setattr(gen_snippet_outputs, "output", output)
+    # One that hangs is named and fails the command; the others are written all the same.
+    assert gen_snippet_outputs.main([]) == 1
+    shown = capsys.readouterr()
+    assert shown.out.split() == ["changed.out", "new.out"]
+    assert "stuck: exit 124" in shown.err and "timed out after 120 seconds" in shown.err
+    assert (tmp_path / "same.out").read_text(encoding="utf-8") == committed["same.out"]
+    assert (tmp_path / "changed.out").read_text(encoding="utf-8") == printed["changed"]
+
+
 def test_an_excerpt_block_is_the_region_it_names() -> None:
     for page in _FRONT_PAGES:
         text = _read(page)
