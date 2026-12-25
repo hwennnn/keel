@@ -141,10 +141,16 @@ def released(tmp_path_factory: pytest.TempPathFactory):
             venv = tmp_path_factory.mktemp("released") / version
             python = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
             wanted = f"keel-runtime[postgres,openai]=={version}"
-            for command in (
+            commands = [
                 [sys.executable, "-m", "venv", venv],
                 [python, "-m", "pip", "install", "-q", "--disable-pip-version-check", wanted],
-            ):
+            ]
+            if uv := shutil.which("uv"):  # the same, in a second instead of ten
+                commands = [
+                    [uv, "venv", "-q", "--python", sys.executable, venv],
+                    [uv, "pip", "install", "-q", "--python", python, wanted],
+                ]
+            for command in commands:
                 ran = subprocess.run(
                     list(map(str, command)), env=_env(), capture_output=True, text=True, timeout=300
                 )
@@ -245,6 +251,16 @@ def old_0_1(old: Case) -> Case:
     if not _from_0_1(old.version):
         pytest.skip(f"{old.version} does here what this checkout does")
     return old
+
+
+def test_each_upgrade_test_runs_in_the_job_of_one_version() -> None:
+    """upgrade.yml picks a job's tests by the version in their names."""
+
+    collect = [sys.executable, *"-m pytest --collect-only -q -m upgrade tests/upgrade".split()]
+    found = subprocess.run(collect, cwd=_ROOT, capture_output=True, text=True, timeout=60).stdout
+    tests = [line for line in found.splitlines() if "::" in line]
+    assert len(tests) > 100
+    assert [test for test in tests if sum(version in test for version in RELEASED) != 1] == []
 
 
 @_needs_pypi

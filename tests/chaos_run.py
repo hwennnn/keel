@@ -906,9 +906,20 @@ def _step_run_pass(
 
 
 def suite(
-    store: str, root: Path, seeds: int, *, backend: str, term: bool = False, stale: bool = False
+    store: str,
+    root: Path,
+    seeds: int,
+    *,
+    backend: str,
+    term: bool = False,
+    stale: bool = False,
+    part: int = 0,
+    parts: int = 1,
 ) -> None:
     """Run a clean pass, then ``seeds`` crash plans. The message names the seed.
+
+    ``part`` of ``parts`` takes every ``parts``-th seed, so that tests can share them out, and
+    the first part has the runs of a step.
 
     ``term`` is SIGTERM, then SIGKILL if the worker is still in the call
     when the grace ends.
@@ -930,7 +941,7 @@ def suite(
         store, clean_id, root / clean_id / "effects", text, no_crash_usd=CLEAN_USD
     )
     _progress(clean_id)
-    for seed in range(seeds):
+    for seed in range(part, seeds, parts):
         point = point_for(seed)
         race = race_for(seed, point)
         one = run_id(f"s{seed}")
@@ -949,6 +960,8 @@ def suite(
         except Exception as exc:
             raise AssertionError(f"seed {seed} point {point} race {race}: {exc}") from exc
         _progress(f"seed {seed} point {point}")
+    if part > 0:
+        return
     clean_steps = run_id("steps-clean")
     clean_text = _step_run_pass(root, store, clean_steps, point=None, term=False, stale=False)
     check_step_run(store, clean_steps, root / clean_steps / "effects", clean_text)

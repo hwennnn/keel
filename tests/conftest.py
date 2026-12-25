@@ -187,6 +187,27 @@ def pytest_report_header(config) -> str:
     return f"stores: {stores}, shard: {os.environ.get('KEEL_TEST_SHARD', '').strip() or 'all'}"
 
 
+def _shard() -> str:
+    return os.environ.get("KEEL_TEST_SHARD", "").strip()
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Do not even open the test files another shard runs."""
+
+    if not _shard():
+        return None
+    from tests.shards import is_test_file, own_files
+
+    if not is_test_file(collection_path):
+        return None
+    file = collection_path.relative_to(config.rootpath).as_posix()
+    return (
+        True
+        if collection_path.is_file() and file not in own_files(_shard(), tuple(config.args))
+        else None
+    )
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Keep the tests of ``KEEL_TEST_SHARD`` only, when it is set: ci.yml splits the suite.
@@ -194,16 +215,27 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     The variable is taken away: a test that runs pytest on one test must get that test.
     """
 
-    shard = os.environ.pop("KEEL_TEST_SHARD", "").strip()
+    shard = _shard()
+    os.environ.pop("KEEL_TEST_SHARD", None)
     if not shard:
         return
-    from tests.support import in_shard
+    from tests.shards import in_order, own_files, split
 
-    kept = set(in_shard([item.nodeid for item in items], shard))
-    config.hook.pytest_deselected(
-        items=[item for place, item in enumerate(items) if place not in kept]
-    )
-    items[:] = [item for place, item in enumerate(items) if place in kept]
+    by_file: dict[str, list[pytest.Item]] = {}
+    for item in items:
+        by_file.setdefault(item.nodeid.partition("::")[0], []).append(item)
+    own = own_files(shard, tuple(config.args))
+    kept, dropped = [], []
+    for file, mine in by_file.items():
+        if file not in own:  # pytest opens a file named on its command line all the same
+            dropped += mine
+            continue
+        part, parts = own[file]
+        for item, runs_in in zip(mine, split(file, [i.nodeid for i in mine], parts), strict=True):
+            (kept if runs_in == part else dropped).append(item)
+    config.hook.pytest_deselected(items=dropped)
+    workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
+    items[:] = [kept[place] for place in in_order([item.nodeid for item in kept], workers)]
 
 
 @pytest.fixture(autouse=True)

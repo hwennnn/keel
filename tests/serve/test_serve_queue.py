@@ -1107,7 +1107,8 @@ def test_two_processes_accept_one_queue_row(tmp_path: Path) -> None:
         for thread in [_in_thread(post, left.base), _in_thread(post, right.base)]:
             thread.join(15)
         assert sorted(results) in ([202, 202], [202, 409])
-        assert _until(lambda: run_status(str(store), "race", spend_cap=1.0).settled == 1, 8)
+        # The model call is settled a moment before the step lets its own reservation go.
+        assert _until(lambda: run_status(str(store), "race", spend_cap=1.0).status == "done", 8)
         assert len(_settled_steps(str(store), "race", None)) == 1
 
 
