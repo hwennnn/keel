@@ -509,6 +509,8 @@ class PgConnection:
         self._xid: str | None = None
         # One write that is a transaction of its own; it needs no savepoint.
         self._single = False
+        # True while nothing ran in the open transaction since its savepoint was set.
+        self._marked = False
         # Why the open transaction can only be rolled back, once its connection was lost.
         self._lost: StoreUnavailable | None = None
         # True from a session opened after a loss until a transaction begins on it.
@@ -787,9 +789,10 @@ class PgConnection:
             opened = self._conn.execute(
                 "BEGIN ISOLATION LEVEL READ COMMITTED; "
                 f"SET LOCAL lock_timeout = '{_ms(wait)}'; {locks}; "
-                "SET LOCAL lock_timeout TO DEFAULT"
+                "SET LOCAL lock_timeout TO DEFAULT; SAVEPOINT keel_stmt"
                 + ("" if schema_lock is not None else "; SELECT txid_current()::text")
             )
+            self._marked = True
             if schema_lock is not None:
                 return None
             while opened.nextset():
@@ -970,16 +973,16 @@ class PgConnection:
         adapted, identity = adapt_sql(text)
         if not self._open or self._single:
             return PgCursor(self._conn.execute(adapted, params), identity)
-        self._conn.execute("SAVEPOINT keel_stmt")
+        if not self._marked:
+            self._conn.execute("RELEASE SAVEPOINT keel_stmt; SAVEPOINT keel_stmt")
+        self._marked = False
         try:
-            cursor = PgCursor(self._conn.execute(adapted, params), identity)
+            return PgCursor(self._conn.execute(adapted, params), identity)
         except Exception as err:
             if not connection_lost(err):
                 self._conn.execute("ROLLBACK TO SAVEPOINT keel_stmt")
-                self._conn.execute("RELEASE SAVEPOINT keel_stmt")
+                self._marked = True
             raise
-        self._conn.execute("RELEASE SAVEPOINT keel_stmt")
-        return cursor
 
 
 def open_postgres(
