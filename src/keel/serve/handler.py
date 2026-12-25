@@ -417,7 +417,8 @@ class Handler(BaseHTTPRequestHandler):
         service = self.service
         # A worker here may run it now. The same body again is accepted then too, so a client
         # that posts its request once more, after a timeout, is not answered with an error:
-        # the job is kept (``again``) and the run is started once more after this start.
+        # the job is kept (``again``) and the run is started once more after this start. So it
+        # is for a start that ended here while its job could not be dropped.
         held = service._held(call.run_id)
         try:
             outcome = enqueue(
@@ -428,7 +429,7 @@ class Handler(BaseHTTPRequestHandler):
                 schema=service.schema,
                 limit=service.queue_size,
                 tenant=call.tenant,
-                again=held,
+                again=held or service.ended(call.run_id),
             )
         except InputMismatch as exc:
             raise _run_error(exc, service.tasks.get(call.task), service, call.run_id) from exc

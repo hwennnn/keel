@@ -143,7 +143,7 @@ Starts every ready run once and prints `RUN TASK OUTCOME` per run, as the last c
 - a run a spend cap stopped, once the cap has room;
 - a run `keel serve --queue` accepted, when no `--queue` server took jobs from the store for over a minute. It starts with the task, input and tenant it was queued with. While a queue server is alive, its queue is left to it.
 
-A run another process holds, a paused run and a run still over its cap are printed as `skipped`, with the reason. Exits 1 when a start raised another error.
+A run another process holds, a paused run and a run still over its cap are printed as `skipped`, with the reason. Exits 1 when a start raised another error, or when a run that ended could not be taken off the queue.
 
 When the store fails before a run's task starts, that run is printed as `error` and nothing in it changes: a queued run stays queued, and the next `tick` tries it again. A queued start is not repeated once its task function was called: the run ends as `failed`, or keeps waiting with a `last_refusal`, and `keel runs show` says how to start it again.
 

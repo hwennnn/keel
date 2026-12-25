@@ -24,6 +24,7 @@ from keel.runtime.control import (
     fence_number,
     recorded_tenant,
     stopped_by_cap,
+    stored_task,
 )
 from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained
@@ -353,7 +354,9 @@ def _start_ready(
     if job is not None and (
         result.status != "interrupted" or is_paused(store, run_id, schema=schema)
     ):
-        note = " ".join(part for part in (note, _dropped(store, job, schema)) if part)
+        left = _dropped(store, job, schema)
+        if left:
+            return Ticked(run_id, name, "error", f"the run is {result.status}. {left}")
     said = " ".join(part for part in (note, result.reason) if part)
     return Ticked(run_id, name, result.status, said)
 
@@ -428,10 +431,11 @@ def _start_queued(
             return Ticked(run_id, name, "error", f"{ended} The run stays queued: {why}.")
         left = _dropped(store, job, schema)
         return Ticked(run_id, name, "error", f"{ended} {left}" if left else said)
-    left = ""
     if result.status != "interrupted" or is_paused(store, run_id, schema=schema):
         left = _dropped(store, job, schema)
-    return Ticked(run_id, name, result.status, f"{result.reason} {left}".strip())
+        if left:
+            return Ticked(run_id, name, "error", f"the run is {result.status}. {left}")
+    return Ticked(run_id, name, result.status, result.reason)
 
 
 def _dropped(store: str, job: Job, schema: str | None) -> str:
@@ -441,7 +445,8 @@ def _dropped(store: str, job: Job, schema: str | None) -> str:
     try:
         drop_job(store, job, schema=schema)
     except Exception as exc:
-        return f"The store failed ({type(exc).__name__}), so the run is still queued."
+        failed = f"The store failed ({type(exc).__name__})"
+        return f"{failed}, so the run is still queued and the next tick starts it again."
     return ""
 
 

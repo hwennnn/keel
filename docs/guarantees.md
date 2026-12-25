@@ -420,9 +420,12 @@ Limits:
   A store that fails before the task starts does not end the job: it stays queued, the log and
   `GET /runs/<id>` say why, and it is tried again after a pause that grows to 30 seconds
   (`tests/serve/test_serve_store_errors.py::test_a_queued_job_outlives_a_store_error_before_its_task_starts`).
-  The queue does not repeat a task function that was already called, because Keel has no record
-  of its code before `run()`: its run says that the store failed and how to start it again
+  A server does not repeat a task function it already called, because Keel has no record of
+  its code before `run()`: the run says that the store failed and how to start it again
   (`tests/serve/test_serve_store_errors.py::test_a_task_function_that_met_the_lock_is_not_called_again`).
+  A second server, `keel runs tick` or a restart can still call it again before the end of the
+  first start is stored, and so can a second server once a function runs longer than its lease
+  before its `run()`. Work inside `run()`, a `durable_tool` or an `App` is not repeated so.
   Any other job is dropped only once the run says why it ended
   (`tests/serve/test_serve_store_errors.py::test_a_job_stays_until_why_it_ended_is_stored`).
   Under Temporal, a delivery that cannot apply never blocks the ones behind it.

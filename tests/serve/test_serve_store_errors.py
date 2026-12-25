@@ -19,6 +19,7 @@ from keel import (
     Step,
     StoreUnavailable,
     Tool,
+    current_credential,
     durable_tool,
     run,
     run_status,
@@ -26,7 +27,7 @@ from keel import (
     wait_for,
     wrap_messages,
 )
-from keel.errors import PolicyError
+from keel.errors import KeelError, PolicyError, StepMismatch
 from keel.ops.actions import cancel_run
 from keel.ops.report import run_view
 from keel.ops.tick import tick
@@ -614,7 +615,8 @@ def test_a_waiting_run_says_why_its_accepted_start_was_lost(
     assert (view["status"], view["ready"], view["failed"]) == ("waiting", True, None)
     refusal = view["last_refusal"]
     assert refusal is not None
-    assert (refusal["error"], refusal["message"]) == ("ValueError", "the vendor list is empty")
+    assert refusal["error"] == "ValueError"
+    assert "the vendor list" not in refusal["message"] and "log of the server" in refusal["message"]
 
 
 @pytest.mark.parametrize("error", [ValueError("bad task"), PolicyError("not allowed")])
@@ -768,8 +770,22 @@ def test_tick_goes_on_when_a_finished_job_cannot_be_dropped(
         _accept(store, "q2")
         clock.advance(minutes=2)
         found = tick({"t": _app(store)}, store)
-    assert [one.outcome for one in found] == ["done", "done"]
-    assert "the run is still queued" in found[0].detail
+    # An error, so that the command exits 1: nobody would see a job that never goes.
+    assert [one.outcome for one in found] == ["error", "error"]
+    assert "the run is done" in found[0].detail and "still queued" in found[0].detail
+
+
+def test_tick_says_so_when_a_ready_runs_job_cannot_be_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = str(tmp_path / "ready.sqlite")
+    ran: list[Any] = []
+    _started(store, "r1", ran)
+    # Too new for ``unserved``: the run is started because it is ready.
+    _accept(store, "r1")
+    monkeypatch.setattr(ticking, "drop_job", _no_drop)
+    (ticked,) = tick({"t": _task(ran)}, store)
+    assert (ticked.outcome, len(ran)) == ("error", 1) and "the run is done" in ticked.detail
 
 
 def test_tick_goes_on_when_a_ready_runs_job_cannot_be_read(
@@ -899,3 +915,289 @@ def test_a_waiting_job_says_why_and_when_it_is_tried_next(
         assert b"Next try at" not in _call(f"{base}/ui/runs/{run_id}")[1]
     finally:
         service.stop()
+
+
+# A store that fails with the driver's own error, before the run of an App opens.
+
+
+def _passing(name: str) -> Exception:
+    if name == "cannot open":
+        err = sqlite3.OperationalError("unable to open database file")
+        err.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
+        return err
+    import psycopg
+
+    return {
+        "no free connection": psycopg.errors.TooManyConnections("sorry, too many clients already"),
+        "serialization": psycopg.errors.SerializationFailure("could not serialize access"),
+        "cut": psycopg.OperationalError("server closed the connection unexpectedly"),
+        "closed": psycopg.InterfaceError("the connection is closed"),
+    }[name]
+
+
+@pytest.mark.parametrize(
+    "name", ["cannot open", "no free connection", "serialization", "cut", "closed"]
+)
+@pytest.mark.parametrize("by", ["worker", "tick"])
+def test_an_app_outlives_every_store_failure_that_may_pass(
+    tmp_path: Path, name: str, by: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, run_id = store_case(tmp_path, "sqlite", "passes")
+    where: Any = serve if by == "worker" else ticking
+
+    def away(task: Any, call: Any) -> Any:
+        raise _passing(name)
+
+    app = _app(store)
+    with fake_clock() as clock:
+        _accept(store, run_id)
+        clock.advance(minutes=2)
+        service = Service(store, queue=True, tasks={"t": app})
+        with monkeypatch.context() as patch:
+            patch.setattr(where, "call_task", away)
+            _work(service, run_id) if by == "worker" else tick({"t": app}, store)
+        assert job_view(store, run_id) is not None and run_status(store, run_id).status is None
+        _work(service, run_id) if by == "worker" else tick({"t": app}, store)
+        assert run_status(store, run_id).status == "done" and queued(store) == []
+
+
+def test_a_statement_the_store_does_not_know_ends_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, run_id = store_case(tmp_path, "sqlite", "unknown")
+
+    def wrong(task: Any, call: Any) -> Any:
+        with sqlite3.connect(":memory:") as db:
+            db.execute("SELECT nothing FROM nowhere")
+
+    monkeypatch.setattr(serve, "call_task", wrong)
+    _accept(store, run_id)
+    _work(Service(store, queue=True, tasks={"t": _app(store)}), run_id)
+    assert run_status(store, run_id).status == "failed" and queued(store) == []
+
+
+# A start that ended while its job could not be dropped.
+
+
+def _no_drop(*args: Any, **kwargs: Any) -> None:
+    raise _away("sqlite")
+
+
+_ENDS: dict[str, Any] = {
+    "failed": None,
+    "done": lambda store: lambda call: _app(store).run(call.run_id),
+    "app waits": lambda store: lambda call: _app(store, waits=True).run(call.run_id),
+    "loop waits": lambda store: _loop,
+}
+
+
+def _ending(kind: str, store: str, ran: list[str]) -> Any:
+    def task(call: Any) -> Any:
+        ran.append(call.run_id)
+        if kind == "failed" and len(ran) == 1:
+            raise ValueError("bad task")
+        return _ENDS["done" if kind == "failed" else kind](store)(call)
+
+    return task
+
+
+@pytest.mark.parametrize("kind", list(_ENDS))
+def test_a_start_that_ended_is_only_dropped_on_the_next_turn(
+    tmp_path: Path, backend: str, kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "ended")
+    ran: list[str] = []
+    service = Service(store, queue=True, tasks={"t": _ending(kind, store, ran)})
+    _accept(store, run_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(serve, "drop_job", _no_drop)
+        _work(service, run_id)
+        _work(service, run_id)
+    assert job_view(store, run_id) is not None
+    _work(service, run_id)
+    assert ran == [run_id] and job_view(store, run_id) is None and service._ended == {}
+
+
+@pytest.mark.parametrize("kind", list(_ENDS))
+@pytest.mark.parametrize("to", ["the same server", "another server"])
+def test_a_post_sent_again_before_the_drop_starts_the_run(
+    tmp_path: Path, backend: str, kind: str, to: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.serve_support import _hold_claims, _post
+
+    store, run_id = store_case(tmp_path, backend, "again")
+    ran: list[str] = []
+    service = Service(store, queue=True, tasks={"t": _ending(kind, store, ran)})
+    _accept(store, run_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(serve, "drop_job", _no_drop)
+        _work(service, run_id)
+    first = job_view(store, run_id)
+    other = service if to == "the same server" else Service(store, queue=True, tasks=service.tasks)
+    _hold_claims(tmp_path / "never")
+    _host, port = other.start()
+    try:
+        body = {"task": "t", "run_id": run_id, "input": {}}
+        assert _post(f"http://127.0.0.1:{port}", body)[0] == 202
+        assert job_view(store, run_id) != first
+        _work(service, run_id)
+    finally:
+        other.stop()
+    # What the first start left was not used for the new job.
+    assert ran == [run_id, run_id] and job_view(store, run_id) is None
+
+
+def test_a_post_sent_again_before_the_end_is_stored_starts_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store holds nothing of the first start: only this server knows of it."""
+
+    from tests.serve_support import _hold_claims, _post
+
+    store, run_id = store_case(tmp_path, "sqlite", "untold")
+    ran: list[str] = []
+    service = Service(store, queue=True, tasks={"t": _ending("failed", store, ran)})
+    _accept(store, run_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(serve, "store_end", _no_drop)
+        _work(service, run_id)
+    _hold_claims(tmp_path / "never")
+    _host, port = service.start()
+    try:
+        body = {"task": "t", "run_id": run_id, "input": {}}
+        assert _post(f"http://127.0.0.1:{port}", body)[0] == 202
+        _work(service, run_id)
+    finally:
+        service.stop()
+    assert ran == [run_id, run_id] and run_status(store, run_id).status == "done"
+
+
+def test_a_post_sent_again_after_a_waiting_run_refused_its_start_is_a_new_job(
+    tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refused start is an event only, and no mark of the run."""
+
+    store, run_id = store_case(tmp_path, backend, "event")
+    _started(store, run_id, [])
+    _accept(store, run_id)
+    first = job_view(store, run_id)
+
+    def broken(call: Any) -> Any:
+        raise ValueError("bad task")
+
+    monkeypatch.setattr(serve, "drop_job", _no_drop)
+    _work(Service(store, queue=True, tasks={"t": broken}), run_id)
+    _accept(store, run_id)
+    assert job_view(store, run_id) != first
+
+
+@pytest.mark.parametrize("state", ["not started", "waiting", "running"])
+def test_a_post_sent_again_keeps_the_place_of_a_job_whose_start_has_not_ended(
+    tmp_path: Path, backend: str, state: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "place")
+    if state == "waiting":
+        _started(store, run_id, [])
+    _accept(store, run_id)
+    first = job_view(store, run_id)
+    if state == "running":
+        open_attempt(store, run_id, 1.0)
+    _accept(store, run_id)
+    assert job_view(store, run_id) == first
+
+
+def test_tick_keeps_a_job_whose_failure_it_could_not_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, run_id = store_case(tmp_path, "sqlite", "kept")
+
+    def broken(call: Any) -> Any:
+        raise ValueError("bad task")
+
+    # Only the failure cannot be stored: the drop would work.
+    monkeypatch.setattr(ticking, "store_end", _no_drop)
+    with fake_clock() as clock:
+        _accept(store, run_id)
+        clock.advance(minutes=2)
+        (ticked,) = tick({"t": broken}, store)
+    assert ticked.outcome == "error" and job_view(store, run_id) is not None
+
+
+# What the run says about the error.
+
+
+@pytest.mark.parametrize("continued", [False, True])
+def test_a_run_shows_keels_own_words_scrubbed_and_never_those_of_another_error(
+    tmp_path: Path, continued: bool
+) -> None:
+    from tests.secret_cases import opaque
+
+    token = opaque("srv")
+
+    class Mine(KeelError):
+        """A user's class: its words are the user's."""
+
+    def said(name: str, error: Exception) -> tuple[str, str]:
+        store, run_id = store_case(tmp_path, "sqlite", name)
+        if continued:
+            _tenant_run(store, run_id, token, waits=True)
+
+        def task(call: Any) -> Any:
+            if not continued:
+                _tenant_run(store, "other", token, waits=False)
+            raise error
+
+        assert (
+            enqueue(store, task="t", run_id=run_id, data={}, limit=9, tenant="tenant-b")
+            == "accepted"
+        )
+        _work(Service(store, queue=True, tasks={"t": task}), run_id)
+        view = run_view(store, run_id)
+        why = view["last_refusal"] if continued else view["failed"]
+        assert why is not None and (view["failed"] is None) == continued
+        return str(why["error"]), str(why["message"])
+
+    error, words = said("keel", StepMismatch("r1", f"ask {token}"))
+    assert error == "StepMismatch" and "step ask" in words
+    assert token not in words
+    for name, raised in (
+        ("user", ValueError("/srv/customers.csv")),
+        ("mine", Mine("/srv/customers.csv")),
+    ):
+        error, words = said(name, raised)
+        assert error == type(raised).__name__
+        assert "/srv" not in words and "log of the server" in words
+
+
+def _tenant_run(store: str, run_id: str, token: str, *, waits: bool) -> None:
+    """A run of tenant-b whose tool asks for the tenant's secret, so that Keel knows it."""
+
+    App(
+        name="t",
+        goal="g",
+        steps=(
+            Step("s", tool="x", system="x"),
+            *((Step("go", wait=True),) if waits else ()),
+        ),
+        tools=(Tool("x", lambda: {"ok": bool(current_credential())}),),
+        tool_allow=["x"],
+        store=store,
+        tenant_id="tenant-b",
+        credentials=lambda tenant, system: token,
+    ).run(run_id)
+
+
+def test_a_done_run_gets_no_last_refusal(tmp_path: Path) -> None:
+    store, run_id = store_case(tmp_path, "sqlite", "finished")
+
+    def task(call: Any) -> Any:
+        _app(store).run(call.run_id)
+        raise ValueError("after the run")
+
+    _accept(store, run_id)
+    _work(Service(store, queue=True, tasks={"t": task}), run_id)
+    view = run_view(store, run_id)
+    assert (view["status"], view["last_refusal"]) == ("done", None)
+    with open_readonly(store) as reader:
+        sql = "SELECT 1 FROM events WHERE entity = ? AND field = 'start_refused'"
+        assert reader.fetchone(sql, (run_id,)) is None

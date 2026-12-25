@@ -91,8 +91,9 @@ def _claims_held() -> bool:
 
 
 class _Ended(NamedTuple):
-    """A start that raised ``error`` when the store could not take why: ``fence`` is
-    the run's before it. ``error`` is None once stored, with the job left to drop."""
+    """A start that ended while its job could not be dropped. ``error`` is what it raised and
+    the store could not take yet, and None when only the drop is left. ``fence`` is the run's
+    before the start."""
 
     job: Job
     error: Exception | None
@@ -162,7 +163,7 @@ class Service:
         self._store_pauses: dict[str, float] = {}
         # Why each of those waits: the error, for ``store_wait``.
         self._store_errors: dict[str, BaseException] = {}
-        # Starts whose end the store could not take: stored before the run is started again.
+        # Starts that ended here while the store could not take the end or drop the job.
         self._ended: dict[str, _Ended] = {}
         self._unread_logged: float | None = None
         # When this server last stamped the store as served (``stamp_served``), monotonic.
@@ -492,7 +493,10 @@ class Service:
                     try:
                         drop_job(self.store, job, schema=self.schema)
                     except Exception as exc:
-                        # The job stays; its next start replays the run and drops it then.
+                        # The job stays, and its next turn here only drops it: the task may
+                        # have acted before its ``run()``.
+                        with self._skip_guard:
+                            self._ended[job.run_id] = _Ended(job, None, 0)
                         store_failed = True
                         self._wait_for_store(job, exc)
                 if not store_failed:
@@ -526,6 +530,12 @@ class Service:
         self._store_errors.pop(run_id, None)
         self._ended.pop(run_id, None)
 
+    def ended(self, run_id: str) -> bool:
+        """Whether a start of ``run_id`` ended here and its job could not be dropped yet."""
+
+        with self._skip_guard:
+            return run_id in self._ended
+
     def store_wait(self, run_id: str) -> tuple[BaseException, datetime] | None:
         """The store error a queued run waits for on this server, and when it is tried next."""
 
@@ -554,8 +564,6 @@ class Service:
             return False
         tenant = task.tenant_id if isinstance(task, App) else None
         store_end(self.store, job, exc, fence, app=app, tenant=tenant, schema=self.schema)
-        with self._skip_guard:
-            self._ended[job.run_id] = ended._replace(error=None)
         if not isinstance(exc, REFUSALS):
             log_internal(exc, self.store, self.tenant_of(task, job.run_id))
         return True
