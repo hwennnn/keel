@@ -6,7 +6,7 @@ from the store and place nothing with a style attribute, so the policy ``page_he
 names the page's one script and one style and no more.
 
 The overview and the run list are here. The page for one run, with its trace, is in
-``keel.serve.ui``.
+``keel.serve.ui``; the names below keep their old import path.
 """
 
 import json
@@ -18,10 +18,24 @@ from urllib.parse import urlencode
 from keel._clock import utcnow
 from keel.ops.health import DEFAULT_STALE_MINUTES
 from keel.ops.overview import RunLine, Scan, TenantRow, filter_runs
-from keel.serve.ui.layout import RUNS_PAGE, document
+from keel.serve.ui.layout import OVERVIEW_PAGE, RUN_PAGE, RUNS_PAGE, document, page_headers
 from keel.serve.ui.parts import _clip, _first_line, _redact, _relative
 from keel.serve.ui.trace import step_title
 from keel.spend.caps import window_words
+
+__all__ = [
+    "LIST_LIMIT",
+    "bare_failure",
+    "bare_failures",
+    "overview_lines",
+    "OVERVIEW_PAGE",
+    "RUNS_PAGE",
+    "RUN_PAGE",
+    "page_headers",
+    "render_overview",
+    "render_runs",
+    "tenant_filter",
+]
 
 # How many runs one page of the run list shows.
 LIST_LIMIT = 50
