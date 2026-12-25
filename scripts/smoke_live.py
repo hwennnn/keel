@@ -43,7 +43,6 @@ The default Anthropic path does not.
 import asyncio
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from keel import provider_client, wrap
@@ -77,19 +76,11 @@ def opted_in(env: Mapping[str, str] | None = None) -> bool:
     return bool(openai or anthropic or shared)
 
 
-@dataclass
-class SmokeReport:
-    """What one smoke run spent, and the ledger's running total."""
+async def run_smoke(env: Mapping[str, str], *, run_id: str) -> int:
+    """Send one short prompt and print the reply and what it cost. Returns the exit code.
 
-    text: str
-    model: str
-    charged_usd: float
-    cumulative_usd: float
-    run_id: str
-
-
-async def run_smoke(env: Mapping[str, str], *, run_id: str) -> SmokeReport:
-    """Send one short prompt. The caller has already checked ``opted_in``."""
+    The caller has already checked ``opted_in``.
+    """
 
     source = dict(env)
     # The wrapper holds the spend ledger open until the block ends.
@@ -106,13 +97,15 @@ async def run_smoke(env: Mapping[str, str], *, run_id: str) -> SmokeReport:
         )
         guard = client.guard
         assert isinstance(guard, SpendGuard)
-        return SmokeReport(
-            text=completion.content.strip(),
-            model=client.model,
-            charged_usd=guard.ledger.total(run_id),
-            cumulative_usd=guard.ledger.total(),
-            run_id=run_id,
-        )
+        text = completion.content.strip()
+        print(f"model={client.model}")
+        print(f"text={text}")
+        print(f"charged_usd={guard.ledger.total(run_id):.8f}")
+        print(f"cumulative_usd={guard.ledger.total():.8f}")
+    if not text:
+        print("smoke failed: empty completion")
+        return 1
+    return 0
 
 
 def main() -> int:
@@ -124,15 +117,7 @@ def main() -> int:
         )
         return 0
     run_id = "smoke-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
-    report = asyncio.run(run_smoke(os.environ, run_id=run_id))
-    print(f"model={report.model}")
-    print(f"text={report.text}")
-    print(f"charged_usd={report.charged_usd:.8f}")
-    print(f"cumulative_usd={report.cumulative_usd:.8f}")
-    if not report.text:
-        print("smoke failed: empty completion")
-        return 1
-    return 0
+    return asyncio.run(run_smoke(os.environ, run_id=run_id))
 
 
 if __name__ == "__main__":

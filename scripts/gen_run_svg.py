@@ -198,9 +198,7 @@ class Drawing:
 
         frames = [(t, f"{v:g}") for t, v in opacity_frames(start, end, top)]
         base = top if visible_at(FINAL, start, end) else 0
-        steps = " ".join(f"{pct(t)} {{ opacity: {value}; }}" for t, value in frames)
-        self.keyframes.append(f"@keyframes {name} {{ {steps} }}")
-        return f'opacity="{base:g}" style="animation-name: {name}"'
+        return f'opacity="{base:g}" {self.animate(name, "opacity", frames)}'
 
     def text(self, x: float, y: float, cls: str, words: str, anchor: str = "start", extra=""):
         self.body.append(
@@ -249,8 +247,6 @@ def render() -> str:
             )
     # While no process runs, every row but the send greys out.
     for n, (first, last) in enumerate(((0, send_row - 1), (send_row + 1, len(ROWS) - 1))):
-        if last < first:
-            continue
         y = top + first * step
         tall = (last - first) * step + height
         attrs = d.shown(f"dim{n}", DIM[0], DIM[1], top=0.6)

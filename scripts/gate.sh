@@ -41,7 +41,6 @@ fi
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/keel-gate.XXXXXX")"
 STATUS=0
 RUFF_DONE=0
-FIRST_PY=""
 
 cleanup() {
   if [[ "${STATUS}" -eq 0 ]]; then
@@ -220,7 +219,6 @@ for ver in 3.11 3.12 3.13 3.14; do
       echo "mypy failed" >&2
     fi
     RUFF_DONE=1
-    FIRST_PY="$shown"
   fi
   echo "pytest $shown"
   run_pytest "$venv/bin/python" "$shown" "$WORK/${ver}.log" -m pytest --strict-markers -q --tb=line -rs
@@ -248,12 +246,6 @@ echo "interpreter                          passed  skipped  failed  skips"
 echo "-----------------------------------  ------  -------  ------  -----"
 while IFS=$'\t' read -r label passed skipped failed reasons; do
   printf '%-35s  %6s  %7s  %6s  %s\n' "$label" "$passed" "$skipped" "$failed" "$reasons"
-done <"$WORK/ruff.tsv"
-while IFS=$'\t' read -r label passed skipped failed reasons; do
-  printf '%-35s  %6s  %7s  %6s  %s\n' "$label" "$passed" "$skipped" "$failed" "$reasons"
-done <"$WORK/mypy.tsv"
-while IFS=$'\t' read -r label passed skipped failed reasons; do
-  printf '%-35s  %6s  %7s  %6s  %s\n' "$label" "$passed" "$skipped" "$failed" "$reasons"
-done <"$WORK/rows.tsv"
+done < <(cat "$WORK/ruff.tsv" "$WORK/mypy.tsv" "$WORK/rows.tsv")
 
 exit "$STATUS"
