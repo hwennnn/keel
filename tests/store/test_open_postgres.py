@@ -2,15 +2,23 @@
 refused by the locked check, as if the quick look had not been there."""
 
 import multiprocessing
-from collections.abc import Callable
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
+from tests.cut_postgres import WHEN, Cutter
 from tests.store.test_catalog_migrate import _as, _open_fresh, _pg, pg_db, roles  # noqa: F401
 
 import keel.store.catalog as catalog
 from keel.spend.ledger import SpendLedger
 from keel.store.catalog import LATEST
 from keel.store.db import Store
+from keel.store.migrate import main as migrate
 from keel.store.pgconn import PgConnection, write_lock_args
 
 psycopg = pytest.importorskip("psycopg")
@@ -68,11 +76,15 @@ def test_a_whole_store_opens_while_another_session_writes(
 _VERSION = "INSERT INTO {s}.schema_migrations(version, applied_at) VALUES ({v}, 't')"
 CHANGED = {
     "table missing": "DROP TABLE {s}.run_parent",
+    "table with row security": "ALTER TABLE {s}.spend ENABLE ROW LEVEL SECURITY",
+    "view for a table": "ALTER TABLE {s}.run_fence RENAME TO moved; "
+    "CREATE VIEW {s}.run_fence AS SELECT * FROM {s}.moved",
     "table not kept on a crash": "ALTER TABLE {s}.run_parent SET UNLOGGED",
     "column missing": "ALTER TABLE {s}.spans DROP COLUMN detail",
     "column of another type": "ALTER TABLE {s}.spans ALTER COLUMN ordinal TYPE bigint",
     "column that may be null": "ALTER TABLE {s}.spend ALTER COLUMN run_id DROP NOT NULL",
     "column with another default": "ALTER TABLE {s}.spend ALTER COLUMN fence SET DEFAULT 1",
+    "column numbered another way": "ALTER TABLE {s}.spend ALTER COLUMN id SET GENERATED ALWAYS",
     "column added": "ALTER TABLE {s}.events ADD COLUMN mine text",
     "index missing": "DROP INDEX {s}.one_reserved_step",
     "index on other columns": "DROP INDEX {s}.spend_run_step; "
@@ -82,9 +94,13 @@ CHANGED = {
     "WHERE status = 'reserved' AND step_key IS NOT NULL AND step_key <> ''",
     "index over other rows": "DROP INDEX {s}.one_reserved_step; CREATE UNIQUE INDEX "
     "one_reserved_step ON {s}.spend (run_id, step_key) WHERE status = 'reserved'",
+    "index not ready": "UPDATE pg_index SET indisready = false "
+    "WHERE indexrelid = '{s}.spans_parent'::regclass",
     "index a stopped build left": "UPDATE pg_index SET indisvalid = false "
     "WHERE indexrelid = '{s}.spans_parent'::regclass",
     "constraint missing": "ALTER TABLE {s}.events DROP CONSTRAINT events_event_id_key",
+    "constraint of another kind": "ALTER TABLE {s}.events DROP CONSTRAINT events_event_id_key, "
+    "ADD CONSTRAINT events_event_id_key UNIQUE (event_id) DEFERRABLE",
     "constraint added": "ALTER TABLE {s}.spend ADD CONSTRAINT mine CHECK (cost_usd < 5)",
     "trigger missing": "DROP TRIGGER spend_total_v1_row ON {s}.spend",
     "trigger off": "ALTER TABLE {s}.spend DISABLE TRIGGER spend_total_v1_row",
@@ -94,6 +110,13 @@ CHANGED = {
     "RENAME TO spend_total_v2_row",
     "trigger with another function": "CREATE OR REPLACE FUNCTION {s}.spend_total_count() "
     "RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+    "trigger function with another body": "CREATE OR REPLACE FUNCTION {s}.spend_total_count() "
+    "RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp "
+    "AS 'BEGIN RETURN NULL; END'",
+    "trigger function with the caller's rights": "ALTER FUNCTION {s}.spend_total_count() "
+    "SECURITY INVOKER",
+    "trigger function with another path": "ALTER FUNCTION {s}.spend_total_count() "
+    "SET search_path = public",
     "totals missing": "DROP TABLE {s}.spend_total",
     "older version": "UPDATE {s}.schema_migrations SET version = 18",
     "newer version": f"UPDATE {{s}}.schema_migrations SET version = {LATEST + 1}",
@@ -172,6 +195,149 @@ def test_a_role_with_fewer_rights_gets_the_answer_of_the_locked_check(
     monkeypatch.setattr(catalog, "_is_whole", lambda conn, schema: False)
     slow = [_outcome(lambda kind=kind: kind(dsn), role) for kind in (Store, SpendLedger)]
     assert quick == slow
+
+
+# Another process that takes the locks an upgrade takes (or none, as a DBA would), changes a
+# table, and commits once it is told to.
+_OTHER_SESSION = """
+import sys
+import psycopg
+from keel.store.catalog import LATEST, schema_lock_args
+from keel.store.pgconn import write_lock_args
+
+dsn, upgrade, change = sys.argv[1:]
+with psycopg.connect(dsn) as conn:
+    if upgrade == "upgrade":
+        for args in (schema_lock_args("keel"), write_lock_args("keel")):
+            conn.execute("SELECT pg_advisory_xact_lock(%s, %s)", args)
+        conn.execute("UPDATE keel.schema_migrations SET version = %s", (LATEST + 1,))
+    conn.execute(change)
+    print("ready", flush=True)
+    sys.stdin.readline()
+"""
+
+
+@contextmanager
+def _another_session(dsn: str, *args: str) -> Iterator[Callable[[], None]]:
+    """Run ``_OTHER_SESSION`` until the block ends; the function given makes it commit."""
+
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    command = [sys.executable, "-c", _OTHER_SESSION, dsn, *args]
+    with subprocess.Popen(
+        command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ) as proc:
+        assert proc.stdin is not None and proc.stdout is not None
+        stdin = proc.stdin
+
+        def commit() -> None:
+            stdin.write("\n")
+            stdin.flush()
+
+        try:
+            assert proc.stdout.readline() == "ready\n"
+            yield commit
+        finally:
+            proc.kill()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "ALTER TABLE keel.spend ADD COLUMN later int",
+        "ALTER TABLE keel.events ALTER COLUMN field DROP NOT NULL",
+        "DROP INDEX keel.spans_parent",
+        "CREATE TABLE keel.later (a int)",
+    ],
+)
+def test_an_open_that_begins_during_an_upgrade_is_refused_when_it_commits(
+    pg_db: str,  # noqa: F811
+    change: str,
+) -> None:
+    """The upgrade is another process, and changes a table that the quick look reads."""
+
+    Store(pg_db).close()
+    kinds = [Store, SpendLedger] * 2
+    with _another_session(pg_db, "upgrade", change) as commit, ThreadPoolExecutor(4) as pool:
+        opens = [pool.submit(_outcome, lambda kind=kind: kind(pg_db), "-") for kind in kinds]
+        time.sleep(0.6)
+        assert not any(one.done() for one in opens)
+        commit()
+        outcomes = {one.result(20).split(":")[0] for one in opens}
+    assert outcomes == {"SchemaMismatch"}
+
+
+def test_an_open_waits_for_a_stopped_upgrade_no_longer_than_it_may(
+    pg_db: str,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Store(pg_db).close()
+    monkeypatch.setenv("KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS", "1")
+    change = "ALTER TABLE keel.spend ADD COLUMN later int"
+    with _another_session(pg_db, "upgrade", change), ThreadPoolExecutor(1) as pool:
+        outcome = pool.submit(_outcome, lambda: Store(pg_db), "-").result(8)
+    assert "A migration (keel migrate) may be running" in outcome
+
+
+def test_an_open_does_not_wait_for_a_table_someone_alters(
+    pg_db: str,  # noqa: F811
+    locked: list[str],
+) -> None:
+    """As the locked check, which reads no table of Keel's but the version. The time limit of
+    the quick look is gone from the session after it."""
+
+    Store(pg_db).close()
+    change = "ALTER TABLE keel.spend ADD COLUMN later int"
+    with psycopg.connect(pg_db, autocommit=True) as mine:
+        mine.execute("SET lock_timeout = '7s'")
+        locked.clear()
+        with _another_session(pg_db, "by hand", change), ThreadPoolExecutor(1) as pool:
+            opens = pool.submit(_outcome, lambda: Store(pg_db, connection=mine), "-")
+            assert opens.result(8) == "opened"
+        assert locked == ["keel"]
+        assert mine.execute("SHOW lock_timeout").fetchone() == ("7s",)
+        Store(pg_db, connection=mine).close()
+        assert locked == ["keel"]
+        assert mine.execute("SHOW lock_timeout").fetchone() == ("7s",)
+        assert mine.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+
+
+@pytest.mark.parametrize("when", WHEN)
+def test_an_open_whose_session_ends_at_the_quick_look_opens_on_a_new_one(
+    pg_db: str,  # noqa: F811
+    when: str,
+    locked: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Store(pg_db).close()
+    locked.clear()
+    cutter = Cutter(pg_db)
+    monkeypatch.setattr(psycopg, "connect", cutter.connect)
+    statements = []
+    for at in range(1, 4):
+        cutter.arm(at, when)
+        Store(pg_db).close()
+        statements.append(str(cutter.cut))
+    cutter.disarm()
+    assert sum("pg_try_advisory_xact_lock_shared" in one for one in statements) == 1, statements
+    # Only the cut look is asked again under the locks.
+    assert locked == ["keel"]
+
+
+def test_migrate_says_when_the_tables_have_parts_of_someone_elses(
+    pg_db: str,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def said(*mode: str) -> str:
+        migrate(["migrate", "--store", pg_db, *mode])
+        return capsys.readouterr().out
+
+    note = "not quite as Keel makes them"
+    assert note not in said()
+    assert note not in said("--mode", "verify")
+    _pg(pg_db, "CREATE INDEX mine ON keel.spend(model)")
+    assert note in said()
+    assert note in said("--mode", "verify")
+    assert note not in said("--mode", "off")
 
 
 def test_processes_that_open_one_empty_database_at_once_make_one_catalog(pg_db: str) -> None:  # noqa: F811

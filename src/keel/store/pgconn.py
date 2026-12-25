@@ -244,6 +244,9 @@ def _command(statement: str) -> str:
     return "BEGIN" if command == "BEGIN IMMEDIATE" else command
 
 
+# How long ``look`` waits for a table, such as one another session alters.
+_LOOK_LOCK_MS = 200
+
 # The driver waits this long at least for a host, whatever ``connect_timeout`` asks for.
 _DRIVER_SHORTEST = 2.0
 
@@ -825,6 +828,41 @@ class PgConnection:
             self._reconnect()
             self._begin_locked(schema_lock)
         self._xid, self._single, self._open = None, False, True
+
+    def look(self, schema_lock: tuple[int, int], statement: str) -> list[Row]:
+        """The rows of one read made while no upgrade runs, in one round trip.
+
+        No rows when the database gives an error, when an upgrade or another catalog check holds
+        ``schema_lock``, or when a table the read needs stays locked for ``_LOOK_LOCK_MS``: the
+        caller then asks under the locks. A lost connection is such an error too, and
+        ``begin_catalog`` replaces it.
+
+        The share of the lock is taken in a statement before the read, and each statement of a
+        READ COMMITTED transaction sees what was committed when it began. So the read sees the
+        upgrade that held the lock last, which a single statement, or a stricter isolation level
+        the database has as its default, would not. Transaction, lock and timeout end with the
+        message.
+        """
+
+        namespace, key = schema_lock
+        try:
+            found = self._conn.execute(
+                "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; "
+                f"SET LOCAL lock_timeout = {_LOOK_LOCK_MS}; "
+                f"SELECT pg_try_advisory_xact_lock_shared({int(namespace)}, {int(key)}) AS free; "
+                f"{statement}; COMMIT",
+                prepare=False,
+            )
+        except BaseException as err:
+            self._rollback_quietly()
+            if not isinstance(err, psycopg.Error):
+                raise
+            return []
+        for _skipped in range(2):
+            found.nextset()
+        free = PgCursor(found, None).fetchone()
+        found.nextset()
+        return PgCursor(found, None).fetchall() if free is not None and free["free"] else []
 
     def execute_unlocked(self, statement: str, params: Params = ()) -> PgCursor:
         """Run one statement outside a transaction and without the write lock.

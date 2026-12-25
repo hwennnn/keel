@@ -23,11 +23,10 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from keel.errors import NoCatalog as NoCatalog
 from keel.errors import SchemaMismatch as SchemaMismatch
-from keel.errors import StoreUnavailable
 from keel.store.dialect import units_sql, utc_day
 from keel.store.names import check_ident, quote_ident
 from keel.store.patience import busy_wait_ms
-from keel.store.types import Conn, Cursor, Params, RawConn
+from keel.store.types import Conn, Cursor, Params, RawConn, Row
 
 # The catalog lock's first key. The write lock in ``pgconn`` has another.
 _SCHEMA_LOCK_NS = 841394003
@@ -43,6 +42,8 @@ class CatalogConn(Conn, Protocol):
     """A Postgres connection that can open the transaction a catalog check or upgrade runs in."""
 
     def begin_catalog(self, schema_lock: tuple[int, int]) -> None: ...
+
+    def look(self, schema_lock: tuple[int, int], statement: str) -> list[Row]: ...
 
     def execute_unlocked(self, statement: str, params: Params = (), /) -> Cursor: ...
 
@@ -642,10 +643,12 @@ def _create_postgres(conn: Conn, schema: str, changes: Changes, *, repair: bool,
     changes.indexes[:0] = built
 
 
-# Everything the catalog is made of in one Postgres schema, a line for each part, as one hash:
-# tables, columns, indexes, constraints, and triggers with the function behind them. The schema's
-# name is taken out, and so are the constraints Postgres 18 lists for NOT NULL, which the
-# columns' lines say. It reads Postgres's own tables only, which every role may.
+# The parts of the catalog in one Postgres schema, a line for each, as one hash: tables, columns,
+# indexes, constraints, and triggers with the function behind them. The schema's name is taken
+# out, and so are the constraints Postgres 18 lists for NOT NULL, which the columns' lines say. It
+# reads Postgres's own tables only, which every role may.
+# Neither this nor the locked check sees a rule on a table, the collation of a column, or the
+# owner and the volatility of the trigger's function. Keel sets none of them.
 _SHAPE_SQL = f"""
 WITH mine AS (
     SELECT c.oid, c.relname, quote_ident(n.nspname) || '.' AS prefix,
@@ -683,34 +686,41 @@ FROM part
 _SHAPE = "f776efee1a51f4d6b2ce57ca3a31ac189a706b11a31ab866c31598316d60d9f6"
 
 
-def _is_whole(conn: Conn, schema: str) -> bool:
-    """True when this Postgres store has exactly this version's catalog, asked in one statement.
+def _is_whole(conn: CatalogConn, schema: str) -> bool:
+    """True when this Postgres store has the catalog of this version, asked in one round trip.
 
-    A worker opens a store for every tool call, and nearly every open finds it so. It is asked
-    with no lock held: the check that can change the store holds its write lock for a dozen
-    round trips, and every other writer waits for them. False for anything else, which that check
-    then settles or refuses as if this had not been asked: a part that is missing, changed or
-    not in the catalog, another version, a store this role may not read, and an upgrade that is
-    running, which holds the schema lock until it commits.
+    A worker opens a store for every tool call, and nearly every open finds it so. The check
+    that can change the store holds its write lock for a dozen round trips, and every other
+    writer waits for them; this takes only a share of the schema lock, which writers never hold.
+    False for anything else, which that check then settles or refuses as if this had not been
+    asked: a part that is missing, changed or not Keel's, another version, a store this role may
+    not read, a table another session keeps locked, and an upgrade that is running.
     """
 
+    return _looked(conn, schema) == [(LATEST, True, _SHAPE)]
+
+
+def has_other_parts(conn: CatalogConn, schema: str) -> bool:
+    """True when the tables of an up-to-date store are not as this version makes them, such as
+    with an index of the operator's own, so every open takes the locked check."""
+
+    found = _looked(conn, schema)
+    return bool(found) and found != [(LATEST, True, _SHAPE)]
+
+
+def _looked(conn: CatalogConn, schema: str) -> list[tuple[Any, Any, Any]]:
+    """Each recorded version, whether no prefixed catalog is beside it, and the shape. Nothing
+    when it could not be read."""
+
     quoted = quote_ident(schema, "schema")
-    try:
-        rows = conn.execute(
-            f"SELECT version, applied_at, ({_SHAPE_SQL}) AS shape, "
-            "to_regclass(?) IS NULL AND pg_try_advisory_xact_lock_shared(?, ?) AS settled "
-            f"FROM {quoted}.schema_migrations",
-            (schema, f"{quoted}.keel_schema_migrations", *schema_lock_args(schema)),
-        ).fetchall()
-    except Exception as err:
-        # The database's own answer, such as no such table or no right to it, is for the locked
-        # check to give. A server that is away is not asked again.
-        if isinstance(err, StoreUnavailable) or not getattr(err, "sqlstate", None):
-            raise
-        return False
-    return [(row["version"], row["shape"], row["settled"]) for row in rows] == [
-        (LATEST, _SHAPE, True)
-    ]
+    shape = _SHAPE_SQL.replace("?", f"'{check_ident(schema, 'schema')}'")
+    rows = conn.look(
+        schema_lock_args(schema),
+        "SELECT version, applied_at, "
+        f"to_regclass('{quoted}.keel_schema_migrations') IS NULL AS alone, ({shape}) AS shape "
+        f"FROM {quoted}.schema_migrations",
+    )
+    return [(row["version"], row["alone"], row["shape"]) for row in rows]
 
 
 def _apply(

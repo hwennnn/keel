@@ -23,7 +23,7 @@ from pathlib import Path
 from keel._cli import add_store, need_store
 from keel.errors import PolicyError
 from keel.policy import Policy
-from keel.store.catalog import LATEST, Changes, SchemaMismatch, totals_state
+from keel.store.catalog import LATEST, Changes, SchemaMismatch, has_other_parts, totals_state
 from keel.store.db import Store
 from keel.store.dialect import is_postgres, refuse_keyword_dsn
 from keel.store.grants import MIGRATOR, READER, WRITER, grant_statements
@@ -42,6 +42,10 @@ _TOTALS_NOTES = {
     "newer": "A newer version of Keel keeps the spend totals, so cap checks of this version "
     "read the whole ledger.",
 }
+_OTHER_PARTS = (
+    "Keel's tables here are not quite as Keel makes them: an index or a column of your own, for "
+    "example. That works, but each opening of the store then takes its write lock and is slower."
+)
 _ROLES = ("reader", "writer", "migrator")
 
 
@@ -63,7 +67,7 @@ def main(argv: list[str] | None = None) -> None:
     if not is_postgres(url) and mode != "create" and url != ":memory:" and not Path(url).is_file():
         raise SystemExit(f"database file does not exist: {url}")
     try:
-        changes, totals = _open(url, mode, args.schema, args.role)
+        changes, totals, other = _open(url, mode, args.schema, args.role)
     except (SchemaMismatch, PolicyError) as err:
         raise SystemExit(str(err)) from err
     if totals == "missing":
@@ -71,6 +75,8 @@ def main(argv: list[str] | None = None) -> None:
     lines = _said(changes, is_postgres(url)) or [_unchanged(mode)]
     if totals in _TOTALS_NOTES:
         lines.append(_TOTALS_NOTES[totals])
+    if other:
+        lines.append(_OTHER_PARTS)
     sys.stdout.write("".join(f"{line}\n" for line in lines))
 
 
@@ -159,8 +165,9 @@ def _policy(role: str | None) -> Policy | None:
     )
 
 
-def _open(url: str, mode: str, schema: str | None, role: str | None) -> tuple[Changes, str]:
-    """What opening the store changed, and for ``verify`` the state of its spend totals."""
+def _open(url: str, mode: str, schema: str | None, role: str | None) -> tuple[Changes, str, bool]:
+    """What opening the store changed, for ``verify`` the state of its spend totals, and whether
+    a Postgres store has parts that are not Keel's (``has_other_parts``)."""
 
     policy = _policy(role)
     if policy is not None:
@@ -179,12 +186,14 @@ def _open(url: str, mode: str, schema: str | None, role: str | None) -> tuple[Ch
                 if mode == "verify"
                 else ""
             )
-            return connection.catalog_changes, totals
+            other = mode != "off" and has_other_parts(connection, resolve_schema(schema))
+            return connection.catalog_changes, totals, other
         finally:
             connection.close()
     with Store(url, migrate=mode, schema=schema, policy=policy) as store:
         checked = mode == "verify"
-        return store.catalog_changes, totals_state(store._conn, postgres=False) if checked else ""
+        totals = totals_state(store._conn, postgres=False) if checked else ""
+        return store.catalog_changes, totals, False
 
 
 def _grants(args: argparse.Namespace) -> None:
