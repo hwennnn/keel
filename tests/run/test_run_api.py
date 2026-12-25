@@ -28,11 +28,18 @@ from unittest.mock import patch
 
 import pytest
 from tests.fake_systems import FakeHR, FakeTickets
-from tests.left_by_0_1 import store_reply
+from tests.left_by_0_1 import outcome_alone, store_reply
 from tests.race import Worker
 from tests.run_cases import _REFUSED, _expire_lease, _fence_owner, _priced, _process_spend
 from tests.serve_support import _call, _get, _post, _start
-from tests.support import empty_store, expire_spend, request_of, store_case, wait_until
+from tests.support import (
+    empty_store,
+    expire_spend,
+    request_of,
+    store_case,
+    wait_until,
+    without_hash,
+)
 
 import keel
 import keel.testing
@@ -81,7 +88,8 @@ from keel import (
 from keel._aio import run_sync
 from keel._clock import utcnow
 from keel.api import RUN_STATUSES, RunStatus
-from keel.errors import MissingExtra, PolicyError, RunSuspended, UnknownStore
+from keel.errors import Fenced, MissingExtra, PolicyError, RunSuspended, UnknownStore
+from keel.llm.factory import live_complete
 from keel.llm.fake import ScriptExhausted
 from keel.llm.types import Completion, CompletionRequest, Message
 from keel.llm.types import ToolCall as TypesToolCall
@@ -94,7 +102,7 @@ from keel.ops.tick import start_run
 from keel.runtime.control import OPERATOR_STATUSES
 from keel.runtime.drain import clear_drain
 from keel.runtime.keys import KEY_NAMESPACES, STEP_TAILS, check_run_id
-from keel.runtime.model_step import RunCrash, _crash_at, current_model
+from keel.runtime.model_step import RunCrash, _crash_at
 from keel.runtime.run import SpendLedger as RunLedger
 from keel.runtime.run import Store as RunStore
 from keel.runtime.run import Task
@@ -673,21 +681,31 @@ def fresh_store(tmp_path: Path, backend: str):
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
-class _Script:
+class _Script(FakeLLM):
+    """A client that answers with the next of ``lines`` at each call, for $0.40."""
+
     def __init__(self, lines: list[str]) -> None:
+        super().__init__([], call_cost=0.40)
         self.lines = list(lines)
         self.n = 0
 
-    def complete(self, prompt: str = "") -> str:
+    async def complete(self, request: CompletionRequest) -> Completion:
         self.n += 1
-        return self.lines[self.n - 1]
+        return Completion(content=self.lines[self.n - 1], priced_usd=self.price())
 
 
-def _completes(count: int, seen: list | None = None):
-    """A reply that calls ``current_model().complete`` ``count`` times and joins the texts."""
+def _completes(client: FakeLLM, count: int, seen: list | None = None, stops: list | None = None):
+    """A reply that calls ``live_complete`` ``count`` times and joins the texts.
+
+    It raises what ``stops`` holds, once each, after its first call.
+    """
 
     def reply(step) -> str:
-        texts = [current_model().complete(step.goal) for _ in range(count)]
+        texts = []
+        for _ in range(count):
+            texts.append(live_complete(step.goal, client=client))
+            if stops:
+                raise stops.pop()
         if seen is not None:
             seen.append(texts)
         return "|".join(texts)
@@ -695,8 +713,14 @@ def _completes(count: int, seen: list | None = None):
     return reply
 
 
-def _metered(store: str, reply=None, llm=None, **kwargs):
-    return _priced(store, reply=reply, llm=llm, **{"spend_cap": 5.00, "call_cost": 0.40, **kwargs})
+def _metered(store: str, reply=None, **kwargs):
+    return _priced(store, reply=reply, **{"spend_cap": 5.00, "call_cost": 0.40, **kwargs})
+
+
+def _live(store: str, reply, **kwargs):
+    """A run whose only spend is that of the live calls inside ``reply``."""
+
+    return _metered(store, reply, **{"call_cost": 0, **kwargs})
 
 
 def _cheap(store: str, **kwargs):
@@ -725,13 +749,15 @@ def _count_rows(store: str, run_id: str = "run-a") -> tuple[float, int]:
 
 
 def _settled_keys(store: str, run_id: str = "run-a") -> list[str]:
-    return [row.step_key for row in _spend(store, run_id)[0] if row.status == "settled"]
+    return [
+        without_hash(row.step_key) for row in _spend(store, run_id)[0] if row.status == "settled"
+    ]
 
 
 def _assert_one_charge(store: str, step_key: str, *, late: bool) -> None:
     rows, total = _spend(store)
     counted = [row for row in rows if row.status in {"reserved", "settled"}]
-    assert [(row.status, row.step_key, row.late_billed) for row in counted] == [
+    assert [(row.status, without_hash(row.step_key), row.late_billed) for row in counted] == [
         ("settled", step_key, late)
     ]
     assert counted[0].cost_usd == pytest.approx(0.40)
@@ -820,80 +846,80 @@ def test_a_parent_and_its_children_share_one_cap(fresh_store: str) -> None:
 def test_each_complete_inside_reply_reserves(fresh_store: str) -> None:
     script = _Script(["one", "two", "three"])
     with pytest.raises(BudgetExceeded):
-        _metered(fresh_store, _completes(3), script, spend_cap=1.00).run("run-a")
+        _live(fresh_store, _completes(script, 3), spend_cap=1.00).run("run-a")
     assert script.n == 2
     assert len(_settled_keys(fresh_store)) == 2
     assert _spend(fresh_store)[1] == pytest.approx(0.80)
 
 
-@pytest.mark.parametrize(
-    ("point", "left"),
-    [
-        pytest.param("after_settle", "settled", id="after-settle"),
-        pytest.param("before_settle", "reserved", id="stored-by-0.1"),
-    ],
-)
+@pytest.mark.parametrize("left", ["settled", "reserved"], ids=["after-settle", "stored-by-0.1"])
 def test_a_resumed_reply_does_not_call_or_reserve_a_stored_complete_again(
-    fresh_store: str, point: str, left: str
+    fresh_store: str, monkeypatch: pytest.MonkeyPatch, left: str
 ) -> None:
+    def dies() -> None:
+        raise RunCrash("before_settle")
+
     script = _Script(["alpha", "beta", "gamma"])
     seen: list = []
-    app = _metered(fresh_store, _completes(2, seen), script, spend_cap=2.00)
-    with pytest.raises(RunCrash), _crash_at(point):
+    stops: list = [RunCrash("after_settle")] if left == "settled" else []
+    app = _live(fresh_store, _completes(script, 2, seen, stops), spend_cap=2.00)
+    with monkeypatch.context() as patch, pytest.raises(RunCrash):
+        if left == "reserved":
+            outcome_alone(patch, dies)
         app.run("run-a")
     assert (script.n, seen) == (1, [])
-    if left == "reserved":
-        store_reply(fresh_store, "run-a:write:call:1", "alpha")
-    assert [row.status for row in _spend(fresh_store)[0]] == [left]
-    # The stored reply proves the call was made: the resume settles its row, lease or not.
+    assert [row.status for row in _spend(fresh_store)[0] if row.cost_usd] == [left]
+    # The stored reply proves the call was made: the resume settles its row once the lease ran out.
+    _expire_lease(fresh_store)
     assert app.run("run-a").outputs["write"]["text"] == "alpha|beta"
     assert (script.n, seen) == (2, [["alpha", "beta"]])
-    assert _settled_keys(fresh_store) == ["run-a:write:call:1", "run-a:write:call:2"]
+    assert _settled_keys(fresh_store) == ["run-a:write:live:1", "run-a:write:live:2"]
     assert _count_rows(fresh_store) == (pytest.approx(0.80), 2)
 
 
 @pytest.mark.parametrize("count", [pytest.param(1, id="one-call"), pytest.param(2, id="two-calls")])
-def test_settle_raises_keeps_the_complete_and_the_resume_reads_its_text(
+def test_a_reply_that_raises_after_a_complete_keeps_it_and_the_resume_reads_its_text(
     fresh_store: str, count: int
 ) -> None:
     script = _Script(["one", "two", "three"])
     seen: list = []
-    app = _metered(fresh_store, _completes(count, seen), script)
-    with _crash_at("settle_raises"), pytest.raises(RuntimeError, match="settle"):
+    app = _live(fresh_store, _completes(script, count, seen, [RuntimeError("mine")]))
+    with pytest.raises(RuntimeError, match="mine"):
         app.run("run-a")
     assert script.n == 1
     app.run("run-a")
     assert script.n == count
     assert seen == [["one", "two"][:count]]
-    assert _settled_keys(fresh_store) == [f"run-a:write:call:{n}" for n in range(1, count + 1)]
+    assert _settled_keys(fresh_store) == [f"run-a:write:live:{n}" for n in range(1, count + 1)]
     assert _count_rows(fresh_store) == (pytest.approx(0.40 * count), count)
     assert _spans(fresh_store, "run-a")["run-a:write"][0] == "ok"
 
 
 @pytest.mark.parametrize(
-    "metered", [pytest.param(False, id="reply"), pytest.param(True, id="complete")]
+    "live", [pytest.param(False, id="reply"), pytest.param(True, id="complete")]
 )
 def test_a_reply_past_its_lease_is_billed_once_and_every_resume_reads_its_text(
-    fresh_store: str, metered: bool
+    fresh_store: str, live: bool
 ) -> None:
     calls = {"n": 0}
 
-    class ExpireMidCall:
-        def complete(self, prompt: str = "") -> str:
+    class ExpireMidCall(_Script):
+        async def complete(self, request: CompletionRequest) -> Completion:
             calls["n"] += 1
-            time.sleep(0.08)
+            await asyncio.sleep(0.08)
             _expire_lease(fresh_store)
-            time.sleep(0.2)
-            return "kept"
+            await asyncio.sleep(0.2)
+            return await super().complete(request)
 
-    if metered:
-        reply, llm, key = _completes(1), ExpireMidCall(), "run-a:write:call:1"
+    if live:
+        reply, key = _completes(ExpireMidCall(["kept"]), 1), "run-a:write:live:1"
     else:
-        reply, llm, key = _fence_unmetered(fresh_store, calls), None, "run-a:write"
-    text = _metered(fresh_store, reply, llm, lease_seconds=3).run("run-a").outputs["write"]["text"]
-    assert text == ("kept" if metered else "Email Dana")
+        reply, key = _fence_unmetered(fresh_store, calls), "run-a:write"
+    priced = _live if live else _metered
+    text = priced(fresh_store, reply, lease_seconds=3).run("run-a").outputs["write"]["text"]
+    assert text == ("kept" if live else "Email Dana")
     _assert_one_charge(fresh_store, key, late=False)
-    again = _metered(fresh_store, reply, llm)
+    again = priced(fresh_store, reply)
     replayed = again.run("run-a")
     assert (replayed.outputs["write"]["text"], replayed.replayed) == (text, ("write",))
     found, errors = _in_threads(lambda: again.run("run-a").outputs["write"]["text"])
@@ -931,14 +957,16 @@ def test_a_tool_after_an_unmetered_fence_does_not_add_a_row(fresh_store: str) ->
 
 
 @pytest.mark.parametrize(
-    ("point", "left"),
+    ("point", "left", "expired"),
     [
-        pytest.param("after_settle", "settled", id="after-settle"),
-        pytest.param("before_settle", "reserved", id="stored-by-0.1"),
+        pytest.param("after_settle", "settled", True, id="after-settle"),
+        pytest.param("before_settle", "reserved", True, id="stored-by-0.1"),
+        # The stored reply proves the call was made, so a lease still live is not waited out.
+        pytest.param("before_settle", "reserved", False, id="stored-by-0.1-lease-live"),
     ],
 )
 def test_a_resume_after_a_crash_returns_the_stored_reply_and_bills_once(
-    fresh_store: str, point: str, left: str
+    fresh_store: str, point: str, left: str, expired: bool
 ) -> None:
     calls = {"n": 0}
     app = _metered(fresh_store, _counting(calls, "Dear Dana"))
@@ -949,7 +977,8 @@ def test_a_resume_after_a_crash_returns_the_stored_reply_and_bills_once(
     assert calls["n"] == 1
     rows, total = _spend(fresh_store)
     assert ([row.status for row in rows], total) == ([left], pytest.approx(0.40))
-    _expire_lease(fresh_store)
+    if expired:
+        _expire_lease(fresh_store)
     for _ in range(2):
         assert app.run("run-a").outputs["write"] == {"text": "Dear Dana"}
     assert calls["n"] == 1
@@ -960,7 +989,7 @@ def test_a_resume_after_a_crash_returns_the_stored_reply_and_bills_once(
 
 def test_concurrent_resumes_read_the_same_reply_text(fresh_store: str) -> None:
     script = _Script(["same-words"])
-    app = _metered(fresh_store, _completes(1), script)
+    app = _live(fresh_store, _completes(script, 1))
     with pytest.raises(RunCrash), _crash_at("after_settle"):
         app.run("run-a")
     assert script.n == 1
@@ -1008,7 +1037,7 @@ def test_a_replay_returns_the_whole_reply(fresh_store: str) -> None:
     long = "hello " * 20_000
     script = _Script([long])
     seen: list = []
-    app = _metered(fresh_store, _completes(1, seen), script)
+    app = _live(fresh_store, _completes(script, 1, seen))
     app.run("run-a")
     with Store(fresh_store) as db, db.transaction() as conn:
         conn.execute("DELETE FROM idempotency WHERE key = ?", ("run-a:write",))
@@ -1045,9 +1074,9 @@ def test_a_reclaimer_replays_a_stored_reply(fresh_store: str) -> None:
     assert total == pytest.approx(0.40)
 
 
-@pytest.mark.parametrize("metered", [False, True], ids=["reply", "complete"])
+@pytest.mark.parametrize("live", [False, True], ids=["reply", "complete"])
 def test_a_lease_that_runs_out_before_the_settle_costs_nothing_while_nobody_takes_the_step(
-    fresh_store: str, metered: bool
+    fresh_store: str, live: bool
 ) -> None:
     real = SpendLedger._finish
 
@@ -1057,15 +1086,10 @@ def test_a_lease_that_runs_out_before_the_settle_costs_nothing_while_nobody_take
 
     calls = {"n": 0}
     script = _Script(["kept-text"])
-
-    def reply(step) -> str:
-        if metered:
-            return current_model().complete(step.goal)
-        calls["n"] += 1
-        return "kept-text"
-
-    app = _metered(fresh_store, reply, script if metered else None)
-    key = "run-a:write:call:1" if metered else "run-a:write"
+    if live:
+        app, key = _live(fresh_store, _completes(script, 1)), "run-a:write:live:1"
+    else:
+        app, key = _metered(fresh_store, _counting(calls, "kept-text")), "run-a:write"
     with patch.object(SpendLedger, "_finish", finish):
         assert app.run("run-a").outputs["write"] == {"text": "kept-text"}
     for _ in range(2):
@@ -1074,23 +1098,29 @@ def test_a_lease_that_runs_out_before_the_settle_costs_nothing_while_nobody_take
         assert app.run("run-a").outputs["write"] == {"text": "kept-text"}
 
 
-@pytest.mark.parametrize("metered", [False, True])
+@pytest.mark.parametrize("live", [False, True], ids=["reply", "complete"])
 def test_a_worker_beaten_to_a_step_reserves_nothing(
-    fresh_store: str, monkeypatch: pytest.MonkeyPatch, metered: bool
+    fresh_store: str, monkeypatch: pytest.MonkeyPatch, live: bool
 ) -> None:
     """A peer stores the step between this worker's check and its reservation, and a start that
-    replays the step then settles any row it finds reserved beside the stored reply."""
+    replays the step then settles any row it finds reserved beside the stored reply. For a live
+    call the peer first took over the step, whose lease had run out."""
 
     script, steps = _Script(["kept-text"]), (Step("write"), Step("go", wait=True))
-
-    def reply(step) -> str:
-        return (current_model() if metered else script).complete(step.goal)
-
-    app = _metered(fresh_store, reply, script if metered else None, steps=steps)
+    calls = {"n": 0}
+    if live:
+        app = _live(fresh_store, _completes(script, 1), steps=steps)
+    else:
+        app = _metered(fresh_store, _counting(calls, "kept-text"), steps=steps)
+    key = "run-a:write:live:1" if live else "run-a:write"
     real = SpendLedger.reserve_within
 
     def beaten(self: SpendLedger, **charge: Any) -> int:
+        if without_hash(charge["step_key"]) != key:
+            return real(self, **charge)
         monkeypatch.setattr(SpendLedger, "reserve_within", real)
+        if live:
+            _expire_lease(fresh_store)
         assert app.run("run-a").status == "waiting"
         try:
             return real(self, **charge)
@@ -1098,10 +1128,17 @@ def test_a_worker_beaten_to_a_step_reserves_nothing(
             assert app.run("run-a").status == "waiting"
 
     monkeypatch.setattr(SpendLedger, "reserve_within", beaten)
+    if live:
+        # The step is the peer's now, so this start stores nothing and says so.
+        with pytest.raises(Fenced):
+            app.run("run-a")
     assert app.run("run-a").outputs["write"] == {"text": "kept-text"}
-    assert script.n == 1
+    assert script.n + calls["n"] == 1
     rows, _total = _spend(fresh_store)
-    assert [(row.status, row.cost_usd) for row in rows] == [("settled", 0.40)]
+    # A live call's step holds nothing of its own, so only the call's row has a cost.
+    assert [
+        (without_hash(row.step_key), row.status, row.cost_usd) for row in rows if row.cost_usd
+    ] == [(key, "settled", 0.40)]
 
 
 def test_two_resumes_after_expiry_run_once(fresh_store: str) -> None:

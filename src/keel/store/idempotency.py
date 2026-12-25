@@ -153,13 +153,6 @@ class Idempotency:
         with self.store.transaction() as conn:
             return self.once_in(conn, key, fn)
 
-    @rerun
-    def keep(self, key: str, value: dict[str, Any]) -> OnceResult:
-        """``once`` for a value the caller has already, which a lost connection does not cost."""
-
-        with self.store.transaction() as conn:
-            return self.once_in(conn, key, lambda conn: value)
-
     def once_in(self, conn: Conn, key: str, fn: Callable[[Any], dict[str, Any]]) -> OnceResult:
         """``once`` in the transaction open on ``conn``."""
 
