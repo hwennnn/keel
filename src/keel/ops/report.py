@@ -41,7 +41,7 @@ from keel.runtime.control import (
     unknown_run,
     view_run,
 )
-from keel.runtime.keys import check_run_id, is_tool_call, wait_name
+from keel.runtime.keys import charged_name, check_run_id, is_tool_call, wait_name
 from keel.runtime.loop_tries import (
     call_tries,
     is_model_turn,
@@ -1124,7 +1124,7 @@ def _add_unfinished(
         key = str(row["step_key"] or "")
         if not key.startswith(prefix):
             continue
-        tail = key[len(prefix) :].partition("#")[0]
+        tail = charged_name(key[len(prefix) :])
         if tail and tail not in _MARKS:
             begun[tail] = str(row["at"] or "") or begun.get(tail)
     for tail, at in begun.items():

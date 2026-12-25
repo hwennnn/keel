@@ -21,6 +21,7 @@ from keel import (
     Tool,
     durable_tool,
     run,
+    run_report,
     run_status,
 )
 from keel.store.db import Store
@@ -294,6 +295,19 @@ def test_a_store_that_cannot_be_written_is_a_store_error_that_names_it(tmp_path:
         assert "new.sqlite" in str(raised.value)
     finally:
         folder.chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every file")
+@pytest.mark.parametrize("read", [run_status, run_report])
+def test_a_store_that_may_not_be_read_is_a_store_error_that_names_it(
+    tmp_path: Path, read: Any
+) -> None:
+    path = tmp_path / "store.sqlite"
+    Store(str(path), policy=None).close()
+    path.chmod(0)
+    with pytest.raises(StoreUnavailable, match="cannot be opened") as raised:
+        read(str(path), "r")
+    assert str(path) in str(raised.value)
 
 
 @pytest.mark.parametrize("raw", ["-1", "nan", "soon"])

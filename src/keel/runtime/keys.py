@@ -202,6 +202,17 @@ def is_tool_call(tail: str) -> bool:
     return not tail.startswith(("wait:", "signal:")) and _TOOL_CALL.match(tail) is not None
 
 
+def charged_name(tail: str) -> str:
+    """The step or call a spend row paid for, given its key after ``{run}:``.
+
+    A charge's own tail (``#billed``, ``#est#billed``, ``#late``, ``#retried-{id}``) follows the
+    last ``:``. A ``#`` before it is part of a tool's name.
+    """
+
+    head, colon, last = tail.rpartition(":")
+    return head + colon + last.partition("#")[0]
+
+
 def attempts_key(key: str) -> str:
     return f"{key}:attempts"
 

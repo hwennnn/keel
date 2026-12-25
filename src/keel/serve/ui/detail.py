@@ -295,6 +295,10 @@ def _step_panel(
     if failed and node["status"] == "error":
         last = failed[-1]
         said.append(("said bad", str(last.get("error")), _redact(str(last.get("message") or ""))))
+    # A single try that went well has no panel of its own to say it.
+    said += [
+        ("said bad", "", _redact(str(item["warning"]))) for item in tries if item.get("warning")
+    ]
     return {
         "type": "step",
         "what": sub,

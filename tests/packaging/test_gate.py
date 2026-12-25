@@ -12,13 +12,16 @@ from pathlib import Path
 import pytest
 
 _ROOT = Path(__file__).resolve().parents[2]
+# Every version the gate looks for: one left out is found on a machine that has it, and the
+# gate then runs the whole suite there.
+_VERSIONS = ("3.11", "3.12", "3.13", "3.14")
 # Stands in for an interpreter and for each program of the virtual environment it makes.
 _STUB = """#!/bin/sh
 case "$1 $2" in
-  "-c import"*) echo 3.12.0 ;;
+  "-c import"*) echo VERSION.0 ;;
   "-m venv") mkdir -p "$3/bin"
     for name in python pip ruff mypy; do cp "$0" "$3/bin/$name"; done ;;
-  "-m pytest") echo "3 passed in 0.10s" ;;
+  "-m pytest"|"-X "*) echo "3 passed in 0.10s" ;;
 esac
 """
 
@@ -29,9 +32,10 @@ esac
 def test_the_gate_reports_every_run(tmp_path: Path, postgres: str, packaging: str) -> None:
     programs = tmp_path / "bin"
     programs.mkdir()
-    stub = programs / "python3.12"
-    stub.write_text(_STUB)
-    stub.chmod(0o755)
+    for version in _VERSIONS:
+        stub = programs / f"python{version}"
+        stub.write_text(_STUB.replace("VERSION", version))
+        stub.chmod(0o755)
     (programs / "python3").symlink_to(sys.executable)
     bash = "/bin/bash" if os.path.exists("/bin/bash") else shutil.which("bash")
     ran = subprocess.run(
@@ -49,4 +53,5 @@ def test_the_gate_reports_every_run(tmp_path: Path, postgres: str, packaging: st
     )
     assert ran.returncode == 0, ran.stdout + ran.stderr
     rows = [line.split() for line in ran.stdout.splitlines()]
-    assert ["3.12.0", "3", "0", "0"] in rows, ran.stdout
+    for version in _VERSIONS:
+        assert [f"{version}.0", "3", "0", "0"] in rows, ran.stdout

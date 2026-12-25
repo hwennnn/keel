@@ -300,7 +300,10 @@ def _in_wal_mode(path: str) -> bool:
 def _sqlite(path: str) -> sqlite3.Connection:
     refuse_fork_locked(path)
     uri = Path(path).resolve().as_uri() + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    try:
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    except sqlite3.OperationalError as err:
+        raise worded(path, err) from err
     conn.row_factory = sqlite3.Row
     return conn
 

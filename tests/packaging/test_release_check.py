@@ -189,7 +189,10 @@ def test_only_a_full_commit_id_is_looked_up(commit: str) -> None:
 
 
 def _http_error(request: Any, timeout: float) -> Any:
-    raise urllib.error.HTTPError(request.full_url, 403, "rate limit exceeded", {}, None)  # type: ignore[arg-type]
+    error = urllib.error.HTTPError(request.full_url, 403, "rate limit exceeded", {}, None)  # type: ignore[arg-type]
+    # Python 3.14 warns of one that nobody closed.
+    error.close()
+    raise error
 
 
 def _no_connection(request: Any, timeout: float) -> Any:

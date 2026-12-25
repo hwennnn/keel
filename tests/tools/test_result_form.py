@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import html
 import json
 import logging
 import time
@@ -25,8 +26,11 @@ from keel import (
     signal,
 )
 from keel.integrations._guard import guard
+from keel.ops.readmodel import load_graph
 from keel.ops.report import render_report
 from keel.runtime.keys import json_form
+from keel.serve.ui.run import RunPage, render_page
+from keel.store.readonly import open_readonly
 
 
 class Color(enum.IntEnum):
@@ -183,8 +187,13 @@ def test_a_step_that_ran_is_kept_when_two_keys_are_one(
             assert _same(start().outputs["make"], want)
     assert len(ran) == 1
     assert caplog.text.count(f"both {key} in JSON") == 1
-    (line,) = run_report(store, run_id)["steps"]
+    report = run_report(store, run_id)
+    (line,) = report["steps"]
     assert key in line["attempts"][-1]["warning"]
+    # On the run page the step says it: a single try that went well has no line of its own.
+    with open_readonly(store) as reader:
+        page = render_page(RunPage(), load_graph(reader, run_id), report=report)
+    assert f"<p class='said bad'>a dict has two keys that are both {key}" in html.unescape(page)
 
 
 def test_a_check_of_the_keys_reads_the_value_once() -> None:

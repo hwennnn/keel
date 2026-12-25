@@ -29,12 +29,12 @@ What matters most:
 
 ### Added
 
-- A tool whose result has two dict keys that are one in JSON logs a warning that names the key, and the report has it on the call. The last value stays, as before, and the call is stored and charged.
+- A tool whose result has two dict keys that are one in JSON logs a warning that names the key, and the report and the run page have it on the call. The last value stays, as before, and the call is stored and charged.
 - `run_status(store, run_id).pruned_at` says when `keel runs prune` removed a run, and is `None` for a run the store never held. `UnknownRun` has the same `pruned_at`, and `keel runs show`, `report`, `approve` and `deny`, the `404` of `keel serve` and the run page all say that the run was pruned and when.
 
 ### Changed
 
-- A SQLite store on a full disk, or one this user may not open or write, raises `StoreUnavailable`, which names the file and says what to do. It raised SQLite's own `OperationalError`; the new error is one too, so code that caught that still does. As with a locked store, a step with a `Retry` does not call its tool again in the same start, and a wrapped block stops. The tool was called once more for each try, though no try could store the result.
+- A SQLite store on a full disk, or one this user may not open, read or write, raises `StoreUnavailable`, which names the file and says what to do. It raised SQLite's own `OperationalError`; the new error is one too, so code that caught that still does. As with a locked store, a step with a `Retry` does not call its tool again in the same start, and a wrapped block stops. The tool was called once more for each try, though no try could store the result.
 - `keel serve` refuses a `KEEL_DRAIN_SECONDS`, `KEEL_ACCOUNT_CAP` or `KEEL_STORE_WAIT_SECONDS` it cannot read, in one line and before it listens. `keel temporal worker` does so for `KEEL_DRAIN_SECONDS`. A bad value failed every run, or the drain on SIGTERM with a traceback.
 - `keel temporal worker` says in one line that the Temporal server cannot be reached. It ended in a traceback.
 - `keel traces` takes `--schema`, so it reads a run in a named Postgres schema.

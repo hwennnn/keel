@@ -16,7 +16,7 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from keel.runtime.keys import attempts_key, is_tool_call
+from keel.runtime.keys import attempts_key, charged_name, is_tool_call
 from keel.spend.ledger import BILLED_TAIL, ESTIMATE_TAIL
 from keel.store.types import Row
 
@@ -80,7 +80,7 @@ def loop_tries(
     for row in paid:
         key = str(row["step_key"] or "")
         if key.startswith(head):
-            spent.setdefault(key[len(head) :].partition("#")[0], []).append(row)
+            spent.setdefault(charged_name(key[len(head) :]), []).append(row)
     found: dict[str, list[dict[str, Any]]] = {}
     for tail, row in stored.items():
         if tail in marks or tail.endswith(_OTHER_ROWS) or row["status"] != "completed":
@@ -165,7 +165,7 @@ def outside_call(run_id: str, step_key: object) -> str | None:
     key = str(step_key or "")
     if not key.startswith(head):
         return None
-    name = key[len(run_id) + 1 :].partition("#")[0]
+    name = charged_name(key[len(run_id) + 1 :])
     return name if is_tool_call(name) else None
 
 

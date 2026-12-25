@@ -88,6 +88,21 @@ def test_a_tool_called_between_two_starts_has_its_own_line(tmp_path: Path, backe
     assert "$0.06" not in traces
 
 
+def test_a_hash_in_a_tools_name_is_not_the_tail_of_a_charge(tmp_path: Path, backend: str) -> None:
+    store, run_id = store_case(tmp_path, backend, "hash")
+    _start(store, run_id)
+    options = {"store": store, "run_id": run_id, "cost": 0.05, "spend_cap": 1.0}
+    durable_tool(name="charge#card", **options)(lambda: 1)()
+    signal(store, run_id, "charged", {"ok": True})
+    _start(store, run_id)
+    lines = _lines(store, run_id)
+    assert (lines["tool:charge#card:0"], lines["draft"]) == (0.05, 0.01)
+    _adds_up(store, run_id)
+    with Store(store, policy=None) as db:
+        traces = TraceLog(db).render(run_id)
+    assert "step tool:charge#card:0\n  try 1 (first): done $0.05" in traces
+
+
 def test_a_call_is_listed_before_the_next_start(tmp_path: Path, backend: str) -> None:
     store, run_id = store_case(tmp_path, backend, "early")
     _start(store, run_id)
