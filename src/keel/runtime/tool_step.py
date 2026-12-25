@@ -1352,7 +1352,10 @@ class _ToolBase:
         if (
             not isinstance(exc, BudgetExceeded)
             or state.parent
-            or (current is not None and current.run_id == state.run_id)
+            or (
+                current is not None
+                and (current.store, current.run_id) == (state.store, state.run_id)
+            )
         ):
             return
         db, run = state.db(), state.run_id
