@@ -2998,6 +2998,20 @@ def test_wrap_openai_hands_back_a_tool_call_that_is_no_function_call_and_pays_on
     assert _charged(store, "r") == [pytest.approx(_TURN_USD)]
 
 
+def test_a_custom_tool_call_from_a_dearer_model_is_charged_at_its_price(tmp_path: Path) -> None:
+    """The loop asks for ``GPT6_LUNA``, and the reply says that another model answered."""
+
+    store, dearer = str(tmp_path / "s.sqlite"), "gpt-6.2-sol"
+    sent: list[Any] = []
+    client = _openai_answering([{**_chat_body(tool_calls=[_CUSTOM]), "model": dearer}], sent, False)
+    for _ in range(2):
+        _loop(client, store, False)
+    assert len(sent) == 1
+    paid = cost_usd(dearer, 10, 5)
+    assert paid > _TURN_USD
+    assert _charged(store, "r") == [pytest.approx(paid)]
+
+
 @pytest.mark.parametrize("awaited", [False, True], ids=["sync", "async"])
 def test_a_loop_goes_on_after_a_custom_tool_call_and_replays(tmp_path: Path, awaited: bool) -> None:
     store = str(tmp_path / "s.sqlite")
