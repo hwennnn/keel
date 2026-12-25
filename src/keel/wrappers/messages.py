@@ -425,6 +425,8 @@ def _wrap(
     cls: type[DurableMessages],
     wrapper: str,
 ) -> DurableMessages:
+    if not run_id or not str(run_id).strip():
+        raise ValueError("wrap_messages needs a run_id. A restart has to find the same steps.")
     # The SDK client's keys: a provider can echo one in an error body, which Keel stores.
     # ``MessagesModel.complete`` reads them again at every call.
     remember_client_keys(client)

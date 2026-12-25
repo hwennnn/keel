@@ -153,6 +153,8 @@ def guard(
 
     if not callable(fn):
         raise ValueError(f"guarded_tool needs a function, not {fn!r}")
+    if approval is not None and (not isinstance(approval, str) or not approval.strip()):
+        raise ValueError("approval must be the approval's name, such as 'review'")
     step = durable_tool(fn, call_id=_call_id.get, approval=approval, **options)
 
     if inspect.iscoroutinefunction(fn):

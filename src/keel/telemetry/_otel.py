@@ -738,9 +738,13 @@ class _ToolScope(_Live):
 
 
 def _histogram(meter: Meter, name: str, unit: str, buckets: tuple[float, ...]) -> Any:
-    return meter.create_histogram(
-        name, unit=unit, explicit_bucket_boundaries_advisory=list(buckets)
-    )
+    try:
+        return meter.create_histogram(
+            name, unit=unit, explicit_bucket_boundaries_advisory=list(buckets)
+        )
+    except TypeError:
+        # An API older than the advisory parameter.
+        return meter.create_histogram(name, unit=unit)
 
 
 def _text(value: object) -> str:

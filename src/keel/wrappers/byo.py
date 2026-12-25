@@ -450,6 +450,7 @@ class DurableStep:
         The async wrappers await ``acreate`` instead.
         """
 
+        check_no_stream(self._wrapper, kwargs)
         return run_sync(self.acreate(**kwargs))
 
     def _response(self, completion: Completion, request: CompletionRequest) -> Any:
