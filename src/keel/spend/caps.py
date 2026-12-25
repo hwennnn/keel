@@ -14,12 +14,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, TypeVar
 
 from keel._clock import utcnow
 from keel._money import usd as usd
 from keel._units import MOST, PER_USD, Spent, cap_units, units
-from keel.errors import BudgetExceeded
+from keel.errors import BudgetExceeded, LeaseHeld
 from keel.store.identity import StoreName
 
 Window = Literal["lifetime", "day", "month"]
@@ -405,6 +405,9 @@ def account_cap_said(cap: float) -> tuple[str, str]:
     return source.name, f"{each} ({said})"
 
 
+_Stop = TypeVar("_Stop", bound=BudgetExceeded | LeaseHeld)
+
+
 @dataclass(frozen=True)
 class _RefusedCall:
     """The store and the run of the call a cap refused."""
@@ -413,28 +416,39 @@ class _RefusedCall:
     run_id: str
 
 
-def refused_for(
-    refused: BudgetExceeded, store: object, schema: str | None, run_id: str
-) -> BudgetExceeded:
-    """Note on ``refused`` that Keel refused a call of ``run_id`` in ``store``; return it."""
+def refused_for(refused: _Stop, store: object, schema: str | None, run_id: str) -> _Stop:
+    """Note on ``refused`` that Keel refused a call of ``run_id`` in ``store``, or found it
+    held; return it."""
 
     refused._keel_refused = _RefusedCall(StoreName.of(store, schema), run_id)
     return refused
 
 
-def is_cap_stop(exc: BaseException, store: object, schema: str | None, run_id: str) -> bool:
-    """True when ``exc`` is Keel's own refusal of a call of ``run_id`` in ``store``.
+def is_run_stop(exc: BaseException, store: object, schema: str | None, run_id: str) -> bool:
+    """True when ``exc`` is Keel's own refusal of a call of ``run_id`` in ``store``: a cap had no
+    room for it, or another call still holds its step.
 
     False for a ``BudgetExceeded`` the user's code made, for another run's or another store's,
     and for a stored one a replay raises again: none carries ``refused_for``'s note for this run.
     """
 
-    call = exc._keel_refused if isinstance(exc, BudgetExceeded) else None
+    call = exc._keel_refused if isinstance(exc, BudgetExceeded | LeaseHeld) else None
     return (
         isinstance(call, _RefusedCall)
         and call.run_id == run_id
         and call.where.same(StoreName.of(store, schema))
     )
+
+
+def inner_cap(exc: BaseException, cap: float | None) -> None:
+    """Note on a refusal that leaves a tool's function whether code inside it gave the cap.
+
+    ``cap`` is the run's, which ``tick`` reads before it calls the function. It never sees a
+    lower one that a call inside was given (its ``spend_cap=``, or a block of its own).
+    """
+
+    if isinstance(exc, BudgetExceeded) and exc.kind == "run" and exc.limit is not None:
+        exc._keel_own = exc._keel_own or exc.limit < (math.inf if cap is None else cap)
 
 
 def billed_past_cap(

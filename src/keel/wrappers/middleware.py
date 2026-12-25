@@ -306,14 +306,15 @@ class CapLayer:
         try:
             with naming_caps(self.cap_names, outer_wins=True):
                 return await self._charge(request, nxt)
-        except BudgetExceeded as refused:
+        except (BudgetExceeded, LeaseHeld) as refused:
             if self.policy is not None and self.policy.ledger and refused._keel_refused is not None:
                 # The spend is in a second database, and the call was still this run's.
                 given = self.store
                 store = given.path if isinstance(given, SpendLedger) else given
                 schema = given.schema if isinstance(given, SpendLedger) else self.schema
                 refused_for(refused, store, schema, self.run_id or "")
-                refused._keel_apart = True
+                if isinstance(refused, BudgetExceeded):
+                    refused._keel_apart = True
             raise
 
     async def _charge(self, request: CompletionRequest, nxt: Next) -> Completion:
@@ -1655,7 +1656,8 @@ def _live_hold(ledger: SpendLedger, run_id: str, step_key: str, lease_seconds: f
         expires = None if held is None else moment(held.lease_expires_at)
     except Exception:
         expires = None
-    return held_step(step_key, expires, lease_seconds)
+    error = held_step(step_key, expires, lease_seconds)
+    return refused_for(error, ledger.path, ledger.schema, run_id)
 
 
 def _already_charged(

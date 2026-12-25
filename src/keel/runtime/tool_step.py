@@ -137,11 +137,19 @@ from keel.runtime.tool_run import (
     RunScope,
     ToolRun,
     check_caps_outside,
+    open_block_of,
     run_scope,
     stopping,
     tool_run,
 )
-from keel.spend.caps import bind_tenant_cap, is_cap_stop, no_window, reset_tenant_cap
+from keel.spend.caps import (
+    bind_tenant_cap,
+    inner_cap,
+    is_run_stop,
+    no_window,
+    refused_for,
+    reset_tenant_cap,
+)
 from keel.spend.ledger import HoldLost
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, prefix_range
@@ -1138,20 +1146,29 @@ class _ToolBase:
 
     def _stops_the_run(self, state: ToolRun, exc: BaseException) -> bool:
         """True when ``exc``, raised by the function, stopped the run and not this tool: a wait
-        (``wait_for`` or ``wait_for_approval``), or a cap's refusal of a call of this run, made
-        by this function or by one beside it. The tool did not finish, and nothing is stored."""
+        (``wait_for`` or ``wait_for_approval``), a cap's refusal of a call of this run, made by
+        this function or by one beside it, a call of this run that another call still holds, as
+        one that was cancelled does until its lease ends, or a later start that took this run
+        over (``Fenced``). The tool did not finish, and nothing is stored."""
 
-        return isinstance(exc, RunSuspended) or is_cap_stop(
+        if isinstance(exc, Fenced):
+            lost = str(exc.args[0]) if exc.args else ""
+            return lost.startswith(f"{state.run_id}:") and " " not in lost
+        return isinstance(exc, RunSuspended) or is_run_stop(
             exc, state.store, state.schema, state.run_id
         )
 
     def _one_stop(self, state: ToolRun, exc: BaseException) -> BaseException:
-        """``exc``, or its first error when it is a group of nothing but stops of the run, as an
-        ``asyncio.TaskGroup`` raises: the run then reads and goes on as after a plain stop."""
+        """``exc``, or one error of it when it is a group of nothing but stops of the run, as an
+        ``asyncio.TaskGroup`` raises: the run then reads and goes on as after a plain stop. A
+        held call says the least about why the run stopped, so any other error comes first."""
 
         leaves = list(_leaves(exc)) if isinstance(exc, BaseExceptionGroup) else []
         if leaves and all(self._stops_the_run(state, leaf) for leaf in leaves):
-            return leaves[0]
+            exc = min(leaves, key=lambda leaf: isinstance(leaf, LeaseHeld | Fenced))
+        block = open_block_of(state.store, state.run_id)
+        if block is not None and is_run_stop(exc, state.store, state.schema, state.run_id):
+            inner_cap(exc, block.cap)
         return exc
 
     def _after_failure(self, state: ToolRun, key: str, entered: list[bool]) -> None:
@@ -1632,7 +1649,7 @@ class _ToolBase:
                 return _Hit(self._exhausted(state, key, digest, done))
             if not_before > retry_clock(policy).time():
                 if bill is None and step_is_held(state, key) and not draining():
-                    raise LeaseHeld(key)
+                    raise refused_for(LeaseHeld(key), state.store, state.schema, state.run_id)
                 if not wait_owned(policy, not_before, bill):
                     if _release_for_drain(state, key, bill):
                         raise Drained(state.run_id)
@@ -1662,7 +1679,7 @@ class _ToolBase:
                 return _Hit(self._exhausted(state, key, digest, done))
             if not_before > retry_clock(policy).time():
                 if bill is None and step_is_held(state, key) and not draining():
-                    raise LeaseHeld(key)
+                    raise refused_for(LeaseHeld(key), state.store, state.schema, state.run_id)
                 if not await wait_owned_async(policy, not_before, bill):
                     if await off_loop(_release_for_drain, state, key, bill):
                         raise Drained(state.run_id)

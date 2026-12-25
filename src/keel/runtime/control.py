@@ -1473,8 +1473,8 @@ def _cap_needs(cap: Mapping[str, Any]) -> dict[str, Any]:
     ``cap``, where ``failed_view`` does not show it and an earlier version does not read it.
 
     ``held`` is what the run's own calls held then, which a new start holds again. ``own`` says
-    that a tool's own ``spend_cap=`` refused the call. ``apart`` says
-    that the spend is in a second database.
+    that code inside a tool gave the cap, and that it is lower than the run's. ``apart`` says
+    that the spend is in a second database. ``keep_cap_stop`` adds ``inside``.
     """
 
     needs = {
@@ -1483,6 +1483,24 @@ def _cap_needs(cap: Mapping[str, Any]) -> dict[str, Any]:
         "apart": bool(cap.get("apart")),
     }
     return {name: value for name, value in needs.items() if value}
+
+
+@rerun
+def keep_cap_stop(store: str, run_id: str) -> None:
+    """Note on the run's cap stop that ``tick`` met the cap again only inside a tool.
+
+    The caps ``tick`` reads before it calls that tool had room, so it would call it on every
+    tick. With ``inside`` stored it does not, until a start by hand gets past the cap or stores
+    another reason. The reason the run stopped stays as it is.
+    """
+
+    key = f"{check_run_id(run_id)}:failed"
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
+        body = _row_body(row["result"]) if row is not None else None
+        if body is not None:
+            body["needs"] = {**(body.get("needs") or {}), "inside": True}
+            conn.execute("UPDATE idempotency SET result = ? WHERE key = ?", (json.dumps(body), key))
 
 
 def cap_needs(reader: Reader, run: str) -> dict[str, Any]:

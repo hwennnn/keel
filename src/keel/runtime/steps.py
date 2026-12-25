@@ -100,6 +100,7 @@ from keel.runtime.tool_hold import retry_clock
 from keel.runtime.tool_run import RunScope, ToolRun, tool_run
 from keel.runtime.tool_step import Retry, calling, current_step_key, in_tool_step
 from keel.runtime.waits import request_id, step_wait
+from keel.spend.caps import inner_cap
 from keel.spend.ledger import (
     HOLD_PROVIDER,
     HoldLost,
@@ -1472,6 +1473,8 @@ def _stopped_at(
     """
 
     exc.add_note(f"Keel: step {step.name!r} of run {run_id!r} raised this error.")
+    if isinstance(exc, BudgetExceeded):
+        inner_cap(exc, app.run_cap)
     if not isinstance(exc, _NOT_A_FAILURE):
         detail = _error_detail(app, exc)
         refused = exc._stop() if isinstance(exc, BudgetExceeded) else None

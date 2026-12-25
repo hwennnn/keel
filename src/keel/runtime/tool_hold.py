@@ -424,10 +424,8 @@ def reserve_tool(
         )
     except BaseException as exc:
         ledger.close()
-        if isinstance(exc, BudgetExceeded) and exc.kind == "run" and spend_cap is not None:
-            # Outside a block the run's own mark keeps this cap (``_give_cap``).
-            inside = state.parent or open_block_of(state.store, state.run_id) is not None
-            exc._keel_own = bool(inside) and exc.limit == spend_cap
+        if isinstance(exc, LeaseHeld):
+            refused_for(exc, state.store, state.schema, state.run_id)
         raise
 
 

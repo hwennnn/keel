@@ -66,6 +66,9 @@ class Probe:
     passed: bool = False
 
 
+_NOTHING = "Nothing was started or charged."
+# What ``tick`` says instead when a block inside a tool checks the caps again.
+_INSIDE = "The code before this check ran again, and the call was not made."
 _UNSEEN = (
     " Code inside a tool sets that cap, and tick does not see it change there: raise it, then "
     "start the run yourself."
@@ -77,6 +80,8 @@ _PROBED: ContextVar[Probe | None] = ContextVar("keel_cap_probe", default=None)
 
 class StillOverCap(BudgetExceeded):
     """The cap that stopped the run still has no room for its next call. Nothing was changed."""
+
+    _keel_gate = True
 
 
 def stopped_by_provider_cap(failed: FailedView | None) -> bool:
@@ -186,18 +191,28 @@ def _check(
         refused = failed.get("cap") or {}
         in_step = failed["step"] is not None  # A ``run()`` has no cap for a tool outside it.
         no_cap = refused.get("kind") == "run" and refused.get("limit") is None
+        said = _INSIDE if probe.passed else _NOTHING
+        if needs.get("inside") and not probe.passed:
+            probe.refused = f"{failed['message']}. {_NOTHING}{_UNSEEN}"
+            raise StillOverCap(probe.refused)
         if no_cap and (in_step or run_cap is None):
-            probe.refused = f"{failed['message']} Nothing was started or charged."
+            probe.refused = f"{failed['message']} {said}"
             probe.refused += _UNSEEN if in_step or outside else ""
             raise StillOverCap(probe.refused)
         if needs.get("apart") and ledger:
             spend = opened.enter_context(open_readonly(ledger, schema=schema))
+        if not probe.passed and _is_held(reader, run_id):
+            probe.refused = (
+                f"a call of run {run_id} is held by another process, or by one that stopped "
+                f"less than a lease ago. {_NOTHING} The next tick after the lease ends goes on."
+            )
+            raise StillOverCap(probe.refused)
         beside = sum(
             cost for key, cost in needs.get("held") or () if _held_again(reader, spend, key)
         )
         if needs.get("own"):
-            # The tool's own cap is in its code, which tick has not run: only its last value
-            # is known, and the run's cap does not raise it.
+            # The cap is in the code of a tool, which tick has not run: only its last value is
+            # known, and the run's cap does not raise it.
             run_cap = min(math.inf if run_cap is None else run_cap, float(refused["limit"] or 0))
         caps: tuple[tuple[str, float | None, Callable[[str | None], Spent]], ...] = (
             ("the account", account_cap, lambda since: _account_spend(spend, since)),
@@ -227,8 +242,8 @@ def _check(
                     probe.refused = (
                         f"run {run_id} is still stopped by a spend cap: {holder} has spent "
                         f"{usd(spent)}{asks} against a cap of {usd(float(cap))}{words}. "
-                        "Nothing was started or charged. Raise the cap where the task sets "
-                        "it, or start the run again yourself."
+                        f"{said} Raise the cap where the task sets it, or start the run "
+                        "again yourself."
                     )
                     if (outside or needs.get("own")) and holder == f"run {run_id}":
                         probe.refused += _UNSEEN
@@ -251,6 +266,19 @@ def _held_again(reader: ReadStore, spend: ReadStore, key: str) -> bool:
     if row is not None and row["status"] != "released":
         return False
     return completed_result(reader.fetchone(COMPLETED, (key,))) is None
+
+
+def _is_held(reader: ReadStore, run_id: str) -> bool:
+    """Whether a call of the run holds its step now, as one that was cancelled beside the refused
+    one does until its lease ends. A start before that calls the tool around it for nothing."""
+
+    expired, clock = expired_reservation("?")
+    row = reader.fetchone(
+        "SELECT 1 AS held FROM spend WHERE run_id = ? AND status = 'reserved' "
+        f"AND lease_expires_at IS NOT NULL AND NOT ({expired}) LIMIT 1",
+        (run_id, *clock),
+    )
+    return row is not None
 
 
 def _is_full(spent: Spent, cap: float) -> bool:

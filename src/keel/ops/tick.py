@@ -328,7 +328,9 @@ def _start_ready(
                     raise
                 except BudgetExceeded as over:
                     if probe.refused:
-                        return Ticked(run_id, name, "skipped", probe.refused)
+                        # ``passed``: a block inside a tool refused it, so code did run.
+                        word = "failed" if probe.passed else "skipped"
+                        return Ticked(run_id, name, word, probe.refused)
                     # It went on and a cap stopped it again: ``failed``, as its status reads,
                     # not an error, so a cron ``tick`` does not exit 1 for it.
                     return Ticked(run_id, name, "failed", _over_again(over))

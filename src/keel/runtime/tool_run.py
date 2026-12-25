@@ -34,6 +34,7 @@ from keel.errors import (
 from keel.policy import Policy, unsafe_tenant_id
 from keel.runtime.control import (
     close_block,
+    keep_cap_stop,
     mark_done,
     mark_failed,
     mark_queued,
@@ -189,6 +190,8 @@ class ToolRun:
         # again before anything is sent, stored or billed (``stopping``).
         self.stopped: BaseException | None = None
         self._block = held
+        # The run cap the ``with`` block was given.
+        self.cap: float | None = None
         # The cap stop an earlier start left on the run, as the ``with`` block found it.
         self.old_stop: OldStop | None = None
         # The run's cap stop as this tool's last call found it (``ensure_running``).
@@ -374,7 +377,7 @@ class ToolRunScope:
         self._tool_token = tool_run.set(self._tool_held)
         begin_work()
         try:
-            cap = getattr(self, "_tool_spend_cap", None)
+            cap = self._tool_held.cap = getattr(self, "_tool_spend_cap", None)
             # Only under ``tick``, for a run a spend cap stopped: while the caps this start
             # passed still leave no room, the block does not open (``cap_gate``).
             _check_caps(self._tool_store, self._tool_run_id, cap, scope)
@@ -552,12 +555,16 @@ def _remember_failure(
     A ``BudgetExceeded`` names the cap and the amounts, and a ``LoopLimit`` the limit and the
     count, in words Keel wrote; the tenant's
     secrets and the provider keys are redacted from it first. A ``StepMismatch`` that called
-    nothing leaves a run that had finished ``done`` (``refuse_on_done_run``). Any other error
+    nothing leaves a run that had finished ``done`` (``refuse_on_done_run``). ``tick``'s own
+    refusal leaves the one that stopped the run (``keep_cap_stop``). Any other error
     keeps its text to itself: the block's own code raised it, and its message can hold
     anything. A store error must not replace the caller's exception.
     """
 
     try:
+        if isinstance(exc, BudgetExceeded) and exc._keel_gate:
+            keep_cap_stop(store, run_id)
+            return
         message = None
         if isinstance(exc, (BudgetExceeded, LoopLimit, StepMismatch)):
             said = exc._reason() if isinstance(exc, BudgetExceeded) else str(exc)

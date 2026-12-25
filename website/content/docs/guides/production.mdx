@@ -122,7 +122,8 @@ A wrapped or SDK run takes its spend cap from your code on each start. `tick` sk
 **After a cap stop, `tick` waits until the call can fit.** It adds up what is spent, what the refused call asks for and what the tools around that call hold while they run. If that is over the cap, it prints `skipped` with the reason, and runs none of your tools. So no tool repeats anything while there is no room, however often `tick` runs.
 
 - **When there is room, a tool that the cap stopped runs again from its first line.** The calls inside it that finished replay. Give the tool a `reconcile`, which Keel asks first, or put what must not happen twice in a `durable_tool` of its own.
-- **Some caps `tick` cannot see:** the `spend_cap=` of a tool inside another tool, and a block that opens inside a tool. Raise the cap, then start the run yourself. The reason says so.
+- **Some caps `tick` cannot see:** one that code inside a tool sets and that is lower than the run's, such as the `spend_cap=` of a tool inside another tool, or a block that opens inside a tool. Raise the cap, then start the run yourself. The reason says so.
+- **`tick` also waits for a call that is still held.** When a cap refuses one of several calls side by side, another one can be cancelled in the middle and keep its hold until its lease ends. `tick` prints `skipped` until then. If you start the run yourself in that time, you get `LeaseHeld`: start it again after the lease.
 - **A start by hand always runs,** whether the call fits or not.
 
 ## Know that tick runs

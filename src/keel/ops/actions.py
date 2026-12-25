@@ -252,7 +252,7 @@ def _mark_retry(
             "VALUES (?, '', 'completed', ?, ?)",
             (key, json.dumps(mark), mark["at"]),
         )
-        append_action(db, run, "retry", who, note, name, conn=conn, was=was)
+        append_action(db, run, "retry", who, note, name, conn=conn, was=was, only=others)
     return mark
 
 
@@ -700,6 +700,7 @@ def append_action(
     *,
     conn: Conn | None = None,
     was: dict[str, Any] | None = None,
+    only: list[str] | None = None,
 ) -> None:
     now = db.clock()
     body: dict[str, Any] = {
@@ -712,6 +713,9 @@ def append_action(
     if was is not None:
         # A retry keeps why the run had stopped: the rows that said so are dropped with it.
         body["was"] = was
+    if only is not None:
+        # The steps it names besides ``step``: they run again, and their results are dropped.
+        body["only"] = only
     EventLog(db).append(
         Event(
             event_id=f"{run}:operator:{action}:{now.isoformat()}:{uuid.uuid4().hex[:8]}",

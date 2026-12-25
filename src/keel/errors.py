@@ -172,6 +172,8 @@ class LeaseHeld(KeelError):
     key: str | None = None
     expires_at: datetime | None = None
     retryable = True
+    # The run whose call Keel found held (``keel.spend.caps.refused_for``), or None.
+    _keel_refused: Any = None
 
 
 class Fenced(KeelError):
@@ -559,8 +561,12 @@ class BudgetExceeded(KeelError, RuntimeError):
     _keel_refused: Any = None
     # What the run's own calls held when Keel refused this one: ``(step key, dollars)`` each.
     _keel_held: tuple[tuple[str, float], ...] = ()
-    # True when a tool's own ``spend_cap=`` refused it, inside a block or a ``run()`` step.
+    # True when code inside a tool or a ``run()`` step gave the cap that refused it, and that cap
+    # is lower than the run's.
     _keel_own: bool = False
+    # True for the refusal of ``tick``'s own check (``StillOverCap``). It is never the reason a
+    # run stopped: the refusal that is stored already stays.
+    _keel_gate: bool = False
     # True when the spend that was too much is in a second database (``Policy.ledger``).
     _keel_apart: bool = False
     # Set on one a tool replays as its stored outcome: why it stands, and what to do.
