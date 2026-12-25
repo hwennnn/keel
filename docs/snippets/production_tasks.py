@@ -42,15 +42,9 @@ def _keel(*args: str, show: bool = True) -> None:
         print(done.stdout + done.stderr, end="")
 
 
-def _request(store: str, run_id: str) -> str:
-    """The id of the request ``run_id`` waits on, as `keel runs show` prints it."""
-
+if __name__ == "__main__":
     from keel import pending_approvals
 
-    return pending_approvals(store, run_id)[0]["request"]
-
-
-if __name__ == "__main__":
     app = ("--app", "production_tasks:TASKS", "--store", "agent.sqlite")
     print("::part tick")
     # the table list changes by release
@@ -64,7 +58,8 @@ if __name__ == "__main__":
         "--input",
         '{"contact": "ana"}',
     )
-    asked = _request("agent.sqlite", "email-ana")  # the id the start printed
+    # the id the start printed
+    asked = pending_approvals("agent.sqlite", "email-ana")[0]["request"]
     _keel(
         "runs",
         "approve",

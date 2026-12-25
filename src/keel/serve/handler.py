@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from email.message import Message
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 from urllib.parse import parse_qs, unquote, urlparse
 
 from keel.api import RunResult
@@ -97,9 +97,9 @@ from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained, drain_seconds, draining, grace_expired
 from keel.runtime.keys import check_name, check_run_id, refuse_dots
 from keel.runtime.permissions import resolve_tenant_cap
-from keel.runtime.queue import enqueue, job_view
+from keel.runtime.queue import enqueue, job_view, queued_in
 from keel.runtime.run import App
-from keel.runtime.tasks import Task, call_task, result_body
+from keel.runtime.tasks import Call, Task, call_task, result_body
 from keel.serve.options import ServeError, log_internal, log_store_error
 from keel.serve.page import (
     LIST_LIMIT,
@@ -118,6 +118,7 @@ from keel.store.catalog import NoCatalog, SchemaMismatch
 from keel.store.dialect import is_postgres, missing_relation, store_failure
 from keel.store.names import SqliteRefused
 from keel.store.readonly import ReadStore, open_readonly
+from keel.store.renewal import lock_busy
 
 if TYPE_CHECKING:
     from keel.serve.app import Service
@@ -378,7 +379,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 slot = True
             try:
-                result = call_task(task, service._call(call.run_id, call.payload, call.tenant))
+                result = _in_parent(task, service._call(call.run_id, call.payload, call.tenant))
             except _RUN_ERRORS as exc:
                 raise _run_error(exc, task, service, call.run_id) from None
             except Drained:
@@ -386,7 +387,12 @@ class Handler(BaseHTTPRequestHandler):
                 drained = True
             except Exception as exc:
                 # The type and traceback stay on stderr; the body says where to look.
-                log_internal(exc, service.store, service.tenant_of(task, call.run_id))
+                log_internal(
+                    exc,
+                    service.store,
+                    service.tenant_of(task, call.run_id),
+                    run_id=call.run_id,
+                )
                 crashed = True
                 down = _store_down(exc)
         finally:
@@ -416,7 +422,8 @@ class Handler(BaseHTTPRequestHandler):
         service = self.service
         # A worker here may run it now. The same body again is accepted then too, so a client
         # that posts its request once more, after a timeout, is not answered with an error:
-        # the job is kept (``again``) and the run is started once more after this start.
+        # the job is kept (``again``) and the run is started once more after this start. So it
+        # is for a start that ended here while its job could not be dropped.
         held = service._held(call.run_id)
         try:
             outcome = enqueue(
@@ -427,7 +434,7 @@ class Handler(BaseHTTPRequestHandler):
                 schema=service.schema,
                 limit=service.queue_size,
                 tenant=call.tenant,
-                again=held,
+                again=held or service.ended(call.run_id),
             )
         except InputMismatch as exc:
             raise _run_error(exc, service.tasks.get(call.task), service, call.run_id) from exc
@@ -594,7 +601,11 @@ class Handler(BaseHTTPRequestHandler):
         # so a run not held here whose job is still queued has not been started by this
         # server since.
         held = service._held(run_id)
-        self._json(200, dict(run_view(service.store, run_id, schema=service.schema, held=held)))
+        body = dict(run_view(service.store, run_id, schema=service.schema, held=held))
+        wait = service.store_wait(run_id) if body["status"] == "queued" else None
+        if wait is not None:
+            body["store_wait"] = {"why": _wait_words(wait[0]), "next_try": wait[1].isoformat()}
+        self._json(200, body)
 
     def _page(self, run_id: str | None = None) -> None:
         """The dashboard: the run list from ``?offset=``, and the graph of one run.
@@ -616,6 +627,16 @@ class Handler(BaseHTTPRequestHandler):
                 tuple(run_lines(reader, ids[offset : offset + RunPage.limit])), len(ids), offset
             )
             missing = run_id is not None and not run_known(reader, run_id)
+            idle = run_id is not None and not service._held(run_id)
+            wait = service.store_wait(run_id) if run_id is not None and idle else None
+            queued = ""
+            if missing and any(job.run_id == run_id for job in queued_in(reader)):
+                queued = "This run was accepted and is queued. No step of it has run yet."
+            elif not missing and wait is not None:
+                queued = "This run is queued to be started."
+            if queued and wait is not None:
+                at = wait[1].strftime("%H:%M:%S")
+                queued += f" It waits because {_wait_words(wait[0])}. Next try at {at} UTC."
             pruned = pruned_at(reader, run_id) if run_id is not None and missing else None
             shown = run_id if run_id is not None else (ids[0] if ids else None)
             graph = None if shown is None or missing else load_graph(reader, shown)
@@ -630,9 +651,15 @@ class Handler(BaseHTTPRequestHandler):
                 # The run went, or never was more than a row: the page shows what is left.
                 report = None
         page = render_page(
-            runs, graph, missing=missing, pruned=pruned, report=report, **(seen or {})
+            runs,
+            graph,
+            missing=missing,
+            pruned=pruned,
+            queued=queued,
+            report=report,
+            **(seen or {}),
         )
-        self._html(page, found=not missing)
+        self._html(page, found=not missing or bool(queued))
 
     def _overview(self) -> None:
         """``GET /`` and ``GET /ui``: counts by status, approvals owed, spend per tenant, and
@@ -1028,6 +1055,16 @@ _NO_STORE_YET = "No store yet: the first run creates it."
 
 # Seconds a client waits before it asks again after a store failure.
 _STORE_RETRY_AFTER = 5
+
+
+def _wait_words(exc: BaseException) -> str:
+    """Why a queued run waits for the store, with nothing of where the store is."""
+
+    what = "is locked by another connection" if lock_busy(exc) else "could not be read or written"
+    cause = exc.__cause__
+    if cause is not None and lock_busy(cause):
+        what = "is locked by another connection"
+    return f"the store {what} ({type(exc).__name__}; the server log has the details)"
 
 
 def _store_down(exc: BaseException) -> dict[str, str] | None:
@@ -1619,6 +1656,45 @@ def _client_gone(exc: BaseException) -> bool:
     if isinstance(exc, (ConnectionError, TimeoutError, BrokenPipeError)):
         return True
     return isinstance(exc, OSError) and exc.errno in _DISCONNECT_ERRNOS
+
+
+def _in_parent(task: Task, call: Call) -> RunResult:
+    """``call_task``, which only this process comes back from.
+
+    A child ``os.fork`` made inside the task has a copy of the client's connection. Above here
+    it would answer the client before its parent does, and close the connection. So it ends
+    here: nothing but this server is above the task. It logs why, and touches no lock.
+    """
+
+    parent = os.getpid()
+    try:
+        result = call_task(task, call)
+    except BaseException as exc:
+        if os.getpid() != parent:
+            _end_child(exc)
+        raise
+    if os.getpid() != parent:
+        _end_child(None)
+    return result
+
+
+def _end_child(exc: BaseException | None) -> NoReturn:
+    code: object = 1
+    try:
+        if isinstance(exc, SystemExit):
+            code = exc.code or 0
+        else:
+            came = f"raised {type(exc).__name__}" if exc is not None else "returned"
+            os.write(2, _CHILD_ENDED.format(came=came).encode())
+    finally:
+        os._exit(code if isinstance(code, int) else 1)
+
+
+_CHILD_ENDED = (
+    "keel serve: a process forked inside a task {came} there and was ended. The run and the "
+    "reply are its parent's. End the child inside the task, with os._exit(), or start it with "
+    'multiprocessing\'s "spawn" or "forkserver" method.\n'
+)
 
 
 def bind(

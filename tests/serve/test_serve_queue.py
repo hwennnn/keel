@@ -1419,7 +1419,7 @@ def _run_here(service: Service, job: Job) -> None:
     service._run_job(job)
 
 
-def test_a_failed_drop_keeps_the_job_and_the_next_start_drops_it(
+def test_a_failed_drop_keeps_the_job_and_the_next_turn_only_drops_it(
     tmp_path: Path, monkeypatch
 ) -> None:
     ran: list[str] = []
@@ -1446,7 +1446,7 @@ def test_a_failed_drop_keeps_the_job_and_the_next_start_drops_it(
     assert job_view(service.store, "r1") is not None
     assert not service._held("r1")
     _run_here(service, job)
-    assert ran == ["r1", "r1"]
+    assert ran == ["r1"]
     assert job_view(service.store, "r1") is None
 
 

@@ -165,7 +165,6 @@ def build_tools(world: World) -> list[FunctionTool]:
         world.add("calls", {"tool": "export_contacts"})
         return "exported"
 
-    # region tools
     lease = float(os.environ.get("KEEL_EMAIL_LEASE", "30"))
     return [
         guarded_tool(read_contact, system="crm", access="read"),
@@ -187,7 +186,6 @@ def build_tools(world: World) -> list[FunctionTool]:
         # On the agent, but not on the allow list below.
         guarded_tool(export_contacts, system="warehouse", access="write"),
     ]
-    # endregion
 
 
 # ----------------------------------------------------------------------------------
@@ -270,7 +268,6 @@ def _tools_called(items: Any) -> set[str]:
 # The run.
 # ----------------------------------------------------------------------------------
 
-# region run
 # What the tenant's agents may touch. ``warehouse`` is not here.
 ALLOWED = frozenset({"crm", "inbox:read", "search:read", "mail:write"})
 
@@ -313,9 +310,6 @@ async def run_email(
         )
         result = await run_agent(agent, f"Follow up with contact {CONTACT}.")
     return str(result.final_output)
-
-
-# endregion
 
 
 def main(argv: list[str] | None = None) -> int:

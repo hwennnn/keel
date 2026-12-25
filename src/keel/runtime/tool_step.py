@@ -2175,7 +2175,7 @@ def _kept_refusal(state: ToolRun, key: str, saved: Stored) -> str:
     """What to do about a cap's refusal that is stored as the outcome of the tool at ``key``.
 
     A refusal of the tool's own run stores nothing now (``_stops_the_run``). A stored one is
-    from Keel 0.4.1 or earlier, from another run or store, or the user's own. None of them says
+    from Keel 0.4.2 or earlier, from another run or store, or the user's own. None of them says
     that the function can run again without repeating what it did.
     """
 
@@ -2187,7 +2187,7 @@ def _kept_refusal(state: ToolRun, key: str, saved: Stored) -> str:
         also, them = f", only={json.dumps(same)}", "each of these tools"
     return (
         f"This refusal is stored as the outcome of {tail}, so a higher cap does not change it. "
-        "Keel 0.4.1 or earlier stored it, or it came from another run, another store or your own "
+        "Keel 0.4.2 or earlier stored it, or it came from another run, another store or your own "
         "code. The tool is not called again, because it may have acted before the refusal. Start "
         f'a new run id, or call retry_from(store, run_id, "{step}"{also}, by=...) if it is safe '
         f"to call {them} again."

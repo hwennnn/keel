@@ -28,9 +28,6 @@ from keel.store.db import Store
 DAY = 24 * 3600
 CALL_COST = 0.02  # what one call of the drafting model costs
 
-# Who reviews each tenant's emails.
-REVIEWERS = {"north": "sam", "south": "lee", "trial": "kim"}
-
 # The mock CRM, inbox, search and mail. ``follow_up`` points it at the run's store.
 SYSTEMS = Systems.beside("agent.sqlite")
 
@@ -129,7 +126,7 @@ POLICY = Policy.from_file(POLICY_FILE)
 
 
 def follow_up(
-    contact: str | None,
+    contact: str,
     store: str | Path = "agent.sqlite",
     *,
     run_id: str | None = None,
@@ -153,9 +150,8 @@ def follow_up(
         call_cost=CALL_COST,
         store=str(store),
         run_id=run_id or f"email-{contact}",
-        # None goes on with a stored run
-        input={"contact": contact} if contact else None,
-        tenant_id=tenant or CONTACTS[contact or ""]["tenant"],
+        input={"contact": contact},
+        tenant_id=tenant or CONTACTS[contact]["tenant"],
         policy=POLICY,
         lease_seconds=lease_seconds,
     )
@@ -164,21 +160,17 @@ def follow_up(
 # endregion
 
 
-def email_task() -> TaskFn:
+def follow_up_task(call: Call) -> RunResult:
     """The task ``keel serve`` runs, with ``{"contact": "ana"}`` as the input."""
 
-    def execute(call: Call) -> RunResult:
-        contact = call.input.get("contact")
-        return follow_up(
-            str(contact) if contact else None,
-            call.store,
-            run_id=call.run_id,
-            tenant=call.tenant,  # a run that goes on keeps its first tenant
-            lease_seconds=call.lease_seconds,
-        )
-
-    return execute
+    return follow_up(
+        call.input["contact"],  # stored with the run; a later start may omit it
+        call.store,
+        run_id=call.run_id,
+        tenant=call.tenant,  # a run that goes on keeps its first tenant
+        lease_seconds=call.lease_seconds,
+    )
 
 
 # ``keel serve --app examples.email_agent:TASKS``
-TASKS: dict[str, TaskFn] = {"follow_up": email_task()}
+TASKS: dict[str, TaskFn] = {"follow_up": follow_up_task}
