@@ -162,6 +162,15 @@ def output(name: str) -> subprocess.CompletedProcess[str]:
     return done
 
 
+def _tried(name: str) -> subprocess.CompletedProcess[str]:
+    """``output(name)``, with one that hangs told as a failure, so the others are written."""
+
+    try:
+        return output(name)
+    except subprocess.TimeoutExpired as err:
+        return subprocess.CompletedProcess(err.cmd, 124, "", f"{err}\n")
+
+
 def outputs() -> dict[str, subprocess.CompletedProcess[str]]:
     """Each output name and the process that produced it."""
 
@@ -214,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         todo.append(name)
     with ThreadPoolExecutor(WORKERS) as pool:
-        finished = list(zip(todo, pool.map(output, todo), strict=True))
+        finished = list(zip(todo, pool.map(_tried, todo), strict=True))
     for name, done in finished:
         if done.returncode:
             failed = True

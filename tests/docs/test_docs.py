@@ -637,6 +637,7 @@ def test_the_generator_rewrites_only_an_output_that_says_something_else(
 
     printed = {
         "same": "approved 2026-12-24 09:15 UTC request aaaaaaaaaaaa\n",
+        "stuck": None,
         "changed": "approved 2026-12-24 09:15 UTC by kim\n",
         "new": "hello\n",
     }
@@ -649,13 +650,18 @@ def test_the_generator_rewrites_only_an_output_that_says_something_else(
     monkeypatch.setattr(gen_snippet_outputs, "ROOT", tmp_path)
     monkeypatch.setattr(gen_snippet_outputs, "SNIPPETS", tmp_path)
     monkeypatch.setattr(gen_snippet_outputs, "names", lambda: list(printed))
-    monkeypatch.setattr(
-        gen_snippet_outputs,
-        "output",
-        lambda name: subprocess.CompletedProcess([], 0, printed[name], ""),
-    )
-    assert gen_snippet_outputs.main([]) == 0
-    assert capsys.readouterr().out.split() == ["changed.out", "new.out"]
+
+    def output(name: str) -> subprocess.CompletedProcess[str]:
+        if printed[name] is None:
+            raise subprocess.TimeoutExpired("snippet", 120)
+        return subprocess.CompletedProcess([], 0, printed[name], "")
+
+    monkeypatch.setattr(gen_snippet_outputs, "output", output)
+    # One that hangs is named and fails the command; the others are written all the same.
+    assert gen_snippet_outputs.main([]) == 1
+    shown = capsys.readouterr()
+    assert shown.out.split() == ["changed.out", "new.out"]
+    assert "stuck: exit 124" in shown.err and "timed out after 120 seconds" in shown.err
     assert (tmp_path / "same.out").read_text(encoding="utf-8") == committed["same.out"]
     assert (tmp_path / "changed.out").read_text(encoding="utf-8") == printed["changed"]
 
