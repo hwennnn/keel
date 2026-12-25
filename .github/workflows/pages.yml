@@ -1,7 +1,7 @@
 name: pages
 
 # Runs the tests that read a page, a picture or a workflow file, when one of those changes:
-# one job of a few minutes, not ci.yml's six. A change to the code runs ci.yml, whose jobs
+# two short shards, not the whole of ci.yml. A change to the code runs ci.yml, whose jobs
 # hold these tests too. tests/docs/test_docs.py fails when a test file that names a page is
 # not in the command below. The agent SDKs are installed so that no page's test skips.
 on:
@@ -35,6 +35,10 @@ jobs:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,8 +61,11 @@ jobs:
           tests/run/test_run_api.py
           tests/serve/test_store_faults.py
           tests/tools/test_approvals.py
+        env:
+          KEEL_TEST_SHARD: ${{ matrix.shard }}
       # PyPI shows PACKAGE.md: its program and the documented ones run from an installed wheel.
       - name: Packaging
+        if: matrix.shard == '2/2'
         run: pytest -m packaging
         env:
           KEEL_TEST_PACKAGING: "1"

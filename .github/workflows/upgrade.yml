@@ -1,7 +1,7 @@
 name: upgrade
 
 # Continues stores written by the released versions of Keel, installed from PyPI, with this
-# checkout's code: one job, a few minutes, on SQLite and Postgres. It runs only when the store,
+# checkout's code, on SQLite and Postgres, in four shards. It runs only when the store,
 # the test or the dependencies change, so it has a workflow of its own: ci.yml's jobs share
 # one path list. The manual trigger is for the release checklist, docs/RELEASING.md.
 on:
@@ -34,18 +34,10 @@ jobs:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,9 +50,18 @@ jobs:
         run: |
           pip install uv
           uv pip install --system -e ".[dev,postgres,openai]"
-      # Each worker installs the released versions it needs, a few seconds each.
+      # The runner has Postgres 16. Kept in memory and told not to wait for a disk, it is ready in
+      # three seconds; a service container takes 13.
+      - name: Postgres 16
+        run: |
+          bin=/usr/lib/postgresql/16/bin
+          "$bin/initdb" -D /dev/shm/pg -U postgres --auth=trust --locale=en_US.UTF-8 > /dev/null
+          "$bin/pg_ctl" -D /dev/shm/pg -w -l /tmp/pg.log -o "-c unix_socket_directories=/tmp \
+            -c fsync=off -c synchronous_commit=off -c full_page_writes=off" start
+      # Each worker installs the released versions it needs, a second or two each.
       - name: Test
         run: pytest -n 4 --dist worksteal -m upgrade tests/upgrade
         env:
+          KEEL_TEST_SHARD: ${{ matrix.shard }}
           KEEL_TEST_UPGRADE: "1"
           KEEL_TEST_POSTGRES: postgresql://postgres@localhost:5432/postgres

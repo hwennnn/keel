@@ -1,17 +1,16 @@
 name: ci
 
-# Five jobs. lint runs ruff and mypy once, in half a minute; the others wait for it, so a lint
-# failure costs one short job. postgres runs the suite on Python 3.12, on SQLite and Postgres
-# together. test runs it on SQLite on the other versions the classifiers in pyproject.toml
-# claim: on a pull request the newest one, on main all of them, and a release needs the run on
-# main. oldest looks for what only 3.11 shows: on a pull request it imports the whole suite
-# there and runs the tests of the examples and the docs. adapters installs the three agent
-# SDKs, type-checks and tests keel.integrations, and runs the tests elsewhere in the suite
-# that skip without an SDK.
+# The goal is two minutes from a push to the last green check of a pull request. So no job
+# waits for another, and the suite is cut into shards that take the same time each
+# (KEEL_TEST_SHARD, tests/shards.py). uv installs in a second or two what pip takes 10 to 20 for.
 #
-# test and postgres are split into shards (KEEL_TEST_SHARD, tests/conftest.py): the tests keep
-# every core busy, so only more machines make them end sooner. uv installs in a second or two
-# what pip takes 10 to 20 for, without a cache.
+# lint runs ruff and mypy. postgres runs the suite on SQLite and Postgres together. test runs it
+# on SQLite on the other versions the classifiers in pyproject.toml claim, on main only, and a
+# release needs the run on main. once has the wheel's tests and the run with inherited contexts.
+# oldest looks for what only 3.11 shows: on a pull request it imports the whole suite there and
+# runs the tests of the examples and the docs. adapters installs the three agent SDKs,
+# type-checks and tests keel.integrations, and runs the tests elsewhere in the suite that skip
+# without an SDK.
 #
 # A pull request runs once per head, not once for the push and again for
 # the PR. A newer head on the same PR cancels the older run. Every commit
@@ -78,18 +77,58 @@ jobs:
       - name: Types
         run: mypy
 
-  test:
-    needs: lint
+  # The suite, on SQLite and Postgres together: on the newest Python for a pull request, and on
+  # 3.12 on main, where the test job has the other versions. One shard's failure does not
+  # cancel the others: each reports its own. The times of the tests are printed, for
+  # scripts/test_seconds.py.
+  postgres:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # The versions the classifiers claim, less the postgres job's. tests/docs/test_docs.py
-    # compares the lists. One job's failure does not cancel the others: each reports its own.
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.14"]' || '["3.11", "3.13", "3.14"]') }}
-        shard: ["1/2", "2/2"]
+        shard: ["1/14", "2/14", "3/14", "4/14", "5/14", "6/14", "7/14", "8/14", "9/14", "10/14", "11/14", "12/14", "13/14", "14/14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ github.event_name == 'pull_request' && '3.14' || '3.12' }}
+      # The anthropic and openai extras are the provider SDKs. Nothing in the package imports
+      # them; tests/money/test_provider_calls.py reads real SDK response objects and skips without them.
+      - name: Install
+        run: |
+          pip install uv
+          uv pip install --system -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
+      # The runner has Postgres 16. Kept in memory and told not to wait for a disk, it is ready in
+      # three seconds; a service container takes 13.
+      - name: Postgres 16
+        run: |
+          bin=/usr/lib/postgresql/16/bin
+          "$bin/initdb" -D /dev/shm/pg -U postgres --auth=trust --locale=en_US.UTF-8 > /dev/null
+          "$bin/pg_ctl" -D /dev/shm/pg -w -l /tmp/pg.log -o "-c unix_socket_directories=/tmp \
+            -c fsync=off -c synchronous_commit=off -c full_page_writes=off" start
+      # Four workers, on a runner with four cores. worksteal hands a worker that ran out of
+      # tests the ones queued behind another's slow test.
+      - name: Test
+        run: pytest -n 4 --dist worksteal --durations=0 --durations-min=0.1
+        env:
+          KEEL_TEST_SHARD: ${{ matrix.shard }}
+          KEEL_TEST_POSTGRES: postgresql://postgres@localhost:5432/postgres
+
+  # The other versions the classifiers claim, on SQLite, on main only: a pull request has the
+  # suite on the newest and the oldest job. tests/docs/test_docs.py compares the lists.
+  test:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13", "3.14"]
+        shard: ["1/3", "2/3", "3/3"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,30 +136,44 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      # The anthropic and openai extras are the provider SDKs. Nothing in the package imports
-      # them; tests/money/test_provider_calls.py reads real SDK response objects and skips without them.
       - name: Install
         run: |
           pip install uv
           uv pip install --system -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
-      # Four workers, on a runner with four cores. worksteal hands a worker that ran out of
-      # tests the ones queued behind another's slow test. The slowest 15 tests are printed, so
-      # a test that grows slow shows up in the log of the run that added it.
       - name: Test
-        run: pytest -n 4 --dist worksteal --durations=15
+        run: pytest -n 4 --dist worksteal --durations=0 --durations-min=0.1
         env:
           KEEL_TEST_SHARD: ${{ matrix.shard }}
+
+  # What needs a run of its own.
+  once:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install
+        run: |
+          pip install uv
+          uv pip install --system -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
+      - name: Packaging
+        run: pytest -m packaging
+        env:
+          KEEL_TEST_PACKAGING: "1"
       # 3.14 can start a thread with the context of the thread that started it. Model steps
       # that call live_complete from their own threads must still be charged to their step.
       - name: Threads inherit the context
-        if: matrix.python == '3.14' && matrix.shard == '1/2'
         run: python -X thread_inherit_context=1 -m pytest tests/money/test_provider_calls.py
 
   # main runs the whole suite on 3.11, so this job runs on a pull request only. mypy checks
   # src/ for 3.11; nothing else on a pull request would see a newer name in a test, an example
   # or a snippet.
   oldest:
-    needs: lint
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -144,51 +197,7 @@ jobs:
       - name: Examples and docs
         run: pytest -n 4 --dist worksteal tests/examples tests/docs
 
-  postgres:
-    needs: lint
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/4", "2/4", "3/4", "4/4"]
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Install
-        run: |
-          pip install uv
-          uv pip install --system -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
-      - name: Test
-        run: pytest -n 4 --dist worksteal --durations=15
-        env:
-          KEEL_TEST_SHARD: ${{ matrix.shard }}
-          KEEL_TEST_POSTGRES: postgresql://postgres@localhost:5432/postgres
-      - name: Packaging
-        if: matrix.shard == '1/4'
-        run: pytest -m packaging
-        env:
-          KEEL_TEST_PACKAGING: "1"
-
   adapters:
-    needs: lint
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -210,24 +219,21 @@ jobs:
           python -c "import pydantic_ai, langgraph, langchain, langchain_core, agents"
           python -c "import anthropic, openai, websockets, opentelemetry.sdk"
       # pyproject.toml leaves these three modules out of the plain mypy run, which has no
-      # SDKs. Files named on the command line are checked whatever the exclude says.
-      - name: Types
-        run: >-
-          mypy
-          src/keel/integrations/pydantic_ai.py
-          src/keel/integrations/langgraph.py
-          src/keel/integrations/openai_agents.py
-      - name: Test
-        run: >-
-          pytest -n 4 --dist worksteal
-          tests/loop/test_integrations.py
-      # The test job has no agent SDK, so it skips these: the spend, retry and trace tests
-      # that drive a real SDK, and the docs sample that runs one. A new test that skips
-      # without an SDK needs a name that -k matches, or its own line here.
-      - name: SDK tests in the rest of the suite
+      # SDKs. Files named on the command line are checked whatever the exclude says. mypy takes
+      # one core for half a minute, so the tests run beside it.
+      #
+      # The other suite jobs have no agent SDK, so they skip what the second pytest runs: the
+      # spend, retry and trace tests that drive a real SDK, and the docs sample that runs one. A
+      # new test that skips without an SDK needs a name that -k matches, or its own line here.
+      - name: Types and tests
         run: |
+          mypy src/keel/integrations/pydantic_ai.py src/keel/integrations/langgraph.py \
+            src/keel/integrations/openai_agents.py &
+          types=$!
+          pytest -n 4 --dist worksteal tests/loop/test_integrations.py
           pytest -n 4 --dist worksteal \
             tests/money/test_provider_calls.py tests/money/test_spend_caps.py \
             tests/money/test_billed_once.py tests/ops/test_telemetry.py \
             -k "openai_agents or pydantic_ai or langgraph or agents_sdk or agent_library"
           pytest "tests/docs/test_docs.py::test_the_snippet_exits_zero_and_prints_its_committed_output[sdk_email]"
+          wait "$types"

@@ -221,17 +221,3 @@ def reserve_hold(
         owner_token=owner_token,
         lease_seconds=lease_seconds,
     )
-
-
-def in_shard(tests: list[str], shard: str) -> list[int]:
-    """The places in ``tests`` that ``shard``, such as ``2/4``, runs. Each is in one shard.
-
-    A test's slow siblings (the parts of a kill sweep, the cases of a crash matrix) stand next
-    to each other, so the tests are dealt out like cards, the Postgres ones first.
-    """
-
-    number, count = (int(part) for part in shard.split("/"))
-    if not 1 <= number <= count:
-        raise ValueError(f"KEEL_TEST_SHARD is {shard!r}: the first number is 1 to the second.")
-    order = sorted(range(len(tests)), key=lambda place: "postgres" not in tests[place])
-    return sorted(order[number - 1 :: count])
