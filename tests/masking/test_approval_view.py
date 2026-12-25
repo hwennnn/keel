@@ -31,7 +31,7 @@ from urllib.parse import quote, urlencode
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from tests.secret_cases import cli, page, serving
+from tests.secret_cases import cli, page, runs_commands, serving
 from tests.serve_support import _exchange, every_get
 from tests.support import request_of
 
@@ -48,7 +48,6 @@ from keel import (
     wrap_messages,
 )
 from keel import cli as keel_cli
-from keel.ops import cli as runs_cli
 from keel.ops.approval_view import APPROVAL_VIEW
 from keel.ops.report import render_report
 from keel.runtime.secret_names import ApprovalView, mask_for_approval, mask_secrets
@@ -418,7 +417,7 @@ def _commands(store: str, app: str) -> tuple[dict, dict, dict]:
 
 def test_every_command_and_route_is_run_against_a_waiting_request() -> None:
     commands = {argv[0] for table in _commands("s", "a:B") for argv in table.values()}
-    assert commands | {"approve"} == set(runs_cli.COMMANDS)
+    assert commands | {"approve"} == runs_commands()
     assert set(keel_cli.COMMANDS) == {"runs", "traces"} | QUIET_KEEL
 
 
