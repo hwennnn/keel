@@ -18,7 +18,7 @@ from collections.abc import Collection, Mapping, Sequence
 from contextvars import Token
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Protocol, TypeAlias, cast
+from typing import Any, TypeAlias, cast
 
 from keel._aio import caller_loop, is_async, not_awaited, run_sync
 from keel._checks import as_dollars, check_lease, dollars, signature_of
@@ -89,12 +89,6 @@ from keel.wrappers.middleware import wrap_step
 ToolAllow: TypeAlias = Collection[str]
 
 
-class PromptModel(Protocol):
-    """A sync client for ``RunConfig.llm``: a prompt in, the reply text out."""
-
-    def complete(self, prompt: str, /) -> str: ...
-
-
 @dataclass(frozen=True)
 class Task:
     """The user's goal, in order, with one spend cap."""
@@ -156,13 +150,12 @@ class RunConfig:
     """The resolved settings one attempt runs with; ``App`` builds it from public arguments.
 
     ``reply`` is the run's model step function (a client already wrapped in the step cap) and
-    ``model`` its name; ``models`` holds the models a ``Step(model=...)`` may name. ``llm`` is a
-    sync client each ``current_model().complete`` reserves for, and ``provider`` the label
-    written on spend rows. ``task.spend_cap`` caps this run and ``account_cap`` is the
-    operator's cap across runs. ``run_cap`` and ``operator_cap`` are what every model call
-    is held to. ``run_cap`` is the smaller of ``task.spend_cap`` and the policy's, where None
-    means no cap from that source. ``operator_cap`` is ``account_cap_for``'s, read when an
-    attempt starts: the environment and the server that starts a run can each give one.
+    ``model`` its name; ``models`` holds the models a ``Step(model=...)`` may name, and ``provider``
+    is the label written on spend rows. ``task.spend_cap`` caps this run and ``account_cap`` is the
+    operator's cap across runs. ``run_cap`` and ``operator_cap`` are what every model call is held
+    to. ``run_cap`` is the smaller of ``task.spend_cap`` and the policy's, where None means no cap
+    from that source. ``operator_cap`` is ``account_cap_for``'s, read when an attempt starts: the
+    environment and the server that starts a run can each give one.
     """
 
     task: Task
@@ -186,7 +179,6 @@ class RunConfig:
         default=None, hash=False, compare=False, repr=False
     )
     parent_run_id: str | None = None
-    llm: PromptModel | None = None
     models: Mapping[str, AnyModel] = field(default_factory=dict, hash=False, compare=False)
     # The model of each step that passes ``Step(model=...)``, by step name.
     step_models: Mapping[str, StepModel] = field(init=False, hash=False, compare=False)

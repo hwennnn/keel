@@ -46,7 +46,6 @@ from keel.llm.factory import live_complete
 from keel.ops.tick import start_run
 from keel.runtime.cap_gate import _held_again
 from keel.runtime.control import view_run
-from keel.runtime.model_step import current_model
 from keel.runtime.run import RunConfig, Task
 from keel.serve.ui.run import _audit
 from keel.spend.ledger import SpendLedger
@@ -333,10 +332,9 @@ def test_a_call_that_waits_for_its_retry_elsewhere_is_no_outcome_of_the_tool(
     assert _go(outer) == "paid"
 
 
-@pytest.mark.parametrize("call", ["current_model", "live_complete"])
 @pytest.mark.parametrize("name", ["fenced-inside", "fenced inside"])
 def test_a_start_that_a_later_one_finished_stores_nothing_for_the_tool(
-    tmp_path: Path, backend: str, call: str, name: str
+    tmp_path: Path, backend: str, name: str
 ) -> None:
     store, run_id = store_case(tmp_path, backend, name)
     inside, go_on = threading.Event(), threading.Event()
@@ -345,19 +343,15 @@ def test_a_start_that_a_later_one_finished_stores_nothing_for_the_tool(
     def out() -> str:
         inside.set()
         assert go_on.wait(30)
-        if call == "current_model":
-            return str(current_model().complete("hi"))
         return str(live_complete("hi", client=object()))
 
     def start(reply: Callable[[Any], str]) -> Any:
-        llm = SimpleNamespace(complete=lambda prompt: "never asked")
         return RunConfig(
             task=Task("job", "g", (Step("s"),), spend_cap=5.0),
             tools=(),
             store=store,
             reply=reply,
             call_cost=0.01,
-            llm=llm if call == "current_model" else None,
             tool_allow=frozenset({"crm"}),
         ).run(run_id)
 

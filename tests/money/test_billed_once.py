@@ -80,7 +80,7 @@ from keel.policy import Policy
 from keel.runtime import model_step, steps, tool_hold
 from keel.runtime.control import record_cap
 from keel.runtime.drain import Drained, clear_drain, grace_expired, request_drain
-from keel.runtime.model_step import RunCrash, _crash_at, current_model
+from keel.runtime.model_step import RunCrash, _crash_at
 from keel.runtime.queue import job_view
 from keel.runtime.run import RunConfig, Task
 from keel.runtime.tasks import Call
@@ -1036,25 +1036,18 @@ def _past_grace_attempt(
 
     if surface == "model step":
         return lambda: ended(_grace_app(store, lambda step: answer()).run(run_id))
-    if surface == "metered call":
-        config = RunConfig(
-            task=Task("grace", "note", (Step("one"),), spend_cap=1.0),
-            tools=(),
-            store=store,
-            reply=lambda step: current_model().complete(step.goal),
-            call_cost=COST,
-            lease_seconds=30,
-            llm=SimpleNamespace(complete=answer),
-        )
-        return lambda: ended(config.run(run_id))
 
     class Slow(FakeLLM):
         async def complete(self, request: CompletionRequest):
             await asyncio.to_thread(answer, str(request.step))
             return await super().complete(request)
 
+    model = Slow([ScriptedTurn(content=text)], call_cost=COST)
+    if surface == "live call":
+        reply = partial(live_complete, "note", client=model)
+        return lambda: ended(_grace_app(store, lambda step: reply()).run(run_id))
+
     def turn() -> tuple[str, dict | None]:
-        model = Slow([ScriptedTurn(content=text)], call_cost=COST)
         with wrap(model, spend_cap=1.0, store=store, run_id=run_id) as wrapped:
             request = CompletionRequest(messages=[Message(role="user", content="hi")], step="0")
             return "done", {"text": asyncio.run(wrapped.complete(request)).content}
@@ -1067,7 +1060,7 @@ def _past_grace_attempt(
     ("surface", "step", "first_ends"),
     [
         pytest.param("model step", "one", "interrupted", id="model-step"),
-        pytest.param("metered call", "one:call:1", "interrupted", id="metered-call"),
+        pytest.param("live call", "one:live:1", "interrupted", id="live-call"),
         pytest.param("wrapped turn", "0", "done", id="wrapped-turn"),
     ],
 )
@@ -1084,6 +1077,9 @@ def test_a_model_call_that_returns_past_the_grace_is_billed_and_replays_whole(
         assert first_text == {"text": text}
     assert grace_expired()
     billed = [(f"{run_id}:{step}", "settled", COST, False)]
+    if surface == "live call":
+        # The step's own hold: its live call settled the usage.
+        billed.insert(0, (f"{run_id}:one", "released", 0.0, False))
     assert _grace_rows(store, run_id) == billed
     clear_drain()
     # The next worker replays the reply the row holds: no lease to wait out, no second call.
@@ -1829,14 +1825,13 @@ _TOOLS = (Tool("open", lambda: {"ticket": "T-1"}),)
 _HIRE = "Onboard the new hire"
 
 
-def _onboard_config(store: str, reply: Callable[[StepInput], str], llm: Any) -> RunConfig:
+def _onboard_config(store: str, reply: Callable[[StepInput], str]) -> RunConfig:
     return RunConfig(
         task=Task("onboard", _HIRE, (_OPEN, Step("draft")), spend_cap=1.0),
         tools=_TOOLS,
         store=store,
         reply=reply,
         call_cost=0.01,
-        llm=llm,
         tool_allow=frozenset({"tickets"}),
     )
 
@@ -1885,6 +1880,16 @@ class _Calls:
 
         monkeypatch.setattr(SpendLedger, "reserve_within", reserve)
 
+    def client(self, overtake: str = "before_first") -> Any:
+        """A client whose every call is one of ``call``, for a cent."""
+
+        class Client(FakeLLM):
+            async def complete(self, request: CompletionRequest) -> Completion:
+                return Completion(content=calls.call(overtake), priced_usd=0.01)
+
+        calls = self
+        return Client([], call_cost=0.01)
+
     def assert_stopped(self, expected: int) -> None:
         assert len(self.seen) == expected
         # No call began after the run was done; a call in flight then ended after it.
@@ -1896,38 +1901,20 @@ class _Calls:
 
 # Where B finishes the run: before A's first call reserves, or while that call is in flight.
 @pytest.mark.parametrize(("overtake", "calls"), [("before_first", 0), ("during_first", 1)])
-@pytest.mark.parametrize("surface", ["metered", "live_complete"])
 def test_a_stale_model_step_sends_no_call_after_the_run_is_done(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    backend: str,
-    overtake: str,
-    calls: int,
-    surface: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, overtake: str, calls: int
 ) -> None:
-    store, run_id = store_case(tmp_path, backend, f"stale-{surface}-{overtake}")
+    store, run_id = store_case(tmp_path, backend, f"stale-{overtake}")
     seen = _Calls(store, run_id)
-
-    class Client:
-        model = "fake"
-
-        async def complete(self, request: CompletionRequest) -> Completion:
-            return Completion(content=seen.call(overtake), priced_usd=0.01)
-
-        def price(self) -> float:
-            return 0.01
+    client = seen.client(overtake)
 
     def draft(step: StepInput) -> str:
-        if surface == "metered":
-            return " ".join(current_model().complete(step.goal) for _ in range(5))
-        return " ".join(live_complete(step.goal, client=Client()) for _ in range(5))
+        return " ".join(live_complete(step.goal, client=client) for _ in range(5))
 
     if overtake == "before_first":
-        tail = ":draft:call:1" if surface == "metered" else ":draft:live:1"
-        seen.finish_before(monkeypatch, tail)
-    llm = SimpleNamespace(complete=lambda prompt: seen.call(overtake))
+        seen.finish_before(monkeypatch, ":draft:live:1")
     with pytest.raises(Fenced):
-        _onboard_config(store, draft, llm if surface == "metered" else None).run(run_id)
+        _onboard_config(store, draft).run(run_id)
     seen.assert_stopped(calls)
 
 
@@ -1987,7 +1974,7 @@ def pool() -> Iterator[ThreadPoolExecutor]:
         yield executor
 
 
-# Where the step calls ``current_model().complete``: a thread it starts, a pool made before the
+# Where the step calls ``live_complete``: a thread it starts, a pool made before the
 # run, or a task on an event loop it runs.
 @pytest.mark.parametrize("where", ["thread", "pool", "task"])
 @pytest.mark.parametrize("stale", [False, True], ids=["live", "stale"])
@@ -2017,13 +2004,14 @@ def test_a_model_call_off_the_step_thread_is_settled_or_refused_when_stale(
         return str(Worker(fn).result())
 
     def draft(step: StepInput) -> str:
-        client = current_model()
-        return " ".join(off_the_step(lambda: client.complete(step.goal)) for _ in range(3))
+        call = partial(live_complete, step.goal, client=client)
+        return " ".join(off_the_step(call) for _ in range(3))
 
-    config = _onboard_config(store, draft, SimpleNamespace(complete=lambda prompt, /: seen.call()))
+    client = seen.client()
+    config = _onboard_config(store, draft)
     if stale:
         # A stale call is refused before it is sent.
-        seen.finish_before(monkeypatch, ":draft:call:1")
+        seen.finish_before(monkeypatch, ":draft:live:1")
         with pytest.raises(Fenced):
             config.run(run_id)
         seen.assert_stopped(0)
@@ -2034,7 +2022,7 @@ def test_a_model_call_off_the_step_thread_is_settled_or_refused_when_stale(
     assert len(seen.seen) == 3
     rows = _rows(store, run_id, "step_key", "status")
     settled_keys = sorted(key for key, status in rows if status == "settled")
-    assert settled_keys == [f"{run_id}:draft:call:{n}" for n in (1, 2, 3)]
+    assert settled_keys == [f"{run_id}:draft:live:{n}" for n in (1, 2, 3)]
 
 
 # What the HTTP stack says about whether a request was sent.
