@@ -86,6 +86,7 @@ def _spawn(code: str, args: list[str], env: dict[str, str]) -> subprocess.Popen[
     )
 
 
+@pytest.mark.parametrize("part", range(3))
 @pytest.mark.parametrize(
     ("mode", "drain_seconds"),
     [
@@ -95,7 +96,7 @@ def _spawn(code: str, args: list[str], env: dict[str, str]) -> subprocess.Popen[
     ],
 )
 def test_a_whole_run_survives_a_crash_anywhere(
-    tmp_path: Path, backend: str, mode: str, drain_seconds: str | None
+    tmp_path: Path, backend: str, mode: str, drain_seconds: str | None, part: int
 ) -> None:
     # The suite's work grows with the runner's load, so no total time is right for it; a stuck
     # suite is one that prints no next line within _STALL_SECONDS.
@@ -110,7 +111,8 @@ def test_a_whole_run_survives_a_crash_anywhere(
         "import sys\n"
         "from pathlib import Path\n"
         "from tests.chaos_run import suite\n"
-        f"suite(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]), backend=sys.argv[4], {mode})\n"
+        f"suite(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]), backend=sys.argv[4], "
+        f"part={part}, parts=3, {mode})\n"
     )
     proc = _spawn(code, [store, str(tmp_path), str(seeds), backend], env)
     lines: queue.Queue[str | None] = queue.Queue()

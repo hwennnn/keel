@@ -221,7 +221,7 @@ def test_a_loops_tool_that_kept_no_failure_has_a_line_for_what_it_cost(
         assert "tool:look:" in TraceLog(db).render(run_id)
 
 
-@pytest.mark.parametrize("part", range(4))
+@pytest.mark.parametrize("part", range(8))
 def test_a_kill_after_any_write_leaves_every_cost_on_its_own_line(
     tmp_path: Path, backend: str, part: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -242,7 +242,7 @@ def test_a_kill_after_any_write_leaves_every_cost_on_its_own_line(
         return work
 
     points = 0
-    for point in every_write(fresh, part=part, parts=4):
+    for point in every_write(fresh, part=part, parts=8):
         points += 1
         run_id = case[0]
         # What the dead process left is on lines that add up to what it spent.

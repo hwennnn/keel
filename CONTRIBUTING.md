@@ -91,7 +91,7 @@ CI (`.github/workflows/ci.yml`) has six jobs, and none waits for another:
 | Job | What it runs |
 | --- | --- |
 | `lint` | `ruff check .`, `ruff format --check .` and `mypy`, once, on Python 3.12. |
-| `postgres` | `pytest -n 4 --dist worksteal` against SQLite and Postgres together, in 14 shards: on Python 3.14 for a pull request, on 3.12 on `main`. |
+| `postgres` | `pytest -n 4 --dist worksteal` against SQLite and Postgres together, in 16 shards: on Python 3.14 for a pull request, on 3.12 on `main`. |
 | `test` | On `main` only: the same against SQLite on 3.11, 3.13 and 3.14, in three shards. |
 | `once` | On 3.14, `KEEL_TEST_PACKAGING=1 pytest -m packaging`, and `tests/money/test_provider_calls.py` with `-X thread_inherit_context=1`. |
 | `oldest` | On a pull request only, on Python 3.11: every file parses, every test module imports, and `tests/examples` and `tests/docs` pass. |

@@ -2,9 +2,9 @@
 
     gh run view RUN --log | python scripts/test_seconds.py
 
-The sharded jobs print each test that took 0.03 seconds or more. A file the log does not
-name keeps the times it had, so the log of an upgrade run can be read as well. Do it when one shard is much
-slower than the others. A run where every shard passed is the one to take.
+The sharded jobs print each test that took 0.03 seconds or more. Do it when one shard is much
+slower than the others, from a run where every shard passed. A file the log does not name keeps
+the times it had, so the log of an upgrade run can be read as well.
 """
 
 import json
