@@ -84,7 +84,7 @@ Index: `CREATE INDEX IF NOT EXISTS idempotency_key_c ON idempotency(key COLLATE 
 
 [//]: # (/columns:idempotency)
 
-`key` is a step key such as `email-ana:send`, or a control key such as `email-ana:cancel`. `status` is `in_progress` while a step holds its claim and `completed` once its `result` is stored; a job queued by `keel serve --queue` (key `keel|serve|{run_id}`) is `waiting` until a worker's start leaves the run where a new start would not move it on, and is then deleted. `token` is the claim's owner, and `lease_expires_at` is when the claim stops being live; a queued job has neither.
+`key` is a step key such as `email-ana:send`, or a control key such as `email-ana:cancel`. `status` is `in_progress` while a step holds its claim and `completed` once its `result` is stored; a job queued by `keel serve --queue` (key `keel|serve|{run_id}`) is `waiting` until a worker's start leaves the run where a new start would not move it on, and is then deleted. `token` is the claim's owner, and `lease_expires_at` is when the claim stops being live. A queue server that calls a queued job's task claims the job the same way, for up to 5 seconds at a time; a job nobody has claimed has an empty `token`.
 
 ## `spans`
 

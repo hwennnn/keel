@@ -8,7 +8,7 @@ call it from cron or a loop and each ready run is started once.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,7 +29,7 @@ from keel.runtime.control import (
 from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained
 from keel.runtime.keys import check_run_id
-from keel.runtime.queue import Job, job_view, never_opened, store_end, unserved
+from keel.runtime.queue import Claims, Job, job_view, never_opened, store_end, unserved
 from keel.runtime.queue import drop as drop_job
 from keel.runtime.run import App
 from keel.runtime.tasks import (
@@ -314,6 +314,32 @@ def _start_ready(
         job = job_view(store, run_id, schema=schema)
     except Exception as exc:
         return _not_started(run_id, name, exc)
+    if job is None:
+        return _run_ready(entry, call, name, None, capped)
+    return _claimed(job, call, lambda: _run_ready(entry, call, name, job, capped))
+
+
+def _claimed(job: Job, call: Call, start: Callable[[], Ticked]) -> Ticked:
+    """``start()`` with ``job`` claimed, as a worker of a queue server claims it: neither one
+    nor another ``tick`` calls the task meanwhile."""
+
+    claims = Claims(call.store, call.schema, call.lease_seconds)
+    try:
+        taken = claims.take(job)
+    except Exception as exc:
+        return _not_started(job.run_id, job.task, exc)
+    if not taken:
+        return Ticked(job.run_id, job.task, "skipped", "another process holds this run")
+    parent = os.getpid()
+    try:
+        return start()
+    finally:
+        if os.getpid() == parent:
+            claims.release(job)
+
+
+def _run_ready(entry: Task, call: Call, name: str, job: Job | None, capped: bool) -> Ticked:
+    run_id, store, schema = call.run_id, call.store, call.schema
     note = ""
     parent = os.getpid()
     try:
@@ -405,15 +431,21 @@ def _start_queued(
         tenant=job.tenant,
     )
 
+    try:
+        fill_call(entry, call)
+    except Exception as exc:
+        return _not_started(run_id, name, exc)
+    return _claimed(job, call, lambda: _run_queued(entry, call, job, fence))
+
+
+def _run_queued(entry: Task, call: Call, job: Job, fence: int) -> Ticked:
+    run_id, name, store, schema = job.run_id, job.task, call.store, call.schema
+
     def tenant() -> str | None:
         if isinstance(entry, App):
             return entry.tenant_id
         return recorded_tenant(store, run_id, schema=schema)
 
-    try:
-        fill_call(entry, call)
-    except Exception as exc:
-        return _not_started(run_id, name, exc)
     parent = os.getpid()
     try:
         result = _start(entry, call, parent)
