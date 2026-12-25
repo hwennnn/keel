@@ -1872,13 +1872,13 @@ class _Calls:
         self.seen.append((began, self.done))
         return f"part {len(self.seen)}"
 
-    def finish_before(self, monkeypatch: pytest.MonkeyPatch, tail: str) -> None:
-        """Finish the run once, just before the reservation whose step key ends with ``tail``."""
+    def finish_before(self, monkeypatch: pytest.MonkeyPatch, part: str) -> None:
+        """Finish the run once, just before the reservation whose step key has ``part``."""
         real = SpendLedger.reserve_within
         fired: list[bool] = []
 
         def reserve(ledger: SpendLedger, **kwargs: Any) -> int:
-            if not fired and str(kwargs.get("step_key") or "").endswith(tail):
+            if not fired and part in str(kwargs.get("step_key") or ""):
                 fired.append(True)
                 self.finish()
             return real(ledger, **kwargs)
@@ -1923,8 +1923,8 @@ def test_a_stale_model_step_sends_no_call_after_the_run_is_done(
         return " ".join(live_complete(step.goal, client=Client()) for _ in range(5))
 
     if overtake == "before_first":
-        tail = ":draft:call:1" if surface == "metered" else ":draft:live:1"
-        seen.finish_before(monkeypatch, tail)
+        part = ":draft:call:" if surface == "metered" else ":draft:live:"
+        seen.finish_before(monkeypatch, part)
     llm = SimpleNamespace(complete=lambda prompt: seen.call(overtake))
     with pytest.raises(Fenced):
         _onboard_config(store, draft, llm if surface == "metered" else None).run(run_id)

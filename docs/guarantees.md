@@ -55,6 +55,13 @@ a real provider's model and the SDKs' own session resume are not covered.
   (`tests/store/test_taken_over_worker.py::test_a_worker_taken_over_after_its_call_stores_nothing_and_is_billed_apart`).
   A result whose lease ran out while nobody took the step is kept. A stored reply is handed only to a call that asked the same
   request; any other raises `StepMismatch`, and every call made stays billed.
+- A model step that starts again gets a stored reply only for a question it asked before, of the
+  same model. This holds when the step asks in another order, from threads, or skips a question
+  because a `durable_tool` replays its result
+  (`tests/run/test_live_replies.py::test_threads_that_ask_in_another_order_get_their_own_replies`).
+  A question that changed, such as a prompt with the time in it, is asked and charged again, and
+  the run goes on. A wrapped loop raises `StepMismatch` there. Keep such a value out of the prompt,
+  or make it in an earlier step.
 - A `durable_tool` call that raises stores its failure and frees its spend row in one
   transaction. The next call raises the failure again without calling the function.
 - A run that reads `done` stays `done`. A start that a later start overtook, and that wakes

@@ -123,7 +123,7 @@ class FakeLLM:
                 "this script is keyed by step name, and the request names no step. "
                 "Pass it as run(model=...), or pass a list of turns."
             )
-        # run() names a step's calls "{step}:live:{n}".
+        # run() names a step's calls "{step}:live:{hash}:{n}".
         name = request.step.partition(":")[0]
         if name not in self._steps:
             raise ScriptExhausted(

@@ -60,10 +60,20 @@ class LiveStep:
     fence: tuple[str, int] | None = None
     late_try: "LateTry | None" = None
     used: bool = False
-    calls: int = 0
+    asked: dict[str, int] = field(default_factory=dict)
     closed: bool = False
     pid: int = field(default_factory=os.getpid)
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def name_call(self, digest: str) -> str:
+        """The step name of a model call that asks ``digest``: ``{step}:live:{hash}:{n}``, where
+        ``n`` counts the calls of this start that ask the same."""
+
+        question = digest[:12]
+        with self.lock:
+            self.used = True
+            count = self.asked[question] = self.asked.get(question, 0) + 1
+        return f"{self.step_name}:live:{question}:{count}"
 
 
 @dataclass(frozen=True)

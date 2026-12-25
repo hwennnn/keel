@@ -13,7 +13,7 @@ import pytest
 from tests.left_by_0_1 import store_reply
 from tests.store.test_catalog_migrate import pg_db  # noqa: F401
 
-from keel import BudgetExceeded, Cap, Policy, Step, durable_tool, run, wrap
+from keel import BudgetExceeded, Cap, Policy, Step, durable_tool, run, run_status, wrap
 from keel.llm.types import Completion, CompletionRequest, Message
 from keel.runtime.model_step import RunCrash, _crash_at
 from keel.spend.caps import bind_tenant_cap, reset_tenant_cap
@@ -89,29 +89,33 @@ def _wrapped(layout: tuple[str, str | None], model: _Client, cap: float = 5.0, *
         wrapped.close()
 
 
-@pytest.mark.parametrize("way", ["wrap", "run"])
-def test_the_row_names_and_prices_the_model_that_was_called(layout, way: str) -> None:
+def test_the_row_names_and_prices_the_model_that_was_called(layout) -> None:
     store, schema = layout
-    _crashed(layout, "r:a" if way == "wrap" else "r:a:live:1", "r", 0.2)
+    _crashed(layout, "r:a", "r", 0.2)
     client = _Client(NEW)
-    if way == "wrap":
-        _wrapped(layout, client)
-    else:
-        steps = (Step("a"),)
-        run(
-            name="t",
-            goal="g",
-            steps=steps,
-            model=client,
-            store=store,
-            schema=schema,
-            run_id="r",
-            spend_cap=5,
-        )
+    _wrapped(layout, client)
     assert client.calls == 1
     assert _rows(layout) == [("openai", NEW, 1000, 2000, "settled", 1)]
     with SpendLedger(store, schema=schema) as ledger:
         assert ledger.total() == pytest.approx(cost_usd(NEW, 1000, 2000))
+
+
+@pytest.mark.parametrize("name", ["r:a:live:1", "r:a:live:0123456789ab:1"], ids=["0.4", "now"])
+def test_a_run_does_not_count_the_crashed_row_of_another_question(layout, name: str) -> None:
+    """``run()`` names a call by what it asks and of which model. The row a dead process left
+    under another name is not taken over, and its hold ended with its lease."""
+
+    store, schema = layout
+    _crashed(layout, name, "r", 0.2)
+    client = _Client(NEW)
+    steps = (Step("a"),)
+    run(name="t", goal="g", steps=steps, model=client, store=store, schema=schema, run_id="r",
+        spend_cap=5)  # fmt: skip
+    assert client.calls == 1
+    assert _rows(layout)[1:] == [("openai", NEW, 1000, 2000, "settled", 0)]
+    status = run_status(store, "r", schema=schema)
+    assert (status.status, status.reserved) == ("done", 0)
+    assert status.charged_usd == pytest.approx(cost_usd(NEW, 1000, 2000))
 
 
 def test_the_reservation_while_the_call_runs_is_the_new_one(layout) -> None:
