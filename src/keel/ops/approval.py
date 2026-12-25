@@ -39,12 +39,13 @@ from keel.errors import ApprovedForOtherArguments as ApprovedForOtherArguments
 from keel.ops.actions import append_action
 from keel.runtime.arguments import (
     Bound,
-    approval_digest,
     approval_form,
     arguments_digest,
     bound_arguments,
     canonical,
+    cover,
     digest,
+    digests,
     filled,
 )
 from keel.runtime.control import fence_done_run
@@ -205,6 +206,8 @@ def shown_arguments(
       empty. Any other default (a text, a list, an object) can hold a credential the code
       was written with, so it is kept as ``[default]``, with no digest that could confirm a
       guessed value. The approval's hash still covers it;
+    - a value its own type hides (a pydantic field with ``exclude=True``) is kept as
+      ``HIDDEN`` under its name (``cover``). The approval's hash covers it too;
     - bytes are kept as their text when they are UTF-8, and as ``[N bytes]`` otherwise;
     - every text loses exact known secrets only (``store_text``);
     - a text longer than the store keeps is kept as a marked object and named in ``cut``
@@ -224,7 +227,7 @@ def shown_arguments(
         if name in filled_in and not _shown_default(form[name]):
             shown[name] = "[default]"
         else:
-            exact = canonical(_bytes_as_text(value), strict=False, where=name)
+            exact = cover(_bytes_as_text(value), strict=False, where=name).form
             shown[name] = shown_value(exact, secrets, name, cut)
     return shown
 
@@ -280,12 +283,15 @@ def tool_call_asked(
     caller passed (``check_asked_arguments``). ``reads`` is what a tool step reads besides its
     arguments (``prior``, ``input``): it is part of what the tool runs with, so the hash covers
     it and the request shows it under ``reads``. ``cut`` names each value too long to show
-    whole (``shown_value``), and is absent when there is none.
+    whole (``shown_value``), and is absent when there is none. ``given_hash_before``
+    is the ``given_hash`` 0.4.0 and earlier stored for this call, when it is another one. It is
+    only compared, never stored (``ask_approval``).
     """
 
     bound = bound_arguments(fn, args, kwargs, injected=injected)
-    form = approval_form(bound, args, kwargs, tool)
-    hashed = approval_digest(form)
+    found = approval_form(bound, args, kwargs, tool)
+    form = found.form
+    hashed = digests(found, lambda form: {"approval": form})
     asked: dict[str, Any] = {"tool": tool}
     if step:
         asked["step"] = step
@@ -294,14 +300,15 @@ def tool_call_asked(
         shown_arguments(bound, args, kwargs, form, secrets=secrets, cut=cut), secrets
     )
     if reads:
-        hashed = digest({"approval": form, "reads": canonical(reads, strict=False)})
-        asked["reads"] = scrub_result(
-            shown_value(canonical(reads, strict=False), secrets, "reads", cut), secrets
-        )
+        read = canonical(reads, strict=False)
+        hashed = digests(found, lambda form: {"approval": form, "reads": read})
+        asked["reads"] = scrub_result(shown_value(read, secrets, "reads", cut), secrets)
     if cut:
         asked["cut"] = cut
-    asked["args_hash"] = hashed
-    asked["given_hash"] = arguments_digest(bound, args, kwargs)
+    given = arguments_digest(bound, args, kwargs)
+    asked["args_hash"], asked["given_hash"] = hashed.now, given.now
+    if given.before is not None:
+        asked["given_hash_before"] = given.before
     return asked
 
 
@@ -321,7 +328,12 @@ def ask_approval(
     """
 
     if asked is not None:
-        check_asked_arguments(db, run_id, label, asked["args_hash"], given=asked.get("given_hash"))
+        asked = dict(asked)
+        before = asked.pop("given_hash_before", None)
+        given = asked.get("given_hash")
+        check_asked_arguments(
+            db, run_id, label, asked["args_hash"], given=given, given_before=before
+        )
     _outcome, payload, _replayed = step_wait(
         db, run_id, label, timeout=timeout, on_timeout="stop", approval=True, call=asked
     )
@@ -335,18 +347,22 @@ def check_asked_arguments(
     digest: str,
     *,
     given: str | None = None,
+    given_before: str | None = None,
 ) -> None:
     """Check that approval ``name``, if it was asked already, was asked for this call.
 
     ``digest`` covers everything the call runs with: the arguments with their defaults, and
     for a tool step the earlier steps' outputs it reads. ``given`` covers only the arguments
-    the caller passed. An approval not asked yet is not checked.
+    the caller passed, and ``given_before`` is the hash 0.4.0 and earlier stored for them, when
+    the arguments hide something that hash left out (``cover``). An approval not asked yet is
+    not checked.
 
     When the stored hash is another one:
 
     - the request kept the hash of the passed arguments and it is not ``given``: the call was
       made with other arguments. ``ApprovedForOtherArguments`` is raised and nothing runs.
-    - otherwise the call differs only in a default or in the outputs it reads. The old
+    - otherwise the call differs only in a default or in the outputs it reads, or an earlier
+      version asked without saying what the arguments hide. The old
       request, and any decision on it, is void (``ask_again``) and the call is asked again
       with what it runs with now, so a decision always holds for what its approver was shown.
     """
@@ -357,7 +373,8 @@ def check_asked_arguments(
     if not isinstance(stored, str) or stored == digest:
         return
     asked_given = saved.get("given_hash") if saved is not None else None
-    if isinstance(asked_given, str) and given is not None and asked_given != given:
+    known = (given, given_before)
+    if isinstance(asked_given, str) and given is not None and asked_given not in known:
         raise ApprovedForOtherArguments(run_id, name)
     ask_again(db, run_id, name, stored, "the call changed since it was asked")
 
@@ -475,7 +492,7 @@ def shows_call(shows: object, tenant: str, where: str) -> dict[str, Any]:
             f"{{'amount': 900, 'to': 'sam@example.com'}}, not {type(shows).__name__}"
         )
     try:
-        form = canonical(dict(shows), strict=True, where="shows")
+        found = cover(dict(shows), strict=True, where="shows")
     except NotCanonical as exc:
         raise TypeError(
             f"{where} must hold JSON values (text, numbers, true, false, null, lists and "
@@ -484,8 +501,8 @@ def shows_call(shows: object, tenant: str, where: str) -> dict[str, Any]:
     secrets = list(known_secrets(tenant)) if tenant.strip() else []
     cut: list[str] = []
     call = {
-        "shows": scrub_result(shown_value(form, secrets, "shows", cut), secrets),
-        "args_hash": digest({"shows": form}),
+        "shows": scrub_result(shown_value(found.form, secrets, "shows", cut), secrets),
+        "args_hash": digests(found, lambda form: {"shows": form}).now,
     }
     if cut:
         call["cut"] = cut

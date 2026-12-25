@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **An approval covers every field of a pydantic argument.** A field with `exclude=True`, a field that a subclass adds to the type an argument declares, and a value that a serializer changes were neither shown to the approver nor part of what the decision was bound to, so a call could run with another value there than the one that was approved. The approver now sees a subclass's fields, and is told by name of each value that is hidden. A changed one raises `ApprovedForOtherArguments`, and on a replay `StepMismatch`, as for any other argument. This concerns you if a tool with `approval=`, or a `durable_tool` that is replayed, takes such a model. All other calls keep the hash they have. A call that finished on an earlier version replays as before. An approval of such a call that was asked by an earlier version, also one already given for a call that has not finished, is asked again once. An excluded field with no exact form, such as a client object, is now refused in an approval with a `TypeError` that names it.
+
 ## 0.4.0 - 2026-12-25
 
 Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.

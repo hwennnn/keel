@@ -175,7 +175,7 @@ def _take_over(admin: Any, run_id: str) -> bool:
             "ok": True,
             "args_hash": arguments_digest(
                 bound_arguments(lambda to: None, ("ana",), {}), ("ana",), {}
-            ),
+            ).now,
             "value": {"sent": "other"},
             "cost_usd": 0.01,
             "owner_token": "other",

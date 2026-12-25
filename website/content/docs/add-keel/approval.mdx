@@ -116,6 +116,13 @@ Not every value is shown as it is:
 | Bytes | Their text, or `[N bytes]` |
 | A text longer than 65,536 characters | Its first 65,536 characters, its full length, and the SHA-256 of all of it. The request names the value in `cut`, and `keel runs show` and the dashboard say `Not shown whole: NAME`. |
 
+| A field its own type keeps out of its output: pydantic's `exclude=True`, or a value a serializer changes | The field's name and `[hidden: this value is not shown, and the approval covers it]`. The value is not stored. |
+| A pydantic subclass in a field declared as its base class | All of its fields, also the ones the base class does not have |
+
+A decision covers a hidden field too: when its value changes before the call runs, the call is refused as for any other argument. The store keeps only a hash of the values. A person who can read the store can test guesses against it, slowly, so for a short secret such as a PIN pass an id the tool looks up instead. An excluded field with no exact form, such as a client object, is refused with a `TypeError` that names it.
+
+A pydantic private attribute (`_name`) is not an argument: it is neither shown nor covered. Do not let one change what the tool does.
+
 The decision is still bound to the whole of a cut value, and the approved call runs with all of it. Deny a request with a `cut` unless you know what the rest holds, or have the tool take a file or an id in place of the text.
 
 The same holds for a masked value: the call runs with what the mask stands for. Only a whole credential is masked, never other text that stands where one would, and a `***` that `masked` does not count is the text itself. Deny a request that says `Masked` for an argument where you expect no credential. [Masking](/docs/reference/masking#what-counts-as-a-whole-token) has the exact rule.

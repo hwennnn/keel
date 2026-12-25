@@ -243,8 +243,12 @@ Limits:
   (`tests/run/test_retry_from.py::test_an_approval_keeps_its_decision_when_every_step_behind_it_is_kept`).
 - `durable_tool(approval=)` and `wait_for_approval` in a loop ask once per call, and bind the
   decision to the exact arguments the call runs with, defaults filled in. A value with no exact
-  form is refused before anything is asked. The arguments are stored as the call runs with
-  them, less the secrets Keel knows.
+  form is refused before anything is asked. A field its type leaves out of its output
+  (pydantic's `exclude=True`) is covered too: the approver sees its name, not its value, and
+  the store keeps only a hash
+  (`tests/tools/test_hidden_fields.py::test_an_approval_holds_for_a_value_its_type_hides`).
+  Private attributes are not covered. The arguments are stored as the call runs with them,
+  less the secrets Keel knows.
 - The approval view (`pending_approvals`, `keel runs show`, `waiting_on` in
   `GET /runs/<id>`, the run page's approval panel) shows the arguments as the call will run
   them, less exact registered secrets and whole tokens of a known credential format. It parses

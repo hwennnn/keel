@@ -51,6 +51,7 @@ from keel.errors import (
 )
 from keel.runtime.arguments import (
     Bound,
+    Digests,
     arguments_digest,
     bound_arguments,
     repeat_digest,
@@ -1164,7 +1165,7 @@ class _ToolBase:
 
         return bound_arguments(self._fn, args, kwargs, injected=_INJECTED)
 
-    def _digest(self, args: ToolArgs, kwargs: ToolKwargs) -> str:
+    def _digest(self, args: ToolArgs, kwargs: ToolKwargs) -> Digests:
         """The hash the call is stored and approved under (``arguments_digest``)."""
 
         return arguments_digest(self._named(args, kwargs), args, kwargs)
@@ -1258,9 +1259,10 @@ class _ToolBase:
             # The SDK's own id for the call. It takes no place in the run's count.
             index = call_id_part(given)
         key = self._key(state, index)
-        digest = self._digest(args, kwargs)
+        digest, before = self._digest(args, kwargs)
         saved = _load(state.db(), key)
-        if saved is not None and saved.get("args_hash") != digest:
+        # A call that finished under 0.4.0 or earlier keeps the hash it was stored with then.
+        if saved is not None and saved.get("args_hash") not in (digest, before or digest):
             raise StepMismatch(state.run_id, f"tool:{self._name}:{index}")
         return key, index, saved, digest
 
