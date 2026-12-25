@@ -103,6 +103,7 @@ from keel.runtime.stored_errors import reraise as _reraise
 from keel.runtime.tool_hold import (
     STOPS,
     Bill,
+    begin_note,
     bill_noted_failure,
     bill_outrun,
     call_held,
@@ -110,7 +111,9 @@ from keel.runtime.tool_hold import (
     checkpoint_cost,
     close_bill,
     cost_dollars,
+    end_note,
     estimate_cost,
+    note_cost,
     noted_cost,
     release_failed_tool,
     release_hold,
@@ -446,9 +449,17 @@ def note_tool_cost(cost_usd: float) -> None:
     """From inside a tool, settle this call at ``cost_usd`` instead of the estimate.
 
     Note only what is spent already, not a price the tool may pay later: a call that ends
-    before it paid is charged the note too. A second note in one call replaces the first.
+    before it paid is charged the note too. A second note replaces the first.
 
-    Applies only when ``durable_tool`` was given ``cost=``. A replay skips the tool and the note.
+    Each child task, and each thread that knows its call (``asyncio.to_thread``, or
+    ``contextvars.copy_context().run``), has a note of its own, and the notes are added up. So
+    let each child note what it paid, right after it paid, and do not note their sum as well. A
+    note that comes after the call ended, from a thread that does not know its call, or from a
+    forked process is not billed, and is logged. Work that several calls share returns its cost,
+    and each tool notes its own part.
+
+    Applies only when ``durable_tool`` was given ``cost=``, and not to a call that returns a
+    ``ToolCost``. A replay skips the tool and the note.
     A tool that raises, asks for a wait or an approval, is cancelled or gets
     ``KeyboardInterrupt``, or returns a result that cannot be stored, after the note is billed
     the noted cost on a settled row keyed ``{step}#billed``, beside the step's released
@@ -456,7 +467,7 @@ def note_tool_cost(cost_usd: float) -> None:
     spend reserved until its lease runs out.
     """
 
-    noted_cost.set(cost_dollars(cost_usd))
+    note_cost(cost_dollars(cost_usd))
 
 
 @overload
@@ -1655,7 +1666,7 @@ class _ToolBase:
         def failed(exc: Exception) -> object:
             return self._failed_attempt(state, key, digest, bill, policy, done, exc)
 
-        note = noted_cost.set(None)
+        note = begin_note(state.run_id, self._name)
         try:
             with calling(key, done + 1):
                 return call_held(
@@ -1665,7 +1676,7 @@ class _ToolBase:
                     failed,
                 )
         finally:
-            noted_cost.reset(note)
+            end_note(note)
 
     async def _one_async(
         self,
@@ -1691,7 +1702,7 @@ class _ToolBase:
         def failed(exc: Exception) -> object:
             return self._failed_attempt(state, key, digest, bill, policy, done, exc)
 
-        note = noted_cost.set(None)
+        note = begin_note(state.run_id, self._name)
         try:
             with calling(key, done + 1):
                 return await call_held_async(
@@ -1701,7 +1712,7 @@ class _ToolBase:
                     failed,
                 )
         finally:
-            noted_cost.reset(note)
+            end_note(note)
 
     def _failed_attempt(
         self,
@@ -1808,7 +1819,7 @@ class _SyncTool(_ToolBase):
             self._fail(state, index, key, digest, exc, bill, started)
             raise exc
 
-        note = noted_cost.set(None)
+        note = begin_note(state.run_id, self._name)
         try:
             with calling(key, 1):
                 return call_held(
@@ -1821,7 +1832,7 @@ class _SyncTool(_ToolBase):
             release_stopped(bill)
             raise
         finally:
-            noted_cost.reset(note)
+            end_note(note)
             close_bill(bill)
 
 
@@ -1905,7 +1916,7 @@ class _AsyncTool(_ToolBase):
             self._fail(state, index, key, digest, exc, bill, started)
             raise exc
 
-        note = noted_cost.set(None)
+        note = begin_note(state.run_id, self._name)
         try:
             with calling(key, 1):
                 return await call_held_async(
@@ -1918,7 +1929,7 @@ class _AsyncTool(_ToolBase):
             await _release_stopped_off_loop(bill)
             raise
         finally:
-            noted_cost.reset(note)
+            end_note(note)
             # It starts once the store call before it has ended, even after a cancel
             # (``off_loop``).
             await _close_off_loop(bill)
@@ -1978,7 +1989,7 @@ def _explain(held: LeaseHeld, state: ToolRun, lease: float | None) -> None:
 def _priced(value: object, bill: Bill | None) -> tuple[object, float]:
     if isinstance(value, _Found):
         value = value.value
-    noted = noted_cost.get()
+    noted = noted_cost()
     if isinstance(value, ToolCost):
         return value.value, value.cost_usd
     if noted is not None:

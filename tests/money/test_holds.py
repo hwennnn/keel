@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import functools
 import gc
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -15,6 +18,7 @@ import textwrap
 import threading
 import time
 import uuid
+import warnings
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -1776,6 +1780,208 @@ def test_each_failed_attempt_that_noted_its_cost_is_billed_beside_the_one_that_r
         ("settled", "0#billed", 0.1),
         ("settled", "0#billed", 0.2),
     ]
+
+
+def _pay(cost: float) -> None:
+    note_tool_cost(cost)
+
+
+async def _pay_async(cost: float) -> None:
+    note_tool_cost(cost)
+
+
+async def _in_child_task() -> None:
+    await asyncio.create_task(_pay_async(0.1))
+
+
+async def _in_gather() -> None:
+    await asyncio.gather(_pay_async(0.1), asyncio.sleep(0))
+
+
+async def _in_a_thread_of_asyncio() -> None:
+    await asyncio.to_thread(_pay, 0.1)
+
+
+async def _in_a_copied_context() -> None:
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(_pay, 0.1))
+    thread.start()
+    thread.join()
+
+
+@pytest.mark.parametrize(
+    "pay", [_in_child_task, _in_gather, _in_a_thread_of_asyncio, _in_a_copied_context]
+)
+@pytest.mark.parametrize("end", ["returns", "waits", "raises"])
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_a_cost_noted_in_a_child_task_or_thread_is_billed(
+    tmp_path: Path, backend: str, kind: str, end: str, pay: Callable[[], Any]
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, f"child-note-{kind}-{end}-{pay.__name__}")
+
+    def finish() -> str:
+        if end == "waits":
+            wait_for("go", store=store, run_id=run_id)
+        if end == "raises":
+            raise _Flaky("charged, then failed")
+        return "ok"
+
+    def sync() -> str:
+        asyncio.run(pay())
+        return finish()
+
+    async def in_loop() -> str:
+        await pay()
+        return finish()
+
+    call = _tool(store, run_id, sync if kind == "sync" else in_loop)
+    try:
+        _call(call, kind)
+    except (RunSuspended, _Flaky):
+        assert end != "returns"
+    paid = "0" if end == "returns" else "0#billed"
+    assert ("settled", paid, 0.1) in _by_key(store, run_id)
+    assert _spent(store, run_id) == pytest.approx(0.1)
+
+
+def _in_two_threads_of_a_pool() -> None:
+    with ThreadPoolExecutor(1) as pool:  # One thread, used twice.
+        for cost in (0.1, 0.2):
+            pool.submit(contextvars.copy_context().run, _pay, cost).result()
+
+
+async def _gathered() -> None:
+    await asyncio.gather(_pay_async(0.1), _pay_async(0.2))
+
+
+async def _one_thread_after_the_other() -> None:
+    await asyncio.to_thread(_pay, 0.1)
+    await asyncio.to_thread(_pay, 0.2)
+
+
+@pytest.mark.parametrize(
+    "pay",
+    [_gathered, _one_thread_after_the_other, _in_two_threads_of_a_pool],
+    ids=lambda pay: pay.__name__,
+)
+def test_the_notes_of_the_children_of_a_call_are_added_up(
+    tmp_path: Path, backend: str, pay: Callable[[], Any]
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, f"sum-{pay.__name__}")
+
+    def buy() -> str:
+        note_tool_cost(0.7)
+        note_tool_cost(0.4)  # The same task: this one counts.
+        paid = pay()
+        if paid is not None:
+            asyncio.run(paid)
+        return "ok"
+
+    assert _tool(store, run_id, buy)() == "ok"
+    assert _by_key(store, run_id) == [("settled", "0", 0.7)]
+
+
+def test_children_that_paid_are_charged_when_another_one_fails(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, "one-child-fails")
+
+    async def fails() -> None:
+        await asyncio.sleep(0.01)
+        raise _Flaky("no answer")
+
+    async def fan_out() -> None:
+        await asyncio.gather(_pay_async(0.1), _pay_async(0.2), fails())
+
+    with pytest.raises(_Flaky):
+        asyncio.run(_tool(store, run_id, fan_out)())
+    assert ("settled", "0#billed", 0.3) in _by_key(store, run_id)
+
+
+def test_a_call_that_notes_again_after_an_inner_tool_replaces_its_own_note(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, "note-around-inner")
+
+    def outer() -> str:
+        note_tool_cost(0.1)
+        _tool(store, run_id, functools.partial(_pay, 0.2), "inner")()
+        note_tool_cost(0.3)
+        return "ok"
+
+    assert _tool(store, run_id, outer, "outer")() == "ok"
+    paid = {(row.model, round(row.cost_usd, 2)) for row in _tool_rows(store, run_id)}
+    assert paid == {("outer", 0.3), ("inner", 0.2)}
+
+
+def test_a_note_from_a_thread_that_does_not_know_its_call_is_logged(
+    tmp_path: Path, backend: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, "plain-thread")
+
+    def in_a_pool() -> str:
+        with ThreadPoolExecutor(1) as pool:
+            # An empty context, as a plain thread has it. Some tracing packages, and an option
+            # of Python 3.14, pass the caller's context on.
+            pool.submit(contextvars.Context().run, note_tool_cost, 0.1).result()
+        return "ok"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # Nothing may raise after the tool paid.
+        assert _tool(store, run_id, in_a_pool)() == "ok"
+    assert "ran outside a durable_tool call" in caplog.text
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_note_from_a_forked_process_is_logged_and_not_billed(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, "forked-note")
+    seen = tmp_path / "log"
+
+    def forks() -> str:
+        child = os.fork()
+        if not child:
+            try:
+                logging.getLogger("keel").addHandler(logging.FileHandler(seen))
+                note_tool_cost(0.3)
+            finally:
+                os._exit(0)
+        os.waitpid(child, 0)
+        note_tool_cost(0.2)
+        return "ok"
+
+    assert _tool(store, run_id, forks, "scan")() == "ok"
+    assert f"tool 'scan' of run '{run_id}' in a forked process" in seen.read_text()
+    assert _by_key(store, run_id) == [("settled", "0", 0.2)]
+
+
+@pytest.mark.parametrize("cost", [_COST, None], ids=["priced", "no-cost"])
+@pytest.mark.parametrize("fails", [False, True], ids=["returned", "failed"])
+@pytest.mark.parametrize("retry", [None, Retry(max_attempts=1)], ids=["once", "retry"])
+def test_a_note_made_after_its_call_ended_is_logged_and_not_billed(
+    tmp_path: Path,
+    backend: str,
+    caplog: pytest.LogCaptureFixture,
+    retry: Retry | None,
+    fails: bool,
+    cost: float | None,
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, f"late-{retry is None}-{fails}-{cost}")
+    late: list[contextvars.Context] = []
+
+    def leaves_work_behind() -> str:
+        late.append(contextvars.copy_context())
+        if fails:
+            raise _Flaky("gone")
+        return "ok"
+
+    call = _tool(store, run_id, leaves_work_behind, "scan", retry=retry, cost=cost)
+    with pytest.raises(_Flaky) if fails else contextlib.nullcontext():
+        call()
+    before = _by_key(store, run_id)
+    late[0].run(note_tool_cost, 0.1)
+    assert f"0.1 was noted for tool 'scan' of run '{run_id}' after that call" in caplog.text
+    assert _by_key(store, run_id) == before
 
 
 def _look_then(ask: Callable[[], Any], kind: str) -> Callable[[], Any]:
