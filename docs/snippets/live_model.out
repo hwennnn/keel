@@ -1,2 +1,0 @@
-Hi Ana, following up on our call.
-NetworkDisabled: A live model needs KEEL_ALLOW_NETWORK=1. Refusing to call a provider.
