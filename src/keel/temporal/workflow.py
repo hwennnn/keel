@@ -44,15 +44,19 @@ _DROPPED = frozenset(
 # Early decisions the workflow keeps at once. A decision past this many is dropped and logged:
 # the list rides along when the workflow continues as new.
 KEPT_LIMIT = 16
-# Refused decisions the ``refused_decisions`` query lists, the latest ones.
+# Refused decisions the ``refused_decisions`` query lists, the latest ones. An older deny is
+# listed too: it still holds back an approve.
 REFUSED_KEPT = 50
 # Patch ids. Each is asked only where the commands differ from Keel 0.4 and earlier, so another
 # history has no marker, and one that an earlier Keel recorded there replays as it ran.
 _KEPT_AGAIN = "keel-kept-decision-again"
 _STEP_ORDER = "keel-deferred-step-order"
-_DECISIONS = ("approve", "deny")
-# Why a decision was dropped that waited while another for its step was given up.
-_GIVEN_UP_WITH = "an earlier decision for this step could not be stored, so decide again"
+_DENY_HOLDS = "keel-refused-deny-holds"
+# Why an approve was dropped after a deny that never reached the store.
+_DENIED_BEFORE = (
+    "a deny of this request came first and could not be stored. Send the deny again. To approve "
+    "after all, store the decision with `keel runs approve` and send resume"
+)
 # What became of one delivery.
 _STORED, _EARLY, _DROPPED_ITEM, _DEFERRED = "stored", "early", "dropped", "deferred"
 
@@ -162,9 +166,10 @@ class Decision:
     ``request`` is required, by keyword: the id of the request the person saw
     (``waiting_on.request``, ``keel.pending_approvals``), as ``keel.approve(request=...)``
     takes it. Building a ``Decision`` without it, or with an empty one, raises ``TypeError``,
-    so code written for a Keel that did not need it fails where it builds the decision. A
-    decision whose request was asked again since is refused by the run; the workflow logs it
-    and lists it in its ``refused_decisions`` query.
+    so code written for a Keel that did not need it fails where it builds the decision. An
+    empty ``step`` or ``by`` raises ``ValueError``: a signal gets no answer, so the sender would
+    not learn that the run refused it. A decision whose request was asked again since is refused
+    by the run; the workflow logs it and lists it in its ``refused_decisions`` query.
     """
 
     step: str
@@ -178,6 +183,20 @@ class Decision:
                 "Decision needs request=, the id of the request the person read: "
                 "handle's run waiting_on.request, or keel.pending_approvals(store, run_id)"
             )
+        for name, value in (("step", self.step), ("by", self.by)):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Decision {name} must be non-empty text")
+
+
+def _remembered(refused: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The latest ``REFUSED_KEPT`` of ``refused``, behind each older deny, the last of its kind."""
+
+    older = {
+        (one["step"], one["request"]): one
+        for one in refused[:-REFUSED_KEPT]
+        if one["kind"] == "deny"
+    }
+    return [*older.values(), *refused[-REFUSED_KEPT:]]
 
 
 @workflow.defn(name="keel-run")
@@ -190,9 +209,14 @@ class RunWorkflow:
     away is retried with backoff for as long as it takes: a store that is away for a minute
     loses no approval and no cancel. Any other failed write is retried ``DELIVERY_TRIES``
     times, moved behind the other deliveries together with the later ones for the same step,
-    and logged and dropped after ``DEFER_LIMIT`` rounds. A decision dropped this way takes the
-    decisions already waiting for its step with it: the step stays undecided until a new
-    decision arrives. ``refused_decisions`` lists each decision that was refused or dropped.
+    and logged and dropped after ``DEFER_LIMIT`` rounds. ``refused_decisions`` lists each
+    decision that was refused or dropped.
+
+    A ``deny`` that was refused or dropped, for any reason, holds back every later ``approve``
+    of the request it named: the workflow refuses that approve. One that named no request holds
+    back every approve of its step, and one that named no step either, every approve of the
+    run. The run waits on for a deny it can store. Someone who still wants to approve stores
+    that outside the workflow (CLI, HTTP or Python) and sends ``resume``.
 
     An ``approve`` or ``deny`` must name the request its person read
     (``Decision.request``); one without it is refused and dropped, also one sent before the run
@@ -223,7 +247,7 @@ class RunWorkflow:
         # Decisions for approval steps the run has not reached yet.
         self._kept: list[Delivery] = list(req.kept)
         # Decisions refused or dropped, for the ``refused_decisions`` query.
-        self._refused: list[dict[str, Any]] = list(req.refused)[-REFUSED_KEPT:]
+        self._refused = _remembered(req.refused)
         self._woken = False
 
     @workflow.run
@@ -304,7 +328,7 @@ class RunWorkflow:
     def _refuse(self, item: Delivery, why: str) -> None:
         """Remember a decision that was refused or dropped, for ``refused_decisions``."""
 
-        if item.kind not in _DECISIONS:
+        if item.kind not in ("approve", "deny"):
             return
         self._refused.append(
             {
@@ -315,7 +339,20 @@ class RunWorkflow:
                 "why": why,
             }
         )
-        del self._refused[:-REFUSED_KEPT]
+        self._refused = _remembered(self._refused)
+
+    def _denied(self, item: Delivery) -> bool:
+        """Whether ``item`` approves what a deny that never reached the store was for."""
+
+        if item.kind != "approve":
+            return False
+        step, request = item.name.strip(), (item.request or "").strip()
+        for one in self._refused:
+            if one["kind"] == "deny":
+                named = (one["request"] or "").strip()
+                if named == request if named else one["step"].strip() in ("", step):
+                    return True
+        return False
 
     @workflow.signal
     def resume(self) -> None:
@@ -393,9 +430,6 @@ class RunWorkflow:
                         "%s for %r kept failing and was dropped", item.kind, item.name
                     )
                     self._refuse(item, "kept failing")
-                    # The same patch as below: an item given up here was deferred there first.
-                    if item.kind in _DECISIONS and workflow.patched(_STEP_ORDER):
-                        self._give_up_waiting(item.name)
                     continue
                 # Behind the others: one failing item never blocks the ones after it.
                 rounds[id(item)] = tried
@@ -406,25 +440,6 @@ class RunWorkflow:
                     behind += [other for other in self._inbox if other.name == item.name]
                     self._inbox = [other for other in self._inbox if other.name != item.name]
                 self._inbox += behind
-
-    def _give_up_waiting(self, step: str) -> None:
-        """Drop the decisions that wait for ``step``, since one for it was given up.
-
-        Stored alone, an approve would decide a step whose deny was lost. The step stays
-        undecided, and a decision that arrives from now on is a new one.
-        """
-
-        def waits(item: Delivery) -> bool:
-            return item.kind in _DECISIONS and item.name == step
-
-        waiting = [item for item in (*self._kept, *self._inbox) if waits(item)]
-        self._kept = [item for item in self._kept if not waits(item)]
-        self._inbox = [item for item in self._inbox if not waits(item)]
-        for item in waiting:
-            workflow.logger.warning(
-                "%s for %r was dropped with an earlier decision", item.kind, item.name
-            )
-            self._refuse(item, _GIVEN_UP_WITH)
 
     def _keep(self, item: Delivery) -> None:
         if len(self._kept) >= KEPT_LIMIT:
@@ -476,6 +491,11 @@ class RunWorkflow:
         stores the cancel mark for it.
         """
 
+        # Asked only here, so a history in which an earlier Keel stored the approve replays.
+        if self._denied(item) and workflow.patched(_DENY_HOLDS):
+            workflow.logger.warning("%s for %r came after a deny: refused", item.kind, item.name)
+            self._refuse(item, _DENIED_BEFORE)
+            return _DROPPED_ITEM
         try:
             await workflow.execute_activity(
                 DELIVER,

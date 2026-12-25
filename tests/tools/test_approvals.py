@@ -629,6 +629,13 @@ def test_a_temporal_decision_cannot_be_built_without_the_request(loose: dict) ->
     with pytest.raises(TypeError):
         Decision("review", "sam", "note", "abc")  # type: ignore[call-arg]
     assert Decision("review", "sam", request="abc").request == "abc"
+
+
+@pytest.mark.parametrize("loose", [("review", ""), ("review", " "), ("", "sam"), ("review", None)])
+def test_a_temporal_decision_cannot_be_built_without_a_step_and_who_decided(loose: Any) -> None:
+    # A signal gets no answer, so a deny the run would refuse must fail where it is built.
+    with pytest.raises(ValueError, match="must be non-empty text"):
+        Decision(*loose, request="abc")
     assert Delivery("t", "r", "approve", "review", request="abc").request == "abc"
 
 
