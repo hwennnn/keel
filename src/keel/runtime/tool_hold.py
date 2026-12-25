@@ -422,8 +422,12 @@ def reserve_tool(
         return Bill(
             ledger, row_id, token, estimate, key, run_id=state.run_id, name=name, lease=seconds
         )
-    except BaseException:
+    except BaseException as exc:
         ledger.close()
+        if isinstance(exc, BudgetExceeded) and exc.kind == "run" and spend_cap is not None:
+            # Outside a block the run's own mark keeps this cap (``_give_cap``).
+            inside = state.parent or open_block_of(state.store, state.run_id) is not None
+            exc._keel_own = bool(inside) and exc.limit == spend_cap
         raise
 
 
@@ -486,7 +490,8 @@ def _spend_cap(state: ToolRun, own: float | None = None) -> float:
             f"run {state.run_id} has no spend cap, so a priced tool cannot reserve its cost. "
             "Give the run one before the tool runs: pass spend_cap= to durable_tool, open the "
             "run with wrap_messages or wrap_openai, or charge a model call on this run through "
-            "wrap(..., spend_cap=..., run_id=...) first."
+            "wrap(..., spend_cap=..., run_id=...) first.",
+            kind="run",
         )
         raise refused_for(missing, state.store, state.schema, state.run_id)
     return cap

@@ -721,12 +721,14 @@ class SpendLedger(OwnsConnection):
 
     @contextmanager
     def _refusing(self, run_id: str) -> Iterator[None]:
-        """Note on a refusal raised in the block that the call was ``run_id``'s."""
+        """Note on a refusal raised in the block that the call was ``run_id``'s, and what the
+        run's own calls held then. Caller holds the lock."""
 
         try:
             yield
         except BudgetExceeded as refused:
             refused_for(refused, self.path, self.schema, run_id)
+            refused._keel_held = self._held_in_tree(self._root_id(run_id))
             raise
 
     def _check_provider(self, provider: str, cost_usd: float, provider_cap: float | None) -> None:
@@ -1421,6 +1423,17 @@ class SpendLedger(OwnsConnection):
         )
         rows = self._conn.execute(sql, (root, HOLD_PROVIDER, *due_params)).fetchall()
         return Spent(int(rows[0]["n"]))
+
+    def _held_in_tree(self, root: str) -> tuple[tuple[str, float], ...]:
+        """``(step key, dollars)`` of each reservation of ``root`` and the runs below it."""
+
+        rows = self._conn.execute(
+            subtree_sql() + "SELECT step_key, cost_usd FROM spend WHERE status = 'reserved' "
+            "AND cost_usd > 0 AND step_key IS NOT NULL AND provider <> ? "
+            "AND run_id IN (SELECT run_id FROM subtree) ORDER BY id",
+            (root, HOLD_PROVIDER),
+        ).fetchall()
+        return tuple((str(row["step_key"]), float(row["cost_usd"])) for row in rows)
 
     def _sum_tenant(self, tenant_id: str, since: str | None = None) -> Spent:
         """``_sum`` over every run marked with this tenant, in the window from ``since`` when

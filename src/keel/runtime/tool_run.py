@@ -42,6 +42,7 @@ from keel.runtime.control import (
     refuse_other_schema,
     renew_block,
     start_loop_run,
+    stored_cap,
 )
 from keel.runtime.credentials import known_secrets, store_text
 from keel.runtime.drain import Drained, draining, grace_expired
@@ -457,7 +458,9 @@ class ToolRunScope:
         return self.__exit__(exc_type, exc, tb)
 
 
-def _check_caps(store: str, run_id: str, cap: float | None, scope: RunScope) -> None:
+def _check_caps(
+    store: str, run_id: str, cap: float | None, scope: RunScope, *, outside: bool = False
+) -> None:
     """``check_cap_moved`` with the caps a wrapped block's wrapper was given."""
 
     from keel.runtime.cap_gate import check_cap_moved
@@ -475,7 +478,25 @@ def _check_caps(store: str, run_id: str, cap: float | None, scope: RunScope) -> 
         tenant=scope.tenant_id,
         tenant_cap=resolve_tenant_cap(policy, scope.tenant_id),
         account_cap=account_cap_for(store, policy=policy),
+        ledger=None if policy is None else policy.ledger,
+        outside=outside,
     )
+
+
+def check_caps_outside(state: ToolRun, scope: Callable[[ToolRun], RunScope]) -> None:
+    """Before a tool outside a block runs under ``tick``: ``check_cap_moved``, with the caps
+    the run was last given.
+
+    A block and a ``run()`` check them as they open. Nothing else does before the function of
+    a lone tool, which would then run again on every tick up to the call the cap refuses. A cap
+    that only later code gives is not seen, so the run is left for a person to start.
+    """
+
+    from keel.runtime.cap_gate import unchecked
+
+    if unchecked(state.run_id):
+        cap = stored_cap(state.db(), state.run_id)
+        _check_caps(state.store, state.run_id, cap, scope(state), outside=True)
 
 
 class _OpenBeat:
@@ -547,7 +568,7 @@ def _remember_failure(
             if refuse_on_done_run(store, run_id, exc_type.__name__, message or ""):
                 return
             message = None
-        refused = exc.refusal() if isinstance(exc, BudgetExceeded) else None
+        refused = exc._stop() if isinstance(exc, BudgetExceeded) else None
         mark_failed(store, run_id, exc_type.__name__, message=message, cap=refused)
     except Exception as err:
         if exc is None:

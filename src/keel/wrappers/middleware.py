@@ -313,6 +313,7 @@ class CapLayer:
                 store = given.path if isinstance(given, SpendLedger) else given
                 schema = given.schema if isinstance(given, SpendLedger) else self.schema
                 refused_for(refused, store, schema, self.run_id or "")
+                refused._keel_apart = True
             raise
 
     async def _charge(self, request: CompletionRequest, nxt: Next) -> Completion:

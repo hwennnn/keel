@@ -1396,7 +1396,7 @@ def write_cap_stop(conn: Conn, run: str, over: BudgetExceeded, now: str, message
     """
 
     if _pending_wait(conn, run):
-        write_failed(conn, run, type(over).__name__, now, message=message, cap=over.refusal())
+        write_failed(conn, run, type(over).__name__, now, message=message, cap=over._stop())
 
 
 def write_failed(
@@ -1439,6 +1439,9 @@ def write_failed(
     kept_cap = _kept_cap(cap)
     if kept_cap is not None:
         body["cap"] = kept_cap
+        needs = _cap_needs(cap or {})
+        if needs:
+            body["needs"] = needs
     payload = json.dumps(body)
     key = f"{run}:failed"
     if step is None:
@@ -1463,6 +1466,31 @@ def write_failed(
 # The fields of a spend cap's refusal a failed mark keeps, and the words each may hold.
 _CAP_KINDS = ("account", "run", "tenant", "provider")
 _CAP_WINDOWS = ("lifetime", "day", "month")
+
+
+def _cap_needs(cap: Mapping[str, Any]) -> dict[str, Any]:
+    """What the refused call needs beside its amount, for ``cap_gate``. It is stored beside
+    ``cap``, where ``failed_view`` does not show it and an earlier version does not read it.
+
+    ``held`` is what the run's own calls held then, which a new start holds again. ``own`` says
+    that a tool's own ``spend_cap=`` refused the call. ``apart`` says
+    that the spend is in a second database.
+    """
+
+    needs = {
+        "held": [[str(key), float(cost)] for key, cost in cap.get("held") or ()],
+        "own": bool(cap.get("own")),
+        "apart": bool(cap.get("apart")),
+    }
+    return {name: value for name, value in needs.items() if value}
+
+
+def cap_needs(reader: Reader, run: str) -> dict[str, Any]:
+    """``_cap_needs`` as the run's failed mark holds it; ``{}`` when it has none."""
+
+    row = reader.fetchone("SELECT result FROM idempotency WHERE key = ?", (f"{run}:failed",))
+    needs = (_row_body(row["result"]) or {}).get("needs") if row is not None else None
+    return needs if isinstance(needs, dict) else {}
 
 
 def _kept_cap(cap: Mapping[str, Any] | None) -> dict[str, Any] | None:

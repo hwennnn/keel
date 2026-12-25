@@ -479,4 +479,5 @@ def billed_past_cap(
         limit=refused.limit,
     )
     passed_cap._keel_refused = refused._keel_refused
+    passed_cap._keel_held = refused._keel_held
     return passed_cap

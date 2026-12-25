@@ -1474,7 +1474,7 @@ def _stopped_at(
     exc.add_note(f"Keel: step {step.name!r} of run {run_id!r} raised this error.")
     if not isinstance(exc, _NOT_A_FAILURE):
         detail = _error_detail(app, exc)
-        refused = exc.refusal() if isinstance(exc, BudgetExceeded) else None
+        refused = exc._stop() if isinstance(exc, BudgetExceeded) else None
         _mark_step_failed(
             app, run_id, step, detail["error"], detail["message"], failed_checks, cap=refused
         )

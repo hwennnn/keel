@@ -480,8 +480,10 @@ def test_a_tick_the_cap_still_refuses_stores_nothing_for_the_tool_around_the_blo
         start_run({run_id: task}, run_id, run_id, store=store)
     assert _ticked(task, store, run_id) == ["skipped"]
     assert _stored(store, run_id) == []
+    # The block that takes the cap opens inside ``out``, which tick does not run to find out.
     cap[0] = 1.0
-    assert _ticked(task, store, run_id) == ["done"]
+    assert _ticked(task, store, run_id) == ["skipped"]
+    assert start_run({run_id: task}, run_id, run_id, store=store).status == "done"
 
 
 def test_a_loop_limit_inside_a_tool_is_still_the_outer_tools_failure(tmp_path: Path) -> None:
@@ -497,11 +499,13 @@ def test_a_loop_limit_inside_a_tool_is_still_the_outer_tools_failure(tmp_path: P
         start(9)
 
 
-def _step_run(store: str, run_id: str, cap: float, step: Callable[[], Any]) -> Any:
+def _step_run(
+    store: str, run_id: str, cap: float, step: Callable[[], Any], *, name: str = "job"
+) -> Any:
     """One ``run()`` start of a task whose one tool step calls ``step``."""
 
     return run(
-        name="job",
+        name=name,
         goal="g",
         steps=[Step("s", tool="t", system="crm")],
         tools=[Tool("t", step)],

@@ -337,7 +337,12 @@ def _start_ready(
                 return Ticked(run_id, name, "skipped", probe.refused)
             note = probe.note
         else:
-            result = _start(entry, call, parent)
+            try:
+                result = _start(entry, call, parent)
+            except _forked(parent):
+                raise
+            except BudgetExceeded as over:
+                return Ticked(run_id, name, "failed", _over_again(over))
     except _forked(parent):
         raise
     except LeaseHeld:

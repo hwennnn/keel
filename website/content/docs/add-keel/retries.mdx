@@ -44,6 +44,14 @@ Call the tool inside the `with wrap_messages(...)` block from [Add Keel to your 
 Keel does not make a write happen once by itself. `reconcile`, or a key the system dedupes on, does.
 </Note>
 
+## When a cap stops a tool
+
+A spend cap can refuse a call that your tool makes inside itself. Nothing is stored for your tool then. When you start the run again, or `keel runs tick` does because there is room, your tool runs again from its first line. The calls inside it that finished replay.
+
+- **Give the outer tool a `reconcile` if it writes something itself.** Keel asks it first. If it finds the write, your function is not called.
+- **Or put the write in a `durable_tool` of its own.** It then replays.
+- **If one tool is called several times side by side, pass `call_id=`.** Without it a call is known by its place in the order, and a refused call can give its place to another one. The next start can then raise `StepMismatch`. Return an id from your own data, such as the model's tool call id.
+
 ## What the record shows
 
 After a call that died inside the tool, [the run's report](/docs/add-keel/record) lists the step's tries, so you can tell which of the two happened:

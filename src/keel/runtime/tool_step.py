@@ -19,6 +19,7 @@ import contextlib
 import functools
 import hashlib
 import inspect
+import json
 import logging
 import math
 import os
@@ -135,6 +136,7 @@ from keel.runtime.tool_run import (
     NO_SCOPE,
     RunScope,
     ToolRun,
+    check_caps_outside,
     run_scope,
     stopping,
     tool_run,
@@ -142,6 +144,7 @@ from keel.runtime.tool_run import (
 from keel.spend.caps import bind_tenant_cap, is_cap_stop, no_window, reset_tenant_cap
 from keel.spend.ledger import HoldLost
 from keel.store.db import Store
+from keel.store.dialect import KEY_STARTS, prefix_range
 from keel.store.idempotency import COMPLETED, completed_result, put_completed
 from keel.store.patience import rerun
 from keel.store.types import Conn
@@ -1142,6 +1145,15 @@ class _ToolBase:
             exc, state.store, state.schema, state.run_id
         )
 
+    def _one_stop(self, state: ToolRun, exc: BaseException) -> BaseException:
+        """``exc``, or its first error when it is a group of nothing but stops of the run, as an
+        ``asyncio.TaskGroup`` raises: the run then reads and goes on as after a plain stop."""
+
+        leaves = list(_leaves(exc)) if isinstance(exc, BaseExceptionGroup) else []
+        if leaves and all(self._stops_the_run(state, leaf) for leaf in leaves):
+            return leaves[0]
+        return exc
+
     def _after_failure(self, state: ToolRun, key: str, entered: list[bool]) -> None:
         """Give the place back (never entered) or count the rerun (entered); see ``_settles``."""
 
@@ -1210,6 +1222,7 @@ class _ToolBase:
         )
 
     def _reserve(self, state: ToolRun, key: str, args: ToolArgs, kwargs: ToolKwargs) -> Bill:
+        check_caps_outside(state, self._scope)
         return reserve_tool(
             state,
             key,
@@ -1220,7 +1233,9 @@ class _ToolBase:
             policy=self._more.scope.policy or _open_scope(state).policy,
         )
 
-    def _body(self, bill: Bill | None, args: ToolArgs, kwargs: ToolKwargs) -> object:
+    def _body(
+        self, state: ToolRun, bill: Bill | None, args: ToolArgs, kwargs: ToolKwargs
+    ) -> object:
         """Ask ``reconcile`` whether the write is already there, then call the function.
 
         What ``reconcile`` finds is the result, and the function is not called. After a
@@ -1242,14 +1257,16 @@ class _ToolBase:
         except HoldLost:
             raise
         except BaseException as exc:
-            clean = _cleaned(exc, seen, self._name)
+            clean = _cleaned(self._one_stop(state, exc), seen, self._name)
             if clean is exc:
                 raise
         # Raised once the handler has ended: the unscrubbed original is then neither printed
         # with it nor reachable from it (``__context__``).
         raise clean from None
 
-    async def _body_async(self, bill: Bill | None, args: ToolArgs, kwargs: ToolKwargs) -> object:
+    async def _body_async(
+        self, state: ToolRun, bill: Bill | None, args: ToolArgs, kwargs: ToolKwargs
+    ) -> object:
         """``_body`` for an ``async def`` tool. ``reconcile`` may be sync or async."""
 
         seen = scope_secrets()
@@ -1271,7 +1288,7 @@ class _ToolBase:
         except HoldLost:
             raise
         except BaseException as exc:
-            clean = _cleaned(exc, seen, self._name)
+            clean = _cleaned(self._one_stop(state, exc), seen, self._name)
             if clean is exc:
                 raise
         # Raised once the handler has ended: the unscrubbed original is then neither printed
@@ -1480,7 +1497,7 @@ class _ToolBase:
         failed = rebuild(saved)
         if isinstance(failed, BudgetExceeded):
             # Beside the text, which a loop may have sent to the model: that must not change.
-            failed._keel_kept = _kept_refusal(state, key)
+            failed._keel_kept = _kept_refusal(state, key, saved)
             failed.add_note(f"Keel: {failed._keel_kept}")
         raise failed
 
@@ -1688,7 +1705,7 @@ class _ToolBase:
             with calling(key, done + 1):
                 return call_held(
                     bill,
-                    lambda: self._body(bill, args, kwargs),
+                    lambda: self._body(state, bill, args, kwargs),
                     commit,
                     failed,
                 )
@@ -1724,7 +1741,7 @@ class _ToolBase:
             with calling(key, done + 1):
                 return await call_held_async(
                     bill,
-                    functools.partial(self._body_async, bill, args, kwargs),
+                    functools.partial(self._body_async, state, bill, args, kwargs),
                     commit,
                     failed,
                 )
@@ -1844,7 +1861,7 @@ class _SyncTool(_ToolBase):
             with calling(key, 1):
                 return call_held(
                     bill,
-                    lambda: self._body(bill, args, kwargs),
+                    lambda: self._body(state, bill, args, kwargs),
                     commit,
                     failed,
                 )
@@ -1941,7 +1958,7 @@ class _AsyncTool(_ToolBase):
             with calling(key, 1):
                 return await call_held_async(
                     bill,
-                    functools.partial(self._body_async, bill, args, kwargs),
+                    functools.partial(self._body_async, state, bill, args, kwargs),
                     commit,
                     failed,
                 )
@@ -2129,7 +2146,15 @@ def _put(store: Store, conn: Conn, key: str, payload: Stored, *, keep: bool = Fa
     return put_completed(conn, key, payload, token=_TOKEN, at=at, keep=keep)
 
 
-def _kept_refusal(state: ToolRun, key: str) -> str:
+def _leaves(group: BaseExceptionGroup[Any]) -> Iterator[BaseException]:
+    for one in group.exceptions:
+        if isinstance(one, BaseExceptionGroup):
+            yield from _leaves(one)
+        else:
+            yield one
+
+
+def _kept_refusal(state: ToolRun, key: str, saved: Stored) -> str:
     """What to do about a cap's refusal that is stored as the outcome of the tool at ``key``.
 
     A refusal of the tool's own run stores nothing now (``_stops_the_run``). A stored one is
@@ -2138,14 +2163,43 @@ def _kept_refusal(state: ToolRun, key: str) -> str:
     """
 
     tail = key.removeprefix(f"{state.run_id}:")
-    step = tail if tail.startswith("tool:") else tail.split(":", 1)[0]
+    step, also, them = tail, "", "the tool"
+    if not tail.startswith("tool:"):
+        step = tail.split(":", 1)[0]  # A retry of the ``run()`` step runs its tools again too.
+    elif same := _same_refusals(state, key, saved):
+        also, them = f", only={json.dumps(same)}", "each of these tools"
     return (
         f"This refusal is stored as the outcome of {tail}, so a higher cap does not change it. "
         "Keel 0.4.1 or earlier stored it, or it came from another run, another store or your own "
         "code. The tool is not called again, because it may have acted before the refusal. Start "
-        f'a new run id, or call retry_from(store, run_id, "{step}", by=...) if it is safe to '
-        "call the tool again."
+        f'a new run id, or call retry_from(store, run_id, "{step}"{also}, by=...) if it is safe '
+        f"to call {them} again."
     )
+
+
+def _same_refusals(state: ToolRun, key: str, saved: Stored) -> list[str]:
+    """The tool calls that stored the same refusal as ``key`` did and started after it.
+
+    A refusal that passed through several tools was stored for each, and ``key`` run again meets
+    the next one. A call beside ``key`` can look the same, so a person has to name them.
+    """
+
+    head = f"{state.run_id}:"
+    rows = state.db().fetchall(
+        f"SELECT key, status, result FROM idempotency WHERE {KEY_STARTS} ORDER BY key",
+        prefix_range(f"{head}tool:"),
+    )
+    same = []
+    for row in rows:
+        found, tail = completed_result(row), str(row["key"]).removeprefix(head)
+        if (
+            str(row["key"]) != key
+            and isinstance(found, dict)
+            and all(found.get(name) == saved.get(name) for name in ("error_type", "error_message"))
+            and str(found.get("started_at")) >= str(saved.get("started_at"))
+        ):
+            same.append(tail)
+    return same
 
 
 @rerun
