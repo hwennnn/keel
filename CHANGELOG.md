@@ -4,6 +4,14 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **A tool that pays and then waits is charged for what it paid.** A `durable_tool` with `cost=` that called `note_tool_cost` and then `wait_for` or `wait_for_approval` in the same function was not charged for that call. The function runs again from its first line on each start, so each start could pay the vendor while the report and every cap saw only the last one. Each call is now charged its note, so the run can reach its cap where it did not before. This concerns you if a priced tool waits inside its own function. Costs that earlier versions missed are not added.
+- **A run that a spend cap stops after its wait was answered reads `failed`, with the cap as the reason.** It read `waiting`, with nothing left to answer, so nobody could see why it stood still. `keel runs tick` starts it again once the cap has room, as it does for every run a cap stopped.
+- **A `durable_tool` outside a wrapped block goes on when you start it again with a higher `spend_cap=`.** The run kept the lowest cap it was ever given, so a tool that a cap had stopped stayed stopped. A new cap now replaces the one the same tool gave before. A lower cap from another tool or from a plain `wrap` still holds. So does a cap that 0.4.0 or earlier stored, because it does not say who gave it. Such a run goes on when you call the tool inside `with wrap_messages(..., run_id=..., spend_cap=...)`, and the refusal says so.
+
 ## 0.4.0 - 2026-12-25
 
 Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.

@@ -15,6 +15,7 @@ step rather than a new one.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import inspect
@@ -68,6 +69,7 @@ from keel.runtime.control import (
     refuse_new_dots,
     refuse_other_schema,
     reset_fence,
+    write_cap_stop,
 )
 from keel.runtime.credentials import (
     CredentialResolver,
@@ -112,6 +114,7 @@ from keel.runtime.tool_hold import (
     noted_cost,
     release_failed_tool,
     release_hold,
+    release_noted,
     release_stopped,
     release_tool,
     renew_bill,
@@ -442,11 +445,15 @@ def calling(key: str, attempt: int) -> Iterator[None]:
 def note_tool_cost(cost_usd: float) -> None:
     """From inside a tool, settle this call at ``cost_usd`` instead of the estimate.
 
+    Note only what is spent already, not a price the tool may pay later: a call that ends
+    before it paid is charged the note too. A second note in one call replaces the first.
+
     Applies only when ``durable_tool`` was given ``cost=``. A replay skips the tool and the note.
-    A tool that raises, is cancelled or gets ``KeyboardInterrupt``, or returns a result that
-    cannot be stored, after the note is billed the noted cost on a settled row keyed
-    ``{step}#billed``, beside the step's released reservation; a resume reserves and runs the
-    step again. A stop before any note leaves the spend reserved until its lease runs out.
+    A tool that raises, asks for a wait or an approval, is cancelled or gets
+    ``KeyboardInterrupt``, or returns a result that cannot be stored, after the note is billed
+    the noted cost on a settled row keyed ``{step}#billed``, beside the step's released
+    reservation; a resume reserves and runs the step again. A stop before any note leaves the
+    spend reserved until its lease runs out.
     """
 
     noted_cost.set(cost_dollars(cost_usd))
@@ -554,7 +561,8 @@ def durable_tool(
 
     ``spend_cap`` gives a priced tool a cap of its own, for a run nothing else capped: a tool
     pinned with ``store`` and ``run_id`` outside a wrapped block. The run's total spend is
-    checked against it. When the run has a cap already, the smaller of the two applies.
+    checked against it. When the run has a cap already, the smaller of the two applies. A
+    restart that gives the same tool another cap replaces the one it gave before.
 
     ``system`` and ``access`` (``"read"`` or ``"write"``, a write by default) say what the tool
     touches, in the words a ``Step`` uses. When the operator set an allow list
@@ -850,8 +858,9 @@ class _ToolBase:
     ) -> None:
         self._more = more or _More()
         self._reconcile = self._more.reconcile
-        # (store, run id) this tool recorded its tenant, task and cap for.
+        # (store, run id) this tool recorded its tenant and task for, and its cap.
         self._recorded: set[tuple[str, str]] = set()
+        self._capped: set[tuple[str, str]] = set()
         # (store, run id) -> the tenant the run was recorded under before this tool named none.
         self._inherited: dict[tuple[str, str], str] = {}
         self._fn = fn
@@ -934,7 +943,7 @@ class _ToolBase:
         """Who this call is for: the tool's own arguments over those of the run it is in.
 
         A tool pinned to the run an open block drives takes the block's too. The first call
-        for a run records the tenant, the task name and the tool's own cap with the run.
+        for a run records the tenant and the task name with the run.
         """
 
         scope = _merged(self._more.scope, _open_scope(state), state.run_id, self._name)
@@ -956,8 +965,6 @@ class _ToolBase:
             task=scope.task,
             input=scope.input,
         )
-        if self._more.spend_cap is not None and self._cost is not None:
-            record_cap(state.store, state.run_id, self._more.spend_cap, kind=WRAPPED_CAP)
         self._recorded.add((state.store, state.run_id))
         return scope
 
@@ -1262,7 +1269,44 @@ class _ToolBase:
         saved = _load(state.db(), key)
         if saved is not None and saved.get("args_hash") != digest:
             raise StepMismatch(state.run_id, f"tool:{self._name}:{index}")
+        self._give_cap(state, index)
         return key, index, saved, digest
+
+    def _give_cap(self, state: ToolRun, index: int | str) -> None:
+        """Store the tool's own cap with the run, on its first call there.
+
+        Under the call's step and the function's name: a restart of this call replaces the
+        cap it gave before, and never the cap of another tool with the same name.
+        """
+
+        where = (state.store, state.run_id)
+        cap = self._more.spend_cap
+        if state.parent or cap is None or self._cost is None or where in self._capped:
+            return
+        by = f"{self._name}:{index}:{getattr(self._fn, '__qualname__', '')}"
+        record_cap(state.store, state.run_id, cap, kind=WRAPPED_CAP, by=by)
+        self._capped.add(where)
+
+    def _refused(self, state: ToolRun, exc: Exception) -> None:
+        """Say how a run goes on that a cap stopped outside a block, and record the stop."""
+
+        current = tool_run.get()
+        if (
+            not isinstance(exc, BudgetExceeded)
+            or state.parent
+            or (current is not None and current.run_id == state.run_id)
+        ):
+            return
+        db, run = state.db(), state.run_id
+        if exc.kind == "run" and exc.limit != self._more.spend_cap:
+            exc.args = (
+                f"{exc}. Another call or an earlier start gave the run that cap. To go on with "
+                "a higher one, call the tool inside with wrap_messages(..., run_id=..., "
+                "spend_cap=...) or with wrap_openai(...).",
+            )
+        said = store_text(str(exc), scope_secrets(), MESSAGE_LIMIT)
+        with contextlib.suppress(Exception), db.transaction() as conn:
+            write_cap_stop(conn, run, exc, db.clock().isoformat(), said)
 
     def _commit(
         self,
@@ -1301,8 +1345,7 @@ class _ToolBase:
             if lost is not None:
                 lost = store_text(lost, scope_secrets(), MESSAGE_LIMIT)
         except Exception:
-            bill_noted_failure(bill)
-            release_tool(bill)
+            release_noted(bill)
             raise
         payload: Stored = {
             "ok": True,
@@ -1373,16 +1416,17 @@ class _ToolBase:
             # The function asked for a wait (``wait_for`` or ``wait_for_approval``) and the
             # run now waits. That is not the tool's failure: nothing is stored, so the start
             # after the signal or the decision calls the function again from its first line.
-            release_tool(bill)
+            # What this call noted is spent all the same.
+            release_noted(bill)
+            if isinstance(index, int):
+                state.note_retry(self._name, index)
+            return
+        if self._retry is True:
+            release_noted(bill)
             if isinstance(index, int):
                 state.note_retry(self._name, index)
             return
         bill_noted_failure(bill)
-        if self._retry is True:
-            release_tool(bill)
-            if isinstance(index, int):
-                state.note_retry(self._name, index)
-            return
         failure = {
             "ok": False,
             "args_hash": digest,
@@ -1681,7 +1725,7 @@ class _ToolBase:
             raise exc
         if isinstance(exc, RunSuspended):
             # A wait the function asked for is not a failed try (``_fail``).
-            release_tool(bill)
+            release_noted(bill)
             raise exc
         bill_noted_failure(bill)
         done += 1
@@ -1723,6 +1767,8 @@ class _SyncTool(_ToolBase):
                     with _approving_as(self._approving(state, index, args, kwargs)):
                         value = self._call_sync(key, index, saved, state, digest, args, kwargs)
                 except Exception as exc:
+                    if not entered[0]:
+                        self._refused(state, exc)
                     if self._settles(scope, admitted, entered, exc, started):
                         self._after_failure(state, key, entered)
                     raise
@@ -1812,6 +1858,8 @@ class _AsyncTool(_ToolBase):
                             key, index, saved, state, digest, args, kwargs
                         )
                 except Exception as exc:
+                    if not entered[0]:
+                        await off_loop(self._refused, state, exc)
                     if self._settles(scope, admitted, entered, exc, started):
                         await off_loop(self._after_failure, state, key, entered)
                     raise

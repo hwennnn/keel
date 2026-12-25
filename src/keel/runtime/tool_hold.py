@@ -457,19 +457,46 @@ def settle_stopped(bill: Bill) -> None:
 
     if noted_cost.get() is None or bill.hold:
         return
-    bill_noted_failure(bill)
-    release_tool(bill)
+    release_noted(bill)
+
+
+def release_noted(bill: Bill | None) -> None:
+    """Release ``bill`` and bill what its function noted, in one write (``release_billed``)."""
+
+    cost = _noted(bill)
+    if cost is None or bill is None or bill.row_id is None:
+        release_tool(bill)
+        return
+    bill.ledger.release_billed(
+        bill.row_id,
+        owner_token=bill.token,
+        run_id=bill.run_id,
+        provider="tool",
+        model=bill.name,
+        cost_usd=cost,
+        step_key=billed_key(bill.key),
+    )
+
+
+def _noted(bill: Bill | None) -> float | None:
+    """The cost the call noted that ``bill`` has to charge, or None."""
+
+    if bill is None or bill.hold or bill.row_id is None or bill.forked():
+        return None
+    return noted_cost.get()
 
 
 def bill_noted_failure(bill: Bill | None) -> None:
-    """Bill the cost a function noted before it raised, on a settled row keyed ``{key}#billed``.
+    """Bill the cost a function noted before it raised, on a settled row keyed
+    ``{key}#billed``.
 
-    The step's own row is still released, so a later attempt reserves it again; this row is the
-    failed attempt's own charge, kept whatever the caps say, as a noted cost on success is.
+    The step's own row is released apart from this, with the stored failure or before the next
+    attempt; this row is the failed attempt's own charge, kept whatever the caps say, as a
+    noted cost on success is. Where the row is released right away, ``release_noted`` does both.
     """
 
-    cost = noted_cost.get()
-    if cost is None or bill is None or bill.hold or bill.row_id is None or bill.forked():
+    cost = _noted(bill)
+    if cost is None or bill is None:
         return
     bill.ledger.reserve(
         run_id=bill.run_id,

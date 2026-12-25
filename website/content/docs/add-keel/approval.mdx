@@ -146,6 +146,7 @@ The dict is shown wherever the call is: `pending_approvals`, `keel runs show`, `
 
 - **Nothing wakes a run by itself.** After the decision, start the run id again, or run `keel runs tick` from cron: see [Run in production](/docs/guides/production).
 - **Deadline.** `wait_for_approval(name, timeout=)` (seconds) fails a run nobody answered on its next start with `WaitTimedOut`. A later decision is refused, and the refusal says how to ask again. An `approval=` on a tool has no deadline: use `wait_for_approval(name, timeout=)` inside the tool for one. A step list's approval step takes `timeout=` too.
+- **A paid tool needs room under its cap for each start.** A `durable_tool` with `cost=` that asks inside its own function runs again from its first line after the decision. When the cap has no room for that call, the run reads `failed` although the approval was given. Start it with a higher cap to go on. If another tool or a plain `wrap` gave the run a lower cap, call the tool inside `with wrap_messages(..., run_id=..., spend_cap=...)` instead. That does not help yet when the paid tool runs inside another `durable_tool`: the outer one keeps the refusal as its own failure, so start a new run id.
 - **Async.** In an async loop, `await wait_for_approval_async(...)` takes the same arguments.
 
 <Note>

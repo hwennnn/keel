@@ -72,8 +72,9 @@ a real provider's model and the SDKs' own session resume are not covered.
   (`KEEL_DRAIN_SECONDS`). A call that returns after the grace is still stored and billed, and
   the next worker replays it. Once the grace is over no `durable_tool` call starts: it raises
   `Drained`, calls nothing and reserves nothing.
-- A tool function that noted a cost with `note_tool_cost` and then failed is billed that cost,
-  on a row keyed `{step}#billed`.
+- A tool function that noted a cost with `note_tool_cost` and then failed, or asked for a wait
+  or an approval, is billed that cost, on a row keyed `{step}#billed`
+  (`tests/money/test_holds.py::test_a_cost_noted_before_a_wait_is_billed_on_every_start_that_spent_it`).
 
 Limits:
 
