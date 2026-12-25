@@ -21,13 +21,14 @@ from keel.runtime.cap_gate import probing
 from keel.runtime.control import (
     HOST_TEMPORAL,
     TaskView,
+    fence_number,
     recorded_tenant,
     stopped_by_cap,
 )
 from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained
 from keel.runtime.keys import check_run_id
-from keel.runtime.queue import Job, job_view, never_opened, run_state, store_end, unserved
+from keel.runtime.queue import Job, job_view, never_opened, store_end, unserved
 from keel.runtime.queue import drop as drop_job
 from keel.runtime.run import App
 from keel.runtime.tasks import (
@@ -372,7 +373,7 @@ def _start_queued(
     run_id, name = job.run_id, job.task
     try:
         with open_readonly(store, schema=schema) as reader:
-            before = run_state(reader, run_id)
+            fence = fence_number(reader, run_id)
             owned = _temporal(stored_task(reader, run_id))
     except Exception as exc:
         return _not_started(run_id, name, exc)
@@ -418,10 +419,10 @@ def _start_queued(
         ended = f"{said.rstrip('.')}."
         app = isinstance(entry, App)
         try:
-            if never_opened(store, job, exc, before, app=app, schema=schema):
+            if never_opened(store, job, exc, fence, app=app, schema=schema):
                 return _not_started(run_id, name, exc)
             mine = entry.tenant_id if isinstance(entry, App) else None
-            store_end(store, job, exc, before, tenant=mine, schema=schema)
+            store_end(store, job, exc, fence, app=app, tenant=mine, schema=schema)
         except Exception as err:
             why = f"the store failed before that was stored ({type(err).__name__})"
             return Ticked(run_id, name, "error", f"{ended} The run stays queued: {why}.")

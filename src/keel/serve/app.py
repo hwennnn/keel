@@ -36,7 +36,7 @@ from keel._checks import dollars
 from keel._clock import utcnow
 from keel.errors import Fenced, HoldLost, LeaseHeld
 from keel.ops.pause import is_paused
-from keel.runtime.control import recorded_tenant, view_run
+from keel.runtime.control import fence_number, recorded_tenant, view_run
 from keel.runtime.drain import Drained, clear_drain, drain_seconds, draining, request_drain
 from keel.runtime.queue import (
     REFUSALS,
@@ -45,7 +45,6 @@ from keel.runtime.queue import (
     job_view,
     never_opened,
     queued,
-    run_state,
     stamp_served,
     store_end,
 )
@@ -92,12 +91,12 @@ def _claims_held() -> bool:
 
 
 class _Ended(NamedTuple):
-    """A start that raised ``error`` when the store could not take why: ``before`` is the
-    run's ``run_state`` before it. ``error`` is None once stored, with the job left to drop."""
+    """A start that raised ``error`` when the store could not take why: ``fence`` is
+    the run's before it. ``error`` is None once stored, with the job left to drop."""
 
     job: Job
     error: Exception | None
-    before: tuple[object, ...]
+    fence: int
 
 
 class Service:
@@ -443,7 +442,7 @@ class Service:
                         return
                 # Every store read before the task is here: a store that fails now says
                 # nothing about the job, which was accepted and must not be dropped for it.
-                before = self._run_state(job.run_id)
+                fence = self._fence(job.run_id)
                 call = self._call(job.run_id, job.payload, job.tenant)
                 fill_call(task, call)
             except Exception as exc:
@@ -465,7 +464,7 @@ class Service:
             except Exception as exc:
                 if os.getpid() != parent:
                     raise
-                ended = _Ended(job, exc, before)
+                ended = _Ended(job, exc, fence)
                 try:
                     done = self._store_end(task, ended)
                 except Exception as err:
@@ -535,9 +534,9 @@ class Service:
             left = self._not_before.get(run_id, 0.0) - time.monotonic()
         return None if exc is None else (exc, utcnow() + timedelta(seconds=max(left, 0.0)))
 
-    def _run_state(self, run_id: str) -> tuple[object, ...]:
+    def _fence(self, run_id: str) -> int:
         with open_readonly(self.store, schema=self.schema) as reader:
-            return run_state(reader, run_id)
+            return fence_number(reader, run_id)
 
     def _running(self, run_id: str) -> bool:
         with open_readonly(self.store, schema=self.schema) as reader:
@@ -545,16 +544,16 @@ class Service:
 
     def _store_end(self, task: Task, ended: _Ended) -> bool:
         """Store why a start ended, so its job may be dropped. False when the store failed
-        before the start changed anything: the run is to be started again."""
+        before the start opened the run: it is to be started again."""
 
-        job, exc, before = ended
+        job, exc, fence = ended
         if exc is None:
             return True
         app = isinstance(task, App)
-        if never_opened(self.store, job, exc, before, app=app, schema=self.schema):
+        if never_opened(self.store, job, exc, fence, app=app, schema=self.schema):
             return False
         tenant = task.tenant_id if isinstance(task, App) else None
-        store_end(self.store, job, exc, before, tenant=tenant, schema=self.schema)
+        store_end(self.store, job, exc, fence, app=app, tenant=tenant, schema=self.schema)
         with self._skip_guard:
             self._ended[job.run_id] = ended._replace(error=None)
         if not isinstance(exc, REFUSALS):

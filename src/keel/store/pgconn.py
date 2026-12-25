@@ -367,17 +367,12 @@ class PgLockBusy(StoreUnavailable, psycopg.errors.LockNotAvailable):
     """``StoreUnavailable`` for a lock another session held past the wait: also the driver's
     ``LockNotAvailable``, with its SQLSTATE. Nothing of the transaction was written."""
 
-    def __init__(self, store: str, words: str) -> None:
-        self.store = store
-        super().__init__(words)
-
 
 class PgWriteLost(WriteLost, psycopg.OperationalError):
     """``WriteLost`` on Postgres: also the driver's error, as ``PgUnavailable`` is."""
 
     def __init__(self, store: str) -> None:
         self.lost_at = time.monotonic()
-        self.store = store
         super().__init__(
             f"store {store}: the connection was lost inside a transaction, and nothing of it was "
             "stored. Start the run again, or the transaction, if it is your own."
@@ -389,7 +384,6 @@ class PgOutcomeUnknown(StoreUnavailable, psycopg.OperationalError):
     error, as ``PgUnavailable`` is."""
 
     def __init__(self, store: str) -> None:
-        self.store = store
         super().__init__(
             f"store {store}: the connection was lost while a write was being stored, and the "
             "server that answers now cannot be shown to be the one it was sent to, as after a "
@@ -786,16 +780,14 @@ class PgConnection:
             self._rollback_quietly()
             if schema_lock is not None:
                 raise PgLockBusy(
-                    redact_dsn(self._dsn),
                     f"the store could not be opened: its catalog lock was not free after "
                     f"{wait:g} seconds. A migration (keel migrate) may be running, another "
                     "process stopped while it opened this store. Nothing was written; try "
-                    f"again, or wait longer with {_SCHEMA_LOCK_WAIT_ENV}.",
+                    f"again, or wait longer with {_SCHEMA_LOCK_WAIT_ENV}."
                 ) from err
             raise PgLockBusy(
-                redact_dsn(self._dsn),
                 f"the store's write lock was not free after {wait:g} "
-                "seconds: another session held it that long. Nothing was written; try again.",
+                "seconds: another session held it that long. Nothing was written; try again."
             ) from err
         except BaseException:
             self._rollback_quietly()

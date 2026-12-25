@@ -417,10 +417,12 @@ Limits:
 - `keel serve --queue` never drops an accepted job without a word: a job refused before its run
   opened reads `failed`, with the reason, secrets removed
   (`tests/serve/test_serve_queue.py::test_a_job_refused_before_its_run_opened_reads_failed_with_why`).
-  A store that fails before the start changed anything in the run does not end the job: it stays
-  queued, the log and `GET /runs/<id>` say why, and it is tried again after a pause that grows to
-  30 seconds. A task function's own code before its `run()` runs again at each try
+  A store that fails before the task starts does not end the job: it stays queued, the log and
+  `GET /runs/<id>` say why, and it is tried again after a pause that grows to 30 seconds
   (`tests/serve/test_serve_store_errors.py::test_a_queued_job_outlives_a_store_error_before_its_task_starts`).
+  The queue does not repeat a task function that was already called, because Keel has no record
+  of its code before `run()`: its run says that the store failed and how to start it again
+  (`tests/serve/test_serve_store_errors.py::test_a_task_function_that_met_the_lock_is_not_called_again`).
   Any other job is dropped only once the run says why it ended
   (`tests/serve/test_serve_store_errors.py::test_a_job_stays_until_why_it_ended_is_stored`).
   Under Temporal, a delivery that cannot apply never blocks the ones behind it.

@@ -264,7 +264,29 @@ _KINDS: dict[str, Any] = {
 }
 
 
-@pytest.mark.parametrize("kind", list(_KINDS))
+def _lock_first_start(where: Any, store: str, shell: Any, patch: pytest.MonkeyPatch) -> list[Any]:
+    """Hold the store's write lock during the first start only. Returns a list with one item
+    per start made."""
+
+    real = where.call_task
+    starts: list[Any] = []
+
+    def locks(task: Any, call: Any) -> Any:
+        starts.append(call.run_id)
+        if len(starts) > 1:
+            return real(task, call)
+        shell.execute("BEGIN IMMEDIATE")
+        try:
+            return real(task, call)
+        finally:
+            # Free again before the failure is handled: it can be stored, and the job dropped.
+            shell.execute("ROLLBACK")
+
+    patch.setattr(where, "call_task", locks)
+    return starts
+
+
+@pytest.mark.parametrize("kind", ["app", "app, continued"])
 @pytest.mark.parametrize("by", ["worker", "tick"])
 def test_a_run_a_lock_kept_from_opening_stays_queued(
     tmp_path: Path, kind: str, by: str, monkeypatch: pytest.MonkeyPatch
@@ -281,21 +303,7 @@ def test_a_run_a_lock_kept_from_opening_stays_queued(
         signal(store, run_id, "go", {})
     shell = sqlite3.connect(store, isolation_level=None)
     where: Any = serve if by == "worker" else ticking
-    real = where.call_task
-    locked = [True]
-
-    def locks(task: Any, call: Any) -> Any:
-        if not locked:
-            return real(task, call)
-        locked.clear()
-        shell.execute("BEGIN IMMEDIATE")
-        try:
-            return real(task, call)
-        finally:
-            # Free again before the failure is handled: it could be stored, and the job dropped.
-            shell.execute("ROLLBACK")
-
-    monkeypatch.setattr(where, "call_task", locks)
+    starts = _lock_first_start(where, store, shell, monkeypatch)
     try:
         with fake_clock() as clock:
             _accept(store, run_id)
@@ -307,7 +315,7 @@ def test_a_run_a_lock_kept_from_opening_stays_queued(
                 (ticked,) = tick(tasks, store)
                 assert ticked.outcome == "error"
                 assert "the store failed before the run started" in ticked.detail
-            assert locked == [] and job_view(store, run_id) is not None
+            assert len(starts) == 1 and job_view(store, run_id) is not None
             assert run_status(store, run_id).status == before
             if by == "worker":
                 _work(service, run_id)
@@ -315,6 +323,56 @@ def test_a_run_a_lock_kept_from_opening_stays_queued(
                 assert [one.outcome for one in tick(tasks, store)] == ["done"]
             assert run_status(store, run_id).status == "done"
             assert queued(store) == []
+    finally:
+        shell.close()
+
+
+@pytest.mark.parametrize("kind", ["function", "function, continued", "loop, continued"])
+@pytest.mark.parametrize("by", ["worker", "tick"])
+def test_a_task_function_that_met_the_lock_is_not_called_again(
+    tmp_path: Path, kind: str, by: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its code before ``run()`` may have acted, and the store holds nothing of that."""
+
+    monkeypatch.setenv("KEEL_STORE_WAIT_SECONDS", "0")
+    store, run_id = store_case(tmp_path, "sqlite", "called")
+    inner = _KINDS[kind](store)
+    acted: list[str] = []
+
+    def task(call: Any) -> Any:
+        acted.append(call.run_id)
+        return inner(call)
+
+    continued = "continued" in kind
+    if continued:
+        call = serve.Call(store=store, run_id=run_id, input={}, spend_cap=1.0, account_cap=None)
+        assert call_task(inner, call).status == "waiting"
+        signal(store, run_id, "go", {})
+    shell = sqlite3.connect(store, isolation_level=None)
+    where: Any = serve if by == "worker" else ticking
+    _lock_first_start(where, store, shell, monkeypatch)
+    try:
+        with fake_clock() as clock:
+            _accept(store, run_id)
+            clock.advance(minutes=2)
+            service = Service(store, queue=True, tasks={"t": task})
+            if by == "worker":
+                _work(service, run_id)
+                assert service._pump() is False
+            else:
+                (ticked,) = tick({"t": task}, store)
+                assert ticked.outcome == "error"
+            assert acted == [run_id] and job_view(store, run_id) is None
+            view = run_view(store, run_id)
+            assert view["status"] == ("waiting" if continued else "failed")
+            why = view["last_refusal"] if continued else view["failed"]
+            assert why is not None and "send the same POST /runs again" in (why["message"] or "")
+
+            # What the reason says to do.
+            _accept(store, run_id)
+            _work(service, run_id)
+            assert acted == [run_id, run_id]
+            assert run_status(store, run_id).status == "done"
     finally:
         shell.close()
 
@@ -419,25 +477,25 @@ def _down(store: str, backend: str) -> StoreUnavailable:
 
 @pytest.mark.parametrize("continued", [False, True])
 def test_a_start_that_changed_nothing_keeps_its_job(
-    tmp_path: Path, backend: str, continued: bool
+    tmp_path: Path, backend: str, continued: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store, run_id = store_case(tmp_path, backend, "nothing")
-    ran: list[Any] = []
     if continued:
-        _started(store, run_id, ran)
+        _started(store, run_id, [])
     _accept(store, run_id)
 
-    def away(call: Any) -> Any:
+    def away(task: Any, call: Any) -> Any:
         raise _down(store, backend)
 
-    service = Service(store, queue=True, tasks={"t": away})
+    monkeypatch.setattr(serve, "call_task", away)
+    service = Service(store, queue=True, tasks={"t": _app(store)})
     _work(service, run_id)
     assert job_view(store, run_id) is not None
     assert run_view(store, run_id)["last_refusal"] is None
     assert run_status(store, run_id).status == ("waiting" if continued else None)
 
 
-@pytest.mark.parametrize("acts", ["run", "durable_tool", "spend"])
+@pytest.mark.parametrize("acts", ["app", "run", "durable_tool", "spend"])
 def test_a_start_that_may_have_acted_is_not_made_again(
     tmp_path: Path, backend: str, acts: str
 ) -> None:
@@ -470,8 +528,9 @@ def test_a_start_that_may_have_acted_is_not_made_again(
             ledger.close()
         return fail()
 
+    app = App(name="t", goal="g", steps=(Step("a"),), store=store, model=fail)
     _accept(store, run_id)
-    service = Service(store, queue=True, tasks={"t": task})
+    service = Service(store, queue=True, tasks={"t": app if acts == "app" else task})
     _work(service, run_id)
     assert ran == [acts]
     assert job_view(store, run_id) is None
@@ -627,26 +686,21 @@ def test_a_start_the_store_cannot_be_asked_about_is_judged_later(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store, run_id = store_case(tmp_path, "sqlite", "later")
-    ran: list[Any] = []
-    real = _task(ran)
     flaky = _Flaky(monkeypatch, "sqlite", "the fence", run_id)
-    down = [True]
 
-    def task(call: Any) -> Any:
-        if down:
-            down.clear()
-            flaky.left = 1
-            raise _down(store, "sqlite")
-        return real(call)
+    def away(task: Any, call: Any) -> Any:
+        flaky.left = 1
+        raise _down(store, "sqlite")
 
     _accept(store, run_id)
-    service = Service(store, queue=True, tasks={"t": task})
-    _work(service, run_id)
+    service = Service(store, queue=True, tasks={"t": _app(store)})
+    with monkeypatch.context() as patch:
+        patch.setattr(serve, "call_task", away)
+        _work(service, run_id)
     assert list(service._ended) == [run_id] and job_view(store, run_id) is not None
     # It changed nothing, which the store says now: the run is started.
     _work(service, run_id)
-    assert [one[0] for one in ran] == [run_id]
-    assert run_status(store, run_id).status == "waiting" and service._ended == {}
+    assert run_status(store, run_id).status == "done" and service._ended == {}
 
 
 def test_a_failure_is_not_stored_over_a_start_another_process_makes(

@@ -49,7 +49,6 @@ from keel.runtime.keys import QUEUED_HEAD
 from keel.store.catalog import NoCatalog
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, is_postgres, missing_relation, prefix_range
-from keel.store.identity import StoreName
 from keel.store.patience import rerun
 from keel.store.readonly import ReadStore, open_readonly
 from keel.store.types import Conn
@@ -272,69 +271,45 @@ def store_refusal(
     mark_failed(store, job.run_id, type(exc).__name__, schema=schema, message=said)
 
 
-def run_state(reader: ReadStore, run_id: str) -> tuple[object, ...]:
-    """What ``run_id`` holds now, its fence first: a start that did anything Keel records in
-    the run (a claim, a stored step, an event, a span, a spend row) leaves another value."""
-
-    run = run_id.strip()
-    held: list[object] = [fence_number(reader, run)]
-    for columns, rest, params in (
-        (
-            "key token status lease_expires_at size",
-            "FROM (SELECT key, token, status, lease_expires_at, length(result) AS size "
-            f"FROM idempotency WHERE {KEY_STARTS}) AS marks ORDER BY key",
-            prefix_range(f"{run}:"),
-        ),
-        ("seq", "FROM events WHERE entity = ? ORDER BY seq DESC LIMIT 1", (run,)),
-        ("span_id status", "FROM spans WHERE trace_id = ? ORDER BY span_id", (run,)),
-        ("id status cost_usd claims", "FROM spend WHERE run_id = ? ORDER BY id", (run,)),
-    ):
-        names = columns.split()
-        try:
-            rows = reader.fetchall(f"SELECT {', '.join(names)} {rest}", params)
-        except Exception as err:
-            if not missing_relation(err):
-                raise
-            rows = []
-        held += [tuple(row[name] for name in names) for row in rows]
-    return tuple(held)
+_FUNCTION_LOST_STORE = (
+    "The store failed while the task function ran. Its code before run() or a wrapper may have "
+    "run, and Keel has no record of that code, so the queue does not repeat this start. Check "
+    "what that code did, then send the same POST /runs again. That runs the function from its "
+    "first line; finished steps are not repeated."
+)
 
 
 def never_opened(
     store: str,
     job: Job,
     exc: BaseException,
-    before: tuple[object, ...],
+    fence: int,
     *,
     app: bool,
     schema: str | None = None,
 ) -> bool:
-    """True when the store failed (``exc``) and ``job``'s start changed nothing in its run, so
+    """True when the store failed (``exc``) and ``job``'s start never opened its run, so
     the job stays queued and is started again.
 
-    ``before`` is the run's ``run_state`` before the task was called. Only what Keel records
-    is compared: code of a task function that ran before its ``run()`` or its wrapper runs
-    again. For a function (``app`` False) the error must name this store: one about a store
-    of its own is the task's failure. Raises when the store cannot be read, which tells
-    neither.
+    ``fence`` is the run's fence before the task was called. Only an ``App`` (``app``) is
+    started again: it does nothing before its run opens, and that moves the fence. A task
+    function that was called may have acted before its ``run()`` or its wrapper, and nothing
+    in the store tells. Raises when the store cannot be read, which tells neither.
     """
 
-    if not isinstance(exc, StoreUnavailable):
+    if not app or not isinstance(exc, StoreUnavailable):
         return False
-    if not app:
-        named = getattr(exc, "store", None)
-        if not named or not StoreName.of(named, schema).same(StoreName.of(store, schema)):
-            return False
     with open_readonly(store, schema=schema) as reader:
-        return run_state(reader, job.run_id) == before
+        return fence_number(reader, job.run_id) == fence
 
 
 def store_end(
     store: str,
     job: Job,
     exc: BaseException,
-    before: tuple[object, ...],
+    fence: int,
     *,
+    app: bool,
     tenant: str | None,
     schema: str | None = None,
 ) -> None:
@@ -344,20 +319,21 @@ def store_end(
     A refusal is kept as ``store_refusal`` says and any other error as the run's failure. A
     run that waits takes no failure, and one that is done keeps its outcome (``mark_failed``):
     the waiting run gets a ``start_refused`` event instead, which ``last_refusal`` shows.
-    ``tenant`` None is the one the run recorded.
+    ``tenant`` None is the one the run recorded. A store error that ended a task function
+    (``app`` False) says how to start the run again, since nothing does so by itself.
     """
 
     if tenant is None:
         with open_readonly(store, schema=schema) as reader:
             tenant = stored_task(reader, job.run_id)["tenant"] or job.tenant or None
     if isinstance(exc, REFUSALS):
-        fence = int(str(before[0]))
         store_refusal(store, job, exc, fence, tenant=tenant, schema=schema)
         return
     error = type(exc).__name__
+    lost = _FUNCTION_LOST_STORE if not app and isinstance(exc, StoreUnavailable) else None
     # A run whose outcome is done keeps it: the task may have raised after its run finished,
     # or after a later start finished it while this one stalled.
-    mark_failed(store, job.run_id, error, schema=schema, keep_done=True)
+    mark_failed(store, job.run_id, error, schema=schema, keep_done=True, message=lost)
     with open_readonly(store, schema=schema) as reader:
         status = view_run(reader, job.run_id).status
         marked = reader.fetchone(
@@ -365,7 +341,7 @@ def store_end(
         )
         fence = fence_number(reader, job.run_id)
     if marked is None and status not in ("done", "cancelled", "denied"):
-        said = public_message(str(exc), tenant, echoed=(job.run_id,))
+        said = lost or public_message(str(exc), tenant, echoed=(job.run_id,))
         record_refusal(store, job.run_id, error, said, fence=fence, schema=schema)
 
 
