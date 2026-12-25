@@ -875,7 +875,8 @@ def _step(
             # Nothing can be stored on the run's own connection now, and no try could be either.
             if not store.forked():
                 with store.lending():
-                    _err(TraceLog(store.beside()), run_id, span_id, step, _error_name(app, exc))
+                    beside = TraceLog(store.beside())
+                    _span_ended(beside, run_id, span_id, step, "error", _error_name(app, exc))
             raise
         except Exception as exc:
             if store.forked():
