@@ -136,7 +136,8 @@ records that the decision was made before the steps ahead of it ran again. One t
 retry names that was denied, timed out or never decided is asked. A tool step that runs
 again asks for its approval again (`Tool(approval=)`): the earlier decision was for
 what the tool ran with then. A kept step is not rerun even when it used the output of a rerun
-one, so name every step whose output must change. A step that stopped the run with a
+one, so name every step whose output must change. In a wrapped run `only` names the tool
+calls to run again besides `step`. A step that stopped the run with a
 stored decision (a denied approval, a refused tool step, a wait that timed out) keeps that
 decision unless it is rerun, so `only` must name it.
 

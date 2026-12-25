@@ -100,6 +100,7 @@ from keel.runtime.tool_hold import retry_clock
 from keel.runtime.tool_run import RunScope, ToolRun, tool_run
 from keel.runtime.tool_step import Retry, calling, current_step_key, in_tool_step
 from keel.runtime.waits import request_id, step_wait
+from keel.spend.caps import inner_cap
 from keel.spend.ledger import (
     HOLD_PROVIDER,
     HoldLost,
@@ -1472,9 +1473,11 @@ def _stopped_at(
     """
 
     exc.add_note(f"Keel: step {step.name!r} of run {run_id!r} raised this error.")
+    if isinstance(exc, BudgetExceeded):
+        inner_cap(exc, app.run_cap)
     if not isinstance(exc, _NOT_A_FAILURE):
         detail = _error_detail(app, exc)
-        refused = exc.refusal() if isinstance(exc, BudgetExceeded) else None
+        refused = exc._stop() if isinstance(exc, BudgetExceeded) else None
         _mark_step_failed(
             app, run_id, step, detail["error"], detail["message"], failed_checks, cap=refused
         )
@@ -2122,7 +2125,8 @@ def _error_detail(app: RunConfig, exc: BaseException) -> dict[str, Any]:
     text nor what went wrong.
     """
 
-    message = store_text(str(exc), known_secrets(app.task.tenant_id), MESSAGE_LIMIT)
+    text = exc._reason() if isinstance(exc, BudgetExceeded) else str(exc)
+    message = store_text(text, known_secrets(app.task.tenant_id), MESSAGE_LIMIT)
     detail: dict[str, Any] = {"error": _error_name(app, exc), "message": message[:MESSAGE_LIMIT]}
     if isinstance(exc, BudgetExceeded) and exc.provider_error is not None:
         said = store_text(str(exc.provider_error), known_secrets(app.task.tenant_id), MESSAGE_LIMIT)

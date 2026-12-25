@@ -23,7 +23,7 @@ from keel.ops.approval import cut_note, hidden_note
 from keel.ops.approval_view import masked_note
 from keel.ops.overview import RunLine
 from keel.ops.readmodel import RunGraph, redact_shown
-from keel.ops.report import RunReport, full_stop, render_report, was_words
+from keel.ops.report import RunReport, also_words, full_stop, render_report, was_words
 from keel.runtime.secret_names import ApprovalView
 from keel.runtime.status import child_runs_words
 from keel.serve.ui.detail import Body, _pre, render_panels
@@ -63,6 +63,7 @@ def render_page(
     *,
     missing: bool = False,
     pruned: datetime | None = None,
+    queued: str = "",
     report: RunReport | None = None,
     tenant: str = "",
     task: str = "",
@@ -80,7 +81,8 @@ def render_page(
 
     Each run in the list opens ``/ui/runs/<id>``, and the pager keeps the selected run and
     moves the list by ``?offset=``. ``missing`` is a run the store does not hold, and
-    ``pruned`` is when it was pruned. ``report`` is the run's ``run_report``: with it the page
+    ``pruned`` is when it was pruned. ``queued`` says that the run is in the queue, and why it
+    waits when the store failed under it. ``report`` is the run's ``run_report``: with it the page
     shows the trace, the events, approvals, refusals, operator actions and the report
     text; without it, the stored blocks and the spend. ``opened`` is when the run first
     started. ``tenant_spend`` and ``tenant_cap`` are what the run's tenant has spent across
@@ -129,6 +131,7 @@ def render_page(
         pager=_pager(runs, run_id),
         missing=missing,
         pruned=pruned,
+        queued=queued,
         graph=graph,
         **values,
     )
@@ -810,7 +813,7 @@ def _audit(report: RunReport) -> list[tuple[datetime | None, str, str, str]]:
             continue
         action = str(value.get("action"))
         step = f" {value.get('step')}" if value.get("step") else ""
-        did = _ACTION_WORDS.get(action, action) + step
+        did = _ACTION_WORDS.get(action, action) + step + also_words(value)
         before = was_words(value.get("was"))
         if before:
             # A retry dropped the failed step's rows: its event kept why the run had stopped.

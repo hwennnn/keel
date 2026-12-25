@@ -30,22 +30,33 @@ from keel._clock import utcnow
 from keel.errors import (
     BudgetExceeded,
     InputMismatch,
+    KeelError,
     PermissionDenied,
     PolicyError,
+    StoreUnavailable,
     TaskChanged,
 )
 from keel.runtime.control import (
+    START_REFUSED,
     admit_input,
     fence_number,
     mark_failed,
     record_refusal,
     run_known,
+    stored_task,
+    view_run,
 )
 from keel.runtime.credentials import public_message
 from keel.runtime.keys import QUEUED_HEAD
 from keel.store.catalog import NoCatalog
 from keel.store.db import Store
-from keel.store.dialect import KEY_STARTS, is_postgres, missing_relation, prefix_range
+from keel.store.dialect import (
+    KEY_STARTS,
+    is_postgres,
+    missing_relation,
+    prefix_range,
+    store_away,
+)
 from keel.store.patience import rerun
 from keel.store.readonly import ReadStore, open_readonly
 from keel.store.types import Conn
@@ -99,11 +110,13 @@ def enqueue(
     The same job again is ``accepted`` and stored once. ``again`` is for a job whose run a
     worker holds now: the stored job gets a new enqueue time, so the worker's ``drop`` leaves
     it and the run is started once more after this start, which may be past the point the
-    caller posted for (a decision stored since). ``conflict`` is a cancelled run, or a
-    different job queued for the run. ``busy`` is a queue that holds ``limit`` jobs. Raises
-    ``InputMismatch`` for an input the run was not first started with (``admit_input``), so
-    the caller is not told ``accepted`` for a job that could only be refused. The count and
-    the insert share a transaction, so two servers cannot push the queue past ``limit``.
+    caller posted for (a decision stored since). A job whose start has ended, but which could
+    not be taken off the queue yet, is treated so too (``_ended_since``). ``conflict`` is a
+    cancelled run, or a different job queued for the run. ``busy`` is a queue that holds
+    ``limit`` jobs. Raises ``InputMismatch`` for an input the run was not first started with
+    (``admit_input``), so the caller is not told ``accepted`` for a job that could only be
+    refused. The count and the insert share a transaction, so two servers cannot push the
+    queue past ``limit``.
     """
 
     with Store(store, migrate="init", schema=schema, policy=None) as db, db.transaction() as conn:
@@ -118,7 +131,7 @@ def enqueue(
                 data,
                 tenant,
             )
-            if same and again:
+            if found is not None and same and (again or _ended_since(conn, found)):
                 body = {**json.loads(str(row["result"])), "enqueued_at": utcnow().isoformat()}
                 conn.execute(
                     "UPDATE idempotency SET result = ? WHERE key = ?",
@@ -136,6 +149,21 @@ def enqueue(
             (job_key(run_id), json.dumps(body, sort_keys=True), _NO_LEASE),
         )
         return "accepted"
+
+
+def _ended_since(conn: Conn, job: Job) -> bool:
+    """True when ``job``'s run holds something written after ``job`` was queued and nobody runs
+    it now: a start ended, on this server or another, and only the drop of its job is left."""
+
+    run, since = job.run_id.strip(), as_utc(job.enqueued_at)
+    if since is None or view_run("", run, conn=conn).leased:
+        return False
+    written = conn.execute(
+        f"SELECT lease_expires_at AS at FROM idempotency WHERE {KEY_STARTS} UNION ALL "
+        "SELECT recorded_at FROM events WHERE entity = ? AND field = ?",
+        (*prefix_range(f"{run}:"), run, START_REFUSED),
+    ).fetchall()
+    return any(at is not None and at > since for row in written for at in (as_utc(row["at"]),))
 
 
 def queued(store: str, *, schema: str | None = None) -> list[Job]:
@@ -266,6 +294,96 @@ def store_refusal(
         record_refusal(store, job.run_id, type(exc).__name__, said, fence=fence, schema=schema)
         return
     mark_failed(store, job.run_id, type(exc).__name__, schema=schema, message=said)
+
+
+_SEE_LOG = (
+    "The error's own words are not stored. They are in the log of the server, or the output of "
+    "the tick, that started the run."
+)
+_FUNCTION_LOST_STORE = (
+    "The store failed while the task function ran. Its code before run() or a wrapper may have "
+    "run, and Keel has no record of that code, so the queue does not repeat this start. Check "
+    "what that code did, then send the same POST /runs again. That runs the function from its "
+    "first line; finished steps are not repeated."
+)
+
+
+def _said(job: Job, exc: BaseException, *, app: bool, tenant: str | None) -> str:
+    """Why a start ended, for everyone who may read the run. Only Keel's own words are shown:
+    a user's error can quote a path, an address or a key, and a store's says where it is."""
+
+    if isinstance(exc, StoreUnavailable):
+        if not app:
+            return _FUNCTION_LOST_STORE
+    elif isinstance(exc, KeelError) and type(exc).__module__.partition(".")[0] == "keel":
+        return public_message(str(exc), tenant, echoed=(job.run_id,))
+    return _SEE_LOG
+
+
+def never_opened(
+    store: str,
+    job: Job,
+    exc: BaseException,
+    fence: int,
+    *,
+    app: bool,
+    schema: str | None = None,
+) -> bool:
+    """True when the store failed (``exc``) and ``job``'s start never opened its run, so
+    the job stays queued and is started again.
+
+    ``fence`` is the run's fence before the task was called. Only an ``App`` (``app``) is
+    started again: it does nothing before its run opens, and that moves the fence. A task
+    function that was called may have acted before its ``run()`` or its wrapper, and nothing
+    in the store tells. Raises when the store cannot be read, which tells neither.
+    """
+
+    if not app or not store_away(exc):
+        return False
+    with open_readonly(store, schema=schema) as reader:
+        return fence_number(reader, job.run_id) == fence
+
+
+def store_end(
+    store: str,
+    job: Job,
+    exc: BaseException,
+    fence: int,
+    *,
+    app: bool,
+    tenant: str | None,
+    schema: str | None = None,
+) -> None:
+    """Store in the run why ``job``'s start ended, so the job may be dropped. Raises when the
+    store cannot take it: the job must then stay.
+
+    A refusal is kept as ``store_refusal`` says and any other error as the run's failure, with
+    the words ``_said`` allows. A
+    run that waits takes no failure, and one that is done keeps its outcome (``mark_failed``):
+    the waiting run gets a ``start_refused`` event instead, which ``last_refusal`` shows.
+    ``tenant`` None is the one the run recorded. A store error that ended a task function
+    (``app`` False) says how to start the run again, since nothing does so by itself.
+    """
+
+    if tenant is None:
+        with open_readonly(store, schema=schema) as reader:
+            tenant = stored_task(reader, job.run_id)["tenant"] or job.tenant or None
+    if isinstance(exc, REFUSALS):
+        store_refusal(store, job, exc, fence, tenant=tenant, schema=schema)
+        return
+    error = type(exc).__name__
+    said = _said(job, exc, app=app, tenant=tenant)
+    # A run whose outcome is done keeps it: the task may have raised after its run finished,
+    # or after a later start finished it while this one stalled.
+    mark_failed(store, job.run_id, error, schema=schema, keep_done=True, message=said)
+    with open_readonly(store, schema=schema) as reader:
+        status = view_run(reader, job.run_id).status
+        marked = reader.fetchone(
+            "SELECT 1 FROM idempotency WHERE key = ?", (f"{job.run_id.strip()}:failed",)
+        )
+        fence = fence_number(reader, job.run_id)
+    if marked is None and status not in ("done", "cancelled", "denied"):
+        record_refusal(store, job.run_id, error, said, fence=fence, schema=schema)
 
 
 def job_view(store: str, run_id: str, *, schema: str | None = None) -> Job | None:

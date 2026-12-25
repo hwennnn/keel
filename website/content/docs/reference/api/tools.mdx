@@ -111,7 +111,9 @@ Wrap `fn` so each call in a run is a checkpointed step that replays instead of r
 Pin a run with `store` and `run_id`, or call inside `with wrap_messages(...)` /
 `with wrap_openai(...)`, which supplies the store, run id and call index. A raised
 exception is stored and re-raised on replay without calling `fn`, unless `retry=True`
-(the same index runs again) or a `Retry` policy applies.
+(the same index runs again) or a `Retry` policy applies. A wait `fn` asks for, and a
+spend cap's refusal of a call of the same run that leaves `fn`, are not its failure:
+nothing is stored, and the next start calls `fn` again from its first line.
 
 The result is stored as JSON, and every start gets it as it was stored, the one that ran
 `fn` too: a tuple is a list, a dict key is text and `1` is `"1"`. Of two keys that are
@@ -235,9 +237,9 @@ and each tool notes its own part.
 
 Applies only when `durable_tool` was given `cost=`, and not to a call that returns a
 `ToolCost`. A replay skips the tool and the note.
-A tool that raises, asks for a wait or an approval, is cancelled or gets
-`KeyboardInterrupt`, or returns a result that cannot be stored, after the note is billed
-the noted cost on a settled row keyed `{step}#billed`, beside the step's released
+A tool that raises, asks for a wait or an approval, is stopped by a spend cap, is cancelled
+or gets `KeyboardInterrupt`, or returns a result that cannot be stored, after the note is
+billed the noted cost on a settled row keyed `{step}#billed`, beside the step's released
 reservation; a resume reserves and runs the step again. A stop before any note leaves the
 spend reserved until its lease runs out.
 

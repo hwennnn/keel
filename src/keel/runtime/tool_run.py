@@ -34,6 +34,7 @@ from keel.errors import (
 from keel.policy import Policy, unsafe_tenant_id
 from keel.runtime.control import (
     close_block,
+    keep_cap_stop,
     mark_done,
     mark_failed,
     mark_queued,
@@ -42,11 +43,12 @@ from keel.runtime.control import (
     refuse_other_schema,
     renew_block,
     start_loop_run,
+    stored_cap,
 )
 from keel.runtime.credentials import known_secrets, store_text
 from keel.runtime.drain import Drained, draining, grace_expired
 from keel.runtime.loop_limits import NO_LIMITS, LoopLimits
-from keel.spend.ledger import SpendLedger
+from keel.spend.ledger import OldStop, SpendLedger
 from keel.store.db import Store
 from keel.store.forks import begin_work, end_work, working
 from keel.store.idempotency import renewing
@@ -188,6 +190,12 @@ class ToolRun:
         # again before anything is sent, stored or billed (``stopping``).
         self.stopped: BaseException | None = None
         self._block = held
+        # The run cap the ``with`` block was given.
+        self.cap: float | None = None
+        # The cap stop an earlier start left on the run, as the ``with`` block found it.
+        self.old_stop: OldStop | None = None
+        # The run's cap stop as this tool's last call found it (``ensure_running``).
+        self.left_stop: OldStop | None = None
         # False until the first call of a run no ``with`` block and no ``run()`` step holds:
         # that call is the run starting, which takes a ``retry_from`` mark (``take_retry``).
         self._started = held or bool(parent)
@@ -277,6 +285,23 @@ class ToolRun:
                 self._pending[name] = index
 
 
+def open_block_of(store: str, run_id: str) -> ToolRun | None:
+    """The open ``with`` block that drives ``run_id`` in ``store`` on this context, or None."""
+
+    block = tool_run.get()
+    if block is None or not block._block or (block.store, block.run_id) != (store, run_id):
+        return None
+    return block
+
+
+def old_stop(store: str, run_id: str) -> OldStop | None:
+    """The cap stop an earlier start of the open block's run left, until a call got past it."""
+
+    block = open_block_of(store, run_id)
+    stop = None if block is None else block.old_stop
+    return None if stop is None or stop.gone else stop
+
+
 @contextmanager
 def stopping(store: str | None, run_id: str, *, model: bool = False) -> Iterator[None]:
     """One model call, tool call or wait of the run, held to the open block's stop.
@@ -352,14 +377,14 @@ class ToolRunScope:
         self._tool_token = tool_run.set(self._tool_held)
         begin_work()
         try:
-            cap = getattr(self, "_tool_spend_cap", None)
+            cap = self._tool_held.cap = getattr(self, "_tool_spend_cap", None)
             # Only under ``tick``, for a run a spend cap stopped: while the caps this start
             # passed still leave no room, the block does not open (``cap_gate``).
             _check_caps(self._tool_store, self._tool_run_id, cap, scope)
             if cap is not None:
                 # The cap and the open mark in one transaction: a process killed here leaves
                 # no run, or one that reads running and then interrupted.
-                self._tool_beat = _OpenBeat.start(
+                self._tool_beat, self._tool_held.old_stop = _OpenBeat.start(
                     self._tool_store, self._tool_run_id, self._tool_lease_seconds, float(cap)
                 )
         except BaseException:
@@ -436,7 +461,9 @@ class ToolRunScope:
         return self.__exit__(exc_type, exc, tb)
 
 
-def _check_caps(store: str, run_id: str, cap: float | None, scope: RunScope) -> None:
+def _check_caps(
+    store: str, run_id: str, cap: float | None, scope: RunScope, *, outside: bool = False
+) -> None:
     """``check_cap_moved`` with the caps a wrapped block's wrapper was given."""
 
     from keel.runtime.cap_gate import check_cap_moved
@@ -454,7 +481,25 @@ def _check_caps(store: str, run_id: str, cap: float | None, scope: RunScope) -> 
         tenant=scope.tenant_id,
         tenant_cap=resolve_tenant_cap(policy, scope.tenant_id),
         account_cap=account_cap_for(store, policy=policy),
+        ledger=None if policy is None else policy.ledger,
+        outside=outside,
     )
+
+
+def check_caps_outside(state: ToolRun, scope: Callable[[ToolRun], RunScope]) -> None:
+    """Before a tool outside a block runs under ``tick``: ``check_cap_moved``, with the caps
+    the run was last given.
+
+    A block and a ``run()`` check them as they open. Nothing else does before the function of
+    a lone tool, which would then run again on every tick up to the call the cap refuses. A cap
+    that only later code gives is not seen, so the run is left for a person to start.
+    """
+
+    from keel.runtime.cap_gate import unchecked
+
+    if unchecked(state.run_id):
+        cap = stored_cap(state.db(), state.run_id)
+        _check_caps(state.store, state.run_id, cap, scope(state), outside=True)
 
 
 class _OpenBeat:
@@ -472,14 +517,16 @@ class _OpenBeat:
         self._beat = contextlib.ExitStack()
 
     @classmethod
-    def start(cls, store: str, run_id: str, lease: float, cap: float) -> _OpenBeat | None:
-        owner = open_block(store, run_id, lease, cap=cap)
+    def start(
+        cls, store: str, run_id: str, lease: float, cap: float
+    ) -> tuple[_OpenBeat | None, OldStop | None]:
+        owner, stop = open_block(store, run_id, lease, cap=cap)
         if not owner:
-            return None
+            return None, stop
         beat = cls(store, run_id, owner, lease)
         interval = max(lease / 3, 0.05) if lease > 0 else 0.0
         beat._beat.enter_context(renewing(beat._renew, interval, name="keel-block-open"))
-        return beat
+        return beat, stop
 
     def stop(self) -> None:
         self._beat.close()
@@ -508,22 +555,27 @@ def _remember_failure(
     A ``BudgetExceeded`` names the cap and the amounts, and a ``LoopLimit`` the limit and the
     count, in words Keel wrote; the tenant's
     secrets and the provider keys are redacted from it first. A ``StepMismatch`` that called
-    nothing leaves a run that had finished ``done`` (``refuse_on_done_run``). Any other error
+    nothing leaves a run that had finished ``done`` (``refuse_on_done_run``). ``tick``'s own
+    refusal leaves the one that stopped the run (``keep_cap_stop``). Any other error
     keeps its text to itself: the block's own code raised it, and its message can hold
     anything. A store error must not replace the caller's exception.
     """
 
     try:
+        if isinstance(exc, BudgetExceeded) and exc._keel_gate:
+            keep_cap_stop(store, run_id)
+            return
         message = None
         if isinstance(exc, (BudgetExceeded, LoopLimit, StepMismatch)):
-            message = store_text(str(exc), list(known_secrets(tenant)) if tenant else [])
+            said = exc._reason() if isinstance(exc, BudgetExceeded) else str(exc)
+            message = store_text(said, list(known_secrets(tenant)) if tenant else [])
         if isinstance(exc, StepMismatch) and not exc.billed:
             # Nothing was replayed and nothing was called. A run that had finished stays
             # done, and the refused start is an event on its record.
             if refuse_on_done_run(store, run_id, exc_type.__name__, message or ""):
                 return
             message = None
-        refused = exc.refusal() if isinstance(exc, BudgetExceeded) else None
+        refused = exc._stop() if isinstance(exc, BudgetExceeded) else None
         mark_failed(store, run_id, exc_type.__name__, message=message, cap=refused)
     except Exception as err:
         if exc is None:

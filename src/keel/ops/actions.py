@@ -46,6 +46,7 @@ from keel.runtime.keys import (
     QUEUED_HEAD,
     body,
     check_run_id,
+    is_tool_call,
     wait_key,
     wait_name,
     when_key,
@@ -168,7 +169,8 @@ def retry_from(
     retry names that was denied, timed out or never decided is asked. A tool step that runs
     again asks for its approval again (``Tool(approval=)``): the earlier decision was for
     what the tool ran with then. A kept step is not rerun even when it used the output of a rerun
-    one, so name every step whose output must change. A step that stopped the run with a
+    one, so name every step whose output must change. In a wrapped run ``only`` names the tool
+    calls to run again besides ``step``. A step that stopped the run with a
     stored decision (a denied approval, a refused tool step, a wait that timed out) keeps that
     decision unless it is rerun, so ``only`` must name it.
 
@@ -225,9 +227,12 @@ def _mark_retry(
         was = _stopped_as(conn, run, name, word or "")
         for approval in asked_now:
             _drop_step_rows(conn, run, approval)
-        for key in (f"{run}:failed", f"{run}:done", f"{run}:{name}"):
+        # ``consume_retry`` drops the other steps of a ``run()``. No start drops a tool call.
+        now = (name, *filter(is_tool_call, others or ()))
+        for key in (f"{run}:failed", f"{run}:done", *(f"{run}:{one}" for one in now)):
             conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
-        _drop_step_rows(conn, run, name)
+        for one in now:
+            _drop_step_rows(conn, run, one)
         # A tool step's own approval (``Tool(approval=)``) is named for the call, not the
         # step. The steps that run again lose it now, with any denial on it, so the next start
         # finds no work under a name its step list lacks, and asks again.
@@ -247,7 +252,7 @@ def _mark_retry(
             "VALUES (?, '', 'completed', ?, ?)",
             (key, json.dumps(mark), mark["at"]),
         )
-        append_action(db, run, "retry", who, note, name, conn=conn, was=was)
+        append_action(db, run, "retry", who, note, name, conn=conn, was=was, only=others)
     return mark
 
 
@@ -695,6 +700,7 @@ def append_action(
     *,
     conn: Conn | None = None,
     was: dict[str, Any] | None = None,
+    only: list[str] | None = None,
 ) -> None:
     now = db.clock()
     body: dict[str, Any] = {
@@ -707,6 +713,9 @@ def append_action(
     if was is not None:
         # A retry keeps why the run had stopped: the rows that said so are dropped with it.
         body["was"] = was
+    if only is not None:
+        # The steps it names besides ``step``: they run again, and their results are dropped.
+        body["only"] = only
     EventLog(db).append(
         Event(
             event_id=f"{run}:operator:{action}:{now.isoformat()}:{uuid.uuid4().hex[:8]}",

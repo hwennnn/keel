@@ -17,7 +17,7 @@ from typing import Any
 
 from keel.ops.approval import ASKED_AGAIN
 from keel.ops.readmodel import RunGraph
-from keel.ops.report import RunReport, was_words
+from keel.ops.report import RunReport, also_words, was_words
 from keel.serve.ui.parts import _parse
 
 # Run statuses whose page keeps checking for changes.
@@ -765,6 +765,7 @@ def _markers(report: RunReport, opened: datetime | None) -> list[dict[str, str]]
         if event["field"] == "operator_action":
             action = str(value.get("action") or "")
             step = f" {value.get('step')}" if value.get("step") else ""
+            step += also_words(value)
             label = f"{value.get('by')}: {action}{step}"
             # A retry dropped the failed step's rows: its event kept why the run had stopped.
             before = was_words(value.get("was"))

@@ -172,6 +172,8 @@ class LeaseHeld(KeelError):
     key: str | None = None
     expires_at: datetime | None = None
     retryable = True
+    # The run whose call Keel found held (``keel.spend.caps.refused_for``), or None.
+    _keel_refused: Any = None
 
 
 class Fenced(KeelError):
@@ -554,6 +556,22 @@ class BudgetExceeded(KeelError, RuntimeError):
     every field but ``window`` is None when the raise did not give it.
     """
 
+    # The run whose call Keel refused (``keel.spend.caps.refused_for``). None for an error the
+    # user's own code made, and for a stored one raised again.
+    _keel_refused: Any = None
+    # What the run's own calls held when Keel refused this one: ``(step key, dollars)`` each.
+    _keel_held: tuple[tuple[str, float], ...] = ()
+    # True when code inside a tool or a ``run()`` step gave the cap that refused it, and that cap
+    # is lower than the run's.
+    _keel_own: bool = False
+    # True for the refusal of ``tick``'s own check (``StillOverCap``). It is never the reason a
+    # run stopped: the refusal that is stored already stays.
+    _keel_gate: bool = False
+    # True when the spend that was too much is in a second database (``Policy.ledger``).
+    _keel_apart: bool = False
+    # Set on one a tool replays as its stored outcome: why it stands, and what to do.
+    _keel_kept: str = ""
+
     def __init__(
         self,
         message: str,
@@ -576,6 +594,24 @@ class BudgetExceeded(KeelError, RuntimeError):
         self.amount = amount
         self.limit = limit
         super().__init__(message)
+
+    def _reason(self) -> str:
+        """The message, and for a stored refusal why it stands: what a run's status says."""
+
+        return f"{self}. {self._keel_kept}" if self._keel_kept else str(self)
+
+    def _stop(self) -> dict[str, Any] | None:
+        """``refusal`` and what else ``tick`` has to know, for the run's failed mark."""
+
+        refused = self.refusal()
+        if refused is None:
+            return None
+        return {
+            **refused,
+            "held": self._keel_held,
+            "own": self._keel_own,
+            "apart": self._keel_apart,
+        }
 
     def refusal(self) -> dict[str, Any] | None:
         """``{kind, window, spent, amount, limit}`` as a run's failed mark stores them, or
