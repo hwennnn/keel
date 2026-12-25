@@ -25,19 +25,10 @@ _NEW_FILE = 5.0
 
 @cache
 def measured() -> dict[str, dict[str, float]]:
-    """The seconds, less those of the Postgres tests in a run that skips them."""
+    """The seconds of a run like this one: with Postgres, or without, where its tests skip."""
 
     seconds = json.loads(_SECONDS.read_text(encoding="utf-8"))
-    if os.environ.get("KEEL_TEST_POSTGRES", "").strip():
-        return seconds
-    files, tests = seconds["files"], {}
-    for name, took in seconds["tests"].items():
-        if "postgres" in name:
-            file = name.partition("::")[0]
-            files[file] = max(0.1, files[file] - took)
-        else:
-            tests[name] = took
-    return {"files": files, "tests": tests}
+    return seconds["postgres" if os.environ.get("KEEL_TEST_POSTGRES", "").strip() else "sqlite"]
 
 
 def is_test_file(path: Path) -> bool:
