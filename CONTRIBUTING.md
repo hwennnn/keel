@@ -100,10 +100,11 @@ CI (`.github/workflows/ci.yml`) has six jobs, and none waits for another:
 A shard is a part of the suite: `KEEL_TEST_SHARD=2/4 pytest` runs the second of four.
 `tests/shards.py` cuts them so that each takes the same time, from the times in
 `tests/seconds.json`. A test that file does not name runs all the same. When one shard is much
-slower than the others, write the file again from a green run:
+slower than the others, write the file again from a green run on main:
 
 ```bash
-gh run view RUN --log | python scripts/test_seconds.py
+gh api repos/hwennnn/keel/actions/runs/RUN/logs > logs.zip
+python scripts/test_seconds.py logs.zip
 ```
 
 Three more workflows run only when a file they check changes:

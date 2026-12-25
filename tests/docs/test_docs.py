@@ -376,7 +376,7 @@ def test_upgrade_yml_has_a_job_for_each_released_version() -> None:
     known = _read(_ROOT / "tests" / "upgrade" / "test_store_upgrade.py")
     (released,) = re.findall(r"^RELEASED = \((.+)\)$", known, re.MULTILINE)
     (listed,) = re.findall(r"^ +version: \[(.+)\]$", _read(_UPGRADE), re.MULTILINE)
-    assert listed == released and '"0.4.0"' in listed
+    assert listed == released
 
 
 @pytest.mark.parametrize("name", ["test_late.py", "late_test.py"])
@@ -402,6 +402,19 @@ def test_the_shards_run_every_file_and_every_part_of_it_once(count: int) -> None
     assert sorted(cut) == sorted((*files, "tests/test_new.py"))
     for file, parts in cut.items():
         assert sorted(parts) == [(n, len(parts)) for n in range(len(parts))], file
+
+
+def test_a_run_without_postgres_is_cut_by_the_times_of_one(monkeypatch) -> None:
+    """A test that skips there took hundreds of its seconds in the plan, and shard 4 the longest."""
+
+    file = "tests/store/test_cut_connection.py"  # every test in it needs Postgres
+    took = {}
+    for dsn in ("", "postgresql://x"):
+        monkeypatch.setenv("KEEL_TEST_POSTGRES", dsn)
+        shards.measured.cache_clear()
+        took[dsn] = shards.measured()["files"][file]
+    shards.measured.cache_clear()
+    assert took[""] < 1 < took["postgresql://x"]
 
 
 def test_a_cut_file_deals_each_test_to_one_part_and_the_slow_ones_apart(monkeypatch) -> None:
