@@ -54,8 +54,14 @@ model and do not call a provider.
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
 .venv/bin/mypy
-.venv/bin/pytest
+.venv/bin/python scripts/run_tests.py
 ```
+
+`scripts/run_tests.py` runs every quick test and the slow ones of the parts you
+changed. It learns how long each test takes from its first run, which is the whole
+suite. When the same tests already passed on the same files it says so and stops
+(`--again` runs them anyway). Before you push, run the whole suite once with
+`scripts/run_tests.py --all`. Plain `pytest` works too, with `-n 4 --dist worksteal`.
 
 The line length is 100. Ruff checks the `E`, `F`, `I`, `UP` and `B`
 rules and `ASYNC251` (see `[tool.ruff.lint]` in `pyproject.toml`). `ruff format .` fixes formatting.

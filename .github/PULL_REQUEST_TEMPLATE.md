@@ -12,7 +12,7 @@
 
 ## Verification
 
-- [ ] `pytest` passes
+- [ ] `python scripts/run_tests.py --all` passes
 - [ ] `ruff check .` passes
 - [ ] `ruff format --check .` passes
 - [ ] No test calls the network or uses a real API key
