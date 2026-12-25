@@ -256,34 +256,6 @@ def _mark_retry(
     return mark
 
 
-def record_action(
-    store: str | os.PathLike[str],
-    run_id: str,
-    action: str,
-    *,
-    by: str,
-    note: str | None = None,
-    step: str | None = None,
-    schema: str | None = None,
-    conn: Conn | None = None,
-) -> None:
-    """Append one ``operator_action`` event for this run.
-
-    Pass ``conn`` to append inside the caller's transaction, so change and audit commit together.
-    """
-
-    with open_existing(store, schema) as db:
-        append_action(
-            db,
-            check_run_id(run_id),
-            action,
-            require_text(by, "by"),
-            note,
-            step,
-            conn=conn,
-        )
-
-
 @rerun
 def consume_retry(
     store: Store,

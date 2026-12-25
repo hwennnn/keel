@@ -317,10 +317,15 @@ def test_another_tools_table_of_a_catalog_name_is_refused(
 
 def test_schema_locks_are_separate_from_the_write_lock() -> None:
     pytest.importorskip("psycopg")
-    from keel.store.catalog import _INDEX_BUILD_NS, _SCHEMA_LOCK_NS, schema_lock_key
-    from keel.store.pgconn import _WRITE_LOCK_NS, write_lock_args
+    from keel.store.catalog import (
+        _INDEX_BUILD_NS,
+        _SCHEMA_LOCK_NS,
+        WRITE_LOCK_NS,
+        schema_lock_key,
+    )
+    from keel.store.pgconn import write_lock_args
 
-    assert len({_SCHEMA_LOCK_NS, _INDEX_BUILD_NS, _WRITE_LOCK_NS}) == 3
+    assert len({_SCHEMA_LOCK_NS, _INDEX_BUILD_NS, WRITE_LOCK_NS}) == 3
     assert write_lock_args("keel") != write_lock_args("public")
     assert schema_lock_key("public") != schema_lock_key("keel")
 
@@ -490,7 +495,7 @@ def test_a_borrowed_postgres_session_is_never_closed_or_replaced(pg_db) -> None:
     made = []
 
     def factory():
-        made.append(_spy_close(session()))
+        made.append(_spy_close(session(autocommit=False)))
         return made[-1]
 
     store = Store(pg_db, connection=factory)
@@ -499,6 +504,8 @@ def test_a_borrowed_postgres_session_is_never_closed_or_replaced(pg_db) -> None:
     admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
     store.fetchone("SELECT 1")
     assert len(made) == 2
+    # A read leaves no transaction open on the replacement, as on the first one.
+    assert made[1].info.transaction_status == psycopg.pq.TransactionStatus.IDLE
     replacement = made[1].execute("SELECT pg_backend_pid()").fetchone()[0]
     store.close()
     assert (made[0].spy_closes["n"], made[1].spy_closes["n"]) == (0, 1)
