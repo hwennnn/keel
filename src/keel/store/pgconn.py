@@ -36,8 +36,11 @@ import logging
 import math
 import os
 import socket
+import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
 from typing import Any
@@ -57,7 +60,15 @@ except ModuleNotFoundError as missing:
 from keel.store.catalog import WRITE_LOCK_NS, Changes, migrate_conn, schema_lock_key
 from keel.store.dialect import adapt_sql, redact_dsn
 from keel.store.names import quote_ident
-from keel.store.patience import STORE_WAIT_ENV, Patience, WriteLost, rerun
+from keel.store.patience import (
+    STORE_WAIT_ENV,
+    CallersTransaction,
+    Patience,
+    WriteLost,
+    opening_waits,
+    opens_wait,
+    rerun,
+)
 from keel.store.renewal import lock_busy, lock_deadline
 from keel.store.types import Params, Row
 
@@ -87,6 +98,8 @@ _SCHEMA_LOCK_WAIT_ENV = "KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS"
 _DEAD_PEER_ENV = "KEEL_PG_DEAD_PEER_SECONDS"
 # The session's own end: Postgres closes it after the message, as a dropped connection.
 _SESSION_ENDED = {"25P03", "57P05"}
+# The store URLs this process has opened a session with (``keel.store.patience.opens_wait``).
+_REACHED: set[str] = set()
 
 
 def write_lock_args(schema: str) -> tuple[int, int]:
@@ -346,6 +359,12 @@ def connection_lost(err: BaseException) -> bool:
     return text.startswith("08") or text in {"57P01", "57P02", "57P03"}
 
 
+def _refused(err: BaseException) -> bool:
+    """True when no session could be opened, for a reason that may pass."""
+
+    return connection_lost(err) and not _auth_failed(err)
+
+
 def _away(err: BaseException) -> bool:
     """True when a lost transaction may still be finished: the server is not back yet, or the
     session that was lost still holds the write lock there."""
@@ -403,6 +422,20 @@ class PgWriteLost(WriteLost, psycopg.OperationalError):
         )
 
 
+class PgNotCommitted(WriteLost, psycopg.OperationalError):
+    """``WriteLost`` for a ``COMMIT`` that Postgres answered with ``ROLLBACK``: a statement of
+    the transaction had failed that this connection did not send, so nothing undid it."""
+
+    def __init__(self, store: str, answer: str | None) -> None:
+        self.lost_at = time.monotonic()
+        super().__init__(
+            f"store {store}: Postgres answered COMMIT with {answer or 'nothing'}, and nothing of "
+            "the transaction was stored. A statement in it had failed, such as one that another "
+            "store or thread sent on the same connection. Start the run again, or the "
+            "transaction, if it is your own."
+        )
+
+
 class PgOutcomeUnknown(StoreUnavailable, psycopg.OperationalError):
     """``StoreUnavailable`` for a lost ``COMMIT`` no server can answer for: also the driver's
     error, as ``PgUnavailable`` is."""
@@ -417,7 +450,7 @@ class PgOutcomeUnknown(StoreUnavailable, psycopg.OperationalError):
 
 
 # Shown, stored and matched by the name every caller knows.
-for _shown in (PgUnavailable, PgLockBusy, PgWriteLost, PgOutcomeUnknown):
+for _shown in (PgUnavailable, PgLockBusy, PgWriteLost, PgNotCommitted, PgOutcomeUnknown):
     _shown.__name__ = _shown.__qualname__ = "StoreUnavailable"
 del _shown
 
@@ -430,6 +463,107 @@ _SERVER = (
     "(SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter) "
     "FROM pg_control_system()"
 )
+
+# Which database a session is on, whatever its URL calls it. A promoted standby says the same.
+_HOME = (
+    "SELECT system_identifier::text, "
+    "(SELECT oid::text FROM pg_database WHERE datname = current_database()) "
+    "FROM pg_control_system()"
+)
+
+
+def _answer(raw: psycopg.Connection[Any], question: str) -> tuple[str, ...]:
+    """What the server says to ``_SERVER`` or ``_HOME``, or nothing when it does not say."""
+
+    try:
+        shown = raw.execute(question).fetchone()
+    except psycopg.Error as err:
+        if connection_lost(err):
+            raise
+        return ()
+    return () if shown is None else tuple(shown)
+
+
+_CALLERS = (
+    "the connection you gave Keel is in a transaction of yours. Keel's own COMMIT would store your "
+    "rows with it, so Keel wrote nothing. End your transaction first, or give Keel a connection "
+    "of its own."
+)
+_NESTED = (
+    "Keel is already writing on the connection you gave it, in this thread: this write is inside "
+    "another store's or ledger's transaction, and its COMMIT would store half of that one. "
+    "Nothing of it was written. End the other transaction first, or give each a connection of "
+    "its own."
+)
+
+
+class _Turn:
+    """Whose transaction is open on one handed connection.
+
+    A run given ``connection=`` has a store and a spend ledger on it, and a caller may share it
+    between stores in several threads. Without turns the ``COMMIT`` of one would end the other's
+    transaction, and neither could be told from the caller's.
+
+    The caller's is seen by the session's status, just before Keel's ``BEGIN``. Another thread
+    of theirs can begin one in between, which nothing here sees. So whatever Keel writes while
+    the caller's code runs goes over a connection of its own (``open_beside``).
+    """
+
+    def __init__(self, session: object) -> None:
+        # Held so that its id is given to no other session while this turn is known by it.
+        self._session = session
+        self._lock = threading.RLock()
+        self._depth = 0
+
+    def take(self, raw: psycopg.Connection[Any], wait: float) -> None:
+        """Wait for Keel's other transactions on ``raw``, and refuse the caller's."""
+
+        if not self._lock.acquire(timeout=wait if 0 < wait < threading.TIMEOUT_MAX else -1):
+            raise PgLockBusy(
+                f"the connection you gave Keel was not free after {wait:g} seconds: another "
+                "thread of Keel's was writing on it that long. Nothing was written; try again."
+            )
+        try:
+            if self._depth:
+                # The lock lets its own thread in again, and one PgConnection takes one turn.
+                raise RuntimeError(_NESTED)
+            # While another thread's statement runs the session reads ACTIVE, in a transaction or
+            # not, so this waits for its end, as the BEGIN would. A lost session reads UNKNOWN.
+            with raw.lock:
+                status = raw.info.transaction_status
+            if status in _IN_TRANSACTION:
+                raise CallersTransaction(_CALLERS)
+        except BaseException:
+            self._lock.release()
+            raise
+        self._depth = 1
+
+    def give_back(self) -> None:
+        self._depth = 0
+        self._lock.release()
+
+    @contextmanager
+    def alone(self) -> Iterator[None]:
+        """No turn of another thread begins in the block. One of this thread may be open."""
+
+        with self._lock:
+            yield
+
+
+_IN_TRANSACTION = (psycopg.pq.TransactionStatus.INTRANS, psycopg.pq.TransactionStatus.INERROR)
+# By the id of the driver's own session, which every proxy of a connection answers with. The
+# connection object itself may have no hash, or allow no weak reference.
+_TURNS: weakref.WeakValueDictionary[int, _Turn] = weakref.WeakValueDictionary()
+_turns_lock = threading.Lock()
+
+
+def _turn_of(raw: psycopg.Connection[Any]) -> _Turn:
+    session = getattr(raw, "pgconn", raw)
+    with _turns_lock:
+        turn = _TURNS.get(id(session))
+        if turn is None:
+            turn = _TURNS[id(session)] = _Turn(session)
+        return turn
 
 
 class PgConnection:
@@ -489,6 +623,17 @@ class PgConnection:
         self._factory = factory
         self._borrowed: psycopg.Connection[Any] | None = None
         self._saved: tuple[bool, str, str] | None = None
+        # Shared by every store and ledger on one handed connection, and whether this holds it.
+        self._turn: _Turn | None = None
+        self._in_turn = False
+        # Whether the caller's code turned autocommit off on it, and Keel on for its own write.
+        self._turned_on = False
+        # Set by ``shut``: a session lost from then on is not replaced.
+        self._shut = False
+        # The database of a handed connection (``_HOME``), and what ``tell`` has said of the
+        # connection beside it.
+        self._home: tuple[str, ...] = ()
+        self._told: set[str] = set()
         if idle_seconds is None:
             idle_seconds = _env_seconds(_IDLE_ENV, IDLE_TRANSACTION_SECONDS)
         if lock_wait_seconds is None:
@@ -501,7 +646,11 @@ class PgConnection:
         # What the catalog step of ``open_postgres`` changed, for ``keel migrate`` to print.
         self.catalog_changes = Changes()
         if raw is None:
-            self._conn = self._open_conn()
+            if opening_waits() and dsn in _REACHED:
+                self._conn = self._patience.retry(self._open_conn, _refused, self._gone)
+            else:
+                self._conn = self._open_conn()
+            _REACHED.add(dsn)
         else:
             self._adopt(raw)
         self._open = False
@@ -552,11 +701,20 @@ class PgConnection:
     def _adopt(self, raw: psycopg.Connection[Any]) -> None:
         """Use a caller's session without dropping a transaction they started."""
 
-        status = raw.info.transaction_status
-        if status != psycopg.pq.TransactionStatus.IDLE:
-            raise RuntimeError("borrowed connection is in a transaction")
+        turn = _turn_of(raw)
+        turn.take(raw, self._lock_wait_seconds)
+        try:
+            self._look_at(raw)
+        finally:
+            turn.give_back()
+        self._turn = turn
+
+    def _look_at(self, raw: psycopg.Connection[Any]) -> None:
+        """Note the settings ``close`` puts back, and turn autocommit on."""
+
         shown = raw.execute("SHOW search_path").fetchone()
         idle = raw.execute("SHOW idle_in_transaction_session_timeout").fetchone()
+        self._home = _answer(raw, _HOME)
         # SHOW starts a transaction when autocommit is off. That read is ours.
         if not raw.autocommit:
             raw.commit()
@@ -572,6 +730,7 @@ class PgConnection:
             return
         autocommit, search_path, idle = self._saved
         try:
+            self._take_turn(self._borrowed, self._lock_wait_seconds)
             if self._borrowed.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                 self._borrowed.rollback()
             self._borrowed.autocommit = autocommit
@@ -582,7 +741,76 @@ class PgConnection:
             if not autocommit:
                 self._borrowed.commit()
         except Exception:
+            # The caller's own transaction too: it stays as it is, and so does the session.
             logger.warning("could not restore a borrowed postgres session", exc_info=True)
+        finally:
+            self._end_turn()
+
+    @property
+    def handed(self) -> bool:
+        """Whether this is on a connection the caller gave, or was until that one was lost."""
+
+        return self._borrowed is not None
+
+    def require_free(self) -> None:
+        """Raise ``CallersTransaction`` when the caller left a transaction open on their
+        connection."""
+
+        self._take_turn(self._conn, self._lock_wait_seconds)
+        self._end_turn()
+
+    def _take_turn(self, raw: psycopg.Connection[Any], wait: float) -> None:
+        if self._turn is not None and not self._in_turn:
+            self._turn.take(raw, wait)
+            self._in_turn = True
+
+    def _end_turn(self) -> None:
+        if self._turn is not None and self._in_turn:
+            self._autocommit_back()
+            self._in_turn = False
+            self._turn.give_back()
+
+    def _autocommit_on(self) -> None:
+        """Turn autocommit on when the caller's code turned it off on their connection.
+
+        With it off the driver opens a transaction for any statement, also one of Keel's own,
+        and Keel's next write would take that transaction for the caller's.
+        ``_autocommit_back`` turns it off again: their next step may count on it to undo.
+        """
+
+        raw = self._conn
+        idle = psycopg.pq.TransactionStatus.IDLE
+        if raw is self._borrowed and not raw.autocommit and raw.info.transaction_status == idle:
+            raw.autocommit = True
+            self._turned_on = True
+
+    def _autocommit_back(self) -> None:
+        if not self._turned_on:
+            return
+        self._turned_on = False
+        try:
+            self._conn.autocommit = False
+        except psycopg.Error:
+            logger.debug("autocommit of a lost session is not put back", exc_info=True)
+
+    def _alone(self, statement: str, params: Params = (), **options: Any) -> psycopg.Cursor[Any]:
+        """Send one statement outside a transaction, and leave none open."""
+
+        if self._turn is None or self._conn is not self._borrowed or self._conn.autocommit:
+            return self._conn.execute(statement, params, **options)
+        with self._turn.alone():
+            self._autocommit_on()
+            try:
+                return self._conn.execute(statement, params, **options)
+            finally:
+                self._autocommit_back()
+
+    def tell(self, what: str, message: str, *args: object) -> None:
+        """Log a warning about the connection beside this one, once for each ``what``."""
+
+        if what not in self._told:
+            self._told.add(what)
+            logger.warning(message, *args)
 
     def _reconnect(self) -> None:
         """Replace a session this store owns. A borrowed session stays the caller's."""
@@ -663,6 +891,12 @@ class PgConnection:
         self._conn = self._open_conn()
         self._apply_search_path()
 
+    def shut(self) -> None:
+        """Close for good: a renewal still on its way gets an error, and no new session."""
+
+        self._shut = True
+        self.close()
+
     def close(self) -> None:
         self._restore()
         if self._conn is not self._borrowed:
@@ -681,7 +915,7 @@ class PgConnection:
         try:
             return self._dispatch(statement, params)
         except Exception as err:
-            if not (connection_lost(err) or self._standby(err)):
+            if self._shut or not (connection_lost(err) or self._standby(err)):
                 raise
             return self._after_loss(err, statement, params)
 
@@ -701,6 +935,7 @@ class PgConnection:
             self._rollback_quietly()
         else:
             self._conn.close()
+        self._end_turn()
         if opened and _command(statement) == "ROLLBACK":
             return PgCursor.empty()
 
@@ -782,9 +1017,11 @@ class PgConnection:
         else:
             left = _time_left()
             wait = self._lock_wait_seconds if left is None else left
-        if schema_lock is None and self._server is None:
-            self._server = self._ask_server()
+        self._take_turn(self._conn, wait)
         try:
+            self._autocommit_on()
+            if schema_lock is None and self._server is None:
+                self._server = self._ask_server()
             # One round trip: the wait is bounded for the locks only, not the statements after.
             opened = self._conn.execute(
                 "BEGIN ISOLATION LEVEL READ COMMITTED; "
@@ -821,15 +1058,7 @@ class PgConnection:
         return left if wait <= 0 else min(wait, left)
 
     def _ask_server(self) -> tuple[str, ...]:
-        """Which server this session is on (``_SERVER``), or nothing when it does not say."""
-
-        try:
-            shown = self._conn.execute(_SERVER).fetchone()
-        except psycopg.Error as err:
-            if connection_lost(err):
-                raise
-            return ()
-        return () if shown is None else tuple(shown)
+        return _answer(self._conn, _SERVER)
 
     def begin_catalog(self, schema_lock: tuple[int, int]) -> None:
         """Open the transaction a catalog check or upgrade runs in.
@@ -877,6 +1106,8 @@ class PgConnection:
         args = f"{int(schema_lock[0])}, {int(schema_lock[1])}"
         wait, began = self._schema_lock_wait(), time.monotonic()
         table_wait = min(wait, _LOOK_TABLE_WAIT) if wait > 0 else _LOOK_TABLE_WAIT
+        # Its COMMIT would end a transaction that another thread has open on a handed connection.
+        self._take_turn(self._conn, wait)
         try:
             found = self._conn.execute(
                 "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; "
@@ -895,6 +1126,7 @@ class PgConnection:
             if timed_out and 0 < wait <= time.monotonic() - began and not self._shares(args):
                 raise _catalog_busy(wait) from err
             return []
+        self._end_turn()
         for _skipped in range(4):
             found.nextset()
         return PgCursor(found, None).fetchall()
@@ -903,7 +1135,7 @@ class PgConnection:
         """False when another session holds the advisory lock ``args`` alone at this moment."""
 
         try:
-            shown = self._conn.execute(
+            shown = self._alone(
                 f"SELECT pg_try_advisory_xact_lock_shared({args})", prepare=False
             ).fetchone()
         except psycopg.Error:
@@ -928,6 +1160,8 @@ class PgConnection:
             self._conn.execute("ROLLBACK")
         except psycopg.Error:
             logger.debug("rollback after a failed write failed", exc_info=True)
+        finally:
+            self._end_turn()
 
     def _dispatch(self, statement: str, params: Params = ()) -> PgCursor:
         text = statement.strip().rstrip(";")
@@ -940,8 +1174,20 @@ class PgConnection:
             return PgCursor.empty()
         if command in {"COMMIT", "ROLLBACK"}:
             if self._open:
-                self._conn.execute(command)
+                try:
+                    ended = self._conn.execute(command)
+                except BaseException as err:
+                    # A Ctrl-C here must not leave the transaction open, and the turn taken: no
+                    # statement of Keel's comes after a ROLLBACK to end them.
+                    if command == "ROLLBACK" and not connection_lost(err):
+                        self._open = False
+                        self._rollback_quietly()
+                    raise
                 self._open = False
+                self._end_turn()
+                if command == "COMMIT" and ended.statusmessage != "COMMIT":
+                    self._lost = PgNotCommitted(redact_dsn(self._dsn), ended.statusmessage)
+                    raise self._lost
             return PgCursor.empty()
         if command.startswith(("SAVEPOINT ", "RELEASE ", "ROLLBACK TO ")):
             # Each statement runs in a savepoint of Keel's own, whose release would end one the
@@ -971,7 +1217,9 @@ class PgConnection:
 
     def _run(self, text: str, params: Params) -> PgCursor:
         adapted, identity = adapt_sql(text)
-        if not self._open or self._single:
+        if not self._open:
+            return PgCursor(self._alone(adapted, params), identity)
+        if self._single:
             return PgCursor(self._conn.execute(adapted, params), identity)
         if not self._marked:
             self._conn.execute("RELEASE SAVEPOINT keel_stmt; SAVEPOINT keel_stmt")
@@ -983,6 +1231,53 @@ class PgConnection:
                 self._conn.execute("ROLLBACK TO SAVEPOINT keel_stmt")
                 self._marked = True
             raise
+
+
+def open_beside(handed: PgConnection, dsn: str) -> PgConnection:
+    """A connection of Keel's own to the store that ``handed`` is on, by the store's URL.
+
+    Keel writes on it while the caller's code runs, as a lease renewal does: that code may be
+    inside a transaction on the connection it gave Keel, or begin one at any moment, and no look
+    at the session is quick enough to tell. There is no way back to the caller's connection:
+    when this one cannot be opened, or reaches another database, it raises, and a warning says
+    once what that means. A server that does not say which database it is gets a warning too.
+
+    A server that is away is waited for (``opens_wait``), in a renewal no longer than the lease
+    it writes leaves it.
+    """
+
+    try:
+        with opens_wait():
+            own = open_postgres(dsn, migrate="off", schema=handed.schema)
+        try:
+            home = _answer(own._conn, _HOME)
+            if not (handed._home and home):
+                handed.tell(
+                    "unchecked",
+                    "Keel renews leases over a connection of its own to %s while your code runs, "
+                    "and could not check that this is the database of the connection you gave it: "
+                    "a role there may not call pg_control_system(). If it is another database, a "
+                    "step that takes longer than its lease may be started again elsewhere. Check "
+                    "the store's URL, or grant EXECUTE on that function.",
+                    redact_dsn(dsn),
+                )
+            elif home != handed._home:
+                raise StoreUnavailable("it is another database than the connection you gave Keel")
+        except BaseException:
+            own.close()
+            raise
+    except Exception as err:
+        handed.tell(
+            "not opened",
+            "Keel could not open a connection of its own to %s (%s). It renews leases over "
+            "one while your code runs, never over the connection you gave it, so a step that "
+            "takes longer than its lease may be started again elsewhere. Correct the store's "
+            "URL, or set a longer lease_seconds.",
+            redact_dsn(dsn),
+            " ".join(str(err).split()) or type(err).__name__,
+        )
+        raise
+    return own
 
 
 def open_postgres(

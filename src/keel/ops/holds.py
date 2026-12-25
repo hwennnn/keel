@@ -20,19 +20,16 @@ loses a charge.
 
 from __future__ import annotations
 
-import json
 import os
-import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
 from keel._checks import as_utc, require_text
-from keel.ops.actions import open_existing
+from keel.ops.actions import append_action, open_existing
 from keel.spend.caps import stuck_since
 from keel.spend.ledger import ABANDONED, BILLED_TAIL, ESTIMATE_TAIL, HOLD_PROVIDER
 from keel.store.dialect import is_postgres, missing_relation
-from keel.store.events import Event, EventLog
 from keel.store.patience import rerun
 from keel.store.types import Params, Row
 
@@ -89,17 +86,18 @@ def stuck_holds(reader: _Reader, *, now: datetime | None = None) -> list[StuckHo
         if missing_relation(err):
             return []
         raise
-    return [
-        StuckHold(
-            int(row["id"]),
-            str(row["run_id"]),
-            float(row["cost_usd"]),
-            as_utc(row["at"]),
-            str(row["provider"]),
-            str(row["model"]),
-        )
-        for row in rows
-    ]
+    return [_hold(row) for row in rows]
+
+
+def _hold(row: Row) -> StuckHold:
+    return StuckHold(
+        int(row["id"]),
+        str(row["run_id"]),
+        float(row["cost_usd"]),
+        as_utc(row["at"]),
+        str(row["provider"]),
+        str(row["model"]),
+    )
 
 
 @rerun
@@ -145,35 +143,9 @@ def release_stuck_hold(
             "UPDATE spend SET status = ? WHERE id = ? AND status = 'reserved'",
             (ABANDONED, hold_id),
         )
-        hold = StuckHold(
-            hold_id,
-            str(row["run_id"]),
-            float(row["cost_usd"]),
-            as_utc(row["at"]),
-            str(row["provider"]),
-            str(row["model"]),
-        )
-        now = db.clock()
-        action = {
-            "action": "release_hold",
-            "by": who,
-            "at": now.isoformat(),
-            "step": None,
-            "note": note,
-            "hold": hold.body(),
-        }
-        EventLog(db).append(
-            Event(
-                event_id=f"{hold.run_id}:operator:release_hold:{now.isoformat()}:"
-                f"{uuid.uuid4().hex[:8]}",
-                entity=hold.run_id,
-                field="operator_action",
-                value=json.dumps(action),
-                effective_at=now,
-                recorded_at=now,
-                source="operator",
-            ),
-            conn=conn,
+        hold = _hold(row)
+        append_action(
+            db, hold.run_id, "release_hold", who, note, None, conn=conn, extra={"hold": hold.body()}
         )
     return hold
 
@@ -252,27 +224,15 @@ def void_billed_charge(
             str(row["step_key"]),
             as_utc(row["at"]),
         )
-        now = db.clock()
-        action = {
-            "action": "void_charge",
-            "by": who,
-            "at": now.isoformat(),
-            "step": None,
-            "note": why,
-            "charge": voided.body(),
-        }
-        EventLog(db).append(
-            Event(
-                event_id=f"{voided.run_id}:operator:void_charge:{now.isoformat()}:"
-                f"{uuid.uuid4().hex[:8]}",
-                entity=voided.run_id,
-                field="operator_action",
-                value=json.dumps(action),
-                effective_at=now,
-                recorded_at=now,
-                source="operator",
-            ),
+        append_action(
+            db,
+            voided.run_id,
+            "void_charge",
+            who,
+            why,
+            None,
             conn=conn,
+            extra={"charge": voided.body()},
         )
     return voided
 

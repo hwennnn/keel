@@ -652,7 +652,10 @@ def test_two_processes_share_one_queue(layout, tmp_path: Path) -> None:
     with _child(store, hold=hold, **queue) as left, _child(store, **queue) as right:
         status, body = _post(left.base, {"task": "note", "run_id": "shared", "input": {}})
         assert (status, body["status"]) == (202, "queued")
-        assert _until(lambda: _post_status(right.base, "/runs/shared")[1].get("settled") == 1, 8)
+        # The model call is settled a moment before the step lets its own reservation go.
+        assert _until(
+            lambda: _post_status(right.base, "/runs/shared")[1].get("status") == "done", 8
+        )
         assert _post_status(left.base, "/runs/shared")[1]["settled"] == 1
         assert len(_settled_steps(store, "shared", schema)) == 1
 

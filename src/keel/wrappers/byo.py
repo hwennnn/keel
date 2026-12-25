@@ -39,7 +39,8 @@ _Client = TypeVar("_Client")
 # SDK object. No SDK is imported, so it is read with ``isinstance`` and ``getattr``.
 SdkValue: TypeAlias = Any
 
-# The call the loop just made. The model step forwards it unchanged.
+# The call the loop just made, in lists and dicts of its own (``own_containers``). The model
+# step forwards it unchanged.
 call_kwargs_var: contextvars.ContextVar[dict[str, SdkValue] | None] = contextvars.ContextVar(
     "keel_byo_kwargs", default=None
 )
@@ -48,6 +49,30 @@ _UNSET_TYPE_NAMES = frozenset({"NotGiven", "Omit"})
 # The packages whose response classes a stored turn may name. A checkpoint is data: no other
 # module is imported because one says so.
 _SDK_PACKAGES = ("anthropic", "openai")
+
+
+_CONTAINERS = frozenset({dict, list, tuple})
+
+
+def own_containers(value: SdkValue) -> SdkValue:
+    """``value`` with a copy of every dict, list and tuple in it, and the same leaves.
+
+    A call is hashed first and sent once the store has its reservation. A caller that edits
+    its transcript in between would have the reply to one request stored under another. An
+    SDK object, and a dict or list of a class of the caller's own, is not copied.
+    """
+
+    kind = type(value)
+    if kind is tuple:
+        return tuple([own_containers(item) for item in value])
+    if kind not in _CONTAINERS:
+        return value
+    # ``copy`` is one step for another thread, so nothing changes while it is walked.
+    own = value.copy()
+    for key, item in own.items() if kind is dict else enumerate(own):
+        if type(item) in _CONTAINERS:
+            own[key] = own_containers(item)
+    return own
 
 
 def refuse_stream(wrapper: str, call: str) -> StreamRefused:
@@ -254,19 +279,30 @@ def plain(value: SdkValue, *, nulls: bool = False) -> SdkValue:
         return {key: plain(item, nulls=nulls) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [plain(item, nulls=nulls) for item in value]
+    body = _dumped(value)
+    if body is _NO_DUMP:
+        return value
+    return body if nulls else _set_fields(body)
+
+
+_NO_DUMP = object()
+
+
+def _dumped(value: SdkValue) -> Any:
+    """The JSON of an SDK object in a request, or ``_NO_DUMP`` for any other value."""
+
     dump = getattr(value, "model_dump", None)
-    if callable(dump) and not isinstance(value, type):
-        try:
-            body = _json_of(dump)
-        except Exception as err:
-            if is_sdk_object(value):
-                raise WrapError(
-                    f"the SDK's {type(value).__qualname__} in this request could not be read "
-                    f"as JSON ({type(err).__name__}), so the turn cannot be matched on replay."
-                ) from err
-            return value
-        return body if nulls else _set_fields(body)
-    return value
+    if not callable(dump) or isinstance(value, type):
+        return _NO_DUMP
+    try:
+        return _json_of(dump)
+    except Exception as err:
+        if is_sdk_object(value):
+            raise WrapError(
+                f"the SDK's {type(value).__qualname__} in this request could not be read "
+                f"as JSON ({type(err).__name__}), so the turn cannot be matched on replay."
+            ) from err
+        return _NO_DUMP
 
 
 def _set_fields(body: Any) -> Any:
@@ -308,6 +344,14 @@ def hash_call(
     one the call names, or ``model`` when it names none. ``nulls`` is ``plain``'s.
     """
 
+    return _hash(canon(plain(_hashed(kwargs, model, ignored), nulls=nulls)))
+
+
+def _hashed(
+    kwargs: Mapping[str, SdkValue], model: str, ignored: frozenset[str]
+) -> dict[str, SdkValue]:
+    """The arguments of a ``create`` call that its hash covers."""
+
     named = kwargs.get("model")
     body: dict[str, SdkValue] = {
         "model": str(named).strip() if isinstance(named, str) and named.strip() else model,
@@ -316,36 +360,130 @@ def hash_call(
         if key in body or key in ignored or is_unset(value):
             continue
         body[str(key)] = value
+    return body
+
+
+def _hash(body: object, default: Callable[[Any], Any] | None = None) -> str:
     encoded = json.dumps(
-        canon(plain(body, nulls=nulls)), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=default
     )
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def call_hashes(
-    kwargs: Mapping[str, SdkValue], model: str, *, ignored: frozenset[str]
-) -> dict[str, Any]:
-    """``request_hash`` and ``earlier_hashes`` of one ``create`` call, for its request.
+# The types ``json`` writes just as ``canon`` leaves them.
+_JSON_TYPES = frozenset({str, int, float, bool, type(None)})
+_JSON_OWN = (Mapping, list, tuple, str, int, float)
 
-    The earlier one is what Keel 0.1 stored: the same digest with each SDK object's None
+
+class _Reading:
+    """One walk of a request: ``plain`` of it, and what both of its hashes need besides.
+
+    ``odd`` says it holds a value or a key that ``canon`` would write another way than
+    ``json`` does. ``dumps`` has the JSON of each SDK object in it, by ``id``.
+    """
+
+    def __init__(self) -> None:
+        self.odd = False
+        self.dumps: dict[int, Any] = {}
+
+    def read(self, value: SdkValue) -> SdkValue:
+        kind = type(value)
+        if kind in _JSON_TYPES:
+            return value
+        if kind in _CONTAINERS:
+            return self._within(value)
+        # ``json`` writes a subclass of its own types by itself and asks for no dump of it.
+        body = _NO_DUMP if isinstance(value, _JSON_OWN) else _dumped(value)
+        if body is _NO_DUMP:
+            self.odd = True
+            return plain(value)
+        self.dumps[id(value)] = body
+        self.odd = self.odd or not _is_json(body)
+        return _set_fields(body)
+
+    def _within(self, value: Any) -> Any:
+        """``value`` itself, or a copy when something in it reads as another value."""
+
+        named = type(value) is dict
+        read = value
+        for key, item in value.items() if named else enumerate(value):
+            if named and type(key) is not str:
+                self.odd = True
+            if type(item) in _JSON_TYPES:
+                continue
+            new = self.read(item)
+            if new is not item:
+                if read is value:
+                    read = value.copy() if named else list(value)
+                read[key] = new
+        return read
+
+
+def _is_json(body: Any) -> bool:
+    """Whether an SDK object's dump holds only what ``json`` and ``canon`` write alike."""
+
+    kind = type(body)
+    if kind is dict:
+        return all(type(key) is str and _is_json(item) for key, item in body.items())
+    if kind is list or kind is tuple:
+        return all(_is_json(item) for item in body)
+    return kind in _JSON_TYPES
+
+
+def request_fields(
+    kwargs: Mapping[str, SdkValue],
+    sent: Mapping[str, SdkValue],
+    model: str,
+    *,
+    ignored: frozenset[str],
+) -> dict[str, Any]:
+    """``request_hash``, ``earlier_hashes`` and ``input_estimate`` of one ``create`` call.
+
+    ``sent`` is ``sent_request(kwargs)``. A transcript grows with every turn, so it is read
+    once here for all three. ``kwargs`` is the call's own copy (``own_containers``): another
+    thread that changed its lists meanwhile would mix up what is read.
+
+    The earlier hash is what Keel 0.1 stored: the same digest with each SDK object's None
     fields kept. It is listed only when it differs, which is when the transcript holds an SDK
     object, so a run stored by 0.1 replays under the SDK version it was stored with.
     """
 
-    now = hash_call(kwargs, model, ignored=ignored)
-    was = hash_call(kwargs, model, ignored=ignored, nulls=True)
-    return {"request_hash": now, "earlier_hashes": () if was == now else (was,)}
+    given = _hashed(kwargs, model, ignored)
+    reading = _Reading()
+    read = reading.read(given)
+    if reading.odd:
+        now = _hash(canon(read))
+        was = _hash(canon(plain(given, nulls=True)))
+    else:
+        now = _hash(read)
+        was = _hash(given, lambda each: reading.dumps[id(each)]) if reading.dumps else now
+    return {
+        "request_hash": now,
+        "earlier_hashes": () if was == now else (was,),
+        "input_estimate": _payload_tokens(kwargs, sent, ignored, given, read),
+    }
 
 
 def payload_tokens(kwargs: Mapping[str, SdkValue], *, ignored: frozenset[str]) -> int:
     """The input tokens to reserve for one ``create`` call: everything it sends, counted
     high (``estimate_payload_tokens``), leaving out the transport knobs in ``ignored``."""
 
-    sent = sent_request(kwargs)
+    return _payload_tokens(kwargs, sent_request(kwargs), ignored, {}, {})
+
+
+def _payload_tokens(
+    kwargs: Mapping[str, SdkValue],
+    sent: Mapping[str, SdkValue],
+    ignored: frozenset[str],
+    given: Mapping[str, SdkValue],
+    read: Mapping[str, SdkValue],
+) -> int:
+    """``payload_tokens``. ``read`` is ``plain(given)``, for the values that are sent as given."""
+
     # A field only ``extra_body`` names may be prompt text Keel does not know.
     text = _PROMPT_TEXT | (sent.keys() - kwargs.keys())
     body = [
-        value
+        read[key] if key in given and given[key] is value else plain(value)
         for key, value in sent.items()
         if key not in ignored
         and not is_unset(value)
@@ -353,7 +491,7 @@ def payload_tokens(kwargs: Mapping[str, SdkValue], *, ignored: frozenset[str]) -
         # (``max_tokens``, ``temperature``, ``tool_choice="auto"``) is no part of the prompt.
         and (key in text if isinstance(value, (str, int, float, bool)) else True)
     ]
-    return estimate_payload_tokens(plain(body))
+    return estimate_payload_tokens(body)
 
 
 # The ``create`` arguments whose text is prompt: Messages ``system``, Responses
@@ -463,8 +601,9 @@ class DurableStep:
 
     async def acreate(self, **kwargs: SdkValue) -> Any:
         check_no_stream(self._wrapper, kwargs)
+        kwargs = own_containers(kwargs)
         request = self._requested(kwargs)
-        token = call_kwargs_var.set(dict(kwargs))
+        token = call_kwargs_var.set(kwargs)
         try:
             with (
                 stopping(None, self._run_id, model=True),

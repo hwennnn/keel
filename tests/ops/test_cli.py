@@ -60,7 +60,6 @@ from keel.cli import main as keel_main
 from keel.cli import temporal_parser
 from keel.errors import BudgetExceeded, RunPruned
 from keel.ops import prune as prune_module
-from keel.ops.cli import COMMANDS as RUNS_COMMANDS
 from keel.ops.cli import main as runs_main
 from keel.ops.health import check_health
 from keel.ops.overview import run_lines, scan
@@ -116,6 +115,13 @@ def test_every_flag_and_argument_has_help_text() -> None:
         if not isinstance(action, argparse._SubParsersAction) and not action.help
     ]
     assert missing == []
+
+
+# The ``runs`` subcommands, in help order.
+RUNS_COMMANDS = (
+    "list show signal report approve deny retry label due pause resume cancel prune start tick "
+    "health release-hold void-charge"
+).split()
 
 
 def test_keel_prints_its_version_help_and_usage(capsys: pytest.CaptureFixture[str]) -> None:

@@ -301,7 +301,6 @@ class _PydanticAI:
             store=self.store,
             run_id=run_id,
             policy=policy,
-            lease_seconds=0.2,
         )
         try:
             with model:

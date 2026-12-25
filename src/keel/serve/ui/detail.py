@@ -45,6 +45,10 @@ _MARK_SENTENCES = {
 }
 
 
+# How many of the steps before it a step's Input tab lists: the last ones.
+_SEEN = 10
+
+
 class Body(NamedTuple):
     """A stored value as a panel shows it: as text, masked, cut at ``limit`` characters."""
 
@@ -78,6 +82,13 @@ def render_panels(
     now = [node for node in nodes if node["depth"] == 1 and node["kind"] != "earlier"]
     names = [str(node["key"]) for node in now]
     own_calls = frozenset() if trace.get("loop") else frozenset(filter(is_tool_call, names))
+    seen: list[str] = []
+    # How many of ``seen`` each step comes after.
+    before: dict[str, int] = {}
+    for name in names:
+        before.setdefault(name, len(seen))
+        if name not in own_calls:
+            seen.append(name)
     ids = {str(node["key"]): str(node["id"]) for node in now}
     paid: dict[str, list[Mapping[str, Any]]] = {}
     for row in spend:
@@ -94,15 +105,15 @@ def render_panels(
             panel = _try_panel(node, steps.get(str(node["key"]), {}))
         else:
             name = str(node["key"])
-            earlier = names[: names.index(name)] if name in names else []
             # No step reads a call the run's own code made between two starts, nor it them.
-            earlier = [] if name in own_calls else [n for n in earlier if n not in own_calls]
+            earlier = [] if name in own_calls else seen[: before.get(name, 0)]
             panel = _step_panel(
                 node,
                 steps.get(name, {}),
                 paid.get(name, []),
                 report,
-                earlier=[(ids[item], item) for item in earlier],
+                earlier=earlier,
+                ids=ids,
                 loop=bool(trace.get("loop")) or name in own_calls,
                 call=calls.get(name),
                 given=input_value,
@@ -237,7 +248,8 @@ def _step_panel(
     paid: Sequence[Mapping[str, Any]],
     report: RunReport,
     *,
-    earlier: Sequence[tuple[str, str]],
+    earlier: Sequence[str],
+    ids: Mapping[str, str],
     loop: bool,
     call: Mapping[str, Any] | None,
     given: Mapping[str, Any] | None,
@@ -301,7 +313,7 @@ def _step_panel(
         "facts": facts,
         "said": said,
         "output": _output(kind, step, report),
-        "input": _input(kind, step, earlier, loop, call, given),
+        "input": _input(kind, step, earlier, ids, loop, call, given),
         "tries_title": f"Tries {len(tries)}" if tries else "Tries",
         "tries": [_try_row(item) for item in tries],
         "spend": [_spend_row(row) for row in paid],
@@ -364,7 +376,8 @@ def _decision(step: Mapping[str, Any], report: RunReport) -> dict[str, Any]:
 def _input(
     kind: str,
     step: Mapping[str, Any],
-    earlier: Sequence[tuple[str, str]],
+    earlier: Sequence[str],
+    ids: Mapping[str, str],
     loop: bool,
     call: Mapping[str, Any] | None,
     given: Mapping[str, Any] | None,
@@ -395,12 +408,21 @@ def _input(
         )
     else:
         head = "What this step could see. The exact request is not stored."
+    # Every step of a run listing every step before it would make the page grow with the square
+    # of the run. The trace beside the panel has them all.
+    more = len(earlier) - _SEEN if len(earlier) > _SEEN + 1 else 0
+
+    def link(name: str) -> tuple[str, str]:
+        return ids[name], step_title(name, "", loop=loop)[0]
+
     return {
         "type": "seen",
         "head": head,
         "given": _pre(dict(given), limit=2000) if given and not loop else None,
         "before": not loop and bool(earlier),
-        "links": [(target, step_title(name, "", loop=loop)[0]) for target, name in earlier],
+        "more": more,
+        "first": link(earlier[0]) if more else None,
+        "links": [link(name) for name in earlier[more:]],
     }
 
 

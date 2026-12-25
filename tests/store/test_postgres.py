@@ -1555,6 +1555,17 @@ def _idempotency_result(store: str, schema: str, key: str) -> str | None:
     return None if row is None else str(row["result"] or "")
 
 
+def _reserved(store: str, schema: str, run_id: str) -> bool:
+    with Store(store, migrate="off", schema=schema, policy=None) as db:
+        try:
+            row = db.fetchone(
+                "SELECT 1 FROM spend WHERE run_id = ? AND status = 'reserved'", (run_id,)
+            )
+        except psycopg.errors.UndefinedTable:
+            return False
+    return row is not None
+
+
 def test_a_pool_server_keeps_the_password_out_of_every_answer(pg_url: str) -> None:
     secret = "pool-secret-pw"
     url = _with_password(require_postgres(), secret)
@@ -1573,7 +1584,9 @@ def test_a_pool_server_keeps_the_password_out_of_every_answer(pg_url: str) -> No
         held = {"task": "slow", "run_id": "held", "input": {"sleep": 4}}
         thread = _in_background(base, held, box)
         assert _until(lambda: _pool(base)[1].get("busy") == 1, 8)
-        assert _until(lambda: _idempotency_result(url, schema, "held:open") is not None, 8)
+        # Its model call is on its way: a run that is only open hands itself on at the signal, and
+        # the server is gone before the requests below.
+        assert _until(lambda: _reserved(url, schema, "held"), 8)
         other = json.dumps({"task": "note", "run_id": "other", "input": {}}).encode()
         status, raw, _headers = _exchange(base + "/runs", other)
         assert status == 503

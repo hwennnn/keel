@@ -9,6 +9,7 @@ the dashboard, ``keel runs`` and the report reuse on a connection they already h
 import math
 import os
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from keel._clock import epoch
@@ -25,6 +26,7 @@ from keel.runtime.control import (
 )
 from keel.runtime.keys import check_run_id
 from keel.spend.ledger import HOLD_PROVIDER, subtree_sql
+from keel.store.db import Store
 from keel.store.dialect import existing_store, is_postgres
 from keel.store.readonly import ReadStore, open_readonly
 from keel.store.types import Params, Query, Row, Rows
@@ -136,6 +138,38 @@ def run_totals(reader: ReadStore, run_id: str) -> RunTotals:
     return spend_totals(ReaderQuery(reader), _columns(reader, "spend"), "?", run_id)
 
 
+def totals_of(reader: ReadStore, runs: Sequence[str]) -> dict[str, tuple[SpendMeasure, RunTotals]]:
+    """The own spend of each of ``runs`` and its ``run_totals``, read together. Only a run that
+    has child runs takes statements of its own."""
+
+    conn, columns = ReaderQuery(reader), _columns(reader, "spend")
+    marks = ", ".join("?" for _ in runs)
+    rows: dict[str, list[tuple[str, float, bool]]] = {run: [] for run in runs}
+    for run, status, cost, late in _spend(
+        conn, columns, "?", "", f"run_id IN ({marks})", tuple(runs)
+    ):
+        rows[run].append((status, cost, late))
+    try:
+        found = reader.fetchall(
+            f"SELECT DISTINCT parent_run_id AS id FROM run_parent WHERE parent_run_id IN ({marks})",
+            tuple(runs),
+        )
+    except Exception as err:
+        if not _missing_run_parent(err):
+            raise
+        found = []
+    parents = {str(row["id"]) for row in found}
+    return {
+        run: (
+            measure_spend(rows[run]),
+            spend_totals(conn, columns, "?", run)
+            if run in parents
+            else _totals(run, {run: rows[run]}),
+        )
+        for run in runs
+    }
+
+
 def child_runs_words(own_usd: float, with_children_usd: float, child_runs: int) -> str:
     """How every view labels a parent's spend: ``$0.12 own, $0.40 with 3 child runs``.
 
@@ -233,7 +267,7 @@ def _dollars(rows: list[tuple[str, float, bool]]) -> float:
     return float(sum(row[1] for row in rows))
 
 
-def _columns(reader: ReadStore, table: str) -> set[str]:
+def _columns(reader: ReadStore | Store, table: str) -> set[str]:
     """The stored table's column names; empty when the table is missing."""
 
     if is_postgres(reader.path):

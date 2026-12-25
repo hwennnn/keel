@@ -147,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         # ``start`` checks its run id itself, so a refusal there is scrubbed as its others are.
         if args.cmd != "start" and getattr(args, "run_id", None) is not None:
             args.run_id = check_run_id(args.run_id)
-        if args.cmd in _NEED_CATALOG and args.cmd != "tick":
+        if args.cmd in _NEED_CATALOG:
             _need_catalog(args)
         reply: Reply = args.handler(args)
     except _Fail as exc:
@@ -155,10 +155,8 @@ def main(argv: list[str] | None = None) -> int:
     except FileNotFoundError:
         # A keyword DSN given as the store is no SQLite file: its password is not printed.
         return _failed(args, "UnknownStore", f"no such store: {shown_store(str(args.store))}")
-    except MissingExtra:
-        raise  # ``keel`` prints the install line
-    except StoreUnavailable:
-        raise  # ``keel`` prints the store's line, as for any failure of the store
+    except (MissingExtra, StoreUnavailable):
+        raise  # ``keel`` prints the install line, or the store's as for any failure of it
     except (KeelError, ValueError) as exc:
         # A refusal (``ApprovalRefused``, ``CancelRefused``, ``SchemaMismatch`` ...) or a bad
         # value: its message, which says what was not done.
@@ -177,17 +175,15 @@ def main(argv: list[str] | None = None) -> int:
 
 # The commands that would otherwise say "nothing here" about a store nobody made: a
 # mistyped --schema or path then reads as an empty, healthy store, from cron for ever.
-_NEED_CATALOG = ("list", "due", "health", "tick", "approve", "deny")
+# ``tick`` is one too, and makes the check itself.
+_NEED_CATALOG = ("list", "due", "health", "approve", "deny")
 
 
 def _need_catalog(args: argparse.Namespace) -> None:
     """Refuse a store that is named and has no Keel tables. Only ``keel migrate`` and a
     run's first start create them."""
 
-    store = args.store
-    if store is None:
-        return
-    store = os.fspath(store)
+    store = os.fspath(args.store)
     made = "Check the name, or create the store first: keel migrate --store"
     if not is_postgres(store):
         if not os.path.isfile(store):
@@ -1073,29 +1069,6 @@ def _void_charge(args: argparse.Namespace) -> Reply:
 
 def _due(args: argparse.Namespace) -> Reply:
     return Reply(list(due_waits(args.store, schema=args.schema)))
-
-
-COMMANDS = (
-    "list",
-    "show",
-    "signal",
-    "report",
-    "approve",
-    "deny",
-    "retry",
-    "label",
-    "due",
-    "pause",
-    "resume",
-    "cancel",
-    "prune",
-    "start",
-    "tick",
-    "health",
-    "release-hold",
-    "void-charge",
-)
-"""The ``runs`` subcommands, in help order."""
 
 
 def _total_text(body: dict[str, Any] | RunView, gap: str) -> str:

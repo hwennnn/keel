@@ -56,7 +56,7 @@ from keel.runtime.control import (
     open_attempt,
     operator_status,
     record_cap,
-    renew_open,
+    renew_open_in,
     stored_cap,
 )
 from keel.runtime.drain import clear_drain, draining, install_term_stop, request_drain
@@ -505,8 +505,9 @@ def test_a_long_grace_stays_draining_and_renews_only_when_short(
         try:
             assert beat.ready.wait(5)
             owner, fence = _fence(store, run_id)
-            renew_open(store, run_id, owner=owner, fence=fence, lease_seconds=0.6)
-            renew_open(store, run_id, owner="stale", fence=fence, lease_seconds=0.6)
+            with Store(store, policy=None) as db:
+                renew_open_in(db, run_id, owner=owner, fence=fence, lease_seconds=0.6)
+                renew_open_in(db, run_id, owner="stale", fence=fence, lease_seconds=0.6)
             assert writes == []
             request_drain()
             beat.advance(0.2)

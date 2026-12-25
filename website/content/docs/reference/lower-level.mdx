@@ -24,6 +24,13 @@ The examples are regions of [docs/snippets/sdk_tour.py](https://github.com/hwenn
 
 `Policy.from_file` and `Policy.from_env` load caps, grants, the role and the migrate modes ([Configuration](/docs/reference/configuration)). `Store(path, ...)` opens a store; with `connection=`, `Store.close` leaves your connection open. The catalog is the store's tables, indexes and schema version, as the [store schema](/docs/reference/schema) lists them.
 
+On a Postgres connection you give Keel, in `Store`, `SpendLedger` or `run`, each side ends only its own transactions:
+
+- **Before a Keel call that writes, end your transaction, and that of any other `Store` or `SpendLedger` on the connection.** Inside one, the call raises `RuntimeError` and stores nothing. A tool that leaves its transaction open fails its step: the result is not stored, and the next start runs the tool again.
+- **Inside a tool or a model function the connection is yours.** Keel renews the step's lease meanwhile over a connection of its own, which it opens by the store's URL, so that URL must reach the same database. It opens one when a step outlasts a third of its lease, and closes it when the step ends: count two sessions for a run, yours and that one. If the server refuses the URL, `run` raises before the first step. If Keel cannot open that connection later, or it reaches another database, a warning says so and the lease is not renewed: another start can take the step over once it ends. A warning also says when Keel cannot check that the database is the same.
+- **While Keel writes, use the connection from no other thread.** Keel cannot see a transaction that another thread begins there at the same moment, and its `COMMIT` would store it.
+- **Run one run at a time on a connection.** Each run changes the session's search path and idle limit, and puts them back when it ends, also under another run that is still working there. That one's tool may have run and its result not be stored.
+
 | Role | When the store opens | May reserve spend |
 | --- | --- | --- |
 | `reader` (also `Policy.dashboard()`) | `off`: does not look at the catalog. | No |
