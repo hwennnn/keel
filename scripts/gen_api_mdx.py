@@ -17,6 +17,7 @@ import inspect
 import json
 import re
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from types import ModuleType
 from typing import Any, ForwardRef, is_typeddict
@@ -114,28 +115,6 @@ EXTRA = (
     "wrappers.openai_loop.DurableOpenAI",
 )
 
-# Importable so other keel modules, tests and type checkers can use them, but not for
-# callers: each is plumbing that ``run()``, an operator call or a provider client uses. They
-# are not listed above, and can change in any release. ``public_names`` refuses a name
-# that is both here and on the page.
-INTERNAL = frozenset(
-    {
-        "api.Conn",
-        "api.with_retry_clock",
-        "ops.actions.append_action",
-        "ops.actions.consume_retry",
-        "ops.actions.open_existing",
-        "ops.actions.record_action",
-        "ops.actions.send_back",
-        "ops.approval.Decision",
-        "ops.approval.is_decision",
-        "ops.approval.record_decision",
-        "ops.prune.parse_duration",
-        "spend.ledger.BILLED_TAIL",
-        "wrappers.middleware.Required",
-    }
-)
-
 # The methods of a class that are for callers. The page shows these and says the rest are
 # internal. A class not listed here shows its constructor only.
 METHODS: dict[str, tuple[str, ...]] = {
@@ -200,7 +179,6 @@ TYPE_NAMES: tuple[tuple[str, str], ...] = (
     ("api.Encode", "Turns a tool's result into a value JSON can store."),
     ("api.Decode", "Turns the stored value back into the tool's result."),
 )
-TYPES_TITLE = "Type names"
 
 # Values a caller imports by name, and what each one is.
 CONSTANTS: tuple[tuple[str, str], ...] = (
@@ -215,7 +193,6 @@ CONSTANTS: tuple[tuple[str, str], ...] = (
     ),
     ("temporal.TASK_QUEUE", "The Temporal task queue a worker polls unless you name another."),
 )
-CONSTANTS_TITLE = "Constants"
 
 # The pages, in the order the site lists them. Each is ``(slug, title, opening, names,
 # next)``. ``opening`` is the page's first sentence: what the reader can do with it.
@@ -597,8 +574,6 @@ def public_names() -> dict[str, Any]:
         module = importlib.import_module(f"keel.{module_name}")
         for name in names:
             dotted = f"{module_name}.{name}"
-            if dotted in INTERNAL:
-                raise ValueError(f"MODULES lists {dotted}, which INTERNAL keeps off the page")
             obj = getattr(module, name)
             if id(obj) not in listed:
                 found[dotted] = obj
@@ -845,10 +820,14 @@ def _page_path(slug: str) -> str:
     return f"{API_ROUTE}/{slug}"
 
 
-def _ordered(members: tuple[str, ...]) -> list[str]:
+def _by_short(name: str) -> tuple[str, str]:
+    return (_short(name).casefold(), _short(name))
+
+
+def _ordered(members: Iterable[str]) -> list[str]:
     """A page's names in the order it shows them: by short name, case ignored."""
 
-    return sorted(members, key=lambda name: (_short(name).casefold(), _short(name)))
+    return sorted(members, key=_by_short)
 
 
 def _slugs(shorts: list[str]) -> list[str]:
@@ -876,10 +855,7 @@ def anchors() -> dict[str, str]:
         ordered = _ordered(members)
         for name, anchor in zip(ordered, _slugs([_short(n) for n in ordered]), strict=True):
             out[name] = f"{_page_path(slug)}#{anchor}"
-    typed = sorted(
-        (name for name, _ in (*TYPE_NAMES, *CONSTANTS)),
-        key=lambda name: (_short(name).casefold(), _short(name)),
-    )
+    typed = _ordered(name for name, _ in (*TYPE_NAMES, *CONSTANTS))
     for name, anchor in zip(typed, _slugs([_short(n) for n in typed]), strict=True):
         out[name] = f"{_page_path(TYPES_PAGE[0])}#{anchor}"
     return out
@@ -1017,9 +993,7 @@ def _types_page() -> str:
         value = getattr(importlib.import_module(f"keel.{module_name}"), short)
         body = ["```python", _import_line(name), f"{short} = {_default(value, None)}", "```", ""]
         entries.append((name, [*body, _prose(meaning), ""]))
-    for name, body in sorted(
-        entries, key=lambda entry: (_short(entry[0]).casefold(), _short(entry[0]))
-    ):
+    for name, body in sorted(entries, key=lambda entry: _by_short(entry[0])):
         lines += [f"### `{_short(name)}`", "", *body]
     lines += _next(links)
     return "\n".join(lines).rstrip("\n") + "\n"

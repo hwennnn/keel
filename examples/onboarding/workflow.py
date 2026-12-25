@@ -35,7 +35,6 @@ HIRE = {
 }
 DAY = 86400.0
 
-# region credentials
 # Each tenant's secrets, keyed by (tenant, system). In production this is a
 # vault lookup. The token is handed to the tool for that step only, and it is
 # never stored.
@@ -44,10 +43,8 @@ VAULT = {(TENANT, "hr"): "tok-exampleco-hr-4f9a1c"}
 
 def resolve_credential(tenant: str, system: str) -> str:
     return VAULT[(tenant, system)]
-    # endregion
 
 
-# region steps
 # What this run may touch. HR is read only. The others allow read and write.
 GRANTS = {"hr:read", "tickets", "accounts", "chat"}
 
@@ -68,7 +65,6 @@ STEPS = (
     Step("notify_manager", tool="notify_manager", system="chat"),
     Step("verify", tool="verify", system="chat", access="read", check=True),
 )
-# endregion
 
 
 @dataclass
@@ -98,26 +94,21 @@ class Systems:
         )
 
 
-# region model
 def write_welcome(step: StepInput) -> str:
     """Stands in for the model. Pass a real client to ``run(model=...)`` instead."""
 
     first_name = step.prior["read_hire"]["name"].split()[0]
     return f"Welcome to Example Co, {first_name}! Your laptop is on its way."
-    # endregion
 
 
 def build_tools(systems: Systems, config: Config) -> tuple[Tool, ...]:
-    # region read
     def read_hire(input: dict) -> dict:
         token = current_credential()  # example-co's HR token, for this step only
         # the run's input names the hire
         hire = systems.hr.read_hire(input["hire_id"])
         # A careless client echoes the header back. The runtime redacts it.
         return {**hire, "auth": f"Bearer {token}"}
-        # endregion
 
-    # region write
     def open_ticket(prior: dict) -> dict:
         title = f"Laptop for {prior['read_hire']['name']}"
         return systems.tickets.create(title, key=current_step_key())
@@ -130,9 +121,7 @@ def build_tools(systems: Systems, config: Config) -> tuple[Tool, ...]:
     def find_account(prior: dict) -> dict | None:
         # Runs before every call of create_account, under the same step key.
         return systems.accounts.find(current_step_key())
-        # endregion
 
-    # region act
     def grant_admin(prior: dict) -> dict:
         account = systems.accounts.grant(prior["create_account"]["id"], "admin")
         return {**account, "approved_by": prior["admin_ok"]["by"]}
@@ -140,9 +129,7 @@ def build_tools(systems: Systems, config: Config) -> tuple[Tool, ...]:
     def notify_manager(prior: dict) -> dict:
         to = prior["read_hire"].get(config.manager_field, "nobody")
         return systems.chat.send(to, prior["welcome"]["text"])
-        # endregion
 
-    # region verify
     def verify(prior: dict) -> list[str]:
         """Read each real system. The model saying "done" does not count."""
 
@@ -165,9 +152,7 @@ def build_tools(systems: Systems, config: Config) -> tuple[Tool, ...]:
         if not any(m["to"] == hire["manager"] for m in systems.chat.messages()):
             problems.append(f"manager {hire['manager']} was not messaged")
         return problems
-        # endregion
 
-    # region tools
     return (
         Tool("read_hire", read_hire),
         Tool("open_ticket", open_ticket),
@@ -176,10 +161,8 @@ def build_tools(systems: Systems, config: Config) -> tuple[Tool, ...]:
         Tool("notify_manager", notify_manager),
         Tool("verify", verify),
     )
-    # endregion
 
 
-# region onboard
 def onboard(
     store: str,
     systems: Systems,
@@ -204,4 +187,3 @@ def onboard(
         tenant_id=TENANT,
         credentials=resolve_credential,
     )
-    # endregion
