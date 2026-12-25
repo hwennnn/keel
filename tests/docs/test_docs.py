@@ -356,6 +356,10 @@ def test_main_runs_every_claimed_python_and_a_pull_request_the_newest_and_postgr
         assert _shards(job) == [f"{number}/{count}" for number in range(1, count + 1)]
     assert "if: matrix.shard == '1/4'\n        run: pytest -m packaging" in postgres
     assert "if: matrix.python == '3.14' && matrix.shard == '1/2'" in test
+    # What only the oldest version shows is looked for before the merge, too.
+    oldest = _jobs(_CI)["oldest"]
+    assert f'python-version: "{claimed[0]}"' in oldest
+    assert "pytest --collect-only" in oldest and "tests/examples tests/docs" in oldest
 
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4, 7])
@@ -386,6 +390,8 @@ def test_workflows_cancel_a_superseded_pull_request_run_only_and_tests_only_read
         assert "\n  push:\n    branches: [main]\n" in _head(workflow)
         for name, block in _jobs(workflow).items():
             draft = "if: github.event_name != 'pull_request' || !github.event.pull_request.draft"
+            if (workflow, name) == (_CI, "oldest"):
+                draft = draft.replace("!= 'pull_request' ||", "== 'pull_request' &&")
             assert draft in block or (workflow, name) == (_DOCS_CI, "deploy"), name
 
 
@@ -407,15 +413,12 @@ def test_a_pull_request_from_a_fork_gets_a_read_only_token_and_pinned_actions() 
 
 def test_lint_runs_once_and_the_other_jobs_wait_for_it() -> None:
     jobs = _jobs(_CI)
-    assert list(jobs) == ["lint", "test", "postgres", "adapters"]
+    assert list(jobs) == ["lint", "test", "oldest", "postgres", "adapters"]
     for command in ("ruff check .", "ruff format --check .", "run: mypy\n"):
         assert command in jobs["lint"], command
-        assert command not in jobs["test"] + jobs["postgres"], command
-    for name in ("test", "postgres", "adapters"):
+        assert command not in jobs["test"] + jobs["postgres"] + jobs["oldest"], command
+    for name in ("test", "oldest", "postgres", "adapters"):
         assert "    needs: lint\n" in jobs[name], name
-    for name, block in jobs.items():
-        draft = "if: github.event_name != 'pull_request' || !github.event.pull_request.draft"
-        assert draft in block, f"{name} runs on a draft"
 
 
 @pytest.mark.parametrize(

@@ -1,11 +1,13 @@
 name: ci
 
-# Four jobs. lint runs ruff and mypy once, in half a minute; the others wait for it, so a lint
+# Five jobs. lint runs ruff and mypy once, in half a minute; the others wait for it, so a lint
 # failure costs one short job. postgres runs the suite on Python 3.12, on SQLite and Postgres
 # together. test runs it on SQLite on the other versions the classifiers in pyproject.toml
 # claim: on a pull request the newest one, on main all of them, and a release needs the run on
-# main. adapters installs the three agent SDKs, type-checks and tests keel.integrations, and
-# runs the tests elsewhere in the suite that skip without an SDK.
+# main. oldest looks for what only 3.11 shows: on a pull request it imports the whole suite
+# there and runs the tests of the examples and the docs. adapters installs the three agent
+# SDKs, type-checks and tests keel.integrations, and runs the tests elsewhere in the suite
+# that skip without an SDK.
 #
 # test and postgres are split into shards (KEEL_TEST_SHARD, tests/conftest.py): the tests keep
 # every core busy, so only more machines make them end sooner. uv installs in a second or two
@@ -113,6 +115,34 @@ jobs:
       - name: Threads inherit the context
         if: matrix.python == '3.14' && matrix.shard == '1/2'
         run: python -X thread_inherit_context=1 -m pytest tests/money/test_provider_calls.py
+
+  # main runs the whole suite on 3.11, so this job runs on a pull request only. mypy checks
+  # src/ for 3.11; nothing else on a pull request would see a newer name in a test, an example
+  # or a snippet.
+  oldest:
+    needs: lint
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          pip install uv
+          uv pip install --system -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
+      # The examples for the agent SDKs cannot be imported here, but they must parse.
+      - name: Every file parses
+        run: python -m compileall -q src tests examples docs/snippets scripts
+      - name: Every test module imports
+        run: pytest --collect-only -q | tail -n 3
+        shell: bash
+      - name: Examples and docs
+        run: pytest -n 4 --dist worksteal tests/examples tests/docs
 
   postgres:
     needs: lint

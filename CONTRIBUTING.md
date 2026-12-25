@@ -80,13 +80,14 @@ states the types a caller gets back with `assert_type`. Nothing runs it.
 When you change a public signature, change that file in the same pull
 request.
 
-CI (`.github/workflows/ci.yml`) has four jobs:
+CI (`.github/workflows/ci.yml`) has five jobs:
 
 | Job | What it runs |
 | --- | --- |
 | `lint` | `ruff check .`, `ruff format --check .` and `mypy`, once, on Python 3.12. The other jobs wait for it. |
 | `postgres` | `pytest -n 4 --dist worksteal --durations=15` on Python 3.12, against SQLite and a Postgres service together, in four shards. One of them also runs `KEEL_TEST_PACKAGING=1 pytest -m packaging`. |
 | `test` | The same against SQLite, in two shards: on 3.14 for a pull request, and on 3.11, 3.13 and 3.14 on `main`. On 3.14 it also runs `tests/money/test_provider_calls.py` with `-X thread_inherit_context=1`. |
+| `oldest` | On a pull request only, on Python 3.11: every file parses, every test module imports, and `tests/examples` and `tests/docs` pass. |
 | `adapters` | Installs the three agent SDK extras, runs mypy on the three adapter modules, and runs their tests. |
 
 A shard is a part of the suite: `KEEL_TEST_SHARD=2/4 pytest` runs every fourth test.
