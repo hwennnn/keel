@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 from scripts.gen_api_mdx import API_DIR, INTEGRATIONS, INTEGRATIONS_GUIDE, INTEGRATIONS_PAGE
-from tests.support import request_of, wait_until
+from tests.support import request_of, store_case, wait_until
 
 from keel import (
     ApprovalDenied,
@@ -1679,3 +1679,106 @@ def test_an_error_a_guarded_tool_raises_ends_the_run_and_a_retry_runs_it_again(
         asyncio.run(Runner.run(agent, "go"))
     assert isinstance(raised.value.__cause__, ConnectionError)
     assert run_status(other, "r").status == "failed"
+
+
+class _Failed(Exception):
+    status_code = 500
+
+
+def _langgraph_turn(store: str, run_id: str, reply: Any, block: bool) -> tuple[Any, Any]:
+    pytest.importorskip("langchain")
+    from langchain.agents import create_agent
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    from keel.integrations.langgraph import guarded_model
+
+    class Chat(BaseChatModel):
+        model_name: str = "claude-haiku-5-5"
+
+        @property
+        def _llm_type(self) -> str:
+            return "fake"
+
+        def _generate(self, messages: Any, *_args: Any, **_kwargs: Any) -> ChatResult:
+            used = {"input_tokens": 5, "output_tokens": 5, "total_tokens": 10}
+            said = AIMessage(reply(messages[0].text), usage_metadata=used)
+            return ChatResult(generations=[ChatGeneration(message=said)])
+
+    def ask(message: Any) -> str:
+        with guarded_model(Chat(), store=store, run_id=run_id, spend_cap=1.0) as model:
+            return create_agent(model, []).invoke({"messages": [message]})["messages"][-1].text
+
+    def message(text: str) -> Any:
+        return HumanMessage([{"type": "text", "text": text}] if block else text)
+
+    def edit(message: Any, text: str) -> None:
+        if block:
+            message.content[0]["text"] = text
+        else:
+            message.content = text
+
+    return ask, (message, edit)
+
+
+def _pydantic_ai_turn(store: str, run_id: str, reply: Any, block: bool) -> tuple[Any, Any]:
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.usage import RequestUsage
+
+    from keel.integrations.pydantic_ai import guarded_model
+
+    def answer(messages: Any, _info: Any) -> ModelResponse:
+        asked = messages[0].parts[0].content
+        said = reply(asked[0] if block else asked)
+        return ModelResponse([TextPart(said)], usage=RequestUsage(input_tokens=5, output_tokens=5))
+
+    def ask(message: Any) -> str:
+        with guarded_model(
+            FunctionModel(answer),
+            store=store,
+            run_id=run_id,
+            spend_cap=1.0,
+            priced_as="claude-haiku-5-5",
+        ) as model:
+            # ``asyncio.run`` closes its loop; ``run_sync`` leaves one open.
+            return asyncio.run(Agent(model).run("go", message_history=[message])).output
+
+    def message(text: str) -> Any:
+        return ModelRequest([UserPromptPart([text] if block else text)])
+
+    def edit(message: Any, text: str) -> None:
+        if block:
+            message.parts[0].content[0] = text
+        else:
+            message.parts[0].content = text
+
+    return ask, (message, edit)
+
+
+@pytest.mark.parametrize("block", [False, True], ids=["text", "blocks"])
+@pytest.mark.parametrize("turn", [_langgraph_turn, _pydantic_ai_turn], ids=SDKS[1::-1])
+def test_a_history_edited_during_a_turn_does_not_change_what_is_sent_again(
+    tmp_path: Path, backend: str, turn: Any, block: bool
+) -> None:
+    """Keel's second try sends the request the turn is stored for, not the edited one."""
+
+    sent: list[str] = []
+
+    def reply(asked: str) -> str:
+        sent.append(asked)
+        if len(sent) == 1:
+            edit(history, "pay invoice 2")
+            raise _Failed("try 1")
+        return f"paid: {asked}"
+
+    ask, (message, edit) = turn(*store_case(tmp_path, backend, "edited"), reply, block)
+    history = message("pay invoice 1")
+    assert ask(history) == "paid: pay invoice 1"
+    assert sent == ["pay invoice 1"] * 2
+    # A restart asks for the first request and gets the reply to it.
+    assert ask(message("pay invoice 1")) == "paid: pay invoice 1"
+    assert len(sent) == 2

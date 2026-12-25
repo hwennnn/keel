@@ -472,7 +472,10 @@ def test_fake_messages_plays_a_script_by_the_transcript_and_a_wrapped_replay_cal
 
 
 @pytest.mark.parametrize("kind", ["tool", "model"])
-def test_lease_held_says_when_the_lease_ends_and_what_to_do(tmp_path: Path, kind: str) -> None:
+@pytest.mark.parametrize("spaces", [False, True])
+def test_lease_held_says_when_the_lease_ends_and_what_to_do(
+    tmp_path: Path, kind: str, spaces: bool
+) -> None:
     inside, go = threading.Event(), threading.Event()
 
     def slow(*_args) -> str:
@@ -481,28 +484,29 @@ def test_lease_held_says_when_the_lease_ends_and_what_to_do(tmp_path: Path, kind
             assert go.wait(20)
         return "done"
 
-    step = Step("work", tool="slow", system="crm") if kind == "tool" else Step("work")
+    run_id, name = ("h 1", "do work") if spaces else ("h1", "work")
+    step = Step(name, tool="slow", system="crm") if kind == "tool" else Step(name)
     tools = (Tool("slow", slow),)
     app = _app(tmp_path / "held.sqlite", step, tools=tools, model=slow, tool_allow={"crm"})
-    first = Worker(app.run, "h1", name="first")
+    first = Worker(app.run, run_id, name="first")
     try:
         assert inside.wait(20)
         before = datetime.now(UTC)
         with pytest.raises(LeaseHeld) as caught:
-            app.run("h1")
+            app.run(run_id)
     finally:
         go.set()
         first.join()
 
     held, said = caught.value, str(caught.value)
-    assert held.key == "h1:work"
-    assert said.startswith("h1:work is held by another process")
+    assert held.key == f"{run_id}:{name}"
+    assert said.startswith(f"{run_id}:{name} is held by another process")
     assert "it was not run here and nothing was changed" in said
     assert held.expires_at is not None
     assert before < held.expires_at <= before + timedelta(seconds=45)
     assert f"Its lease runs out at {held.expires_at.strftime('%Y-%m-%d %H:%M:%S UTC')}" in said
     assert "Wait until then and start the run again, or run keel runs tick" in said
-    assert run_status(tmp_path / "held.sqlite", "h1").status == "done"
+    assert run_status(tmp_path / "held.sqlite", run_id).status == "done"
 
 
 def test_the_rendered_report_prints_a_wait_deadline_to_the_second(tmp_path: Path) -> None:

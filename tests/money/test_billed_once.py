@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import re
 import socket
 import sqlite3
 import threading
@@ -427,6 +428,30 @@ def test_a_run_keeps_a_billed_failure_past_its_cap_and_stops_at_the_cap(
     assert client.calls == 1
     status = run_status(store, run_id)
     assert (status.settled_usd, status.reserved_usd) == (pytest.approx(0.80), 0)
+
+
+def test_a_stored_refusal_for_a_billed_failure_is_raised_again_in_a_step(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "billed-again")
+    said = "the provider billed $9.00 for a failed call"
+    calls: list[int] = []
+
+    def refused() -> None:
+        calls.append(1)
+        raise BudgetExceeded(said, provider_error=TimeoutError("status 500"))
+
+    def start() -> None:
+        # Made anew, as in another process: the call has the same place in the run.
+        call = durable_tool(refused, name="read", store=store, run_id=f"{run_id}-tool")
+        step = Step("read", tool="read", system="crm")
+        _run(store, run_id, str, step, tools=(Tool("read", call),), tool_allow={"crm"})
+
+    for _start in range(2):
+        with pytest.raises(BudgetExceeded, match=re.escape(said)):
+            start()
+        assert run_status(store, run_id).failed
+    assert calls == [1]
 
 
 def test_a_billed_failure_past_the_cap_keeps_the_provider_error_on_the_try_masked(
