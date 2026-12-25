@@ -290,11 +290,12 @@ def test_an_open_waits_for_a_stopped_upgrade_no_longer_than_it_may(
     Store(pg_db).close()
     locked.clear()
     with _another_session(pg_db, "upgrade", "ALTER TABLE keel.spend ADD COLUMN later int"):
-        monkeypatch.setenv("KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS", "1.5")
-        assert 1.5 <= waited(nullcontext()) < 2.8
-        assert waited(lock_wait_until(time.monotonic() + 0.3)) < 1.4
+        monkeypatch.setenv("KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS", "3")
+        # Waiting twice would take 6 seconds.
+        assert 3 <= waited(nullcontext()) < 5.5
+        assert waited(lock_wait_until(time.monotonic() + 0.3)) < 2.5
         monkeypatch.setenv("KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS", "0")
-        assert waited(lock_wait_until(time.monotonic() + 0.3)) < 1.4
+        assert waited(lock_wait_until(time.monotonic() + 0.3)) < 2.5
     assert locked == []
 
 

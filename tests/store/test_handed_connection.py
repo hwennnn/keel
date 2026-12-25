@@ -636,16 +636,17 @@ def test_a_step_does_not_wait_long_for_a_renewal_that_hangs(pg_db: str, mine: An
 
 
 class _Away:
-    """A server that takes no new connection until ``back``."""
+    """A server that refuses the next ``away`` new connections."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import psycopg
 
-        self.back, self.refused = 0.0, 0
+        self.away, self.refused = 0, 0
         real = psycopg.connect
 
         def connect(dsn: str, **options: Any) -> Any:
-            if time.monotonic() < self.back:
+            if self.away > 0:
+                self.away -= 1
                 self.refused += 1
                 raise psycopg.OperationalError("connection refused")
             return real(dsn, **options)
@@ -660,15 +661,15 @@ def test_a_renewal_waits_for_a_server_that_is_away_within_its_lease(
     held: list[int] = []
 
     def long() -> str:
-        # Back half a second after the first renewal is due, long before the lease runs out.
-        server.back = time.monotonic() + 1.5
+        # Back at the fourth time the first renewal asks, long before the lease runs out.
+        server.away = 3
         time.sleep(3.3)
         held.extend(row[0] for row in mine.execute(HELD))
         return "ok"
 
     assert _job(pg_db, mine, long, lease_seconds=3.0).status == "done"
     # The first renewal asked again until it was let in: the lease is live after 3.3 seconds.
-    assert held == [1] and server.refused > 1 and caplog.records == []
+    assert held == [1] and server.refused == 3 and caplog.records == []
 
 
 def test_a_renewal_does_not_wait_past_its_lease_nor_keep_a_step_or_a_store(
@@ -687,7 +688,7 @@ def test_a_renewal_does_not_wait_past_its_lease_nor_keep_a_step_or_a_store(
             raised.append((err, time.monotonic() - began))
 
     store = Store(pg_db, connection=mine)
-    server.back = time.monotonic() + 60
+    server.away = 10**6
     with store.lending():
         renew(0.5)
         ((err, waited),) = raised
@@ -701,7 +702,7 @@ def test_a_renewal_does_not_wait_past_its_lease_nor_keep_a_step_or_a_store(
     store.close()
     assert time.monotonic() - ended < 5
     # The server comes back once nobody asks any more: nothing is left open.
-    server.back = 0.0
+    server.away = 0
     thread.join(10)
     ((err, _),) = raised
     assert "is over" in str(err)

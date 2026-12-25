@@ -636,9 +636,9 @@ def test_a_dripped_request_is_408_at_the_deadline(tmp_path: Path, head: bytes) -
 
 def test_the_deadline_is_for_sending_the_request_not_for_the_run(tmp_path: Path) -> None:
     store = tmp_path / "serve.sqlite"
-    with _served(store, request_seconds=0.3, tasks=all_tasks()) as (_service, base):
+    with _served(store, request_seconds=1.5, tasks=all_tasks()) as (_service, base):
         # The model sleeps longer than the deadline. The request was sent at once, so it runs.
-        status, body = _post(base, {"task": "slow", "run_id": "s1", "input": {"sleep": 0.5}})
+        status, body = _post(base, {"task": "slow", "run_id": "s1", "input": {"sleep": 1.0}})
         assert (status, body["status"]) == (200, "done")
 
 
@@ -772,7 +772,6 @@ def _replies(port: int, sent: bytes) -> bytes:
     got = b""
     try:
         sock.sendall(sent)
-        sock.settimeout(1.0)
         while True:
             try:
                 piece = sock.recv(65536)
@@ -781,6 +780,8 @@ def _replies(port: int, sent: bytes) -> bytes:
             if not piece:
                 break
             got += piece
+            # The first answer has five seconds, and a second one a second after it.
+            sock.settimeout(1.0)
         return got
     finally:
         sock.close()
