@@ -235,6 +235,24 @@ def test_the_log_says_that_the_queue_cannot_be_read(
     assert "unable to open database file" in said
 
 
+def test_the_log_says_which_run_an_error_belongs_to(
+    tmp_path: Path, backend: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def task(call: Any) -> Any:
+        raise ValueError(f"bad row {call.input['row']}")
+
+    store, run_id = store_case(tmp_path, backend, "which")
+    service = Service(store, queue=True, tasks={"t": task})
+    runs = {f"{run_id}-{row}": row for row in "abc"}
+    for each, row in runs.items():
+        assert enqueue(store, task="t", run_id=each, data={"row": row}, limit=10_000) == "accepted"
+        _work(service, each)
+    said = capsys.readouterr().err.splitlines()
+    # The runs keep only the class, which is the same for the three.
+    for each, row in runs.items():
+        assert f"keel serve: run {each}: InternalError ValueError: bad row {row}" in said
+
+
 def _app(store: str, *, waits: bool = False) -> App:
     return App(
         name="t",

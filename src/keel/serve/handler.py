@@ -387,7 +387,12 @@ class Handler(BaseHTTPRequestHandler):
                 drained = True
             except Exception as exc:
                 # The type and traceback stay on stderr; the body says where to look.
-                log_internal(exc, service.store, service.tenant_of(task, call.run_id))
+                log_internal(
+                    exc,
+                    service.store,
+                    service.tenant_of(task, call.run_id),
+                    run_id=call.run_id,
+                )
                 crashed = True
                 down = _store_down(exc)
         finally:

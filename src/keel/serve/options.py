@@ -61,18 +61,24 @@ def print_stderr(
     print(cleaned, file=sys.stderr, flush=True)
 
 
-def log_internal(exc: BaseException, store: str, tenant: str | None = None) -> None:
+def log_internal(
+    exc: BaseException, store: str, tenant: str | None = None, *, run_id: str | None = None
+) -> None:
     """Log a handler failure. The HTTP body stays a generic 500.
+
+    ``run_id`` is the run whose task raised ``exc``, if one did. The run stores only the class,
+    so the headline names the run whose words these are.
 
     The headline and the traceback lose the credentials ``tenant``'s runs resolved in this
     process. With no ``tenant``, where the failing run's tenant is not known, they lose every
     tenant's: the log is the operator's, and no tenant reads it back.
     """
 
+    of = "" if run_id is None else f"run {run_id}: "
     log_store_error(
         exc,
         store,
-        f"keel serve: InternalError {type(exc).__name__}: {exc}",
+        f"keel serve: {of}InternalError {type(exc).__name__}: {exc}",
         tenant,
     )
 

@@ -473,7 +473,9 @@ class Service:
                     # stays, and its next turn stores that before anything is started.
                     with self._skip_guard:
                         self._ended[job.run_id] = ended
-                    log_internal(exc, self.store, self.tenant_of(task, job.run_id))
+                    log_internal(
+                        exc, self.store, self.tenant_of(task, job.run_id), run_id=job.run_id
+                    )
                     store_failed = True
                     self._wait_for_store(job, err)
                 else:
@@ -565,7 +567,7 @@ class Service:
         tenant = task.tenant_id if isinstance(task, App) else None
         store_end(self.store, job, exc, fence, app=app, tenant=tenant, schema=self.schema)
         if not isinstance(exc, REFUSALS):
-            log_internal(exc, self.store, self.tenant_of(task, job.run_id))
+            log_internal(exc, self.store, self.tenant_of(task, job.run_id), run_id=job.run_id)
         return True
 
     def tenant_of(self, task: Task, run_id: str) -> str | None:

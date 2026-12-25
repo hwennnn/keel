@@ -423,9 +423,11 @@ Limits:
   A server does not repeat a task function it already called, because Keel has no record of
   its code before `run()`: the run says that the store failed and how to start it again
   (`tests/serve/test_serve_store_errors.py::test_a_task_function_that_met_the_lock_is_not_called_again`).
-  A second server, `keel runs tick` or a restart can still call it again before the end of the
-  first start is stored, and so can a second server once a function runs longer than its lease
-  before its `run()`. Work inside `run()`, a `durable_tool` or an `App` is not repeated so.
+  With more than one `--queue` server, a task function's own code before `run()` can run once in
+  each server, also when nothing fails: two servers can take the same job, and only one of them
+  gets the run. `keel runs tick` or a restart can call it again before the end of the first start
+  is stored. Put effects in a step of `run()`, a `durable_tool` or an `App`: those are not
+  repeated so.
   Any other job is dropped only once the run says why it ended
   (`tests/serve/test_serve_store_errors.py::test_a_job_stays_until_why_it_ended_is_stored`).
   Under Temporal, a delivery that cannot apply never blocks the ones behind it.
