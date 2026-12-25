@@ -6,17 +6,37 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
-### Changed
+### Fixed
 
-- **`list_runs`, `keel runs tick`, `keel runs health` and a filtered `keel runs list` no longer send statements for each run in the store.** They read all runs in a few statements, however many there are, and give the same answer. `list_runs` sent about 8 statements a run: on Postgres 1 ms away, a store of 300 runs took 4.6 seconds and now takes 0.05. In exchange it holds the status rows of every run in memory at once, about 20 MB for 5,000 runs. `keel runs list` without a filter or `--limit` still reads each run in full.
-- **Tokens written to a prompt cache cost what the provider bills under Pydantic AI and LangGraph.** Under Pydantic AI, a write to OpenAI's 12-hour cache was charged at the 30-minute price, half of what it costs, so a run could pass its cap. So was a write to Claude's 1-hour cache through a provider other than Anthropic, at the 5-minute price. Under LangGraph, a write to OpenAI's 30-minute cache was charged at the 12-hour price, twice what it costs, and a flex or priority reply's cached tokens were charged as plain input. Neither SDK passes on which cache a reply wrote to, so Keel now reads it from the request: one that asks for the long cache anywhere is charged the long price for all it wrote. No stored turn changes.
+- **A child process forked in a task of a plain `keel serve` no longer answers the client.** If a task or one of its tools forked during `POST /runs`, and the child came back from it instead of exiting, the child sent its own reply on the parent's connection, often a `500`, while the parent finished the run as `done`. The client then read an error for a run that went through, and might send it again. The child is now ended where it comes back from the task, and one line on stderr says so. A server with `--queue` was not affected.
+
+## 0.4.2 - 2026-12-26
+
+Fixes, and long run lists read faster. The store does not change: catalog 19, no new table, nothing to migrate.
+
+Upgrade every worker, then restart them. [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade#from-041-to-042) lists what to check first.
 
 ### Fixed
 
-- **An error raised in a process pool's worker reaches you as it was raised.** Of the 49 public error classes, 20 came back from `ProcessPoolExecutor` as a `TypeError` about a constructor, which also broke the pool for every other job, or with another text: `PauseRefused`, `CheckFailed`, `PermissionDenied`, `RunSuspended`, `RunCancelled` and 15 more. The `StoreUnavailable` that a locked or unreachable store raises could not be sent at all. Every one now keeps its type, text and attributes through `pickle` and `copy`. An attribute that cannot be sent, such as a client or a lock, is `None` on the other side.
-- **A pickled `BudgetExceeded` no longer carries your provider's API key.** Its `provider_error` could hold the provider's request, headers included. A provider error that holds more than plain values is now `None` after `pickle`; the message and the cap's fields stay. This concerns you if you pickle that error to a file or a queue.
-- **A child process forked in a task that `tick` started no longer goes on as a second `tick`.** If a task or one of its tools forked under `keel runs tick` or `tick()`, and the child came back from it instead of exiting, the child took its error for the run's outcome and started the other ready runs beside the parent. The runs' leases kept a call from being made twice, but a run could be worked on in a process nobody watches, and the child could take the parent's queued job off the queue. The child now gets its own error, or `ForkedStore` when it has none, writes nothing and starts nothing. You were affected if your code, or a library you use, forks there and the child does not exit.
-- **A child process forked in a task of a plain `keel serve` no longer answers the client.** If a task or one of its tools forked during `POST /runs`, and the child came back from it instead of exiting, the child sent its own reply on the parent's connection, often a `500`, while the parent finished the run as `done`. The client then read an error for a run that went through, and might send it again. The child is now ended where it comes back from the task, and one line on stderr says so. A server with `--queue` was not affected.
+- **Spend caps hold on a Postgres whose default isolation is `repeatable read`.** This concerns you only if someone changed `default_transaction_isolation`. Postgres's own default is `read committed`, and there nothing was wrong. To see yours, run `SHOW default_transaction_isolation` through the workers' own store URL, in their environment. Every release up to 0.4.1 is affected:
+  - In `repeatable read`, calls that started at the same moment did not count each other, so together they could pass an account, tenant or run cap: 8 calls of $1 under a cap of $3 were all let through.
+  - In `serializable` the caps held, but workers that wrote at the same moment could stop with the driver's `SerializationFailure`.
+  - In both, a store opened while `keel migrate` upgraded it could be used by a version that does not know the new tables. A lease, an approval or a one-time write still went to one worker, but another could stop with a driver error in place of Keel's own answer.
+
+  Keel now asks for `read committed` itself, also for your own statements in a `Store.transaction()` block. **Upgrade every worker:** one that still runs an older version can pass the cap by about a call, and the caps hold once the last one is gone.
+
+  Until you upgrade, add this to the store URL of every worker and restart them all: `?options=-c%20default_transaction_isolation%3Dread%5C%20committed`. Write `&` for `?` if the URL has a query, and if that query has `options`, add `%20-c%20default_transaction_isolation%3Dread%5C%20committed` to its value. On a connection you hand to Keel, run `SET default_transaction_isolation TO 'read committed'` first. `ALTER ROLE` is not enough: other settings can win over it.
+- **Tokens written to a prompt cache cost what the provider bills under Pydantic AI and LangGraph.** This concerns you if you use one of them with a prompt cache.
+  - Pydantic AI: a write to OpenAI's 12-hour cache, or to Claude's 1-hour cache through a provider other than Anthropic, was charged at the short cache's lower price, so a run could pass its cap. A run can now reach a cap it did not reach before.
+  - LangGraph: a write to OpenAI's 30-minute cache was charged twice its price, and the cached tokens of a flex or priority reply were charged as plain input.
+  - Neither SDK says which cache a reply wrote to, so Keel reads it from the request. One that asks for the long cache anywhere is charged the long price for all it wrote. Turns already stored do not change.
+- **A pickled `BudgetExceeded` no longer carries your provider's API key.** This concerns you if you pickle that error to a file or a queue: one that an earlier version wrote may hold the key, so delete it, or change the key. Its `provider_error` could hold the provider's request, headers included. It is now `None` after `pickle` if it held more than plain values. The message and the cap's fields stay.
+- **An error raised in a process pool's worker reaches you as it was raised.** 20 of Keel's 49 error classes, such as `RunSuspended`, `PermissionDenied` and `CheckFailed`, came back from `ProcessPoolExecutor` as a `TypeError`, which also broke the pool for every other job, or with another text. `StoreUnavailable` could not be sent at all. Each now keeps its type, text and attributes through `pickle` and `copy`. An attribute that cannot be sent, such as a client or a lock, is `None` on the other side.
+- **A child process forked in a task that `tick` started no longer goes on as a second `tick`.** This concerns you if your code, or a library you use, forks in a task under `keel runs tick` or `tick()` and the child does not exit. The child started other ready runs beside the parent, and could take the parent's job off the queue. No call was made twice. The child now gets its own error, or `ForkedStore` when it has none, and writes and starts nothing.
+
+### Changed
+
+- **`list_runs`, `keel runs tick`, `keel runs health` and a filtered `keel runs list` are much faster on a store with many runs.** They read all runs in a few statements in place of about 8 for each run, and give the same answer. On Postgres 1 ms away, `list_runs` over 300 runs took 4.6 seconds and now takes 0.05. In exchange it holds the status of every run in memory at once, about 20 MB for 5,000 runs. `keel runs list` without a filter or `--limit` still reads each run in full.
 
 ## 0.4.1 - 2026-12-25
 
