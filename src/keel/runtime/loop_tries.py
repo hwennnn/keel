@@ -13,9 +13,9 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime
 from typing import Any
 
+from keel._checks import as_utc
 from keel.runtime.keys import attempts_key, charged_name, is_tool_call
 from keel.spend.ledger import BILLED_TAIL, ESTIMATE_TAIL
 from keel.store.types import Row
@@ -210,23 +210,13 @@ def _charge_failed(tries: list[dict[str, Any]], rows: Iterable[Row]) -> float:
         if not tries:
             left += cost
             continue
-        at = moment(row["at"] if _has(row, "at") else None)
-        before = [one for one in tries if at is not None and (moment(one.get("at")) or at) <= at]
+        at = as_utc(row["at"] if _has(row, "at") else None)
+        before = [one for one in tries if at is not None and (as_utc(one.get("at")) or at) <= at]
         mine = before[-1] if before else tries[0]
         mine["charge_usd"] = round(float(mine.get("charge_usd") or 0.0) + cost, 8)
         if str(row["step_key"] or "").endswith(ESTIMATE_TAIL) and _has(row, "id"):
             mine.setdefault("estimate_rows", []).append(int(row["id"]))
     return left
-
-
-def moment(raw: object) -> datetime | None:
-    """A stored time, in UTC when it names no zone, or None for what is not one."""
-
-    try:
-        at = datetime.fromisoformat(str(raw))
-    except ValueError:
-        return None
-    return at if at.tzinfo is not None else at.replace(tzinfo=UTC)
 
 
 _TRIES = ":tries"

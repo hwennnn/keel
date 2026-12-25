@@ -13,7 +13,7 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any, NamedTuple, Required, TypedDict, cast
 
-from keel._checks import json_or_raw
+from keel._checks import as_utc, json_or_raw
 from keel._money import usd
 from keel._printed import one_line, one_line_each
 from keel.api import OperatorState, Stored
@@ -47,7 +47,6 @@ from keel.runtime.loop_tries import (
     call_tries,
     is_model_turn,
     loop_tries,
-    moment,
     outside_call,
     own_charge,
 )
@@ -623,8 +622,8 @@ def _in_order(steps: Iterable[ReportStep], place: dict[str, int]) -> list[Report
     ordered = sorted(steps, key=lambda step: _place(step, place))
     if not place:
         return ordered
-    listed = [(moment(step.get("at")), step) for step in ordered if not is_tool_call(step["name"])]
-    calls = [(moment(step.get("at")), step) for step in ordered if is_tool_call(step["name"])]
+    listed = [(as_utc(step.get("at")), step) for step in ordered if not is_tool_call(step["name"])]
+    calls = [(as_utc(step.get("at")), step) for step in ordered if is_tool_call(step["name"])]
     for at, call in calls:
         after = 0 if at is not None else len(listed)
         for number, (began, _step) in enumerate(listed, 1):
