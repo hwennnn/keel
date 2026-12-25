@@ -51,6 +51,7 @@ from keel.errors import (
     StepMismatch,
     StoreUnavailable,
     ToolResultError,
+    is_key,
 )
 from keel.llm.step_bind import charged_by_tool
 from keel.runtime.arguments import (
@@ -1164,7 +1165,7 @@ class _ToolBase:
 
         if isinstance(exc, Fenced):
             lost = str(exc.args[0]) if exc.args else ""
-            return lost.startswith(f"{state.run_id}:") and " " not in lost
+            return lost.startswith(f"{state.run_id}:") and is_key(lost)
         return (
             isinstance(exc, RunSuspended)
             or _other_asked(exc, state)
