@@ -145,6 +145,8 @@ Starts every ready run once and prints `RUN TASK OUTCOME` per run, as the last c
 
 A run another process holds, a paused run and a run still over its cap are printed as `skipped`, with the reason. Exits 1 when a start raised another error.
 
+When the store fails before a run's task starts, that run is printed as `error` and nothing in it changes: a queued run stays queued, and the next `tick` tries it again.
+
 A SQLite store file that does not exist yet is nothing to do: `tick` prints `no store at PATH yet: nothing to tick. A run's first start creates it.` and exits 0, so a cron that starts before the first run does not fail. It does not create the file. A file or a Postgres schema with no Keel tables exits 1, as for `list`, `due` and `health`.
 
 A wrapped or SDK run's cap is the one its code passes on each start. `tick` skips it while it is over that cap. When the code's cap was raised, the run goes on and its line says from which cap.

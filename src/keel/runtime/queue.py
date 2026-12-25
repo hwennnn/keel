@@ -32,6 +32,7 @@ from keel.errors import (
     InputMismatch,
     PermissionDenied,
     PolicyError,
+    StoreUnavailable,
     TaskChanged,
 )
 from keel.runtime.control import (
@@ -46,8 +47,10 @@ from keel.runtime.keys import QUEUED_HEAD
 from keel.store.catalog import NoCatalog
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, is_postgres, missing_relation, prefix_range
+from keel.store.identity import StoreName
 from keel.store.patience import rerun
 from keel.store.readonly import ReadStore, open_readonly
+from keel.store.renewal import lock_busy
 from keel.store.types import Conn
 
 # A job row's lease column holds nothing; the epoch keeps it from reading as a live lease.
@@ -266,6 +269,43 @@ def store_refusal(
         record_refusal(store, job.run_id, type(exc).__name__, said, fence=fence, schema=schema)
         return
     mark_failed(store, job.run_id, type(exc).__name__, schema=schema, message=said)
+
+
+def never_opened(
+    store: str,
+    job: Job,
+    exc: BaseException,
+    fence: int,
+    *,
+    app: bool,
+    schema: str | None = None,
+) -> bool:
+    """True when the store failed (``exc``) before ``job``'s start did anything in its run, so
+    the job stays queued and starting it again repeats nothing.
+
+    ``fence`` is the run's fence before the task was called. An ``App`` moves it before its
+    first step. A task function (``app`` False) may call a tool with no ``run()``, which leaves
+    the fence alone, so its run must also be one the store knows nothing of. Its error must
+    be about this store too: one about a store of its own is the task's failure. A store that
+    still cannot be read could not keep the failure either, and the job stays.
+    """
+
+    if not isinstance(exc, StoreUnavailable):
+        return False
+    if not app:
+        # Postgres's busy lock names no store, and passes by itself.
+        named = getattr(exc, "store", None)
+        if named is None and not lock_busy(exc):
+            return False
+        if named and not StoreName.of(named, schema).same(StoreName.of(store, schema)):
+            return False
+    try:
+        with open_readonly(store, schema=schema) as reader:
+            if fence_number(reader, job.run_id) != fence:
+                return False
+            return app or not run_known(reader, job.run_id)
+    except Exception:
+        return True
 
 
 def job_view(store: str, run_id: str, *, schema: str | None = None) -> Job | None:

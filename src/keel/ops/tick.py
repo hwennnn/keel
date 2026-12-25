@@ -23,14 +23,13 @@ from keel.runtime.control import (
     TaskView,
     fence_number,
     mark_failed,
-    recorded_task,
     recorded_tenant,
     stopped_by_cap,
 )
 from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained
 from keel.runtime.keys import check_run_id
-from keel.runtime.queue import REFUSALS, Job, job_view, store_refusal, unserved
+from keel.runtime.queue import REFUSALS, Job, job_view, never_opened, store_refusal, unserved
 from keel.runtime.queue import drop as drop_job
 from keel.runtime.run import App
 from keel.runtime.tasks import (
@@ -40,6 +39,7 @@ from keel.runtime.tasks import (
     call_task,
     check_app_stores,
     check_tasks,
+    fill_call,
     same_store,
 )
 from keel.store.dialect import existing_store
@@ -119,8 +119,8 @@ def _startable(
     return found
 
 
-def _temporal(task: TaskView | None) -> bool:
-    return task is not None and task.get("host") == HOST_TEMPORAL
+def _temporal(task: TaskView) -> bool:
+    return task.get("host") == HOST_TEMPORAL
 
 
 def start_run(
@@ -221,10 +221,6 @@ def tick(
         with open_readonly(where, schema=where_schema) as reader:
             orphans = unserved(reader)
         for job in orphans:
-            if _temporal(recorded_task(where, job.run_id, schema=where_schema)):
-                said = _TEMPORAL_OWNS.format(run=job.run_id)
-                done.append(Ticked(job.run_id, job.task, "skipped", said))
-                continue
             done.append(_start_queued(tasks, job, where, where_schema, spend_cap, lease_seconds))
         taken = {job.run_id for job in orphans}
         for run_id, name, capped, paused in _startable(where, where_schema):
@@ -314,7 +310,10 @@ def _start_ready(
     # A queue server accepted this run and died in it, under a minute ago: the run is ready
     # (``interrupted``) while its job is not yet one ``unserved`` lists. This start is that
     # job's, so the job goes with it once the run has stopped for good, as a worker drops it.
-    job = job_view(store, run_id, schema=schema)
+    try:
+        job = job_view(store, run_id, schema=schema)
+    except Exception as exc:
+        return _not_started(run_id, name, exc)
     note = ""
     parent = os.getpid()
     try:
@@ -369,9 +368,18 @@ def _start_queued(
     lease_seconds: float,
 ) -> Ticked:
     """Start a run a queue server accepted, as one of its workers would, and take the job
-    off the queue once the run stopped where a new start would not move it on."""
+    off the queue once the run stopped where a new start would not move it on. The job stays
+    when the store failed before the task started."""
 
     run_id, name = job.run_id, job.task
+    try:
+        with open_readonly(store, schema=schema) as reader:
+            fence = fence_number(reader, run_id)
+            owned = _temporal(stored_task(reader, run_id))
+    except Exception as exc:
+        return _not_started(run_id, name, exc)
+    if owned:
+        return Ticked(run_id, name, "skipped", _TEMPORAL_OWNS.format(run=run_id))
     entry = tasks.get(name)
     if entry is None:
         return Ticked(run_id, name, "skipped", f"the task table has no task named {name!r}")
@@ -393,8 +401,10 @@ def _start_queued(
             return entry.tenant_id
         return recorded_tenant(store, run_id, schema=schema)
 
-    with open_readonly(store, schema=schema) as reader:
-        fence = fence_number(reader, run_id)
+    try:
+        fill_call(entry, call)
+    except Exception as exc:
+        return _not_started(run_id, name, exc)
     parent = os.getpid()
     try:
         result = _start(entry, call, parent)
@@ -411,6 +421,8 @@ def _start_queued(
         said = public_message(f"{type(exc).__name__}: {exc}", tenant(), echoed=(run_id,))
         return Ticked(run_id, name, "error", said.splitlines()[0])
     except Exception as exc:
+        if never_opened(store, job, exc, fence, app=isinstance(entry, App), schema=schema):
+            return _not_started(run_id, name, exc)
         said = public_message(f"{type(exc).__name__}: {exc}", tenant(), echoed=(run_id,))
         mark_failed(store, run_id, type(exc).__name__, schema=schema, keep_done=True)
         drop_job(store, job, schema=schema)
@@ -418,6 +430,14 @@ def _start_queued(
     if result.status != "interrupted" or is_paused(store, run_id, schema=schema):
         drop_job(store, job, schema=schema)
     return Ticked(run_id, name, result.status, result.reason)
+
+
+def _not_started(run_id: str, name: str, exc: Exception) -> Ticked:
+    """The store failed before the task started: nothing changed, and the next tick tries it."""
+
+    said = public_message(f"{type(exc).__name__}: {exc}", echoed=(run_id,)).splitlines()[0]
+    why = f"the store failed before the run started, so the next tick tries it again: {said}"
+    return Ticked(run_id, name, "error", why)
 
 
 def _over_again(over: BudgetExceeded) -> str:
