@@ -6,7 +6,7 @@ from the store and place nothing with a style attribute, so the policy ``page_he
 names the page's one script and one style and no more.
 
 The overview and the run list are here. The page for one run, with its trace, is in
-``keel.serve.ui``; the names below keep their old import path.
+``keel.serve.ui``.
 """
 
 import json
@@ -18,24 +18,10 @@ from urllib.parse import urlencode
 from keel._clock import utcnow
 from keel.ops.health import DEFAULT_STALE_MINUTES
 from keel.ops.overview import RunLine, Scan, TenantRow, filter_runs
-from keel.serve.ui.layout import OVERVIEW_PAGE, RUN_PAGE, RUNS_PAGE, document, page_headers
+from keel.serve.ui.layout import RUNS_PAGE, document
 from keel.serve.ui.parts import _clip, _first_line, _redact, _relative
 from keel.serve.ui.trace import step_title
 from keel.spend.caps import window_words
-
-__all__ = [
-    "LIST_LIMIT",
-    "bare_failure",
-    "bare_failures",
-    "overview_lines",
-    "OVERVIEW_PAGE",
-    "RUNS_PAGE",
-    "RUN_PAGE",
-    "page_headers",
-    "render_overview",
-    "render_runs",
-    "tenant_filter",
-]
 
 # How many runs one page of the run list shows.
 LIST_LIMIT = 50
@@ -79,7 +65,6 @@ def render_overview(
         now=moment,
         store_notice=store_notice,
         unread=unread,
-        counted=_scan_notice(scan),
         tick=_tick(scan.last_tick, moment, stale_after),
         stale_after=stale_after,
         holds=scan.stuck_holds,
@@ -157,7 +142,6 @@ def render_runs(
         first=offset + 1 if shown else 0,
         last=offset + len(shown),
         found=len(found),
-        counted=_scan_notice(scan),
         links=links,
         NO_TENANT=_NO_TENANT_VALUE,
     )
@@ -371,11 +355,3 @@ def _tick(ticked: datetime | None, now: datetime, stale_after: float) -> dict[st
     minutes = max((now - ticked).total_seconds() / 60.0, 0.0)
     said = f"Last tick {int(minutes)} min ago" if minutes >= 1 else "Last tick under a minute ago"
     return {"said": said, "stale": minutes > stale_after, "at": ticked}
-
-
-def _scan_notice(scan: Scan) -> str:
-    """Words for a scan that ``scan(limit=)`` cut; the dashboard reads every run."""
-
-    if scan.total <= len(scan.runs):
-        return ""
-    return f" · reading the newest {len(scan.runs)}"

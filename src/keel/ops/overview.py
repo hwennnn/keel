@@ -116,10 +116,10 @@ class RunLine:
 
 @dataclass(frozen=True)
 class Scan:
-    """Every run of the store, newest activity first, and how many the store holds.
+    """Every run of the store, newest activity first.
 
-    ``runs`` is all of them unless ``scan(limit=)`` cut it, so a count by status, the
-    approvals that wait and a tenant's spend are those of the store, whatever its size.
+    ``runs`` is all of them, so a count by status, the approvals that wait and a tenant's
+    spend are those of the store, whatever its size.
     ``texts`` is, for a brief scan, each run's id, goal, task, tenant and input as stored:
     ``search`` reads it to find the runs worth reading in full, and nothing shows it.
 
@@ -134,7 +134,6 @@ class Scan:
     """
 
     runs: tuple[RunLine, ...] = ()
-    total: int = 0
     tenant_totals: Mapping[str, float] = field(default_factory=dict)
     tenant_caps: Mapping[str, float] = field(default_factory=dict)
     last_tick: datetime | None = None
@@ -174,15 +173,13 @@ def scan(
     reader: ReadStore,
     *,
     now: datetime | None = None,
-    limit: int | None = None,
     brief: bool = False,
 ) -> Scan:
     """Read every run. ``now`` decides which charges count as today's.
 
-    ``limit`` keeps only that many runs, the ones with the newest activity; ``Scan.total``
-    still counts them all. ``brief=True`` reads the store in a few statements for all runs
-    instead of several for each (``RunLine.brief``), which is what a page over a store of
-    thousands of runs needs: it then calls ``detail`` for the lines it shows.
+    ``brief=True`` reads the store in a few statements for all runs instead of several for
+    each (``RunLine.brief``), which is what a page over a store of thousands of runs needs:
+    it then calls ``detail`` for the lines it shows.
     """
 
     moment = now or utcnow()
@@ -192,7 +189,6 @@ def scan(
     else:
         lines = run_lines(reader, all_run_ids(reader), now=moment)
     lines.sort(key=lambda line: (-(line.last.timestamp() if line.last else 0.0), line.run_id))
-    total = len(lines)
     today = _today(reader, _midnight(moment))
     tenants = {line.tenant for line in lines if line.tenant} | _pruned_tenants(reader)
     totals = {tenant: _tenant_spend(reader, tenant) for tenant in sorted(tenants)}
@@ -203,9 +199,7 @@ def scan(
         for run_id, spent in today.items()
         if run_id == PRUNED_SPEND or run_id.startswith(PRUNED_SPEND + "|")
     }
-    if limit is not None:
-        lines = lines[: max(0, limit)]
-    return Scan(tuple(lines), total, totals, caps, last_tick(reader), holds, kept, texts)
+    return Scan(tuple(lines), totals, caps, last_tick(reader), holds, kept, texts)
 
 
 def detail(

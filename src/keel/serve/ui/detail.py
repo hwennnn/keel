@@ -18,13 +18,12 @@ from keel._money import usd
 from keel._printed import printable
 from keel.ops.approval import ASKED_AGAIN, cut_note, hidden_note
 from keel.ops.approval_view import masked_note
-from keel.ops.readmodel import redact_shown
 from keel.ops.report import RunReport, full_stop
 from keel.runtime.keys import is_tool_call
 from keel.runtime.secret_names import ApprovalView
 from keel.serve.ui.layout import render
 from keel.serve.ui.parts import _clip, _parse, _plural, _redact, _stamp, tokens, took
-from keel.serve.ui.trace import spend_owner, step_title, stored_decisions
+from keel.serve.ui.trace import _TRY_TONE, spend_owner, step_title, stored_decisions
 from keel.serve.ui.waterfall import _ICON
 
 # Longest body shown in a panel; the JSON tab has the rest.
@@ -126,10 +125,7 @@ def _text(value: object) -> str:
         return value
     if isinstance(value, dict) and set(value) == {"text"}:
         return _text(value["text"])
-    try:
-        return json.dumps(value, ensure_ascii=False, indent=2, default=str)
-    except (TypeError, ValueError):
-        return str(value)
+    return json.dumps(value, ensure_ascii=False, indent=2, default=str)
 
 
 def _pre(value: object, *, limit: int = BODY_LIMIT) -> Body:
@@ -138,7 +134,7 @@ def _pre(value: object, *, limit: int = BODY_LIMIT) -> Body:
         text = _text(value)
     else:
         # By name first, through the value's structure, then by pattern over the text.
-        text = _redact(_text(redact_shown(value)))
+        text = _redact(_text(_redact(value)))
     # A control character other than a newline or a tab is written out (``keel._printed``):
     # a right-to-left override cannot reorder what the page shows.
     text = printable(text)
@@ -336,21 +332,23 @@ def _output(kind: str, step: Mapping[str, Any], report: RunReport) -> dict[str, 
     return {"result": _pre(result)}
 
 
+def _decided(value: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "again": False,
+        "word": "Approved" if value.get("decision") == "approve" else "Denied",
+        "by": str(value.get("by")),
+        "at": _stamp(_parse(value.get("at"))),
+        "note": _redact(str(value["note"])) if value.get("note") else "",
+    }
+
+
 def _decision(step: Mapping[str, Any], report: RunReport) -> dict[str, Any]:
     name = str(step.get("name"))
     out: list[dict[str, Any]] = []
     for event in report["events"]:
         value = event["value"] if isinstance(event["value"], dict) else {}
         if event["field"] == "approval" and value.get("step") == name:
-            out.append(
-                {
-                    "again": False,
-                    "word": "Approved" if value.get("decision") == "approve" else "Denied",
-                    "by": str(value.get("by")),
-                    "at": _stamp(_parse(value.get("at"))),
-                    "note": _redact(str(value["note"])) if value.get("note") else "",
-                }
-            )
+            out.append(_decided(value))
         elif event["field"] == ASKED_AGAIN and value.get("step") == name:
             why = f": {value['reason']}" if value.get("reason") else ""
             out.append({"again": True, "at": _stamp(_parse(event["at"])), "why": _redact(why)})
@@ -358,15 +356,7 @@ def _decision(step: Mapping[str, Any], report: RunReport) -> dict[str, Any]:
     taken = stored_decisions(report).get(name)
     if taken is not None:
         # Decided, and the run has not read it yet: its ``approval`` event comes at the start.
-        out.append(
-            {
-                "again": False,
-                "word": "Approved" if taken["decision"] == "approve" else "Denied",
-                "by": taken["by"],
-                "at": _stamp(_parse(taken["at"])),
-                "note": _redact(taken["note"]),
-            }
-        )
+        out.append(_decided(taken))
         wait = "The run has not been started since. It reads this decision at its next start."
     return {"decisions": out, "wait": wait}
 
@@ -423,9 +413,7 @@ def _try_row(item: Mapping[str, Any]) -> dict[str, Any]:
     outcome = str(item.get("outcome"))
     return {
         "cause": str(item.get("cause") or ""),
-        "tone": {"error": "error", "check_failed": "error", "unrecorded": "pending"}.get(
-            outcome, outcome
-        ),
+        "tone": _TRY_TONE.get(outcome, outcome),
         "outcome": outcome,
         "error": error,
         "took": took(length) if length is not None else "—",
