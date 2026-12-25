@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **An approve or deny sent to a Temporal run is no longer lost without a word, or passed by a later one, when storing it fails.** Keel tries it again in the order it was sent, and if Keel gives up, it drops every decision already waiting for that step too. The `refused_decisions` query lists each one, the run waits on, and you decide again. You were affected if you sent a decision before its run reached the approval step, and storing it then kept failing with an error other than an unreachable store: the run went on waiting, and `refused_decisions` did not list the decision. A deny whose write failed that way could also be passed by an approve sent after it. A workflow already open replays as before, and lists a decision that was lost. Update every worker on a task queue together: an older worker cannot replay a workflow in which this retry happened.
+
 ## 0.4.0 - 2026-12-25
 
 Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.

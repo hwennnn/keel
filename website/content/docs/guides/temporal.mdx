@@ -115,8 +115,9 @@ done
 | A `Decision` built without `request` | `TypeError`, before anything is sent. |
 | A payload with no request id, such as an older client's | Refused. The run waits on, and a decision with the id goes through. |
 | A decision whose request id is not asked yet | Kept until the run reaches its step. Refused there unless that step asks the same request. |
+| A decision that cannot be stored, for a reason other than an unreachable store | Tried again, before any later decision for the same step. After several rounds it is dropped, together with every decision already waiting for that step. The run waits on: decide again. |
 
-The workflow's `refused_decisions` query lists each refused decision and why.
+The workflow's `refused_decisions` query lists the latest 50 refused or dropped decisions and why.
 
 ### After a decision made outside Temporal, send resume
 
