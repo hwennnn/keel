@@ -700,14 +700,15 @@ print(json.dumps([done.status, got, client.sent, round(charged, 6)]))
 
 
 @_needs_pypi
+@pytest.mark.parametrize("version", ["0.4.2"])
 @pytest.mark.parametrize("way", ["upgrade", "rollback"])
 def test_a_model_step_left_halfway_asks_again_on_the_other_version(
-    way: str, layout: tuple[str, str | None], released
+    way: str, version: str, layout: tuple[str, str | None], released
 ) -> None:
-    """0.4.2 kept a live reply under its number with nothing that says what it answers. Neither
-    version gives the other's replies to a call: each question is asked once more, and right."""
+    """That version kept a live reply under its number, with nothing that says what it answers.
+    Neither gives the other's replies to a call: each question is asked once more, and right."""
 
-    order = [released("0.4.2"), CHECKOUT]
+    order = [released(version), CHECKOUT]
     if way == "rollback":
         order.reverse()
     store, schema = layout
