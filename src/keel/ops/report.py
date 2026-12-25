@@ -29,6 +29,7 @@ from keel.ops.readmodel import (
     run_outcome,
     waiting_on,
 )
+from keel.ops.readmodel import stored_rows as _rows
 from keel.runtime.cap_gate import stopped_by_provider_cap
 from keel.runtime.control import (
     RUN_REOPENED,
@@ -56,9 +57,9 @@ from keel.runtime.status import RunTotals, child_runs_words, read_run, run_total
 from keel.runtime.task_steps import spend_owner
 from keel.runtime.waits import request_id
 from keel.spend.ledger import ESTIMATE_TAIL, HOLD_PROVIDER
-from keel.store.dialect import KEY_STARTS, missing_relation, prefix_range
+from keel.store.dialect import KEY_STARTS, prefix_range
 from keel.store.readonly import ReadStore, open_readonly
-from keel.store.types import Params, Row
+from keel.store.types import Row
 
 _LIMIT = 300
 _ATTEMPT = "step_attempt"
@@ -67,7 +68,6 @@ _FOLDED = "step_attempt_folded"
 # Fields of a try's event the report leaves out: the step it is listed under, and the ids of
 # the spend rows its charge adds up, which mean nothing to a reader without the ledger.
 _NOT_SHOWN = ("step", "kind", "spend_rows")
-_SUFFIXES = ("retry", "replay", "reconciled")
 # The cause and outcome of a try that paid for a call and was never recorded.
 _UNRECORDED = "unrecorded"
 _MARKS = {
@@ -272,7 +272,8 @@ def run_report(
     stored = {str(row["key"])[len(prefix) :]: row for row in rows}
     # Task order, from the step list the run stored. A step the list does not name (a
     # wrapped loop's, or one a later start removed) follows, by when it was reached.
-    order = task_view(json_or_raw(stored["task"]["result"]) if "task" in stored else None)["steps"]
+    task = task_view(json_or_raw(stored["task"]["result"]) if "task" in stored else None)
+    order = task["steps"]
     steps: dict[str, ReportStep] = {}
     for span in spans:
         tail = str(span["span_id"])[len(prefix) :]
@@ -289,7 +290,7 @@ def run_report(
         if suffix == "when" and span["status"] == "error":
             # The step's ``when`` raised, so the step stopped the run before it began.
             step["status"] = "error"
-        if suffix not in ("", *_SUFFIXES) or suffix == "reconciled":
+        if suffix not in ("", "retry", "replay"):
             continue
         if span["status"] in ("ok", "error"):
             step["status"] = "done" if span["status"] == "ok" else "error"
@@ -408,12 +409,11 @@ def run_report(
         # Every step has a status: one with no outcome yet has started, and no more is known.
         step.setdefault("status", "started")
     ordered = _in_order(steps.values(), place)
-    listed = task_view(json_or_raw(stored["task"]["result"]) if "task" in stored else None)
     report: RunReport = {
         "run_id": run,
         "status": status,
-        "input": listed["input"],
-        "task": listed["name"],
+        "input": task["input"],
+        "task": task["name"],
         "spend": {
             "settled_usd": settled,
             "reserved_usd": reserved,
@@ -1342,12 +1342,3 @@ def _read(reader: ReadStore, run: str) -> _Read:
         totals=run_totals(reader, run),
         refusal=last_refusal(reader, run),
     )
-
-
-def _rows(reader: ReadStore, sql: str, params: Params) -> list[Row]:
-    try:
-        return list(reader.fetchall(sql, params))
-    except Exception as err:
-        if missing_relation(err):
-            return []
-        raise

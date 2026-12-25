@@ -8,7 +8,7 @@ Spend figures use the same queries as ``run_status``.
 import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 from keel.api import OperatorState, SpendMeasure
 from keel.ops.approval import decision_stored
@@ -26,9 +26,11 @@ from keel.runtime.control import (
     view_run,
 )
 from keel.runtime.keys import RESERVED_RUN_HEAD, signal_key
+from keel.runtime.keys import body as stored_body
 from keel.runtime.secret_names import mask_secrets
 from keel.runtime.status import (
     ReaderQuery,
+    _columns,
     expired_reservation,
     fenced_count,
     measure_spend,
@@ -40,9 +42,8 @@ from keel.spend.ledger import HOLD_PROVIDER
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, is_postgres, missing_relation, prefix_range
 from keel.store.readonly import ReadStore
-from keel.store.types import Row
+from keel.store.types import Params, Row
 
-_STEP_KINDS = {"turn", "phase", "node", "activity", "step"}
 _NODE_CAP = 400
 # A read-only connection or a ``Store``: both have ``path``, ``fetchone`` and ``fetchall``.
 Reader = ReadStore | Store
@@ -127,13 +128,31 @@ class RunGraph:
 def all_run_ids(store: Reader) -> list[str]:
     """List every run id the dashboard would show, without the page cap."""
 
-    return _run_ids(store)
+    tables = _table_names(store)
+    found: set[str] = set()
+    if "spans" in tables:
+        for row in store.fetchall("SELECT DISTINCT trace_id AS id FROM spans"):
+            found.add(str(row["id"]))
+    if "spend" in tables:
+        for row in store.fetchall(
+            "SELECT DISTINCT run_id AS id FROM spend WHERE provider <> ?",
+            (HOLD_PROVIDER,),
+        ):
+            found.add(str(row["id"]))
+    if "idempotency" in tables:
+        for row in store.fetchall("SELECT key FROM idempotency"):
+            run, sep, tail = str(row["key"]).partition(":")
+            # A signal stored ahead of a run is not the run: it is listed once it starts.
+            if sep and not tail.startswith("signal:"):
+                found.add(run)
+    # Keel's own rows, such as the spend totals a prune keeps, are not runs.
+    return sorted(run for run in found if not run.startswith(RESERVED_RUN_HEAD))
 
 
 def load_graph(store: Reader, run_id: str) -> RunGraph:
     tables = _table_names(store)
-    spend_columns = _table_columns(store, tables, "spend")
-    span_columns = _table_columns(store, tables, "spans")
+    spend_columns = _columns(store, "spend")
+    span_columns = _columns(store, "spans")
     spans, spends, checks, title = _collect(store, run_id, tables)
     nodes, edges = _build(run_id, title, spans, spends, checks)
     rolled = _run_status(RunGraph(run_id, title, tuple(nodes), tuple(edges)))
@@ -168,6 +187,17 @@ def load_graph(store: Reader, run_id: str) -> RunGraph:
     )
 
 
+def stored_rows(store: Reader, sql: str, params: Params = ()) -> list[Row]:
+    """The rows a read finds, or ``[]`` when the store has not made the table yet."""
+
+    try:
+        return store.fetchall(sql, params)
+    except Exception as err:
+        if missing_relation(err):
+            return []
+        raise
+
+
 class RunMoney(NamedTuple):
     """Live reservations, settled spend, and the stored cap (``None`` when unknown)."""
 
@@ -183,16 +213,12 @@ def run_money(store: Reader, run_id: str) -> RunMoney:
     """
 
     expired, clock = expired_reservation("?")
-    try:
-        rows = store.fetchall(
-            "SELECT status, cost_usd FROM spend "
-            f"WHERE run_id = ? AND provider <> ? AND NOT ({expired})",
-            (run_id, HOLD_PROVIDER, *clock),
-        )
-    except Exception as err:
-        if not missing_relation(err):
-            raise
-        rows = []
+    rows = stored_rows(
+        store,
+        "SELECT status, cost_usd FROM spend "
+        f"WHERE run_id = ? AND provider <> ? AND NOT ({expired})",
+        (run_id, HOLD_PROVIDER, *clock),
+    )
     reserved = 0.0
     settled = 0.0
     for row in rows:
@@ -227,11 +253,8 @@ def run_outcome(store: Reader, run_id: str) -> Outcome:
     status = load_graph(store, run_id).nodes[0].status
     if not status:
         return Outcome(None, None)
-    if status.startswith("waiting"):
-        return Outcome("waiting", None)
-    if status in OPERATOR_STATUSES:
-        return Outcome(status, None)
-    return Outcome("failed", None)
+    # ``load_graph`` gives the run's own node an ``OPERATOR_STATUSES`` word or nothing.
+    return Outcome(cast(OperatorState, status), None)
 
 
 def waiting_on(store: Reader, run_id: str) -> dict[str, object] | None:
@@ -320,6 +343,18 @@ def decision_targets(store: Reader, run_id: str) -> list[tuple[str, str]]:
     return found
 
 
+def _pending_waits(store: Reader, run_id: str) -> list[tuple[str, dict[str, Any]]]:
+    """``(key, stored body)`` of each wait row of the run with no outcome yet, in key order."""
+
+    rows = stored_rows(
+        store,
+        f"SELECT key, result FROM idempotency WHERE {KEY_STARTS} ORDER BY key",
+        prefix_range(f"{run_id}:wait:"),
+    )
+    found = ((str(row["key"]), stored_body(row["result"])) for row in rows)
+    return [(key, body) for key, body in found if body and body.get("status") == "pending"]
+
+
 def _undecided(store: Reader, run_id: str) -> list[tuple[str, dict[str, Any]]]:
     """``(full name, stored body)`` of each approval request the run waits on with no decision
     stored, in key order. Empty for a run that does not wait."""
@@ -327,26 +362,11 @@ def _undecided(store: Reader, run_id: str) -> list[tuple[str, dict[str, Any]]]:
     if run_outcome(store, run_id).status != "waiting":
         return []
     stem = f"{run_id}:wait:"
-    try:
-        rows = store.fetchall(
-            f"SELECT key, result FROM idempotency WHERE {KEY_STARTS} ORDER BY key",
-            prefix_range(stem),
-        )
-    except Exception as err:
-        if missing_relation(err):
-            return []
-        raise
     found: list[tuple[str, dict[str, Any]]] = []
-    for row in rows:
-        try:
-            body = json.loads(row["result"] or "")
-        except ValueError:
+    for key, body in _pending_waits(store, run_id):
+        if not body.get("approval"):
             continue
-        if not (
-            isinstance(body, dict) and body.get("approval") and body.get("status") == "pending"
-        ):
-            continue
-        name = str(body.get("name") or str(row["key"])[len(stem) :].rsplit(":", 1)[0])
+        name = str(body.get("name") or key[len(stem) :].rsplit(":", 1)[0])
         if not decision_stored(store, signal_key(run_id, name, 0)):
             found.append((name, body))
     return found
@@ -357,25 +377,8 @@ def _waiting(store: Reader, run_id: str) -> tuple[dict[str, object], Any] | None
 
     if run_outcome(store, run_id).status != "waiting":
         return None
-    stem = f"{run_id}:wait:"
-    try:
-        rows = store.fetchall(
-            f"SELECT key, result FROM idempotency WHERE {KEY_STARTS}",
-            prefix_range(stem),
-        )
-    except Exception as err:
-        if missing_relation(err):
-            return None
-        raise
-    pending = []
-    for row in rows:
-        try:
-            body = json.loads(row["result"] or "")
-        except ValueError:
-            continue
-        # A step's wait row carries on_timeout; a wait_for loop's does not.
-        if isinstance(body, dict) and body.get("status") == "pending" and "on_timeout" in body:
-            pending.append((str(row["key"]), body))
+    # A step's wait row carries on_timeout; a wait_for loop's does not.
+    pending = [wait for wait in _pending_waits(store, run_id) if "on_timeout" in wait[1]]
     if not pending:
         return None
     _key, body = in_task_order(pending, stored_task(store, run_id)["steps"])[0]
@@ -398,23 +401,7 @@ def pending_wait(store: Reader, run_id: str) -> dict[str, object] | None:
     for an approval its ``request``. A ``wait_for`` inside a loop counts too, as it has a row
     of its own. The first in task order when more are open; None for no open wait."""
 
-    try:
-        rows = store.fetchall(
-            f"SELECT key, result FROM idempotency WHERE {KEY_STARTS} ORDER BY key",
-            prefix_range(f"{run_id}:wait:"),
-        )
-    except Exception as err:
-        if missing_relation(err):
-            return None
-        raise
-    pending = []
-    for row in rows:
-        try:
-            body = json.loads(row["result"] or "")
-        except ValueError:
-            continue
-        if isinstance(body, dict) and body.get("status") == "pending":
-            pending.append((str(row["key"]), body))
+    pending = _pending_waits(store, run_id)
     if not pending:
         return None
     key, body = in_task_order(pending, stored_task(store, run_id)["steps"])[0]
@@ -501,32 +488,6 @@ def _build(
     _add_checks(nodes, edges, run_id, root, checks)
     _add_spend(nodes, edges, run_id, root, spends)
     return nodes, edges
-
-
-def _run_ids(
-    store: Reader,
-    tables: set[str] | None = None,
-) -> list[str]:
-    if tables is None:
-        tables = _table_names(store)
-    found: set[str] = set()
-    if "spans" in tables:
-        for row in store.fetchall("SELECT DISTINCT trace_id AS id FROM spans"):
-            found.add(str(row["id"]))
-    if "spend" in tables:
-        for row in store.fetchall(
-            "SELECT DISTINCT run_id AS id FROM spend WHERE provider <> ?",
-            (HOLD_PROVIDER,),
-        ):
-            found.add(str(row["id"]))
-    if "idempotency" in tables:
-        for row in store.fetchall("SELECT key FROM idempotency"):
-            run, sep, tail = str(row["key"]).partition(":")
-            # A signal stored ahead of a run is not the run: it is listed once it starts.
-            if sep and not tail.startswith("signal:"):
-                found.add(run)
-    # Keel's own rows, such as the spend totals a prune keeps, are not runs.
-    return sorted(run for run in found if not run.startswith(RESERVED_RUN_HEAD))
 
 
 def _table_names(store: Reader) -> set[str]:
@@ -764,8 +725,6 @@ def redact_shown(value: Any) -> Any:
 def _span_kind(kind: str) -> str:
     if kind in {"run", "tool", "retry", "checkpoint", "spend"}:
         return kind
-    if kind in _STEP_KINDS:
-        return "step"
     return "step"
 
 
@@ -822,21 +781,6 @@ def _measure(
     return replace(
         measured, own=totals.own, with_children=totals.with_children, child_runs=totals.child_runs
     )
-
-
-def _table_columns(store: Reader, tables: set[str], table: str) -> set[str]:
-    if table not in {"spend", "spans"} or table not in tables:
-        return set()
-    if is_postgres(str(store.path)):
-        schema = getattr(store, "schema", None) or "keel"
-        rows = store.fetchall(
-            "SELECT column_name AS name FROM information_schema.columns "
-            "WHERE table_schema = ? AND table_name = ?",
-            (schema, table),
-        )
-        return {str(row["name"]) for row in rows}
-    rows = store.fetchall(f"PRAGMA table_info({table})")
-    return {str(row["name"]) for row in rows}
 
 
 def _bound(spans: list[_Record], field: str, pick: Callable[[list[int]], int]) -> int | None:
