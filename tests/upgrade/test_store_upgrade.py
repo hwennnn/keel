@@ -257,7 +257,7 @@ def test_upgrade_yml_has_a_job_for_each_version_and_each_test_runs_in_one() -> N
     workflow = (_ROOT / ".github" / "workflows" / "upgrade.yml").read_text(encoding="utf-8")
     (listed,) = (line for line in workflow.splitlines() if line.startswith("        version: ["))
     assert tuple(json.loads(listed.partition(": ")[2])) == RELEASED
-    collect = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-m", "upgrade", __file__]
+    collect = [sys.executable, *"-m pytest --collect-only -q -m upgrade tests/upgrade".split()]
     found = subprocess.run(collect, cwd=_ROOT, capture_output=True, text=True, timeout=60).stdout
     tests = [line for line in found.splitlines() if "::" in line]
     assert len(tests) > 100
