@@ -38,6 +38,7 @@ from keel.integrations._guard import (
     guard,
     long_cache,
     missing,
+    own_message,
     sdk_call,
     unnamed,
 )
@@ -58,7 +59,7 @@ from keel.llm.retry_policy import RetryPolicy
 from keel.llm.types import Completion, CompletionRequest, Message, ToolCall, ToolSpec
 from keel.policy import Policy
 from keel.spend.pricing import PRICED_AS_HINT, require_price
-from keel.wrappers.byo import quiet_copy, request_digest, retry_count
+from keel.wrappers.byo import own_containers, quiet_copy, request_digest, retry_count
 from keel.wrappers.middleware import wrap
 
 __all__ = ["KeelModel", "KeelTool", "guarded_model", "guarded_tool"]
@@ -218,6 +219,7 @@ class KeelModel(BaseChatModel):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> ChatResult:
+        messages, stop, kwargs = _own_call(messages, stop, kwargs)
         token = _live.set(
             (lambda: self.inner.invoke(messages, stop=stop, **kwargs), self._sent(messages, kwargs))
         )
@@ -234,6 +236,7 @@ class KeelModel(BaseChatModel):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> ChatResult:
+        messages, stop, kwargs = _own_call(messages, stop, kwargs)
         token = _live.set(
             (
                 lambda: self.inner.ainvoke(messages, stop=stop, **kwargs),
@@ -245,6 +248,15 @@ class KeelModel(BaseChatModel):
         finally:
             _live.reset(token)
         return ChatResult(generations=[ChatGeneration(message=_ai_message(completion))])
+
+
+def _own_call(
+    messages: list[BaseMessage], stop: list[str] | None, options: dict[str, Any]
+) -> tuple[list[BaseMessage], list[str] | None, dict[str, Any]]:
+    """The turn as it was asked for, whatever the graph does to its messages meanwhile."""
+
+    own = [own_message(message) for message in messages]
+    return own, own_containers(stop), own_containers(options)
 
 
 class KeelTool(StructuredTool):

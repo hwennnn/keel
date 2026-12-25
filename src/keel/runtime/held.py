@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from keel.errors import LeaseHeld
+from keel.errors import LeaseHeld, is_key
 from keel.store.db import Store
 
 
@@ -29,7 +29,7 @@ def explain_lease(
     """
 
     key = str(held)
-    if not key or " " in key or held.key is not None:
+    if held.key is not None or not is_key(key):
         return
     try:
         expires = _expiry(store, key)

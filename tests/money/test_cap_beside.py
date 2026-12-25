@@ -266,11 +266,14 @@ def test_tick_does_not_start_a_run_while_a_call_of_it_is_held(
     assert sent == [2]
 
 
-def test_the_fenced_of_another_run_is_the_tools_own_failure(tmp_path: Path, backend: str) -> None:
+@pytest.mark.parametrize("said", ["{run}-other:run", "{run}: lost the lock on the file"])
+def test_the_fenced_of_another_run_is_the_tools_own_failure(
+    tmp_path: Path, backend: str, said: str
+) -> None:
     store, run_id = store_case(tmp_path, backend, "fenced-other")
 
     def out() -> None:
-        raise Fenced(f"{run_id}-other:run")
+        raise Fenced(said.format(run=run_id))
 
     with pytest.raises(Fenced), _block(store, run_id, 5.0):
         durable_tool(out, name="out")()
@@ -331,10 +334,11 @@ def test_a_call_that_waits_for_its_retry_elsewhere_is_no_outcome_of_the_tool(
 
 
 @pytest.mark.parametrize("call", ["current_model", "live_complete"])
+@pytest.mark.parametrize("name", ["fenced-inside", "fenced inside"])
 def test_a_start_that_a_later_one_finished_stores_nothing_for_the_tool(
-    tmp_path: Path, backend: str, call: str
+    tmp_path: Path, backend: str, call: str, name: str
 ) -> None:
-    store, run_id = store_case(tmp_path, backend, "fenced-inside")
+    store, run_id = store_case(tmp_path, backend, name)
     inside, go_on = threading.Event(), threading.Event()
     raised: list[BaseException] = []
 
@@ -377,6 +381,7 @@ def test_a_start_that_a_later_one_finished_stores_nothing_for_the_tool(
     go_on.set()
     thread.join(30)
     assert [(type(exc), exc.args[0]) for exc in raised] == [(Fenced, f"{run_id}:run")]
+    assert str(raised[0]).startswith(f"{run_id}:run: another worker now owns this step or run")
     assert _stored(store, run_id) == []
     assert run_status(store, run_id).status == "done"
 

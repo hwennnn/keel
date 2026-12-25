@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import copy
 import functools
 import hashlib
 import inspect
@@ -21,6 +22,7 @@ from keel.wrappers.byo import (
     check_no_stream,
     cost_fields,
     named_model,
+    own_containers,
     payload_tokens,
     sent_request,
 )
@@ -58,6 +60,20 @@ def refuse_stream(adapter: str, instead: str) -> StreamRefused:
     so ``except KeelError`` and ``except NotImplementedError`` both match it."""
 
     return StreamRefused(f"keel.integrations.{adapter} {STREAM_LIMIT} {instead}")
+
+
+def own_message(message: Any) -> Any:
+    """A copy of an SDK's message with lists and dicts of its own (``own_containers``).
+
+    The turn is hashed first and sent once Keel has its reservation, and again when a try fails.
+    A history that is edited in between would have the reply to one request stored under another.
+    """
+
+    own = copy.copy(message)
+    fields = vars(own)
+    for name, value in fields.items():
+        fields[name] = own_containers(value)
+    return own
 
 
 def as_sent(request: CompletionRequest, settings: Mapping[str, Any]) -> CompletionRequest:
