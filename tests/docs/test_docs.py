@@ -339,7 +339,7 @@ def test_main_runs_every_claimed_python_and_a_pull_request_the_newest_and_the_ol
     assert "python-version: ${{ matrix.python }}" in test
     one = f"${{{{ github.event_name == 'pull_request' && '{claimed[-1]}' || '3.12' }}}}"
     assert f"python-version: {one}\n" in postgres
-    assert "bin=/usr/lib/postgresql/16/bin" in postgres
+    assert " postgres:16\n" in postgres
     assert "KEEL_TEST_POSTGRES: postgresql://postgres@localhost:5432/postgres" in postgres
     for job in (test, postgres):
         # The suite step has no condition: every version and every shard runs it.

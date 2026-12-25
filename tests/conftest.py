@@ -222,9 +222,13 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     by_file: dict[str, list[pytest.Item]] = {}
     for item in items:
         by_file.setdefault(item.nodeid.partition("::")[0], []).append(item)
+    own = own_files(shard, tuple(config.args))
     kept, dropped = [], []
     for file, mine in by_file.items():
-        part, parts = own_files(shard, tuple(config.args))[file]
+        if file not in own:  # pytest opens a file named on its command line all the same
+            dropped += mine
+            continue
+        part, parts = own[file]
         for item, runs_in in zip(mine, split(file, [i.nodeid for i in mine], parts), strict=True):
             (kept if runs_in == part else dropped).append(item)
     config.hook.pytest_deselected(items=dropped)

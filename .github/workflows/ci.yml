@@ -90,6 +90,13 @@ jobs:
       matrix:
         shard: ["1/14", "2/14", "3/14", "4/14", "5/14", "6/14", "7/14", "8/14", "9/14", "10/14", "11/14", "12/14", "13/14", "14/14"]
     steps:
+      # In the background and in memory: it is up when the install is done. A service container
+      # holds the job up for 13 seconds.
+      - name: Start Postgres
+        run: >-
+          docker run -d --name pg -p 5432:5432 --tmpfs /var/lib/postgresql/data
+          -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16
+          -c fsync=off -c synchronous_commit=off -c full_page_writes=off > /tmp/pg.log 2>&1 &
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -102,14 +109,8 @@ jobs:
         run: |
           pip install uv
           uv pip install --system -e ".[dev,serve,temporal,postgres,anthropic,openai,otel]"
-      # The runner has Postgres 16. Kept in memory and told not to wait for a disk, it is ready in
-      # three seconds; a service container takes 13.
-      - name: Postgres 16
-        run: |
-          bin=/usr/lib/postgresql/16/bin
-          "$bin/initdb" -D /dev/shm/pg -U postgres --auth=trust --locale=en_US.UTF-8 > /dev/null
-          "$bin/pg_ctl" -D /dev/shm/pg -w -l /tmp/pg.log -o "-c unix_socket_directories=/tmp \
-            -c fsync=off -c synchronous_commit=off -c full_page_writes=off" start
+      - name: Postgres is ready
+        run: timeout 60 sh -c 'until docker exec pg pg_isready -q -h 127.0.0.1; do sleep 0.3; done'
       # Four workers, on a runner with four cores. worksteal hands a worker that ran out of
       # tests the ones queued behind another's slow test.
       - name: Test
