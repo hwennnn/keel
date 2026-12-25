@@ -1743,8 +1743,9 @@ def test_list_says_when_each_run_last_did_something(
 ) -> None:
     store = str(tmp_path / "keel.sqlite")
     with fake_clock() as clock:
+        began = clock.now()
         _note(store, "old")
-        made = clock.now().isoformat()
+        made = clock.now()
         clock.advance(hours=3)
         _note(store, "new")
         assert runs_main(["list", "--store", store]) == 0
@@ -1752,7 +1753,9 @@ def test_list_says_when_each_run_last_did_something(
         assert old.endswith("  last 3 h ago") and new.endswith("  last under a minute ago")
         assert runs_main(["list", "--store", store, "--json"]) == 0
         listed = {run["run_id"]: run["last"] for run in json.loads(capsys.readouterr().out)["runs"]}
-        assert listed["old"][:19] == made[:19] and listed["new"] > listed["old"]
+        # The clock ticks, so the run's last moment is between the two and not at either.
+        assert began <= datetime.fromisoformat(listed["old"]) <= made
+        assert listed["new"] > listed["old"]
 
 
 @pytest.mark.usefixtures("_defaults")
