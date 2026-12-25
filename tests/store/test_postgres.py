@@ -773,7 +773,8 @@ def test_a_writer_that_waits_too_long_for_the_lock_gets_a_retryable_error(
 
 def _stop_inside_the_catalog(monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Event, ...]:
     """Make the next store opened on a thread named ``frozen`` stop inside its catalog
-    transaction, holding the catalog's locks, until the returned ``wake`` is set."""
+    transaction, holding the catalog's locks, until the returned ``wake`` is set. It does not
+    take the quick look that spares a whole store that transaction."""
 
     import keel.store.catalog as catalog
 
@@ -786,6 +787,12 @@ def _stop_inside_the_catalog(monkeypatch: pytest.MonkeyPatch) -> tuple[threading
             wake.wait(30)
         return applied(conn)
 
+    looks = catalog._is_whole
+    monkeypatch.setattr(
+        catalog,
+        "_is_whole",
+        lambda *args: threading.current_thread().name != "frozen" and looks(*args),
+    )
     monkeypatch.setattr(catalog, "_applied", stop_here)
     return inside, wake
 

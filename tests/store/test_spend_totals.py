@@ -899,13 +899,16 @@ def test_triggers_of_another_version_are_rebuilt_when_older_and_left_when_newer(
     mine = _triggers(store, schema)
     assert mine and all(name.startswith(f"spend_total_v{now}_") for name in mine)
     # A later release opens the store: its own triggers take the place of these.
+    shape = catalog._SHAPE
     monkeypatch.setattr(catalog, "TOTALS_VERSION", now + 1)
+    monkeypatch.setattr(catalog, "_SHAPE", "the hash of its catalog")
     with SpendLedger(store, schema=schema) as ledger:
         assert _kept_and_full(ledger) == (7.0, 7.0)
     later = _triggers(store, schema)
     assert later and all(name.startswith(f"spend_total_v{now + 1}_") for name in later)
     # This release opens it again: it changes nothing, and reads the rows themselves.
     monkeypatch.setattr(catalog, "TOTALS_VERSION", now)
+    monkeypatch.setattr(catalog, "_SHAPE", shape)
     with caplog.at_level(logging.WARNING, logger="keel"):
         with SpendLedger(store, schema=schema) as ledger:
             assert not ledger._kept_totals()
