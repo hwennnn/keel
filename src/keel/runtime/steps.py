@@ -108,7 +108,7 @@ from keel.runtime.permissions import (
 )
 from keel.runtime.task_steps import spend_owner, step_names
 from keel.runtime.tool_hold import retry_clock
-from keel.runtime.tool_run import RunScope, ToolRun, tool_run
+from keel.runtime.tool_run import RunScope, ToolRun, paying_place, tool_run
 from keel.runtime.tool_step import Retry, calling, current_step_key, in_tool_step
 from keel.runtime.waits import request_id, step_wait
 from keel.spend.caps import bound_tenant_cap, inner_cap
@@ -1020,6 +1020,7 @@ def _bind_live(
         fence=fence_for(run_id),
         late_try=current_late_try(),
         tool=True,
+        place=paying_place(),
     )
     return bind_live(step, install=live_calls_loaded())
 

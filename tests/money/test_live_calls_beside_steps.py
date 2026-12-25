@@ -6,6 +6,8 @@ import asyncio
 import contextvars
 import itertools
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -214,6 +216,84 @@ def test_a_priced_tool_in_a_loop_pays_for_its_live_complete_once(
     settled = [cost for _, status, cost in _charges(store, run_id) if status == "settled" and cost]
     assert settled == [PAID, PAID]
     assert [cost for _, _, cost in _charges(str(elsewhere), "live")] == [PAID]
+
+
+def _in_a_pool(ask: Callable[[], str], store: str, run_id: str) -> str:
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(ask).result()
+
+
+def _in_a_model_step(work: Callable[[], str]) -> dict[str, Any]:
+    return {"steps": [Step("go", prompt="Write.")], "model": lambda step: work()}
+
+
+def _in_a_tool_step(work: Callable[[], str]) -> dict[str, Any]:
+    step = Step("go", tool="work", system="mail")
+    return {"steps": [step], "tools": [Tool("work", work)], "tool_allow": "mail"}
+
+
+def _in_when(work: Callable[[], str]) -> dict[str, Any]:
+    given = _in_a_tool_step(lambda: "done")
+    return {**given, "steps": [replace(given["steps"][0], when=lambda: bool(work()))]}
+
+
+@pytest.mark.parametrize("outer", [_in_a_tool_step, _in_a_model_step, _in_when])
+@pytest.mark.parametrize("way", [_direct, _tool, _async_tool, _pinned, _in_a_pool])
+def test_a_loop_opened_inside_a_step_pays_for_its_own_live_complete(
+    tmp_path: Path,
+    backend: str,
+    elsewhere: Path,
+    way: Callable[..., str],
+    outer: Callable[..., dict[str, Any]],
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "beside-inner")
+    loop = f"{run_id}-loop"
+    client = _Live()
+
+    def ask() -> str:
+        return live_complete("hi", client=client)
+
+    def work() -> str:
+        # The loop has room for one call, and the run around it for one of its own.
+        with pytest.raises(BudgetExceeded):
+            with keel.wrap(_Live(), spend_cap=0.5, store=store, run_id=loop).as_run():
+                way(ask, store, loop)
+                way(ask, store, loop)
+        assert client.sent == 1
+        ask()
+        return ask()
+
+    with pytest.raises(BudgetExceeded):
+        run(name="t", goal="g", store=store, run_id=run_id, spend_cap=0.4, **outer(work))
+    assert client.sent == 2
+    assert run_status(store, loop).charged_usd == PAID
+    assert run_status(store, run_id).charged_usd == PAID
+    assert not elsewhere.exists()
+
+
+@pytest.mark.parametrize("inner", [_in_a_tool_step, _in_a_model_step, _in_when])
+def test_a_run_started_inside_a_loop_inside_a_tool_pays_for_its_own_live_complete(
+    tmp_path: Path, backend: str, elsewhere: Path, inner: Callable[..., dict[str, Any]]
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "beside-deep")
+    client = _Live()
+
+    def ask() -> str:
+        return live_complete("hi", client=client)
+
+    def start(name: str, given: dict[str, Any]) -> None:
+        run(name="t", goal="g", store=store, run_id=name, spend_cap=5.0, **given)
+
+    def loop() -> str:
+        with keel.wrap(_Live(), spend_cap=5.0, store=store, run_id=f"{run_id}-loop").as_run():
+            start(f"{run_id}-deep", inner(ask))
+            return ask()
+
+    start(run_id, _in_a_tool_step(loop))
+    assert run_status(store, f"{run_id}-deep").charged_usd == PAID
+    assert run_status(store, f"{run_id}-loop").charged_usd == PAID
+    assert run_status(store, run_id).charged_usd == 0
+    assert not elsewhere.exists()
 
 
 def test_a_lone_tool_charges_a_run_that_has_a_cap_and_no_other(

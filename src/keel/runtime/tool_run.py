@@ -323,6 +323,23 @@ def paying_run() -> tuple[ToolRun, float] | None:
     return None if cap is None else (run, float(cap))
 
 
+def paying_place() -> tuple[object, object]:
+    """The open block and the ``durable_tool`` around this call, to tell what opened since."""
+
+    return tool_run.get(), _calling.get()
+
+
+def paying_since(place: tuple[object, object]) -> tuple[ToolRun, float] | None:
+    """``paying_run`` when its block or tool was opened after ``place`` was taken, else None.
+
+    A ``run()`` step takes its place as it starts. A loop opened inside the step pays for its
+    own calls; one opened around the step does not pay for the step's.
+    """
+
+    now = paying_place()
+    return None if now[0] is place[0] and now[1] is place[1] else paying_run()
+
+
 def open_block_of(store: str, run_id: str) -> ToolRun | None:
     """The open ``with`` block that drives ``run_id`` in ``store`` on this context, or None."""
 

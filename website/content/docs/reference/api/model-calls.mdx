@@ -115,7 +115,8 @@ Inside a `run()` step, a model step or a tool's function, the call is reserved o
 step's store against `Task.spend_cap` and settled at the provider's usage, not the flat
 `call_cost`. A tool's function that runs again makes its calls again, and each is charged.
 So is each call in a step's `when=`, `until=` or `shows=`, in `approval_when=`, and in
-the `with` block of a wrapped loop and its tools, which holds it to the block's cap.
+the `with` block of a wrapped loop and its tools, which holds it to the block's cap. The
+innermost of them pays: a loop opened inside a step pays for its own calls.
 Outside a run it is reserved on `KEEL_LEDGER_PATH` (default `keel_spend.sqlite` in the
 working directory) under `KEEL_RUN_ID` or `live`. So is a call inside a `durable_tool`
 with `cost=`: the run is charged that tool's price, or what it notes with

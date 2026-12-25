@@ -18,7 +18,7 @@ from keel.llm.types import CompletionRequest, LLMClient, Message
 from keel.policy import Policy
 from keel.runtime.permissions import resolve_tenant_cap
 from keel.runtime.status import run_status
-from keel.runtime.tool_run import ToolRun, paying_run, stopping
+from keel.runtime.tool_run import ToolRun, paying_run, paying_since, stopping
 from keel.spend.caps import (
     APP_CAP_NAMES,
     ENV_CAP_NAMES,
@@ -69,7 +69,8 @@ def live_complete(
     step's store against ``Task.spend_cap`` and settled at the provider's usage, not the flat
     ``call_cost``. A tool's function that runs again makes its calls again, and each is charged.
     So is each call in a step's ``when=``, ``until=`` or ``shows=``, in ``approval_when=``, and in
-    the ``with`` block of a wrapped loop and its tools, which holds it to the block's cap.
+    the ``with`` block of a wrapped loop and its tools, which holds it to the block's cap. The
+    innermost of them pays: a loop opened inside a step pays for its own calls.
     Outside a run it is reserved on ``KEEL_LEDGER_PATH`` (default ``keel_spend.sqlite`` in the
     working directory) under ``KEEL_RUN_ID`` or ``live``. So is a call inside a ``durable_tool``
     with ``cost=``: the run is charged that tool's price, or what it notes with
@@ -99,7 +100,7 @@ def live_complete(
             "contextvars.copy_context().run."
         )
     model = client if client is not None else _gated_client(source)
-    paying = paying_run() if step is None else None
+    paying = paying_run() if step is None else paying_since(step.place)
     if paying is not None:
         return _in_loop(model, prompt, *paying)
     if step is None:
