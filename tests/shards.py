@@ -10,6 +10,7 @@ file too long for one shard is cut, and its tests are dealt out to several.
 
 import json
 import math
+import os
 from collections.abc import Iterable, Mapping, Sequence
 from functools import cache
 from pathlib import Path
@@ -22,7 +23,19 @@ _NEW_FILE = 5.0
 
 @cache
 def measured() -> dict[str, dict[str, float]]:
-    return json.loads(_SECONDS.read_text(encoding="utf-8"))
+    """The seconds, less those of the Postgres tests in a run that skips them."""
+
+    seconds = json.loads(_SECONDS.read_text(encoding="utf-8"))
+    if os.environ.get("KEEL_TEST_POSTGRES", "").strip():
+        return seconds
+    files, tests = seconds["files"], {}
+    for name, took in seconds["tests"].items():
+        if "postgres" in name:
+            file = name.partition("::")[0]
+            files[file] = max(0.1, files[file] - took)
+        else:
+            tests[name] = took
+    return {"files": files, "tests": tests}
 
 
 @cache

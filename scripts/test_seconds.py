@@ -26,7 +26,9 @@ def read(lines: Iterable[str]) -> dict[str, dict[str, float]]:
     for line in lines:
         if found := _LINE.search(line):
             files[found[3]] += float(found[1])
-            tests[found[2]] += float(found[1])
+            # A masking test's parameters are made-up credentials, which must not be copied.
+            if not (found[3].startswith("tests/masking/") and "[" in found[2]):
+                tests[found[2]] += float(found[1])
     return {
         "files": {name: max(0.1, round(took, 1)) for name, took in sorted(files.items())},
         "tests": {name: round(took, 1) for name, took in sorted(tests.items()) if took >= _SLOW},

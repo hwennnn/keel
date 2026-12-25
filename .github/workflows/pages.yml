@@ -63,7 +63,8 @@ jobs:
           tests/tools/test_approvals.py
         env:
           KEEL_TEST_SHARD: ${{ matrix.shard }}
-      # On the shard with the least to do. PyPI shows PACKAGE.md: its program and the documented ones run from an installed wheel.
+      # PyPI shows PACKAGE.md: its program and the documented ones run from an installed wheel.
+      # This is the shard with the least to do.
       - name: Packaging
         if: matrix.shard == '2/4'
         run: pytest -m packaging

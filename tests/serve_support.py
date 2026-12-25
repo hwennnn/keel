@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
+from itertools import count
 from pathlib import Path
 from typing import NamedTuple
 
@@ -274,13 +275,24 @@ def _child(store: Path | str, **kwargs) -> Iterator[_Child]:
         clear_drain()
 
 
+_NEXT_PORT = count(os.getpid() * 101)
+
+
 def _free_port() -> int:
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    try:
-        return int(sock.getsockname()[1])
-    finally:
-        sock.close()
+    """A port for a server a test starts, below those the system gives out itself.
+
+    One it gave out, for port 0, could go to any connection on the machine before the server
+    took it. The process id keeps the workers of a run apart.
+    """
+
+    while True:
+        port = 20_000 + next(_NEXT_PORT) % 12_000
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
 
 
 def _wait_ready(proc: subprocess.Popen) -> bytes | bool:
