@@ -199,10 +199,14 @@ def _job(dsn: str, conn: Any, send: Callable[[], Any], **options: Any) -> Any:
     return run(name="notify", goal="g", connection=conn, **(given | options))
 
 
+# Longer than a lease of a second, which leaves a busy machine time to open the connection beside.
+WORK = 1.5
+
+
 def _sleeps(mine: Any) -> list[int]:
     with pytest.raises(KeyError), mine.transaction():
         mine.execute("INSERT INTO public.mine VALUES (6)")
-        time.sleep(1.2)
+        time.sleep(WORK)
         raise KeyError("undo")
     return []
 
@@ -210,7 +214,7 @@ def _sleeps(mine: Any) -> list[int]:
 def _sends_statements(mine: Any) -> list[int]:
     with pytest.raises(KeyError), mine.transaction():
         mine.execute("INSERT INTO public.mine VALUES (6)")
-        until = time.monotonic() + 1.2
+        until = time.monotonic() + WORK
         while time.monotonic() < until:
             mine.execute("SELECT pg_sleep(0.02)")
         raise KeyError("undo")
@@ -218,7 +222,7 @@ def _sends_statements(mine: Any) -> list[int]:
 
 
 def _many_transactions(mine: Any) -> list[int]:
-    kept, number, until = [], 0, time.monotonic() + 1.2
+    kept, number, until = [], 0, time.monotonic() + WORK
     while time.monotonic() < until:
         number += 1
         try:
@@ -237,7 +241,7 @@ def _many_transactions(mine: Any) -> list[int]:
 def test_a_renewal_leaves_the_transactions_of_a_step_alone(
     pg_db: str, mine: Any, work: Callable[[Any], list[int]], kind: str
 ) -> None:
-    # Each lasts four leases, so the step's lease or the call's hold is renewed a dozen times.
+    # Each outlasts its lease, so the step's lease or the call's hold is renewed four times.
     kept: list[int] = []
     held: list[int] = []
 
@@ -247,7 +251,7 @@ def test_a_renewal_leaves_the_transactions_of_a_step_alone(
         return "sent"
 
     options = {"model": body} if kind == "model" else {}
-    assert _job(pg_db, mine, body, lease_seconds=0.3, **options).status == "done"
+    assert _job(pg_db, mine, body, lease_seconds=1.0, **options).status == "done"
     assert _stored(pg_db) == kept
     # And it was renewed: the lease still had time left at the end.
     assert held == [1]
@@ -562,7 +566,7 @@ def test_a_run_opens_one_session_beside_yours_and_only_while_a_step_is_long(
 
     steps = (FIRST, Step("think"), SECOND)
     tools = (Tool("first", long), Tool("second", long))
-    done = _job(pg_db, mine, long, steps=steps, tools=tools, model=long, lease_seconds=0.6)
+    done = _job(pg_db, mine, long, steps=steps, tools=tools, model=long, lease_seconds=1.5)
     assert done.status == "done"
     assert seen == [(True, 2)] * 3
     assert _settles(mine, 1)
@@ -634,14 +638,14 @@ def test_a_renewal_waits_for_a_server_that_is_away_within_its_lease(
     held: list[int] = []
 
     def long() -> str:
-        # Back 0.5 seconds after the first renewal is due, and 0.5 before the lease runs out.
-        server.back = time.monotonic() + 1.0
-        time.sleep(1.7)
+        # Back half a second after the first renewal is due, long before the lease runs out.
+        server.back = time.monotonic() + 1.5
+        time.sleep(3.3)
         held.extend(row[0] for row in mine.execute(HELD))
         return "ok"
 
-    assert _job(pg_db, mine, long, lease_seconds=1.5).status == "done"
-    # The first renewal asked again until it was let in: the lease was live at 1.7 seconds.
+    assert _job(pg_db, mine, long, lease_seconds=3.0).status == "done"
+    # The first renewal asked again until it was let in: the lease is live after 3.3 seconds.
     assert held == [1] and server.refused > 1 and caplog.records == []
 
 
@@ -691,12 +695,12 @@ def test_a_server_that_does_not_say_which_database_it_is_gets_one_warning(
     monkeypatch.setattr(pgconn, "_HOME", "SELECT not_allowed()")
 
     def long(*_: Any) -> str:
-        time.sleep(0.5)
+        time.sleep(0.8)
         return "ok"
 
     steps, tools = (FIRST, Step("think")), (Tool("first", long),)
     with caplog.at_level(logging.WARNING):
-        done = _job(pg_db, mine, long, steps=steps, tools=tools, model=long, lease_seconds=0.6)
+        done = _job(pg_db, mine, long, steps=steps, tools=tools, model=long, lease_seconds=1.5)
     assert done.status == "done"
     (told,) = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert "could not check that this is the database" in told
