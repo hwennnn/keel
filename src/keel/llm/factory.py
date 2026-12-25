@@ -13,7 +13,7 @@ from keel._aio import run_sync
 from keel._money import usd
 from keel.errors import BudgetExceeded
 from keel.llm.provider import NetworkDisabled, build_provider_client, network_allowed
-from keel.llm.step_bind import LiveStep, born_step, current, from_submit
+from keel.llm.step_bind import LiveStep, born_step, current, from_submit, live_calls_load
 from keel.llm.types import CompletionRequest, LLMClient, Message
 from keel.policy import Policy
 from keel.runtime.permissions import resolve_tenant_cap
@@ -253,3 +253,6 @@ def _with_cap(client: LLMClient, source: Mapping[str, str], run_id: str) -> Wrap
         policy=policy,
         run_id=run_id,
     )
+
+
+live_calls_load()

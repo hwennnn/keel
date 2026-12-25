@@ -8,6 +8,8 @@ import math
 import pickle
 import random
 import re
+import subprocess
+import sys
 import threading
 import uuid
 from collections.abc import Callable
@@ -1296,6 +1298,86 @@ def test_a_live_complete_in_a_tool_is_charged_to_the_run_and_held_to_its_cap(
     assert [r for r in _charges(store, run_id) if r[1] == "settled"] == [
         ("ask:live:1", "settled", pytest.approx(0.3))
     ]
+    assert not elsewhere.exists()
+
+
+_FIRST_IMPORT = """
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+from keel import FakeLLM, Step, Tool, durable_tool, run
+from keel.errors import BudgetExceeded
+from keel.llm.types import Completion
+
+assert "keel.llm.factory" not in sys.modules
+where, how, store, run_id = sys.argv[1:]
+sent = []
+
+
+class Live(FakeLLM):
+    async def complete(self, request):
+        sent.append(1)
+        return Completion(content="reply", priced_usd=0.3, price_measured=True)
+
+
+def load():
+    import keel.llm.factory
+
+
+def ask():
+    from keel.llm.factory import live_complete
+
+    live_complete("hi", client=Live([], call_cost=0.3))
+
+
+def work():
+    if where == "priced":
+        durable_tool(load, name="look", cost=0.0)()
+    elif where == "thread":
+        # Its thread was started before anything wrapped ``threading``.
+        loads = threading.Thread(target=load)
+        loads.start()
+        loads.join()
+    else:
+        load()
+    for _ in range(3):
+        if how == "pool":
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(ask).result()
+        else:
+            asks = threading.Thread(target=ask)
+            asks.start()
+            asks.join()
+    return "done"
+
+
+step = Step("ask", tool="ask", system="web")
+threading.excepthook = lambda args: None
+try:
+    run(name="t", goal="g", steps=[step], tools=[Tool("ask", work)], tool_allow="web",
+        store=store, run_id=run_id, spend_cap=0.5)
+except BudgetExceeded:
+    pass
+print(len(sent))
+"""
+
+
+@pytest.mark.parametrize("how", ["pool", "thread"])
+@pytest.mark.parametrize("where", ["function", "priced", "thread"])
+def test_a_tool_that_is_the_first_to_import_live_complete_pays_for_its_threads(
+    tmp_path: Path, backend: str, elsewhere: Path, where: str, how: str
+) -> None:
+    # The step was open before the import, when nothing had wrapped ``threading`` yet.
+    store, run_id = store_case(tmp_path, backend, "live-first")
+    done = subprocess.run(
+        [sys.executable, "-c", _FIRST_IMPORT, where, how, store, run_id],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (done.returncode, done.stdout.strip()) == (0, "1"), done.stderr
+    assert run_status(store, run_id).charged_usd == pytest.approx(0.3)
     assert not elsewhere.exists()
 
 
