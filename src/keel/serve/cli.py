@@ -17,7 +17,7 @@ from keel._checks import as_dollars
 from keel._cli import add_store, need_store
 from keel.errors import PolicyError, install_hint
 from keel.policy import check_operator_policy
-from keel.runtime.drain import draining, request_drain
+from keel.runtime.drain import drain_seconds, draining, request_drain
 from keel.runtime.tasks import check_app_stores, load_tasks
 from keel.serve.options import (
     ServeError,
@@ -34,7 +34,9 @@ from keel.serve.options import (
     resolve_token,
     workers_value,
 )
+from keel.spend.guard import env_account_cap
 from keel.store.dialect import redact_dsn
+from keel.store.patience import store_wait
 
 if TYPE_CHECKING:
     from keel.serve.app import Service
@@ -119,7 +121,11 @@ def main(argv: list[str] | None = None) -> int:
         # Before anything is bound: a server whose policy file is missing or misread would
         # run every tenant with no cap and show "no spend cap known" for each.
         check_operator_policy()
-    except PolicyError as exc:
+        # A setting is read when it is needed: a bad one would fail every run, or the drain.
+        env_account_cap()
+        store_wait()
+        drain_seconds()
+    except (PolicyError, ValueError) as exc:
         print(f"keel serve: {exc}", file=sys.stderr)
         return 1
     try:

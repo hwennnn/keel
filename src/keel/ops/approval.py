@@ -29,8 +29,10 @@ from keel.api import JSON, Stored, ToolArgs
 from keel.errors import (
     ApprovalDenied,
     ApprovalRefused,
+    NoCatalog,
     SignalConflict,
     StaleApproval,
+    UnknownStore,
     not_undone,
 )
 from keel.errors import ApprovedForOtherArguments as ApprovedForOtherArguments
@@ -68,8 +70,16 @@ from keel.runtime.waits import (
     store_signal,
 )
 from keel.store.db import Store
-from keel.store.dialect import KEY_STARTS, existing_store, prefix_range
+from keel.store.dialect import (
+    KEY_STARTS,
+    existing_store,
+    is_postgres,
+    prefix_range,
+    shown_store,
+    store_path,
+)
 from keel.store.events import Event, EventLog
+from keel.store.names import resolve_schema
 from keel.store.patience import rerun
 from keel.store.readonly import ReadStore
 from keel.store.types import Conn
@@ -660,6 +670,21 @@ def record_decision(
     return dict(payload)
 
 
+def _open_asked(store: str | os.PathLike[str], who: str, schema: str | None) -> Store:
+    """Open the store an approval was asked in. One that is not there, or a Postgres schema
+    with no Keel tables, raises ``UnknownStore``: nothing was asked in it, so nothing is
+    created."""
+
+    path = existing_store(store, who)
+    try:
+        return Store(path, migrate="existing", schema=schema, policy=None)
+    except NoCatalog:
+        if not is_postgres(path):
+            raise UnknownStore(path) from None
+        named = f"schema {resolve_schema(schema)} of {shown_store(path)}"
+        raise UnknownStore(named) from None
+
+
 def is_decision(payload: object) -> TypeGuard[DecisionRecord]:
     """True for a dict whose ``decision`` is ``approve`` or ``deny`` and whose ``by`` is text."""
 
@@ -688,8 +713,8 @@ def _decide(
     if request is None or (isinstance(request, str) and not request.strip()):
         raise missing_request(run, name)
     seen = require_text(request, "request")
-    store = existing_store(store, decision)
-    with Store(store, schema=schema, policy=None) as db:
+    store = store_path(store, decision)
+    with _open_asked(store, decision, schema) as db:
         name, saved = _asked_request(db, run, name, seen)
         if not isinstance(saved, dict) or not saved.get("approval"):
             raise ApprovalRefused(f"run {run} is not waiting on approval {name}")

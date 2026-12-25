@@ -797,6 +797,17 @@ def test_a_known_token_in_that_text_is_replaced_where_it_stands() -> None:
     assert square not in mask_for_approval(said, secrets=()) and square not in mask_secrets(said)
 
 
+def test_a_known_key_format_used_as_a_dict_key_is_masked_in_the_report(tmp_path: Path) -> None:
+    key = "sk-ant-api03-" + "Ab3dEf6hIj" * 9
+    value = {key: 1, "in": {f"{key}": [key]}, "plain": 2}
+    shown = mask_secrets(value)
+    assert key not in json.dumps(shown) and shown["plain"] == 2 and len(shown) == 3
+    store = str(tmp_path / "s.sqlite")
+    assert durable_tool(lambda: value, store=store, run_id="r", name="t")() == value
+    report = run_report(store, "r")
+    assert key not in json.dumps(report, default=str) + render_report(report)
+
+
 def test_a_registered_value_in_a_key_is_masked_by_both_views(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

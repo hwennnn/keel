@@ -9,6 +9,7 @@ The page covers Keel's own errors and statuses. An exception your tool or your m
 
 | Section | What is in it |
 | --- | --- |
+| [Installing](#installing) | `command not found: pip`, `No matching distribution found`, `externally-managed-environment` |
 | [A status that is not `done`](#a-status-that-is-not-done) | `waiting`, `denied`, `failed`, `interrupted` |
 | [Spend](#spend) | `BudgetExceeded`, `UnknownPrice`, `LoopLimit`, stuck holds |
 | [Permissions](#permissions) | `PermissionDenied` |
@@ -16,7 +17,27 @@ The page covers Keel's own errors and statuses. An exception your tool or your m
 | [Waits and approvals](#waits-and-approvals) | `RunSuspended`, `SignalConflict`, `StaleApproval`, `ApprovalRefused` |
 | [Starting a run again](#starting-a-run-again) | `StepMismatch`, `RetryRefused`, `UnknownRun`, `RunPruned` |
 | [Building a task](#building-a-task) | `ValueError`, `MissingExtra`, `unknown task` |
-| [The store](#the-store) | `SchemaMismatch`, `UnknownStore`, `StoreUnavailable` (`database is locked`), connection errors |
+| [The store](#the-store) | `SchemaMismatch`, `UnknownStore`, `StoreUnavailable` (`database is locked`, a full disk, a read-only file), connection errors |
+
+## Installing
+
+### `command not found: pip`
+
+**Cause.** The Python on your machine has no `pip` command of that name. On a Mac it is often `pip3`.
+
+**Fix.** Make a virtual environment with Python 3.11 or newer and use its `pip`: `python3 -m venv .venv`, then `source .venv/bin/activate`, then `pip install keel-runtime`.
+
+### `No matching distribution found for keel-runtime`
+
+**Cause.** The Python is older than 3.11. pip says `from versions: none` and does not name Python. The `/usr/bin/python3` of macOS is 3.9.
+
+**Fix.** Check `python3 --version`. Install Python 3.11 or newer and make the virtual environment with it, such as `python3.12 -m venv .venv`.
+
+### `error: externally-managed-environment`
+
+**Cause.** The Python belongs to Homebrew or to your Linux distribution, which does not let pip change it.
+
+**Fix.** Install into a virtual environment, as above.
 
 ## A status that is not `done`
 
@@ -162,7 +183,7 @@ See [Permissions](/docs/add-keel/permissions).
 
 ### `SignalConflict: run <run> wait <name> already has a different outcome.`
 
-**Cause.** The wait already took another payload, or timed out.
+**Cause.** The wait already took another payload, or timed out. For a wait step of a step list the message says which: `already took a signal at <time>` or `timed out at <time>`.
 
 **Fix.** To open a wait step again, `retry_from` it, start the run, then signal.
 
@@ -230,9 +251,17 @@ See [Permissions](/docs/add-keel/permissions).
 
 ### `UnknownRun: run <run> is not in this store`
 
+`retry_from` and `keel runs retry` say the same as `RetryRefused: run <run> is not in this store; it is not retried`.
+
 **Cause.** The store has no rows for that run id.
 
 **Fix.** Check the store path, the run id and any `schema`.
+
+### `UnknownRun: run <run> was pruned on <date>; its steps and results are gone`
+
+**Cause.** `keel runs prune` removed the run. The store keeps its id and the date, which `run_status(store, run_id).pruned_at` and `pruned_at` on the error give.
+
+**Fix.** Nothing is wrong. A caller that keeps its own list of runs can tell this one from a run the store never held, whose `pruned_at` is `None`.
 
 ### `RunPruned: run <run> was pruned on <date>; use a new run id`
 
@@ -327,6 +356,18 @@ See [Permissions](/docs/add-keel/permissions).
 **Cause.** Another connection held the SQLite file for longer than Keel waits: a `sqlite3` shell with an open transaction, a database browser, a backup or a long read. With the rollback journal Keel uses, one open reader stops every commit. Keel tries the write again for `KEEL_STORE_WAIT_SECONDS` (30 unset), so a lock of a few seconds costs a run nothing. Past that, the step fails with this error. If its tool had already run, the result was not stored and the step has no outcome on record, as after a crash at that point.
 
 **Fix.** Close the other connection and start the run again. The next start asks the tool's [`reconcile`](/docs/add-keel/retries) first, and calls the function again only when the tool has none or it finds nothing. Until the step's lease runs out the start gets `LeaseHeld`. For a backup, use the command in [Production](/docs/guides/production#back-up-and-restore), which does not hold the file. Under many workers, use Postgres.
+
+### `StoreUnavailable: store <path> cannot be written` or `cannot be opened`
+
+**Cause.** The disk is full, the file or its folder is read-only for this user, or the file cannot be opened. The message says which. Keel does not wait: the step fails at once. If its tool had already run, the result was not stored.
+
+**Fix.** Free some space, or give the user write access to the file and its folder: SQLite writes a journal beside the file. Then start the run again. The next start asks the tool's [`reconcile`](/docs/add-keel/retries) first, as above.
+
+### `StoreUnavailable: store <path> cannot be read yet: a process was killed while it wrote to it`
+
+**Cause.** A process was killed while SQLite committed, and left `<path>-journal` beside the store. The half-written commit must be undone from it before anyone can read the store. Keel lets SQLite do that on the next read or start, but this user may not write the file, its folder or the journal.
+
+**Fix.** Give the user write access to all three, or run `keel runs list --store <path>` once as a user who has it. Do not delete the journal: without it the store is damaged.
 
 ### `StoreUnavailable: store postgresql://... could not be reached for <n> seconds`
 

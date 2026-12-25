@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from keel.errors import StoreUnavailable
-from keel.store.patience import STORE_WAIT_ENV, Patience
+from keel.store.patience import STORE_WAIT_ENV, Patience, busy_wait_ms
 from keel.store.renewal import lock_busy, lock_deadline
 from keel.store.types import Conn, Cursor, Params
 
@@ -60,9 +60,9 @@ def reopen_sqlite(path: str) -> SqliteConnection:
     from keel.store.forks import refuse_fork_locked
 
     refuse_fork_locked(path)
-    raw = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+    raw = connect_sqlite(path)
     conn = bind_sqlite(raw, owned=True)
-    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute(f"PRAGMA busy_timeout = {busy_wait_ms(5000)}")
     return conn
 
 
@@ -98,8 +98,47 @@ class SqliteUnavailable(StoreUnavailable, sqlite3.OperationalError):
         )
 
 
+class SqliteRefused(StoreUnavailable, sqlite3.OperationalError):
+    """``StoreUnavailable`` for a SQLite file that cannot be opened or written: a full disk, a
+    read-only file or folder, a failing disk. Also the driver's error, with its result code.
+    Waiting does not help, so it is raised at once.
+
+    ``public`` says the same without the file's path, for ``keel serve``'s answer to a client;
+    None when the cause's own words do."""
+
+    def __init__(
+        self, store: str, words: str, cause: BaseException, public: str | None = None
+    ) -> None:
+        self.store = store
+        self.public = public
+        for name in ("sqlite_errorcode", "sqlite_errorname"):
+            if hasattr(cause, name):
+                setattr(self, name, getattr(cause, name))
+        super().__init__(words)
+
+
 # Shown, stored and matched by the name every caller knows.
 SqliteUnavailable.__name__ = SqliteUnavailable.__qualname__ = "StoreUnavailable"
+SqliteRefused.__name__ = SqliteRefused.__qualname__ = "StoreUnavailable"
+
+
+def worded(store: str, err: sqlite3.OperationalError) -> sqlite3.OperationalError:
+    """``err`` as a ``SqliteRefused`` that names the file and what to do, or ``err`` itself
+    when it is not about the file, such as a mistake in the statement."""
+
+    from keel.store.dialect import sqlite_refusal
+
+    words = sqlite_refusal(f"store {store or '(SQLite)'}", err)
+    return err if words is None else SqliteRefused(store, words, err)
+
+
+def connect_sqlite(path: str) -> sqlite3.Connection:
+    """Open the file as every store connection of Keel's is opened."""
+
+    try:
+        return sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+    except sqlite3.OperationalError as err:
+        raise worded(path, err) from err
 
 
 class SqliteConnection:
@@ -129,9 +168,16 @@ class SqliteConnection:
         if deadline is None:
             # A statement SQLite refused as busy changed nothing, a ``COMMIT`` included (its
             # transaction stays open), so it is sent again while the store's wait lasts.
-            return self._patience.retry(
-                lambda: self._raw.execute(sql, params), lock_busy, self._locked
-            )
+            try:
+                return self._patience.retry(
+                    lambda: self._raw.execute(sql, params), lock_busy, self._locked
+                )
+            except StoreUnavailable:
+                raise
+            except sqlite3.OperationalError as err:
+                if (said := worded(self._path(), err)) is err:
+                    raise
+                raise said from err
         # Inside a lease renewal the wait for SQLite's write lock is the time the renewal has
         # left, not the flat busy timeout, so ``renew_within`` can ask again while the lease
         # it holds lasts.
@@ -144,7 +190,9 @@ class SqliteConnection:
         except sqlite3.OperationalError as err:
             if lock_busy(err):
                 raise self._locked(err, time.monotonic() - began) from err
-            raise
+            if (said := worded(self._path(), err)) is err:
+                raise
+            raise said from err
         finally:
             self._raw.execute(f"PRAGMA busy_timeout = {int(before)}")
 

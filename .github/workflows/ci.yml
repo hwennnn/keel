@@ -9,68 +9,32 @@ name: ci
 # A pull request runs once per head, not once for the push and again for
 # the PR. A newer head on the same PR cancels the older run. Every commit
 # on main keeps its own run. A draft runs nothing; marking it ready runs it.
-# A page no test reads does not start a run. tests/docs/test_docs.py fails
-# when a test names a page that these lists would skip. The docs site in
-# website/ has its own workflow; the site pages and figure a test reads,
-# and the snippets the docs tests run, still start this one. Releases are
-# built and published by release.yml, from a version tag.
+# A change to pages only does not start this run: pages.yml runs the tests that read them,
+# in one job, and docs.yml builds the site. Releases are built and published by release.yml,
+# from a version tag, which needs a green run of this workflow on the tagged commit: the manual
+# trigger is for a commit the path list left out.
 on:
   push:
     branches: [main]
     paths:
       - "**"
-      - "!docs/**"
       - "!**/*.md"
+      - "!docs/**"
       - "!website/**"
+      - "!.github/**"
       - "docs/snippets/**"
-      - "website/content/docs/reference/cli.mdx"
-      - "website/content/docs/reference/compatibility.mdx"
-      - "website/content/docs/reference/configuration.mdx"
-      - "website/content/docs/reference/http.mdx"
-      - "website/content/docs/reference/python-api.mdx"
-      - "website/content/docs/reference/api/**"
-      - "website/content/docs/reference/schema.mdx"
-      - "website/content/docs/reference/troubleshooting.mdx"
-      - "website/content/docs/reference/masking.mdx"
-      - "website/content/docs/guides/integrations.mdx"
-      - "website/content/docs/guides/temporal.mdx"
-      - "website/content/docs/guides/production.mdx"
-      - "website/content/docs/getting-started/quickstart.mdx"
-      - "website/public/img/spend-cap.svg"
-      - "README.md"
-      - "PACKAGE.md"
-      - "SECURITY.md"
-      - "docs/guarantees.md"
-      - "website/content/docs/guides/telemetry.mdx"
-      - "examples/README.md"
+      - ".github/workflows/ci.yml"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "**"
-      - "!docs/**"
       - "!**/*.md"
+      - "!docs/**"
       - "!website/**"
+      - "!.github/**"
       - "docs/snippets/**"
-      - "website/content/docs/reference/cli.mdx"
-      - "website/content/docs/reference/compatibility.mdx"
-      - "website/content/docs/reference/configuration.mdx"
-      - "website/content/docs/reference/http.mdx"
-      - "website/content/docs/reference/python-api.mdx"
-      - "website/content/docs/reference/api/**"
-      - "website/content/docs/reference/schema.mdx"
-      - "website/content/docs/reference/troubleshooting.mdx"
-      - "website/content/docs/reference/masking.mdx"
-      - "website/content/docs/guides/integrations.mdx"
-      - "website/content/docs/guides/temporal.mdx"
-      - "website/content/docs/guides/production.mdx"
-      - "website/content/docs/getting-started/quickstart.mdx"
-      - "website/public/img/spend-cap.svg"
-      - "README.md"
-      - "PACKAGE.md"
-      - "SECURITY.md"
-      - "docs/guarantees.md"
-      - "website/content/docs/guides/telemetry.mdx"
-      - "examples/README.md"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
 
 # The jobs read the repository and write nothing: no status, comment, package or release.
 permissions:
@@ -88,8 +52,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -132,8 +98,10 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
           cache: pip
@@ -167,8 +135,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip

@@ -1,6 +1,6 @@
 # Keel
 
-Keel is a Python library that puts guardrails on the AI agent you already have. It wraps the model client and the tools, and adds spend caps, writes that happen once, permissions, approvals and a record of every run. No server and no account: runs are stored in a SQLite file. Beta (0.3.0): a minor release can still change the API, and [says how](https://hwennnn.github.io/keel/docs/reference/compatibility).
+Keel is a Python library that puts guardrails on the AI agent you already have. It wraps the model client and the tools, and adds spend caps, writes that happen once, permissions, approvals and a record of every run. No server and no account: runs are stored in a SQLite file. Beta (0.4.0): a minor release can still change the API, and [says how](https://hwennnn.github.io/keel/docs/reference/compatibility).
 
 [![CI](https://github.com/hwennnn/keel/actions/workflows/ci.yml/badge.svg)](https://github.com/hwennnn/keel/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/keel-runtime)](https://pypi.org/project/keel-runtime/) [![Python versions](https://img.shields.io/pypi/pyversions/keel-runtime)](https://pypi.org/project/keel-runtime/) [![License](https://img.shields.io/github/license/hwennnn/keel)](LICENSE)
 
@@ -11,10 +11,13 @@ Keel is a Python library that puts guardrails on the AI agent you already have. 
 ## Install
 
 ```bash
-pip install keel-runtime
+python3 -m venv .venv && source .venv/bin/activate
+python -m pip install keel-runtime
 ```
 
-Python 3.11 or newer. You install `keel-runtime` and import `keel`. Keep the `anthropic` or
+Python 3.11 or newer, on macOS or Linux: `python3 --version` says which you have. Windows is not tested yet. `No matching distribution found for keel-runtime` means that Python is too old, as the 3.9 that comes with Apple's command line tools is: install a newer one from [python.org](https://www.python.org/downloads/) and make the environment again with it, such as `python3.13 -m venv --clear .venv`.
+
+You install `keel-runtime` and import `keel`. Keep the `anthropic` or
 `openai` client you already have: Keel wraps it, and adds only `httpx`.
 
 Extras, for when you need them:
@@ -63,9 +66,9 @@ The cap is checked before each call; [Spend](https://hwennnn.github.io/keel/docs
 
 ## What Keel adds
 
-- **Spend caps and loop limits.** A model call that does not fit the run's cap, or the tenant's cap for all time or per day, is not sent, and a loop that repeats itself stops at a limit. [Spend](https://hwennnn.github.io/keel/docs/add-keel/spend)
+- **Spend caps and loop limits.** A model call that does not fit the run's cap, or the cap of its tenant (a customer you run the agent for) for all time or per day, is not sent, and a loop that repeats itself stops at a limit. [Spend](https://hwennnn.github.io/keel/docs/add-keel/spend)
 - **Writes that happen once.** Before a tool that writes runs again, Keel asks your `reconcile` function whether the write is already there, so a retry does not send the email twice. [Safe retries](https://hwennnn.github.io/keel/docs/add-keel/retries)
-- **Permissions in code.** Each tool names the system it touches, and an allow list per tenant (each customer you run the agent for) decides before the tool runs. A wrapped loop is checked only when you pass a `Policy` as `policy=`, or the operator sets `KEEL_TOOL_ALLOW` or `KEEL_POLICY`; with none of them every tool runs. [Permissions](https://hwennnn.github.io/keel/docs/add-keel/permissions)
+- **Permissions in code.** Each tool names the system it touches, and an allow list per tenant decides before the tool runs. A wrapped loop is checked only when you pass a `Policy` as `policy=`, or the operator sets `KEEL_TOOL_ALLOW` or `KEEL_POLICY`; with none of them every tool runs. [Permissions](https://hwennnn.github.io/keel/docs/add-keel/permissions)
 - **Approvals on the record.** A tool call waits until a person approves or denies it, and the decision holds only for the arguments they saw. [Approval](https://hwennnn.github.io/keel/docs/add-keel/approval)
 - **A record of every run.** Each model call, tool call, charge, approval and refused call is in a report and a dashboard. [The run record](https://hwennnn.github.io/keel/docs/add-keel/record)
 - **Your agent SDK.** The OpenAI Agents SDK, LangGraph and Pydantic AI run under the same guardrails, one adapter each, tested offline with fake models. [Integrations](https://hwennnn.github.io/keel/docs/guides/integrations)
@@ -75,11 +78,11 @@ Keel is for an agent that spends real money or writes to real systems, for more 
 
 ## Run the full example
 
-The example lives in the repository, so this is the one place you need a clone:
+The example lives in the repository, so this is the one place you need a clone. Run it in the environment from [Install](#install):
 
 ```bash
 git clone https://github.com/hwennnn/keel.git && cd keel
-pip install . && python -m examples.email_loop
+python -m pip install . && python -m examples.email_loop
 ```
 
 This runs an email agent three times and prints what Keel did each time. It is offline: scripted turns stand in for the model, and the mail server is local.
@@ -94,7 +97,7 @@ This runs an email agent three times and prints what Keel did each time. It is o
 
 ## Status and limits
 
-- Beta, version 0.3.0, Python only. A 0.x minor release can still change the API: see [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility).
+- Beta, version 0.4.0, Python only. A 0.x minor release can still change the API: see [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility).
 - No streaming: a streamed call is refused before anything is sent. That is `stream=True` and `messages.stream()` on `wrap_messages`, `stream=True` on `wrap_openai`, and the agent SDK adapters' stream methods.
 - A wrapped loop has no `when` rules (run a step only if a condition holds) and no check steps (a last step that reads the real system, so the run is done only if it passes). Both need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps), where Keel runs the steps.
 - A tool whose write cannot be read back can still write twice after a crash.

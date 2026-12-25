@@ -111,8 +111,13 @@ Wrap `fn` so each call in a run is a checkpointed step that replays instead of r
 Pin a run with `store` and `run_id`, or call inside `with wrap_messages(...)` /
 `with wrap_openai(...)`, which supplies the store, run id and call index. A raised
 exception is stored and re-raised on replay without calling `fn`, unless `retry=True`
-(the same index runs again) or a `Retry` policy applies. `encode` and `decode` turn a
-result into JSON and back.
+(the same index runs again) or a `Retry` policy applies.
+
+The result is stored as JSON, and every start gets it as it was stored, the one that ran
+`fn` too: a tuple is a list, a dict key is text and `1` is `"1"`. Of two keys that are
+one in JSON the last value stays: a warning is logged and the report has it. `encode`
+turns a result into JSON and `decode` makes the value every start gets from what was
+stored.
 
 `cost` (USD, or `(args, kwargs) -> float`) is reserved on the model-call ledger before
 `fn` runs, against the run's cap and `KEEL_ACCOUNT_CAP`; over either raises
@@ -164,7 +169,7 @@ crashed before its result was stored: that value becomes the result and `fn` is 
 
 `lease_seconds` is how long the step stays held after a worker dies in it, 30 by
 default: a second start inside that time raises `LeaseHeld`, and one after it runs the
-step. It is zero or more; the hold is renewed every third of it while `fn` runs.
+step. It is above 0; the hold is renewed every third of it while `fn` runs.
 
 Inside a `run()` tool step's function the tool needs no `store` or `run_id`: it
 takes the step's store, run, tenant, policy and credentials, and its key is the step's

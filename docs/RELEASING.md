@@ -9,7 +9,7 @@ decision to publish.
 The one-time setup is done: the repository is public, GitHub Pages is on, the
 name `keel-runtime` is ours on PyPI and its trusted publisher is registered.
 Those steps are marked "one time"; they stay here for a move or a new package.
-A normal release is steps 1 to 7 and step 12. `X.Y.Z` below is the version
+A normal release is steps 1 to 8 and step 11. `X.Y.Z` below is the version
 being released.
 
 The distribution name is `keel-runtime` (`keel` is taken on PyPI); the import
@@ -19,7 +19,26 @@ package and the command are `keel`.
 skipped unless the repository variable `PYPI_PUBLISH` is `true`. Without the
 variable a pushed tag only builds and checks the files. With it, the files
 are uploaded as soon as they pass: the `pypi` environment has no required
-reviewer (step 11), so no person approves the upload.
+reviewer (step 10), so no person approves the upload.
+
+**It publishes only a commit that is green.** Its first job,
+`checks`, stops the release unless all of this holds
+(`scripts/release_check.py`):
+
+- the tag names the version in `pyproject.toml`, and the first heading of
+  `CHANGELOG.md` is that version with the day the tag was made (the tagger's
+  day or the day in UTC). An "Unreleased" heading above it stops the release;
+- the commit is on `main`;
+- `ci`, `lowest` and `upgrade` each ran on the tagged commit and are green.
+  Each has a path filter, so a push can leave one out. That stops the release
+  too: an empty list of runs does not say why it is empty. Step 11 says how to
+  run it by hand;
+- `pages` and `docs` are green if they ran on that commit. When their path
+  filters left them out, nothing they read changed.
+
+A rerun that went green counts, not the red attempt before it. A run that has
+not ended is waited for, 30 minutes at most, and then the release stops. An
+error from GitHub's API stops it as well.
 
 ## Before the tag
 
@@ -32,13 +51,13 @@ Check each row:
 
 | File | What it must say |
 | --- | --- |
-| `CHANGELOG.md`, the first heading | `## X.Y.Z - YYYY-MM-DD`, the tag date |
+| `CHANGELOG.md`, the first heading | `## X.Y.Z - YYYY-MM-DD`, the tag date, in place of `## Unreleased`; the release workflow compares it with the tag. A released part does not change again |
 | `pyproject.toml` and `src/keel/__init__.py` | the version; the packaging test compares the two, and holds the version itself too |
 | `README.md` and `PACKAGE.md`, the intro and "Status and limits"; `website/content/docs/index.mdx`, `getting-started/quickstart.mdx`, `why-keel.mdx` and `project/index.mdx` | the version and how mature Keel is |
 | `SECURITY.md`, "Supported versions" | the newest minor |
 | `PACKAGE.md` and `README.md`, "Install" | `pip install keel-runtime`, and `pip install "keel-runtime[serve]"` for an extra |
 | `README.md`, the badges | CI, `img.shields.io/pypi/v/keel-runtime`, `/pypi/pyversions/keel-runtime` and `/github/license/hwennnn/keel` |
-| `website/app/(home)/page.tsx`, `installCommand` | `pip install keel-runtime` |
+| `website/app/(home)/page.tsx`, `installCommand` | `python3 -m pip install keel-runtime` |
 | `website/content/docs/getting-started/quickstart.mdx`, "Install" | `pip install keel-runtime`; it keeps the `git clone`, which holds the example |
 | `website/content/docs/guides/production.mdx` | `pip install "keel-runtime[postgres]"` and `"keel-runtime[serve]"` |
 | `website/content/docs/guides/dashboard.mdx` and `getting-started/quickstart.mdx`, the dashboard | `pip install "keel-runtime[serve]"` |
@@ -79,7 +98,7 @@ Then check the diff against
 which is what users were promised:
 
 - a patch release breaks nothing public;
-- every breaking change is under "Changed", with what to do;
+- every breaking change is marked **Breaking** in the changelog, and the upgrade guide says what to do;
 - a public Python name that is gone raised `DeprecationWarning` in a minor
   release before this one;
 - the page's table of dependency versions matches `pyproject.toml` (a test
@@ -158,10 +177,9 @@ cd website && npm ci && npm run build
 
 ### 6. Search for names that must stay private
 
-A name that must not be public, such as a customer's or a partner's, must
-not be in the release. Do not write the name in a file, a commit message or
-a pull request while you check. Put it in a shell variable for the session
-only:
+A name that must not be public must not be in the release. Do not write the
+name in a file, a commit message or a pull request while you check. Put it in
+a shell variable for the session only:
 
 ```bash
 read -r -s NAME        # type the name; nothing is echoed or saved in history
@@ -172,8 +190,7 @@ git branch -a --list "*$NAME*" -i                      # branch names
 unset NAME
 ```
 
-Every command must print nothing. The owner checks issues, pull requests
-and their comments in step 8.
+Every command must print nothing. Step 8 checks the pull request itself.
 
 Scan the release commit for secrets too. Test fixtures build fake keys from
 pieces, so a hit is a real finding until shown otherwise:
@@ -189,45 +206,22 @@ at the first one that fails.
 
 ### 7. CI is green on the release commit
 
-The release commit needs one green `ci` run (all three jobs: `lint`, the four
-`test` versions and `adapters`) and one green `docs` run before it is
-tagged. If Actions cannot run, for example because of a billing block on a
-private repository, merge on full local verification (step 3) and say so in
-the pull request. Do not rebase a green pull request to "refresh" it: a
-rebase runs everything again.
+The release commit changes the version, code and pages, so it has a `ci` run
+(all three jobs: `lint`, the four `test` versions and `adapters`), and a
+`lowest`, an `upgrade`, a `pages` and a `docs` run. All five must be green
+before it is tagged. The release workflow checks this again. If Actions cannot
+run at all, no tag can publish: verify everything locally (step 3), say so in
+the pull request, and upload by hand (step 11, item 3). Do not rebase a green
+pull request to "refresh" it: a rebase runs everything again.
 
-### 8. Remove private names from GitHub
+### 8. Read the pull request as a stranger
 
-One time, done. This step is for a repository that is still private. Do it before the repository is made public. A public
-repository shows its whole history, its issues and its pull requests.
+A pull request cannot be deleted. Its title, text, comments and branch name stay
+public after the merge, and so does the edit history. Look for private names, local
+paths, tokens and links that only you can open, in the pull request and in the
+release notes you are about to publish.
 
-1. Issues. Search the issue titles, bodies and comments, open and closed,
-   for the name. Delete each issue that has it. An edit is
-   not enough: the edit history stays visible to anyone who can read the
-   issue.
-2. Pull requests. Search titles, bodies, comments and review comments the
-   same way. A pull request cannot be deleted, and its head branch name
-   stays on its page after the branch is gone. Only GitHub support can
-   remove one.
-3. Branches. Delete every remote and local branch whose name has the name
-   in it.
-4. History. Run the commands in step 6 again on a fresh clone. If a commit
-   message on `main` has the name, choose one of these:
-   - rewrite `main` from that commit on. This is a force-push, and every
-     open branch has to be rebased onto the new history;
-   - publish from a new repository with the history squashed. This also
-     settles the pull request and issue pages, because they do not come
-     along.
-
-### 9. Tidy the repository
-
-One time, done.
-
-A new public repository started from one squashed commit has nothing to tidy: keep
-the old one private and skip this step. Otherwise close the open pull requests that
-are not Keel work, and delete merged and stale branches.
-
-### 10. Make the repository public and turn on the docs site
+### 9. Make the repository public and turn on the docs site
 
 One time, done (items 1 to 4). After
 each push that changes the site, do items 5 and 6.
@@ -246,10 +240,10 @@ each push that changes the site, do items 5 and 6.
    - the `Homepage`, `Issues` and `Changelog` URLs in `pyproject.toml`.
 7. Set the repository description, the homepage (the docs URL) and topics.
 
-Do this before the upload in step 12. PyPI shows these links, and the long
+Do this before the upload in step 11. PyPI shows these links, and the long
 description of an uploaded version cannot be changed.
 
-### 11. Set up trusted publishing and take the name
+### 10. Set up trusted publishing and take the name
 
 The release workflow publishes with PyPI trusted publishing: PyPI trusts one
 repository, one workflow file and one environment, and GitHub gives the job
@@ -284,13 +278,20 @@ One time, done: the name is taken and the publisher is registered (items 1 to
    | Environment name | `pypi` |
 
    A pending publisher does not hold the name. The first successful upload
-   does: until then anyone can register `keel-runtime`. Do steps 12.1 to
-   12.3 soon after this one.
+   does: until then anyone can register `keel-runtime`. Do steps 11.1 to
+   11.3 soon after this one.
 4. In the GitHub repository, Settings, Environments: create an environment
    named `pypi`, and under **Deployment branches and tags** allow only tags
    matching `v*`. It has no required reviewer, so the `publish` job does not
    wait for anyone. To have a person approve each upload, add one under
-   **Required reviewers**, and say so here and in `release.yml`.
+   **Required reviewers**, and say so here and in `release.yml`. To see the limit:
+
+   ```bash
+   gh api repos/hwennnn/keel/environments/pypi --jq .deployment_branch_policy
+   ```
+
+   `null` means every branch and tag may use the environment: set the limit
+   before the next tag.
 5. Settings, Secrets and variables, Actions, Variables: add the repository
    variable `PYPI_PUBLISH` with the value `true`. Without it the `publish`
    job is skipped.
@@ -298,19 +299,30 @@ One time, done: the name is taken and the publisher is registered (items 1 to
 Step 5 comes last: an environment GitHub creates by itself allows every
 branch and tag.
 
-### 12. Tag and check
+### 11. Tag and check
 
-1. Merge the release commit. Wait for its `ci` and `docs` runs to go
-   green. This is the last check a person makes: the tag in item 2 publishes.
-2. Tag that commit and push the tag. The tag must be `v` and the version
-   in `pyproject.toml`, or the workflow stops:
+1. Merge the release commit. Wait for its runs to go green (step 7). This is
+   the last check a person makes: the tag in item 2 publishes.
+2. Tag that commit and push the tag, on the day the changelog names:
 
    ```bash
    git tag -a vX.Y.Z -m "keel-runtime X.Y.Z" <commit>
    git push origin vX.Y.Z
    ```
 
-3. The `release` workflow builds the sdist and the wheel, runs
+   When the `checks` job stops the release, nothing was uploaded and the tag
+   can stay. If a run was red, rerun it (`gh run rerun <run id> --failed`). If
+   one is missing, start it on the tag:
+
+   ```bash
+   gh workflow run upgrade.yml --ref vX.Y.Z      # or ci.yml, lowest.yml
+   ```
+
+   Once it is green, choose "Re-run failed jobs" on the `release` run. If the
+   version, the changelog or the code was wrong, delete the tag
+   (`git push --delete origin vX.Y.Z`), fix it on `main` and tag the new commit.
+
+3. The `release` workflow then builds the sdist and the wheel, runs
    `twine check --strict` and the packaging tests on them, and keeps them
    as the run's `dist` artifact. Its `publish` job then uploads the same
    files to PyPI, without waiting for anyone. Watch the run to its end.

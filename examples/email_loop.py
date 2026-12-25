@@ -12,7 +12,7 @@ Everything is offline: ``FakeMessages`` plays back scripted turns as an Anthropi
 client would, and the CRM, search and mail server are mocks. Swap it for
 ``anthropic.Anthropic()`` to use a real model. Run it from the repository root:
 
-    python -m examples.email_loop             # four short runs, store deleted after
+    python -m examples.email_loop             # three short runs, store not kept
     python -m examples.email_loop --dir PATH  # keep the store for keel runs report
 """
 

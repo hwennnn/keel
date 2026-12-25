@@ -220,6 +220,31 @@ def test_pydantic_ai_charges_each_request(
     assert len(sent) == len(_charged(store, "p")) == requests
 
 
+@pytest.mark.usefixtures("_no_backoff")
+def test_a_request_pydantic_ai_refuses_itself_is_not_charged(tmp_path: Path) -> None:
+    pydantic_ai = pytest.importorskip("pydantic_ai")
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    from keel.integrations.pydantic_ai import guarded_model, guarded_tool
+
+    def send(to: str) -> str:
+        return "sent"
+
+    sent: list[Any] = []
+    provider = OpenAIProvider(openai_client=_client("async_openai", sent))
+    store = empty_store(tmp_path / "k.sqlite")
+    # Chat Completions takes tools for this model only with its reasoning off, and Pydantic AI
+    # says so before it sends anything.
+    inner = OpenAIChatModel("gpt-6-luna", provider=provider)
+    with guarded_model(inner, store=store, run_id="p", spend_cap=5.0) as model:
+        agent = pydantic_ai.Agent(model, tools=[guarded_tool(send, system="mail")])
+        with pytest.raises(pydantic_ai.ModelRequestRejectedError):
+            asyncio.run(agent.run("hi"))
+    assert sent == []
+    assert _charged(store, "p") == []
+
+
 def _langchain_model(kind: str, sent: list[Any], options: dict[str, int]) -> Any:
     """A LangChain chat model that sends through a counted transport: the provider package's
     own (``ChatOpenAI``, ``ChatAnthropic``), or a model of the same shape, which holds an
@@ -3030,6 +3055,24 @@ def test_openai_reads_only_its_own_key_and_host() -> None:
     assert _base_url(provider_client(env=hosted)).startswith("https://openai.example/v1")
 
 
+def test_an_unknown_provider_name_is_refused() -> None:
+    """A misspelt name was passed over, and the prompt went to Anthropic."""
+
+    keys = {"ANTHROPIC_API_KEY": "sk-ant", "OPENAI_API_KEY": "sk-oa"}
+    for more in (keys, {"OPENAI_API_KEY": "sk-oa"}, {}):
+        with pytest.raises(ValueError, match="KEEL_PROVIDER is 'opnai'") as caught:
+            provider_client(env=_env(KEEL_PROVIDER="opnai", **more))
+        assert "anthropic, openai, gemini or anthropic-compatible" in str(caught.value)
+    # A policy reads the same setting as a list of the providers it allows.
+    both = _env(KEEL_PROVIDER="openai, anthropic", ANTHROPIC_API_KEY="sk-ant")
+    assert provider_client(env=both).provider == "anthropic"
+    # A base URL of its own says where the call goes, whatever the provider is called there.
+    named = _env(
+        KEEL_PROVIDER="groq", KEEL_API_KEY="k", KEEL_BASE_URL="http://h/v1", KEEL_MODEL="m"
+    )
+    assert _base_url(provider_client(env=named)).startswith("http://h/v1")
+
+
 def test_a_compatible_endpoint_needs_a_key_and_a_model() -> None:
     with pytest.raises(MissingProviderConfig) as caught:
         provider_client(env=_env(KEEL_PROVIDER="gemini", KEEL_API_KEY="k"))
@@ -3037,6 +3080,10 @@ def test_a_compatible_endpoint_needs_a_key_and_a_model() -> None:
     with pytest.raises(MissingProviderConfig) as nothing:
         provider_client(env=_env())
     assert nothing.value.missing == ["KEEL_API_KEY", "KEEL_BASE_URL", "KEEL_MODEL"]
+    # Someone who has set nothing most likely has one of these two keys.
+    said = str(nothing.value)
+    assert said.index("ANTHROPIC_API_KEY or OPENAI_API_KEY") < said.index("KEEL_API_KEY")
+    assert "OPENAI_API_KEY" not in str(caught.value)
 
     gemini = provider_client(env=_env(KEEL_PROVIDER="gemini", KEEL_API_KEY="k", KEEL_MODEL="g"))
     assert _base_url(gemini).startswith(keel.llm.provider.COMPATIBLE_BASES["gemini"])

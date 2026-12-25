@@ -60,7 +60,7 @@ def quick_busy(monkeypatch: pytest.MonkeyPatch) -> None:
     real = SqliteConnection.execute
 
     def execute(self: SqliteConnection, sql: str, params: Any = ()) -> Any:
-        for slow in ("busy_timeout = 5000", "busy_timeout = 30000"):
+        for slow in ("busy_timeout = 5000", "busy_timeout = 30000", "busy_timeout = 1000"):
             sql = sql.replace(slow, "busy_timeout = 50")
         return real(self, sql, params)
 
@@ -74,12 +74,12 @@ def test_a_write_waits_out_a_lock_longer_than_sqlites_busy_wait(
     path = str(tmp_path / "store.sqlite")
     with Store(path, policy=None) as store:
         reader = _OutsideReader(path)
+        began = time.monotonic()
         timer = reader.release_after(0.6)
         try:
-            began = time.monotonic()
             with store.transaction() as conn:
                 conn.execute(_INSERT)
-            assert time.monotonic() - began >= 0.3
+            assert time.monotonic() - began >= 0.6
         finally:
             timer.join()
         assert store.fetchone("SELECT COUNT(*) AS n FROM spend")["n"] == 1
@@ -145,6 +145,155 @@ def _raises(error: BaseException) -> Any:
         raise error
 
     return call
+
+
+@pytest.mark.parametrize("when", ["before it opens the store", "inside its model step"])
+def test_a_run_gives_up_on_a_locked_file_within_a_short_store_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """Each open of a store waited 30 seconds and each write 5, whatever the setting said, so
+    a run took over a minute to say that the file was locked."""
+
+    monkeypatch.setenv(STORE_WAIT_ENV, "0")
+    path = str(tmp_path / "store.sqlite")
+    Store(path, policy=None).close()
+    asked: list[int] = []
+    # Every wait SQLite is told to make, and none of them made.
+    real = SqliteConnection.execute
+
+    def execute(self: SqliteConnection, sql: str, params: Any = ()) -> Any:
+        head, sep, wait = sql.partition("PRAGMA busy_timeout = ")
+        if sep:
+            asked.append(int(wait))
+            sql = f"{head}{sep}0"
+        return real(self, sql, params)
+
+    monkeypatch.setattr(SqliteConnection, "execute", execute)
+    other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+
+    def reply(step: Step) -> str:
+        other.execute("BEGIN IMMEDIATE")
+        return "x"
+
+    if when == "before it opens the store":
+        other.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(StoreUnavailable, match="stayed locked"):
+            # A paid reply is waited for as long as the step's lease, so that is short here.
+            run(
+                name="t",
+                goal="g",
+                steps=(Step("a"),),
+                model=reply,
+                store=path,
+                run_id="r",
+                lease_seconds=1.0,
+            )
+    finally:
+        other.close()
+    assert asked and max(asked) <= 1000
+
+
+def _full_disk(monkeypatch: pytest.MonkeyPatch, full: list[bool]) -> None:
+    """While ``full`` holds an item, no store file can grow by a page."""
+
+    real = SqliteConnection.execute
+
+    def execute(self: SqliteConnection, sql: str, params: Any = ()) -> Any:
+        pages = self._raw.execute("PRAGMA page_count").fetchone()[0] if full else 2**31 - 2
+        self._raw.execute(f"PRAGMA max_page_count = {pages}")
+        return real(self, sql, params)
+
+    monkeypatch.setattr(SqliteConnection, "execute", execute)
+
+
+def test_a_full_disk_is_a_store_error_and_the_tool_is_not_called_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SQLite's own error came out, and a step with a retry called its tool once more for each
+    try: no try could store the result."""
+
+    path = str(tmp_path / "store.sqlite")
+    full: list[bool] = []
+    calls: list[str] = []
+    _full_disk(monkeypatch, full)
+
+    def fetch() -> str:
+        calls.append("fetch")
+        if len(calls) == 1:
+            full.append(True)
+        return "x" * 100_000
+
+    def start() -> Any:
+        return run(
+            name="t",
+            goal="g",
+            steps=(Step("fetch", tool="fetch", system="web", access="read", retry=Retry(3)),),
+            tools=(Tool("fetch", fetch),),
+            tool_allow={"web"},
+            store=path,
+            run_id="r",
+        )
+
+    with pytest.raises(StoreUnavailable) as raised:
+        start()
+    assert calls == ["fetch"]
+    said = str(raised.value)
+    assert f"store {path} cannot be written: the disk is full" in said and "Free some" in said
+    # Code that caught the driver's error, or read its code, still does.
+    assert isinstance(raised.value, sqlite3.OperationalError)
+    assert raised.value.sqlite_errorcode == sqlite3.SQLITE_FULL
+    full.clear()
+    assert start().status == "done"
+
+
+def test_a_paid_reply_a_full_disk_refuses_is_charged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(tmp_path / "store.sqlite")
+    full: list[bool] = []
+    _full_disk(monkeypatch, full)
+
+    def reply(step: Step) -> str:
+        full.append(True)
+        return "x" * 100_000
+
+    with pytest.raises(StoreUnavailable, match="the disk is full"):
+        run(
+            name="t",
+            goal="g",
+            steps=(Step("a"),),
+            model=reply,
+            store=path,
+            run_id="r",
+            call_cost=0.05,
+            spend_cap=1.0,
+        )
+    assert run_status(path, "r").settled_usd == pytest.approx(0.05)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a read-only file")
+def test_a_store_that_cannot_be_written_is_a_store_error_that_names_it(tmp_path: Path) -> None:
+    folder = tmp_path / "kept"
+    folder.mkdir()
+    path = folder / "store.sqlite"
+    Store(str(path), policy=None).close()
+
+    def start(store: Path) -> None:
+        given = {"steps": (Step("a"),), "model": lambda step: "x", "run_id": "r"}
+        run(name="t", goal="g", store=str(store), **given)
+
+    path.chmod(0o400)
+    folder.chmod(0o500)
+    try:
+        with pytest.raises(StoreUnavailable, match="read-only for this user") as raised:
+            start(path)
+        assert str(path) in str(raised.value) and "Give this user write access" in str(raised.value)
+        with pytest.raises(StoreUnavailable, match="cannot be opened") as raised:
+            start(folder / "new.sqlite")
+        assert "new.sqlite" in str(raised.value)
+    finally:
+        folder.chmod(0o700)
 
 
 @pytest.mark.parametrize("raw", ["-1", "nan", "soon"])

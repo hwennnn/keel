@@ -4,6 +4,78 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.4.0 - 2026-12-25
+
+Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.
+
+The store does not change: catalog 19, no new table, nothing to migrate, and 0.3.0 continues a store 0.4.0 wrote. [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade#from-03-to-04) says what to check first.
+
+What matters most:
+
+- **A tool's result is the same on the first start as after a crash.** Results are stored as JSON, so a tuple is a list and a number used as a dict key is text. The start that ran the tool got the Python value, and a later one the stored form. If a tool of yours returns such a value, read the two lines on `prior` and on a tool's result below.
+- **`lease_seconds=0` is refused.** A tool or a paid model call whose process died under it was held for good.
+- **A SQLite store can be read after its writer was killed in a commit.** Every read failed until a run was started on the store.
+- **Every cost is on its own line in the report.** A `durable_tool` called between two starts of a run, and a charged tool call that failed in a loop, were missing or on another step's line. The totals were right.
+- **You can tell a pruned run from one that never ran:** `run_status(store, run_id).pruned_at`.
+
+### Breaking changes
+
+- **Breaking.** `provider_client()` raises `ValueError` for a `KEEL_PROVIDER` it does not know, and names the four it knows. A misspelt name was passed over, and with `ANTHROPIC_API_KEY` set the prompt went to Anthropic. A comma-separated list that names `anthropic` still works, and so does a name of your own beside `KEEL_BASE_URL` when `ANTHROPIC_API_KEY` is not set.
+- **Breaking.** `POST /runs/<id>/approve` and `deny`, and `POST /holds/<id>/release`, answer `400` `unknown field` for a field they do not take, as the other run routes do since 0.3.0. A misspelt `note` was dropped.
+- **Breaking.** A tool reads the same `prior` on the first start as after a crash: the stored JSON form, in which a tuple is a list and a number used as a key is text. The first start gave it the live Python values. What a tool changes in `prior` no longer reaches the next step.
+- **Breaking.** A tool's result is what the store gives back from the first start on, not only on a replay. Results are stored as JSON, so a tuple is a list and a dict key is text (`1` is `"1"`) for the start that ran the tool too. That start got the Python value, and a later one the stored form, so code could pass on its first start and fail after a restart. This holds for a tool step's output (`prior`, `RunResult.outputs`) and for what a `durable_tool` and a `guarded_tool` return. With `encode` and `decode`, every start gets `decode` of what was stored; with `encode` alone, what was stored.
+- **Breaking.** `signal` refuses a payload with two dict keys that are one in JSON, such as `1` and `"1"`, with a `ToolResultError` that names the key. One of the two values was lost without a word.
+- **Breaking.** `lease_seconds=0` raises `ValueError` in `run()`, `App`, `durable_tool`, `guarded_tool`, `guarded_model` and the `wrap` functions: a lease is above 0, as `keel runs` already asked. With 0, a tool or a paid model call whose process died in it was held for good, and every later start raised `LeaseHeld`. In `run()`, `App`, `wrap` and `wrap_model` a negative or infinite lease is refused too, and everywhere one above a year (31,536,000 seconds). A run that an earlier version left held this way stays held: [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade#runs-held-by-lease_seconds0) says what to do.
+
+### Added
+
+- A tool whose result has two dict keys that are one in JSON logs a warning that names the key, and the report has it on the call. The last value stays, as before, and the call is stored and charged.
+- `run_status(store, run_id).pruned_at` says when `keel runs prune` removed a run, and is `None` for a run the store never held. `UnknownRun` has the same `pruned_at`, and `keel runs show`, `report`, `approve` and `deny`, the `404` of `keel serve` and the run page all say that the run was pruned and when.
+
+### Changed
+
+- A SQLite store on a full disk, or one this user may not open or write, raises `StoreUnavailable`, which names the file and says what to do. It raised SQLite's own `OperationalError`; the new error is one too, so code that caught that still does. As with a locked store, a step with a `Retry` does not call its tool again in the same start, and a wrapped block stops. The tool was called once more for each try, though no try could store the result.
+- `keel serve` refuses a `KEEL_DRAIN_SECONDS`, `KEEL_ACCOUNT_CAP` or `KEEL_STORE_WAIT_SECONDS` it cannot read, in one line and before it listens. `keel temporal worker` does so for `KEEL_DRAIN_SECONDS`. A bad value failed every run, or the drain on SIGTERM with a traceback.
+- `keel temporal worker` says in one line that the Temporal server cannot be reached. It ended in a traceback.
+- `keel traces` takes `--schema`, so it reads a run in a named Postgres schema.
+- `keel runs health` says `it never ran on this store` when tick never ran. It said `nothing ran it for over 10 min`.
+- With no provider key set, the error names `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` first. It named `KEEL_API_KEY`, `KEEL_BASE_URL` and `KEEL_MODEL` only.
+- A Postgres role that cannot use the store's schema is told to run `keel migrate` and `keel grants --apply`. A `keel` command printed the server's `no schema has been selected to create in`.
+- The package no longer claims every operating system. Its classifiers name macOS and Linux, where it is tested. Windows is not tested yet, and the README, the PyPI page and the compatibility page say so.
+
+### Fixed
+
+- A SQLite store whose writer was killed in a commit can be read. `run_status`, `run_report`, `recording`, `due_waits`, the `keel` commands that read and `keel serve` all raised `attempt to write a readonly database` until a run was started on the store. The first read now lets SQLite undo the half-written commit, and leaves a process that is still writing alone. A user who may not write the file, its folder or the journal gets `StoreUnavailable`, which says what to do. [Back up and restore](https://hwennnn.github.io/keel/docs/guides/production#back-up-and-restore) says which files belong together.
+- `KEEL_STORE_WAIT_SECONDS` also bounds the wait for a locked SQLite file when a store is opened. Each open waited 30 seconds, whatever the setting, so a run with a wait of 1 took over a minute to give up. One try still waits up to a second for the lock, and the reply of a paid model call is waited for as long as the step's lease.
+- A request that Pydantic AI refuses before it sends it is not charged. It was charged at its estimate.
+- `GET /health` answers `200` for a store the first run has yet to create when `KEEL_POLICY` or `KEEL_ROLE` is set. It answered `503`, though only an `App` with a `policy` leaves the store to `keel migrate`.
+- The dashboard's run list fits a phone screen: up to 600 px wide each run is a block with its whole id, and above that the table scrolls inside its card. The page was wider than the window.
+- The run page and the report no longer say `The run goes on after a resume` for a paused run that was cancelled or is done.
+- A note, a pause reason or a refusal that ends in a full stop is shown with one, on the run page and in the report. It got a second.
+- `python -m examples.integrations.langgraph_email --dir PATH` can be run again in a folder it finished in. It ended in a `ValueError` traceback.
+- `python -m examples.research_agent --live` without a key says which to set, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, and exits 2. It ended in a traceback that named `KEEL_API_KEY`.
+- A Temporal attempt whose worker stood still for longer than the lease (a laptop asleep, a machine with no time for it, one slow read of the store) no longer fails as `LeaseLost` when its lease is fine. It took the time that passed for a lost lease, so a good attempt was tried again, and a workflow with one try failed. An attempt now fails only once the store has read no lease for `lease_seconds` plus 5 seconds, or has left one look at the lease unanswered for 5 minutes.
+- On Postgres a `lease_seconds` above 24.8 days works. It raised `invalid value for parameter "lock_timeout"`.
+- The report, the run page and `keel traces` list a wrapped loop's `retry=True` tool call that was charged and failed, with its cost and no outcome. The steps added up to less than the run had spent. The run's total was right.
+- `run_report`, `keel runs report` and `keel runs show` say that the run is not there for a Postgres database with no Keel tables. They raised `InFailedSqlTransaction`.
+- `approve` and `deny` with a `schema=` that has no Keel tables raise `UnknownStore` and create nothing. They created Keel's tables in that schema and then refused.
+- A provider key that a tool used as a dict key is masked in the report, on the pages and in every command, as it is when it is a value.
+- `keel.testing.fake_clock` keeps going forward when the machine's own clock is set back.
+- A `durable_tool` your code calls between two starts of a `run()` has its own line in the report, on the run page and in `keel traces`, with its cost, result and status. Its cost was shown on the step that ran next, and a free or failed call was not shown at all. The totals were right and stay the same. It is read from what is stored already, so a run an earlier release stored reads right too.
+- The Approvals table of the run page shows the latest decision on an approval that was asked again. It showed the first.
+
+### Documentation
+
+- The README, the PyPI page and the quickstart install Keel into a virtual environment, and say what pip prints when Python is older than 3.11: `No matching distribution found for keel-runtime`. On a Mac with only its own Python, `pip install keel-runtime` failed with `command not found: pip`. Troubleshooting has a section on installing, and the landing page's command starts with `python3 -m pip`.
+- The tutorial pages say what a run and a tenant are where the words first appear, and the approval page names every field an HTTP decision needs: `step`, `by` and `request`.
+- The reference pages add what was missing: the exit codes of `keel`, the `--json` failure body, the status codes `411` and `501`, `WrapError` under `422`, the ranges of `--workers` and `--lease-seconds`, and that `KEEL_ROLE` and `KEEL_MIGRATE` are read by `Policy.from_env()` only.
+- The guides are corrected in five places. A `run()` or `App` with `policy=` creates no store, and without it the first start creates a SQLite store even with `KEEL_POLICY` set. The migrator role can also prune, and nothing in the database stops it. What refuses a role early is `keel migrate --role` and the `role` of a `policy=`, not `KEEL_ROLE`. `ChatOpenAI` with tools calls the Responses API for a `gpt-6` model. Under Temporal's `TracingInterceptor`, `RunWorkflow` sits beside the activities in the trace.
+- Run in production says how many Postgres connections a run opens, and Configuration says when two Postgres URLs count as one database.
+- The commands in `examples/README.md` can be pasted into zsh. Four ended in a `# comment`, which zsh passes to the command: `unrecognized arguments`.
+- The docs site has a not-found page with the menu, the search and a link back to the docs. Link previews carry Keel's colour and logo, and each page's preview names its own address. A link to a step of the upgrade guide lands on that step.
+- The repository has a support page, `SUPPORT.md`, and a form for questions. `SECURITY.md` links the private report form and says there is one maintainer and no promised response time.
+- For contributors: `scripts/gate.sh` works with the bash that macOS ships, a change to pages only runs the short `pages` workflow in place of the whole suite, every action is pinned to a commit, and a release is published only from a commit on `main` whose own test runs are green.
+
 ## 0.3.0 - 2026-12-24
 
 Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.

@@ -2766,18 +2766,25 @@ def test_a_ledger_that_names_the_store_another_way_is_the_same_database(
     """``Policy(ledger=)`` may name the store itself, by a relative path or through a link.
     The reply and its charge then go in one transaction, on one connection."""
 
-    monkeypatch.setenv("KEEL_STORE_WAIT_SECONDS", "2")
+    # A second connection would wait for the first one's lock this long.
+    monkeypatch.setenv("KEEL_STORE_WAIT_SECONDS", "40")
     monkeypatch.chdir(tmp_path)
     store = empty_store(tmp_path / "one.sqlite")
     spend = "one.sqlite"
     if named == "link":
         (tmp_path / "link.sqlite").symlink_to(store)
         spend = str(tmp_path / "link.sqlite")
+    # What puts the reply in the store on its own, when the ledger is another database.
+    puts: list[object] = []
+    put = store_layers._put
+    monkeypatch.setattr(
+        store_layers, "_put", lambda db, write: puts.append(db.path) or put(db, write)
+    )
     client, calls = _client("messages")
     began = time.monotonic()
     assert _text(_turn("messages", client, store, "r1", ledger=spend)) == "done"
-    assert time.monotonic() - began < 1.5
-    assert calls == [1]
+    assert time.monotonic() - began < 20
+    assert (calls, puts) == ([1], [])
     assert _rows(store, "r1", "status", "late_billed") == [("settled", False)]
 
 
@@ -2999,7 +3006,7 @@ def test_a_ledger_on_another_local_name_of_the_server_takes_the_two_database_pat
     if swapped is None:
         pytest.skip("the test server is not on localhost or 127.0.0.1")
     spend = urlunsplit(parts._replace(netloc=parts.netloc.replace(parts.hostname, swapped, 1)))
-    monkeypatch.setenv("KEEL_STORE_WAIT_SECONDS", "2")
+    monkeypatch.setenv("KEEL_STORE_WAIT_SECONDS", "40")
     puts: list[str] = []
     put = store_layers._put
     monkeypatch.setattr(
@@ -3008,7 +3015,7 @@ def test_a_ledger_on_another_local_name_of_the_server_takes_the_two_database_pat
     client, calls = _client("messages")
     began = time.monotonic()
     assert _text(_turn("messages", client, store, run_id, ledger=spend)) == "done"
-    assert time.monotonic() - began < 1.5
+    assert time.monotonic() - began < 20
     assert (calls, puts) == ([1], [store])
     assert _rows(spend, run_id, "status", "late_billed") == [("settled", False)]
     # A second turn replays the stored reply and calls nothing.

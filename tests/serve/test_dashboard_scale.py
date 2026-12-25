@@ -2,7 +2,6 @@
 
 import re
 import sqlite3
-import time
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import replace
@@ -16,7 +15,7 @@ from keel import RunSuspended, Step, list_runs, run
 from keel.ops.overview import detail, scan, search
 from keel.ops.pause import pause_run
 from keel.serve.page import LIST_LIMIT, overview_lines
-from keel.store.readonly import open_readonly
+from keel.store.readonly import ReadStore, open_readonly
 from keel.testing import fake_clock
 
 # More than the 2,000 runs the overview read before 0.2.0.
@@ -118,11 +117,10 @@ def big(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[str, str, da
                 yield base, store, noon
 
 
-def _get(base: str, path: str) -> tuple[str, float]:
-    began = time.monotonic()
+def _get(base: str, path: str) -> str:
     status, raw, _reply = _exchange(base + path, timeout=60)
     assert status == 200, (path, status)
-    return raw.decode(), time.monotonic() - began
+    return raw.decode()
 
 
 def _tile(page: str, status: str) -> int:
@@ -135,7 +133,7 @@ def test_the_overview_counts_every_run_and_lists_every_waiting_approval(
     big: tuple[str, str, datetime],
 ) -> None:
     base, store, _noon = big
-    page, _took = _get(base, "/")
+    page = _get(base, "/")
     assert f"{RUNS} runs in this store" in page
     assert "reading the" not in page
     waiting = [line["run_id"] for line in list_runs(store) if line["status"] == "waiting"]
@@ -177,18 +175,18 @@ def test_the_run_list_starts_at_the_newest_run_and_pages_to_the_oldest(
     big: tuple[str, str, datetime],
 ) -> None:
     base, _store, _noon = big
-    first, _took = _get(base, "/ui/runs")
+    first = _get(base, "/ui/runs")
     assert f"showing 1–{LIST_LIMIT} of {RUNS} runs" in first
     assert "reading the" not in first
     seen: list[str] = []
     for offset in (0, LIST_LIMIT, RUNS - LIST_LIMIT):
-        page, _took = _get(base, f"/ui/runs?offset={offset}")
+        page = _get(base, f"/ui/runs?offset={offset}")
         seen.extend(re.findall(r"href='/ui/runs/(m\d{5})'", page))
     # Today's runs come first, the newest of all on the first page.
     assert seen[0] == NEWEST
     assert all(int(run_id[1:]) >= RUNS - 600 for run_id in seen[: 2 * LIST_LIMIT])
     assert "m00000" in seen
-    last, _took = _get(base, f"/ui/runs?offset={RUNS - LIST_LIMIT}")
+    last = _get(base, f"/ui/runs?offset={RUNS - LIST_LIMIT}")
     assert ">Next<" not in last and ">Previous<" in last
 
 
@@ -196,15 +194,15 @@ def test_the_run_list_finds_the_newest_run_by_id_and_filters_the_whole_store(
     big: tuple[str, str, datetime],
 ) -> None:
     base, _store, _noon = big
-    page, _took = _get(base, f"/ui/runs?q={NEWEST}")
+    page = _get(base, f"/ui/runs?q={NEWEST}")
     assert f"/ui/runs/{NEWEST}'" in page and "No run matches" not in page
     assert "showing 1–1 of 1 matching runs" in page
-    waiting, _took = _get(base, "/ui/runs?status=waiting&offset=50")
+    waiting = _get(base, "/ui/runs?status=waiting&offset=50")
     assert f"showing 51–{len(ASKED)} of {len(ASKED)} matching runs" in waiting
-    tenant, _took = _get(base, "/ui/runs?tenant=acme")
+    tenant = _get(base, "/ui/runs?tenant=acme")
     assert f"of {RUNS // 2} matching runs" in tenant
     # A goal is searched as it is shown.
-    goal, _took = _get(base, "/ui/runs?q=customer+m00007")
+    goal = _get(base, "/ui/runs?q=customer+m00007")
     assert "showing 1–1 of 1 matching runs" in goal
 
 
@@ -223,28 +221,60 @@ def test_a_search_reads_in_full_only_the_runs_whose_text_matches(
     assert all(not line.brief for line in shown)
 
 
-def test_the_pages_of_a_store_this_size_are_fast(big: tuple[str, str, datetime]) -> None:
-    """A page reads the store in a few statements, not several for each run. The bound is
-    loose, for a busy machine: reading each of 2,600 runs in full took longer than this
-    before any page was drawn."""
+@pytest.fixture
+def asked(monkeypatch: pytest.MonkeyPatch) -> list[ReadStore]:
+    """The connection of every statement read from a store in this process, one for each."""
 
-    base, store, noon = big
+    sent: list[ReadStore] = []
+    real = ReadStore._execute
+
+    def execute(self: ReadStore, sql: str, params: object) -> object:
+        sent.append(self)
+        return real(self, sql, params)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ReadStore, "_execute", execute)
+    return sent
+
+
+def test_a_brief_scan_asks_no_more_of_a_large_store_than_of_a_small_one(
+    big: tuple[str, str, datetime], asked: list[ReadStore], tmp_path: Path
+) -> None:
+    """Counted, not timed: a busy machine changes how long a read takes, not what it asks."""
+
+    _base, store, noon = big
+    small = str(tmp_path / "small.sqlite")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("KEEL_TOOL_ALLOW", raising=False)
+        patch.delenv("KEEL_POLICY", raising=False)
+        with fake_clock(noon):
+            # One run at its approval, and a finished one for each of the two tenants.
+            _seed(small, range(3))
+    counts = {}
+    for path in (small, store):
+        with open_readonly(path) as reader:
+            scan(reader, now=noon, brief=True)
+        counts[path] = sum(one is reader for one in asked)
+    assert counts[store] == counts[small] < 30
     with open_readonly(store) as reader:
-        began = time.perf_counter()
-        scan(reader, now=noon, brief=True)
-        brief = time.perf_counter() - began
-        began = time.perf_counter()
         scan(reader, now=noon)
-        full = time.perf_counter() - began
-    assert brief < full / 2, (brief, full)
+    # A full scan asks for each run on its own.
+    assert sum(one is reader for one in asked) > RUNS
+
+
+def test_a_page_of_a_store_this_size_reads_only_the_runs_it_shows(
+    big: tuple[str, str, datetime], asked: list[ReadStore]
+) -> None:
+    base, _store, _noon = big
     for path in ("/", "/ui/runs", f"/ui/runs?q={NEWEST}", "/ui/runs?status=waiting"):
-        _page, took = _get(base, path)
-        assert took < 10, (path, took)
+        asked.clear()
+        _get(base, path)
+        # Reading each of the store's runs, by even one statement, would be more.
+        assert 0 < len(asked) < RUNS, (path, len(asked))
 
 
 def test_an_empty_store_file_still_lists_nothing(tmp_path: Path) -> None:
     with _served(tmp_path / "none.sqlite", tasks={}) as (_service, base):
-        page, _took = _get(base, "/ui/runs?q=x")
+        page = _get(base, "/ui/runs?q=x")
         assert "No run matches." in page
 
 

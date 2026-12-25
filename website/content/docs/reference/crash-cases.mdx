@@ -109,6 +109,7 @@ Each row is proved by tests against fake systems that keep their state in files.
 
 - A cap that can never be passed. A call that does not fit is not sent, but a provider bill above the estimate can leave the total over a cap by that difference, once per call in flight.
 - One transaction for a reply and its charge when spend is in a second database (`Policy(ledger=...)`). A wrapped turn whose row another worker takes between the two is charged twice, never less than it cost, and that worker's own call makes it three charges for two calls. The row is renewed just before the reply is stored, so this needs that one write to outlast a whole lease.
+- The charge of a call on a store that cannot be written. When the disk is full or read-only as a model's reply or a priced tool's result arrives, neither it nor its cost may be stored. The next start then makes the call again (a tool with a `reconcile` is asked first), and the store may show one charge for the two calls.
 - Stopping a provider from billing a call already in flight when the lease was lost. The late row records the cost; it cannot cancel it.
 - A write that happens once without your help. A tool whose process dies after the write and before the result is stored writes again, unless the system dedupes on `current_step_key()` or the tool has a `reconcile`.
 - Fencing for a model call you reserve yourself on `SpendLedger`, outside `run()`, `App` and the wrap helpers.

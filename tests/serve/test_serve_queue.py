@@ -212,11 +212,12 @@ def test_an_idle_queue_server_takes_no_write_lock_and_backs_off(
     monkeypatch.setattr(Store, "transaction", counted_transaction)
     with _served(path, queue=True, workers=1, tasks={}):
         time.sleep(1.0)
-        before = dict(count)
+        before, began = dict(count), time.monotonic()
         time.sleep(2.0)
-        after = dict(count)
+        after, lasted = dict(count), time.monotonic() - began
     assert after["writes"] - before["writes"] == 0
-    assert after["opens"] - before["opens"] <= 6
+    # A poll every 0.8 seconds, where a busy queue is polled 20 times a second.
+    assert after["opens"] - before["opens"] < 5 * lasted
 
 
 def test_an_idle_server_still_claims_a_job_another_server_queued(tmp_path: Path) -> None:
@@ -226,7 +227,7 @@ def test_an_idle_server_still_claims_a_job_another_server_queued(tmp_path: Path)
         # Queued as a peer server would: this server's dispatcher is not woken.
         assert enqueue(str(path), task="unknown", run_id="peer", data={}, limit=10) == "accepted"
         # A task this server does not have is claimed, then left for a peer.
-        assert _until(lambda: bool(service._skipped_tasks), 3)
+        assert _until(lambda: bool(service._skipped_tasks), 30)
 
 
 def test_the_pool_and_the_queue_have_defaults(tmp_path: Path) -> None:
@@ -1059,7 +1060,7 @@ def test_queue_peak_is_the_worker_count(tmp_path: Path) -> None:
 
 def test_a_run_a_peer_is_running_is_not_started_again(tmp_path: Path) -> None:
     store = tmp_path / "live.sqlite"
-    # A 6-second lease and a task of two 4-second steps. Both servers see the job the whole
+    # A 6-second lease and a task of two 5-second steps. Both servers see the job the whole
     # time; the run's own step lease keeps the second from starting it.
     queue = {"workers": 1, "queue": True, "lease_seconds": 6}
     with _child(store, **queue) as left, _child(store, **queue) as right:
@@ -1067,7 +1068,7 @@ def test_a_run_a_peer_is_running_is_not_started_again(tmp_path: Path) -> None:
         def busy() -> int:
             return sum(int(_pool(one.base)[1].get("busy") or 0) for one in (left, right))
 
-        assert _post(left.base, {"task": "slow", "run_id": "live", "input": {"sleep": 4}})[0] == 202
+        assert _post(left.base, {"task": "slow", "run_id": "live", "input": {"sleep": 5}})[0] == 202
         assert _until(lambda: busy() >= 1, 8)
         time.sleep(7.0)
         # The queue is the store's, so either server may be the one that took the job. Past

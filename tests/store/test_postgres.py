@@ -1479,7 +1479,7 @@ _NO_SERVER = f"postgresql://postgres:{_SECRET}@127.0.0.1:1/postgres"
         pytest.param("POSTGRES://", b"store URI is empty", False, id="upper-case-scheme"),
         pytest.param(_NO_SERVER, b"cannot connect", False, id="no-server"),
         pytest.param("wrong-database", b"", False, id="wrong-database"),
-        pytest.param(_NO_SERVER, b"pip install keel-runtime[postgres]", True, id="no-driver"),
+        pytest.param(_NO_SERVER, b'pip install "keel-runtime[postgres]"', True, id="no-driver"),
     ],
 )
 def test_a_bad_postgres_store_does_not_listen(

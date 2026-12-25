@@ -23,7 +23,7 @@ from keel.ops.approval import cut_note
 from keel.ops.approval_view import masked_note
 from keel.ops.overview import RunLine
 from keel.ops.readmodel import RunGraph, redact_shown
-from keel.ops.report import RunReport, render_report, was_words
+from keel.ops.report import RunReport, full_stop, render_report, was_words
 from keel.runtime.secret_names import ApprovalView
 from keel.runtime.status import child_runs_words
 from keel.serve.ui.detail import Body, _pre, render_panels
@@ -62,6 +62,7 @@ def render_page(
     graph: RunGraph | None,
     *,
     missing: bool = False,
+    pruned: datetime | None = None,
     report: RunReport | None = None,
     tenant: str = "",
     task: str = "",
@@ -78,7 +79,8 @@ def render_page(
     """The page for one run, with the run list beside it.
 
     Each run in the list opens ``/ui/runs/<id>``, and the pager keeps the selected run and
-    moves the list by ``?offset=``. ``report`` is the run's ``run_report``: with it the page
+    moves the list by ``?offset=``. ``missing`` is a run the store does not hold, and
+    ``pruned`` is when it was pruned. ``report`` is the run's ``run_report``: with it the page
     shows the trace, the events, approvals, refusals, operator actions and the report
     text; without it, the stored blocks and the spend. ``opened`` is when the run first
     started. ``tenant_spend`` and ``tenant_cap`` are what the run's tenant has spent across
@@ -126,6 +128,7 @@ def render_page(
         run_id=run_id,
         pager=_pager(runs, run_id),
         missing=missing,
+        pruned=pruned,
         graph=graph,
         **values,
     )
@@ -495,7 +498,9 @@ def _banners(
     decided and waits for the next start, why it failed, why it is not running (interrupted,
     queued, denied, cancelled) and why its last queued start was refused."""
 
-    paused = _redact(str(report["paused"])) if report["paused"] else ""
+    # A run that is over does not go on after a resume, whatever pause it or its tenant has.
+    held = report["paused"] and report["status"] not in ("done", "cancelled")
+    paused = _redact(full_stop(str(report["paused"]))) if held else ""
     out: dict[str, Any] = {
         # ``Paused by ops-oncall: why``; a tenant's pause reads ``Paused: tenant T paused by``.
         "paused_head": "Paused" if paused.startswith("paused by ") else "Paused:",
@@ -644,7 +649,7 @@ def _state(report: RunReport, start: str) -> dict[str, str] | None:
         said = f"By {cancel.get('by')} on {_stamp(_parse(cancel.get('at')))}."
         note = cancel.get("reason") or cancel.get("note")
         if note:
-            said += f" Note: {note}."
+            said += f" Note: {full_stop(str(note))}"
         said += " It makes no further call."
         return {"tone": "cancelled", "headline": "Cancelled.", "said": _redact(said)}
     if status == "denied":
@@ -656,13 +661,13 @@ def _state(report: RunReport, start: str) -> dict[str, str] | None:
                 when = _stamp(_parse(denied.get("at")))
                 said = f"By {denied.get('by')} on {when}, at {step['name']}."
                 if denied.get("note"):
-                    said += f" Note: {denied['note']}."
+                    said += f" Note: {full_stop(str(denied['note']))}"
                 said += " The call it was asked about was not made."
                 return {"tone": "denied", "headline": "Denied by a person.", "said": _redact(said)}
             said = (
-                f"{step['name']}: {denied.get('reason')}. The call was not made. No person "
-                "decided this: the allow list does not grant it. Grant the system there, then "
-                "retry from the step."
+                f"{step['name']}: {full_stop(str(denied.get('reason')))} The call was not made. "
+                "No person decided this: the allow list does not grant it. Grant the system "
+                "there, then retry from the step."
             )
             return {
                 "tone": "denied",
@@ -733,7 +738,7 @@ def _approval_rows(
         decision = next(
             (
                 event["value"]
-                for event in report["events"]
+                for event in reversed(report["events"])
                 if event["field"] == "approval"
                 and isinstance(event["value"], dict)
                 and event["value"].get("step") == name

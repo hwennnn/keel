@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import statistics
 import threading
-import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -206,12 +204,15 @@ def test_admission_costs_the_same_however_many_results_the_run_stored(tmp_path: 
                 )
         # The first admission counts the stored calls once, to start the counter row.
         assert admit_tool(db, "w", "w:tool:fetch:first", "fetch", ("h",), limits)
-        times = []
+        # Counted in the steps of SQLite's own machine, not timed. One step per stored result
+        # would already be 3,000.
+        steps: list[None] = []
+        db._conn.set_progress_handler(lambda: steps.append(None), 1)  # type: ignore[union-attr]
         for i in range(15):
-            began = time.perf_counter()
+            steps.clear()
             assert admit_tool(db, "w", f"w:tool:fetch:new{i}", "fetch", ("h",), limits)
-            times.append(time.perf_counter() - began)
-    assert statistics.median(times) < 0.02, times
+            assert 0 < len(steps) < 1500
+        db._conn.set_progress_handler(None, 0)  # type: ignore[union-attr]
     with open_readonly(store) as reader:
         assert len(tool_calls(reader, "w")) == 3016
 

@@ -4,11 +4,12 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.3.x | Yes |
-| 0.2.x | No. Upgrade to 0.3: the store carries over. |
-| 0.1.x | No. Upgrade to 0.3: the store carries over. |
+| 0.4.x | Yes |
+| 0.3.x | No. Upgrade to 0.4: the store carries over. |
+| 0.2.x | No. Upgrade to 0.4: the store carries over. |
+| 0.1.x | No. Upgrade to 0.4: the store carries over. |
 
-Fixes land on `main` and ship in the next 0.3.x release. Only the newest minor gets
+Fixes land on `main` and ship in the next 0.4.x release. Only the newest minor gets
 fixes. What a release may change is on the
 [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) page.
 
@@ -16,17 +17,21 @@ fixes. What a release may change is on the
 
 Do not open a public issue for a security problem.
 
-Use GitHub's private vulnerability reporting. Open the repository's
-**Security** tab, then click **Report a vulnerability**. Only the
-maintainers can read the report. If the button is missing, open an issue
-that asks for a private contact and says nothing about the problem.
+Use GitHub's private vulnerability reporting:
+[open a private report](https://github.com/hwennnn/keel/security/advisories/new),
+or click **Report a vulnerability** in the repository's **Security** tab. You
+need a GitHub account. Only you and the maintainer can read the report. If the
+form does not open, open an issue that asks for a private contact and says
+nothing about the problem.
 
 Say what you found, how to reproduce it, and what an attacker gains.
 A failing test or a short script helps most. Do not put a real API key
 or a real credential in the report.
 
-We will reply in the advisory thread, agree a fix and a disclosure date
-with you, and credit you in the advisory unless you ask us not to.
+Keel has one maintainer, so there is no promised response time and no bug
+bounty. The reply comes in the advisory thread. There we agree a fix and a
+disclosure date with you, and you are credited in the advisory unless you ask
+not to be.
 
 ## Security model
 

@@ -118,6 +118,16 @@ def build_provider_client(source: Mapping[str, str], max_output_tokens: int) -> 
         return source.get(name, "").strip()
 
     provider = read("KEEL_PROVIDER").lower()
+    if provider not in {"", "anthropic", *COMPATIBLE_BASES}:
+        # A policy reads the same setting as a list of providers, and a base URL of its own
+        # says where the call goes. Any other name is a mistake: the call must not go elsewhere.
+        listed = "anthropic" in {name.strip() for name in provider.split(",")}
+        if not listed and (read("ANTHROPIC_API_KEY") or not read("KEEL_BASE_URL")):
+            raise ValueError(
+                f"KEEL_PROVIDER is {provider!r}. Use anthropic, openai, gemini or "
+                "anthropic-compatible, or leave it unset. For another Chat Completions server "
+                "set KEEL_BASE_URL, KEEL_API_KEY and KEEL_MODEL, and no ANTHROPIC_API_KEY."
+            )
     model = read("KEEL_MODEL")
     openai_key = read("OPENAI_API_KEY")
     chat_limit = max_output_tokens

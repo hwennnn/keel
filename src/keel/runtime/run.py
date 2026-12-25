@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Protocol, TypeAlias, cast
 
 from keel._aio import caller_loop, is_async, not_awaited, run_sync
-from keel._checks import as_dollars, dollars, signature_of
+from keel._checks import as_dollars, check_lease, dollars, signature_of
 from keel._money import usd
 from keel.api import JSON, ReplyFn, RunResult, Step, StepInput, Stored, Tool
 from keel.errors import AsyncFunctionError, BudgetExceeded, Fenced, LeaseHeld
@@ -198,6 +198,7 @@ class RunConfig:
 
     def __post_init__(self) -> None:
         _check_account_cap(self.account_cap)
+        check_lease(self.lease_seconds)
         dollars(
             self.call_cost,
             "call_cost",

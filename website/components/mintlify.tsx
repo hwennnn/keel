@@ -40,10 +40,15 @@ export function Steps({ children }: Children) {
   return <FSteps>{children}</FSteps>;
 }
 
-export function Step({ title, children }: Children & { title?: string }) {
+/** `id` makes the step a link target, as in Mintlify. */
+export function Step({ title, id, children }: Children & { title?: string; id?: string }) {
   return (
     <FStep>
-      {title ? <h3 className="keel-step-title">{title}</h3> : null}
+      {title ? (
+        <h3 id={id} className="keel-step-title scroll-m-28">
+          {title}
+        </h3>
+      ) : null}
       {children}
     </FStep>
   );

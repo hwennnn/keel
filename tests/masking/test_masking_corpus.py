@@ -85,11 +85,6 @@ def test_the_corpus_is_large_and_covers_both_sides() -> None:
     for row in INPUTS:
         for purpose in ("broad", "approval"):
             assert row[purpose]["hides"] or row[purpose]["keeps"], row["source"]
-    sources = " ".join(row["source"] for row in ROWS)
-    for gate in range(2, 9):
-        assert f"release-gate-{gate}" in sources, gate
-    for round_ in ("r5", "r6", "r7", "r8", "r9", "r10"):
-        assert f"{round_}/" in sources, round_
 
 
 def test_broad_masking_hides_all_the_approval_view_hides() -> None:

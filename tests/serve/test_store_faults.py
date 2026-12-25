@@ -17,6 +17,7 @@ import pytest
 from tests.review_tables_tasks import TASKS
 from tests.serve_support import _call, _exchange, _get, _post, _served
 
+from keel import App, Policy, Step
 from keel.errors import StoreUnavailable
 
 pytest.importorskip("jinja2")
@@ -62,14 +63,36 @@ def test_a_store_that_goes_missing_under_the_server_is_unhealthy(tmp_path: Path)
         assert _health(base)[:2] == (200, "ok")
 
 
-def test_under_a_policy_a_store_nobody_migrated_is_unhealthy(tmp_path: Path, monkeypatch) -> None:
+def test_a_policy_file_leaves_the_first_run_to_create_the_store(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Only a policy= given to run() or App stops a run from creating its store.
     policy = tmp_path / "policy.json"
     policy.write_text(json.dumps({"role": "writer", "spend_cap": 1}))
+    monkeypatch.setenv("KEEL_POLICY", str(policy))
+    monkeypatch.setenv("KEEL_ROLE", "writer")
     with _served(tmp_path / "new.sqlite") as (_service, base):
-        monkeypatch.setenv("KEEL_POLICY", str(policy))
+        assert _health(base) == (200, "missing", None)
+        assert _post(base, {**NOTE, "run_id": "first"})[0] == 200
+        assert _health(base) == (200, "ok", None)
+
+
+def test_under_an_app_with_a_policy_a_store_nobody_migrated_is_unhealthy(tmp_path: Path) -> None:
+    store = tmp_path / "new.sqlite"
+    app = App(
+        name="note",
+        goal="g",
+        steps=(Step("a"),),
+        model=lambda step: "x",
+        store=str(store),
+        policy=Policy(spend_cap=1),
+    )
+    with _served(store, tasks={"note": app}) as (_service, base):
         status, word, detail = _health(base)
         assert (status, word) == (503, "missing")
         assert "does not exist, and nothing here creates it" in (detail or "")
+        assert _post(base, {"task": "note", "run_id": "first"})[0] == 503
+        assert not store.exists()
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes a read-only file")

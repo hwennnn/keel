@@ -672,6 +672,38 @@ def test_a_misspelt_field_in_a_cancel_a_pause_or_a_resume_is_refused(tmp_path: P
         assert _send(base, "/runs/g1/pause", both)[0] == 409
 
 
+def test_a_misspelt_field_in_a_decision_or_a_release_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KEEL_TEST_TICKETS", str(tmp_path / "tickets"))
+    store = str(tmp_path / "serve.sqlite")
+    _onboard(store, "g1")
+    with _served(tmp_path / "serve.sqlite") as (_service, base):
+        asked = _status(base, "g1")
+        body = {"step": "sign_off", "by": "dana", "request": "r", "noet": "wrong run"}
+        for verb in ("approve", "deny"):
+            assert _send(base, f"/runs/g1/{verb}", json.dumps(body).encode()) == (
+                400,
+                {
+                    "error": "unknown field 'noet'",
+                    "detail": f"The body of POST /runs/<id>/{verb} takes by, note, request "
+                    "and step.",
+                },
+            )
+        assert _status(base, "g1") == asked
+        assert _send(base, "/holds/1/release", b'{"by": "dana", "noet": "x"}') == (
+            400,
+            {
+                "error": "unknown field 'noet'",
+                "detail": "The body of POST /holds/<id>/release takes by and note.",
+            },
+        )
+        # The fields each takes pass the check: the request is then judged for what it is.
+        body["note"] = body.pop("noet")
+        assert _send(base, "/runs/g1/approve", json.dumps(body).encode())[0] == 409
+        assert _send(base, "/holds/1/release", b'{"by": "dana", "note": "x"}')[0] == 409
+
+
 def _method(
     port: int, method: str, path: str, headers: dict[str, str] | None = None
 ) -> tuple[int, dict[str, str], bytes]:
@@ -1285,11 +1317,13 @@ def test_an_unknown_run_is_404_on_every_route_and_a_refusal_says_why(tmp_path: P
     with _served(tmp_path / "serve.sqlite", tasks=all_tasks()) as (_service, base):
         assert _post(base, {"task": "note", "run_id": "n1", "input": {}})[0] == 200
         for verb in ("approve", "deny", "retry", "pause", "resume", "cancel", "label"):
-            # A label, a retry, a pause, a resume and a cancel take their own fields only.
-            mine = ("step", "request", "verdict")
-            drop = {"label": ("request",), "retry": ("request", "verdict")}.get(
-                verb, () if verb in ("approve", "deny") else mine
-            )
+            # Every route takes its own fields only.
+            drop = {
+                "approve": ("verdict",),
+                "deny": ("verdict",),
+                "label": ("request",),
+                "retry": ("request", "verdict"),
+            }.get(verb, ("step", "request", "verdict"))
             sent = json.dumps({k: v for k, v in said.items() if k not in drop}).encode()
             status, raw = _call(f"{base}/runs/nope/{verb}", sent)
             assert (status, json.loads(raw)) == (404, {"error": "not found"}), verb

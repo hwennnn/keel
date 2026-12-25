@@ -2,14 +2,21 @@ name: release
 
 # Runs when a version tag such as v0.1.0 is pushed, and at no other time.
 #
-# build checks that the tag names the version in pyproject.toml, builds the sdist and the
-# wheel once, runs twine check on them, and runs the packaging tests against those same
-# files (KEEL_TEST_DIST), so what is checked is what is uploaded.
+# checks decides whether the tag may be published at all (scripts/release_check.py holds the
+# rules, docs/RELEASING.md the steps): the tag, pyproject.toml and the changelog's first
+# heading name one version and one day, the commit is on main, and the commit's own workflow
+# runs are green. ci, lowest and upgrade must have run on it. Their path filters can leave one
+# out, and an empty list does not say why it is empty, so that is refused: run the workflow
+# on the tag by hand, then rerun this one. pages and docs count when they ran. A run that has
+# not ended is waited for, 30 minutes at most, and then refused. A failed one is refused at once.
+#
+# build builds the sdist and the wheel once, runs twine check on them, and runs the packaging
+# tests against those same files (KEEL_TEST_DIST), so what is checked is what is uploaded.
 #
 # publish uploads them to PyPI with trusted publishing: GitHub hands the job a short-lived
 # OIDC token and PyPI trusts this repository, this workflow and the pypi environment. No
 # PyPI token is stored anywhere. Nobody approves the upload: the pypi environment has no
-# required reviewer, so the job runs as soon as build passes, and pushing the tag is the
+# required reviewer, so the job runs as soon as checks and build pass, and pushing the tag is the
 # decision to publish. Add a required reviewer to that environment to make it wait for one.
 # The job is skipped until the repository variable PYPI_PUBLISH is "true", which the owner
 # sets after creating that environment and the trusted publisher on PyPI.
@@ -27,29 +34,64 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Longer than the 30 minutes the script waits.
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      # The whole history, for the check that the tag is on main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - name: Install
-        run: pip install -e ".[dev,serve,temporal,postgres]" twine
-      - name: The tag names the version
+          persist-credentials: false
+          fetch-depth: 0
+      # Fetched again: a checkout can leave the tag as a plain name of its commit, without
+      # the date it was made.
+      - name: The tag, the version and the changelog agree
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          version="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-          if [ "$TAG" != "v$version" ]; then
-            echo "tag $TAG does not match version $version in pyproject.toml" >&2
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          python3 scripts/release_check.py version "$TAG"
+      - name: The tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "the tagged commit is not on main" >&2
             exit 1
           fi
+      - name: The commit's own runs are green
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_check.py runs "$(git rev-parse HEAD)"
+
+  build:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No package cache here: every file a release is built with is downloaded for it.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # Built and kept before the test dependencies are installed, so none of them can
+      # change a file that is published. The checks below read these same files.
       - name: Build
-        run: python -m build
+        run: |
+          pip install "build>=1.2,<2"
+          python -m build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Install
+        run: pip install -e ".[dev,serve,temporal,postgres]" twine
       - name: Check the files
         run: twine check --strict dist/*
       # The packaging tests install these files in fresh virtual environments and run the
@@ -60,15 +102,9 @@ jobs:
         env:
           KEEL_TEST_PACKAGING: "1"
           KEEL_TEST_DIST: ${{ github.workspace }}/dist
-      - uses: actions/upload-artifact@v7
-        with:
-          name: dist
-          path: dist/
-          if-no-files-found: error
-          retention-days: 7
 
   publish:
-    needs: build
+    needs: [checks, build]
     if: vars.PYPI_PUBLISH == 'true' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -79,8 +115,8 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

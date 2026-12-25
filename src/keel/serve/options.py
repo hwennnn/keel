@@ -12,6 +12,7 @@ import traceback
 from collections.abc import Iterable
 from pathlib import Path
 
+from keel.errors import install_hint
 from keel.runtime.credentials import all_known_secrets, known_secrets, scrub, scrub_message
 from keel.runtime.run import check_store
 from keel.store.dialect import (
@@ -348,14 +349,12 @@ def probe_sqlite(path: str) -> None:
     """Refuse a file that is there and is not a SQLite database. A path with no file yet is
     fine: the first run creates the store."""
 
+    from keel.store.readonly import open_file
+
     if not Path(path).is_file():
         return
     try:
-        conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
-        try:
-            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-        finally:
-            conn.close()
+        open_file(path).close()
     except sqlite3.Error as err:
         raise _store_error(store_failure(path, err) or f"store {path}: {err}") from None
 
@@ -367,7 +366,7 @@ def probe_postgres(url: str) -> None:
         from keel.store.pgconn import open_session
     except ImportError:
         raise _store_error(
-            "Postgres needs the postgres extra: pip install keel-runtime[postgres]"
+            f"A Postgres store needs the postgres extra. Install it: {install_hint('postgres')}"
         ) from None
     conn = None
     try:

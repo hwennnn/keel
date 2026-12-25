@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import Any, TypeAlias, TypeVar, cast
 
 from keel._aio import run_sync
-from keel._checks import canon
+from keel._checks import canon, check_lease
 from keel.errors import StepMismatch, WrapError
 from keel.errors import StreamRefused as StreamRefused
 from keel.llm.adapters import refuse_cut_empty
@@ -611,15 +611,15 @@ def open_wrapped(
     # Before the store is opened, so a task started in a named schema creates no tables in
     # the default one on its way to being refused.
     refuse_other_schema("a wrapped loop")
+    held = LEASE_SECONDS if lease_seconds is None else check_lease(lease_seconds)
     db = Store(store, policy=None)
-    lease = LEASE_SECONDS if lease_seconds is None else lease_seconds
     try:
         wrapped = wrap(
             model,
             spend_cap=spend_cap,
             store=store,
             run_id=run_id,
-            lease_seconds=lease,
+            lease_seconds=held,
             policy=scope.policy,
             tenant_id=scope.tenant_id,
             task=scope.task,

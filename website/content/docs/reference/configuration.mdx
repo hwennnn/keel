@@ -33,8 +33,12 @@ The `staging` block sets the spend cap to $0.50, because `"environment": "stagin
 | `role` | `reader`, `writer`, `migrator` | Absent means `writer`. A reader cannot reserve; a writer verifies the catalog and cannot create it; a migrator creates it and cannot reserve. |
 | `migrate` | list of `create`, `verify`, `off` | What the store may do to its tables when it opens. Absent means all three. |
 | `network` | `true` or `false` | Whether a provider call may open a socket. Absent means `false`. |
-| `store`, `ledger` | string | The store path or URL, and a second database for spend. Without `ledger`, spend goes to `store`. |
+| `store`, `ledger` | string | The store path or URL, and a second database for spend. Without `ledger`, spend goes to `store`. See [Spend in a second database](#spend-in-a-second-database). |
 | `environment`, `environments` | string, object | The name of the block to use, and the named blocks. A block may set every other key. |
+
+### Spend in a second database
+
+`ledger` may name the store itself: Keel then treats the two as one database, and stores a reply and its charge in one transaction. A SQLite file is known by any spelling of its path, or through a link. Two Postgres URLs are one database when their text is the same, or when each writes its host, port and database itself and those are equal. Any other pair is two databases, also when both lead to one, such as a `service=` URL beside the plain URL of the same server.
 
 ### `tools` and `tenants`
 
@@ -108,8 +112,8 @@ Each table lists a variable, what an unset one means, and what it sets.
 | `KEEL_POLICY` | none | The path of the policy file. |
 | `KEEL_ENV` | none | The name of the policy file's `environments` block to use. |
 | `KEEL_TOOL_ALLOW` | the policy's `tools` | The operator allow list: comma-separated systems, each bare or with `:read` or `:write`. When set, even to an empty value, it wins over the policy's `tools`. |
-| `KEEL_ROLE` | `writer` | `reader`, `writer` or `migrator`. |
-| `KEEL_MIGRATE` | all three | Comma-separated `create`, `verify` and `off`. |
+| `KEEL_ROLE` | `writer` | `reader`, `writer` or `migrator`. Read by `Policy.from_env()` only: `run()` without `policy=` and the `keel` commands do not look at it. |
+| `KEEL_MIGRATE` | all three | Comma-separated `create`, `verify` and `off`. Read by `Policy.from_env()` only. |
 
 **Secrets**
 
@@ -123,7 +127,7 @@ Each table lists a variable, what an unset one means, and what it sets.
 | Name | Unset | Meaning |
 | --- | --- | --- |
 | `KEEL_ALLOW_NETWORK` | off | `1` allows a provider call to open a socket. Only `1` is true. |
-| `KEEL_PROVIDER` | chosen by the key that is set | `anthropic`, `openai`, `gemini` or `anthropic-compatible`. |
+| `KEEL_PROVIDER` | chosen by the key that is set | `anthropic`, `openai`, `gemini` or `anthropic-compatible`. `provider_client()` raises `ValueError` for any other name, unless `KEEL_BASE_URL` is set and `ANTHROPIC_API_KEY` is not. |
 | `KEEL_MODEL` | the Haiku id for Anthropic, `gpt-6-luna` for OpenAI | Model id. |
 | `KEEL_API_KEY`, `KEEL_BASE_URL` | none | The key and base URL of a provider that is not named by `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. See [Which provider is chosen](#which-provider-is-chosen). |
 | `KEEL_PRICE_IN_PER_MTOK`, `KEEL_PRICE_OUT_PER_MTOK` | Keel's price table | Input and output dollars per million tokens. Set both or neither. |
@@ -146,7 +150,7 @@ Each table lists a variable, what an unset one means, and what it sets.
 | `KEEL_SERVE_TOKEN` | none | The bearer token of `keel serve`. |
 | `KEEL_SERVE_ALLOWED_HOSTS` | none | More `Host` names `keel serve` answers, comma-separated. |
 | `KEEL_DRAIN_SECONDS` | 25 | How long a worker may finish its in-flight step after `SIGTERM` or `SIGINT`. |
-| `KEEL_TICK_STALE_MINUTES` | 10 | How old the last `keel runs tick` may be, in minutes, before `keel runs health`, `GET /health` and the dashboard call it stale. |
+| `KEEL_TICK_STALE_MINUTES` | 10 | How old the last `keel runs tick` may be, in minutes, before `keel runs health`, `GET /health` and the dashboard call it stale. For a value that is not a number above 0, `keel runs health` exits 2 and `keel serve` uses 10. |
 | `KEEL_TELEMETRY` | off | Any value but an empty one, `0`, `false`, `off`, `no` or `none` reports every run through OpenTelemetry, as `keel.telemetry.instrument()` does. Needs the `otel` extra. See [Telemetry](/docs/guides/telemetry). |
 | `KEEL_THREAD_HOOK` | on | `0`, `false`, `no` or `off` stops threads started inside a model step from inheriting the step. See [Lower-level API](/docs/reference/lower-level). |
 | `KEEL_DEBUG` | off | `1` prints the traceback, with the store password hidden, after the one-line message for a store error. |
@@ -155,7 +159,7 @@ Each table lists a variable, what an unset one means, and what it sets.
 
 | Name | Unset | Meaning |
 | --- | --- | --- |
-| `KEEL_STORE_WAIT_SECONDS` | 30 | How long a write waits for a SQLite file another connection keeps locked, or for a Postgres server that cannot be reached, asking again with a growing pause. Past it the call raises `StoreUnavailable`. Zero tries once. On Postgres it is one limit for the whole recovery: every connection attempt and lock wait in it counts. A lease renewal gives up within its lease instead. In `async` code a lost Postgres connection is waited for on the event loop, since giving up would lose the reply of a call you paid for, so other tasks may stand still for up to this long. |
+| `KEEL_STORE_WAIT_SECONDS` | 30 | How long a write waits for a SQLite file another connection keeps locked, or for a Postgres server that cannot be reached, asking again with a growing pause. Past it the call raises `StoreUnavailable`. Zero tries once; on SQLite one try waits up to a second for the lock. The reply of a paid model call is waited for as long as the step's lease, if that is longer. On Postgres it is one limit for the whole recovery: every connection attempt and lock wait in it counts. A lease renewal gives up within its lease instead. In `async` code a lost Postgres connection is waited for on the event loop, since giving up would lose the reply of a call you paid for, so other tasks may stand still for up to this long. |
 
 **Postgres timeouts**, in seconds. Zero waits without end, or turns the limit off.
 

@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 from scripts.gen_api_mdx import API_DIR, INTEGRATIONS, INTEGRATIONS_GUIDE, INTEGRATIONS_PAGE
-from tests.support import request_of
+from tests.support import request_of, wait_until
 
 from keel import (
     ApprovalDenied,
@@ -558,10 +558,44 @@ def test_the_tenant_cap_counts_every_run_of_the_tenant(tmp_path: Path, sdk: str)
     assert run_status(d.store, "email-2").settled_usd == 0
 
 
+def _refused_after(monkeypatch: pytest.MonkeyPatch, d: Any, ready: threading.Event) -> None:
+    """Make the call that is refused begin only once ``ready`` is set.
+
+    The SDKs start a turn's calls side by side, so which of them Keel sees first is chance: a
+    refusal can end the run before the call beside it began. Each test below names the order
+    it is about.
+    """
+
+    from keel.runtime.tool_step import _SyncTool
+
+    real, refused = _SyncTool.__call__, d.refused[0].split(":")[1]
+
+    def ordered(self: Any, *args: Any, **kwargs: Any) -> object:
+        if self._name == refused:
+            assert ready.wait(30), "the call beside the refused one never began"
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(_SyncTool, "__call__", ordered)
+
+
 @pytest.mark.parametrize("sdk", SDKS)
-def test_a_tool_outside_the_allow_list_is_refused_before_it_runs(tmp_path: Path, sdk: str) -> None:
+def test_a_tool_outside_the_allow_list_is_refused_before_it_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sdk: str
+) -> None:
+    from keel.runtime.tool_step import _SyncTool
+
     d = _sdk(sdk, tmp_path)
     step, system = d.refused
+    returned, real = threading.Event(), _SyncTool.__call__
+
+    def noted(self: Any, *args: Any, **kwargs: Any) -> object:
+        value = real(self, *args, **kwargs)
+        if self._name == d.beside.split(":")[1]:
+            returned.set()
+        return value
+
+    monkeypatch.setattr(_SyncTool, "__call__", noted)
+    _refused_after(monkeypatch, d, returned)
     with pytest.raises(PermissionDenied) as refused:
         d.start(refuse=True)
     assert refused.value.system == system and system in str(refused.value)
@@ -594,6 +628,7 @@ def test_a_refused_run_reads_denied_while_a_tool_beside_the_refusal_still_runs(
         real(name, row)
 
     monkeypatch.setattr(d.world, write, held)
+    _refused_after(monkeypatch, d, entered)
     refused: list[BaseException] = []
 
     def start() -> None:
@@ -605,12 +640,16 @@ def test_a_refused_run_reads_denied_while_a_tool_beside_the_refusal_still_runs(
     starter = threading.Thread(target=start)
     starter.start()
     assert entered.wait(30)
-    if not d.waits_for_tools:
-        starter.join(30)
-        assert refused and not starter.is_alive()
-        # The refusal left the run while the tool beside it still runs.
-        assert run_status(d.store, RUN).status == "denied"
-    release.set()
+    try:
+        if not d.waits_for_tools:
+            starter.join(30)
+            assert refused and not starter.is_alive()
+        if not d.block_waits:
+            # The refusal ended the run while the tool beside it still runs.
+            wait_until(lambda: run_status(d.store, RUN).status == "denied", timeout=30)
+            assert d.tools().count(tool) == 0
+    finally:
+        release.set()
     starter.join(30)
     assert refused and not starter.is_alive()
     # The tool stores its result and its bill when it returns, after the run ended.
@@ -637,7 +676,7 @@ def test_a_tool_call_that_begins_after_the_refusal_ended_the_run_does_not_start(
 
     d = _sdk(sdk, tmp_path)
     tool = d.beside.split(":")[1]
-    finished = threading.Event()
+    begun, finished = threading.Event(), threading.Event()
     outcome: list[object] = []
     real = _SyncTool.__call__
 
@@ -649,7 +688,8 @@ def test_a_tool_call_that_begins_after_the_refusal_ended_the_run_does_not_start(
     def late(self: Any, *args: Any, **kwargs: Any) -> object:
         if self._name != tool:
             return real(self, *args, **kwargs)
-        # The call beside the refused one begins only after the refusal.
+        # The SDK handed the call to its thread. Keel sees it begin only after the refusal.
+        begun.set()
         if d.block_waits:
             # LangGraph's tool node waits for it inside the block: begin once the denial
             # is stored.
@@ -669,6 +709,8 @@ def test_a_tool_call_that_begins_after_the_refusal_ended_the_run_does_not_start(
             finished.set()
 
     monkeypatch.setattr(_SyncTool, "__call__", late)
+    # An SDK that cancels the turn's other calls would never start one still waiting its turn.
+    _refused_after(monkeypatch, d, begun)
     with pytest.raises(PermissionDenied):
         d.start(refuse=True)
     assert finished.wait(30)
@@ -995,6 +1037,16 @@ def test_a_crash_between_model_turns_replays_the_finished_ones(tmp_path: Path) -
     time.sleep(0.7)
     assert d.process().stdout.strip() == f"waiting {d.wait}"
     assert d.world.calls() == [*before, "model:1"]
+
+
+def test_the_langgraph_example_runs_again_in_the_folder_it_finished_in(tmp_path: Path) -> None:
+    pytest.importorskip("langchain_core")
+    argv = ["-m", "examples.integrations.langgraph_email", "--dir", str(tmp_path)]
+    first, again = (_run(argv, dict(os.environ)) for _ in range(2))
+    assert first.returncode == 0 and "sam approved the email" in first.stdout, first.stderr
+    assert again.returncode == 0, again.stderr
+    assert "sam approved the email" not in again.stdout
+    assert "emails in the outbox: 1" in again.stdout
 
 
 class _Crash(BaseException):

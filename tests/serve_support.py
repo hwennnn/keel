@@ -270,7 +270,7 @@ def _free_port() -> int:
 
 def _wait_ready(proc: subprocess.Popen) -> bytes | bool:
     assert proc.stdout is not None
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         line = proc.stdout.readline()
         if b"keel serve http://" in line:

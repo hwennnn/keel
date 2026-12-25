@@ -78,6 +78,10 @@ class Tool:
     A function with a parameter named ``prior`` gets every earlier step's output, and one
     named ``input`` gets the run's input. Neither is a ``Step(args=...)`` key.
 
+    The result is stored as JSON, and every step and start reads it as stored: a tuple is a
+    list and a dict key is text. Of two keys that are one in JSON,
+    such as ``1`` and ``"1"``, the last value stays: a warning is logged and the report has it.
+
     ``reconcile`` is an optional read of the real system with ``fn``'s arguments, run before
     every call of ``fn`` under the same ``current_step_key()``. ``None`` means no effect is
     visible, so ``fn`` runs; any other value means an earlier call already wrote (say, before a
@@ -394,6 +398,10 @@ class RunStatus:
     accepted by the HTTP queue, and not started yet) and ``running`` (an attempt holds the run
     now). ``status`` is ``None`` when the store has no trace of the run. A missing SQLite file
     raises ``UnknownStore``.
+
+    ``pruned_at`` is when ``keel runs prune`` removed the run, a ``datetime`` in UTC, and
+    ``None`` for a run that was not pruned. ``status`` is ``None`` for a pruned run too: the
+    store keeps the run id and that date, nothing else of the run.
     """
 
     run_id: str
@@ -422,6 +430,7 @@ class RunStatus:
     paused: bool = False
     pause_reason: str = ""
     stopped_by_limit: bool = False
+    pruned_at: datetime | None = None
 
 
 @dataclass(frozen=True)

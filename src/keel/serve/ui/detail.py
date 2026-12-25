@@ -19,7 +19,8 @@ from keel._printed import printable
 from keel.ops.approval import ASKED_AGAIN, cut_note
 from keel.ops.approval_view import masked_note
 from keel.ops.readmodel import redact_shown
-from keel.ops.report import RunReport
+from keel.ops.report import RunReport, full_stop
+from keel.runtime.keys import is_tool_call
 from keel.runtime.secret_names import ApprovalView
 from keel.serve.ui.layout import render
 from keel.serve.ui.parts import _clip, _parse, _plural, _redact, _stamp, tokens, took
@@ -77,6 +78,7 @@ def render_panels(
     # A failure from before a retry (``earlier``) is a record, not a step a later one saw.
     now = [node for node in nodes if node["depth"] == 1 and node["kind"] != "earlier"]
     names = [str(node["key"]) for node in now]
+    own_calls = frozenset() if trace.get("loop") else frozenset(filter(is_tool_call, names))
     ids = {str(node["key"]): str(node["id"]) for node in now}
     paid: dict[str, list[Mapping[str, Any]]] = {}
     for row in spend:
@@ -94,13 +96,15 @@ def render_panels(
         else:
             name = str(node["key"])
             earlier = names[: names.index(name)] if name in names else []
+            # No step reads a call the run's own code made between two starts, nor it them.
+            earlier = [] if name in own_calls else [n for n in earlier if n not in own_calls]
             panel = _step_panel(
                 node,
                 steps.get(name, {}),
                 paid.get(name, []),
                 report,
                 earlier=[(ids[item], item) for item in earlier],
-                loop=bool(trace.get("loop")),
+                loop=bool(trace.get("loop")) or name in own_calls,
                 call=calls.get(name),
                 given=input_value,
                 label=labels.get(name),
@@ -213,6 +217,8 @@ def _try_panel(node: Mapping[str, Any], step: Mapping[str, Any]) -> dict[str, An
     after = []
     if item.get("outcome") == "reconciled":
         after.append(("said", "", _MARK_SENTENCES["reconciled"]))
+    if item.get("warning"):
+        after.append(("said bad", "", _redact(str(item["warning"]))))
     after += [("said bad", "", _redact(str(reason))) for reason in item.get("reasons") or ()]
     return {
         "type": "try",
@@ -278,8 +284,8 @@ def _step_panel(
     ]
     said = _marks(node)
     if denied and kind != "approval":
-        reason = _redact(str(denied.get("reason") or ""))
-        said.append(("said bad", "Refused.", reason + ". The call was not made."))
+        reason = _redact(full_stop(str(denied.get("reason") or "")))
+        said.append(("said bad", "Refused.", reason + " The call was not made."))
     if kind == "earlier" and (node.get("error") or node.get("message")):
         # The failure a retry sent back, as the retry's event kept it.
         said.append(

@@ -40,7 +40,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, TypedDict
 
-from keel._checks import as_dollars, dollars
+from keel._checks import as_dollars, check_lease, dollars
 from keel.errors import BudgetExceeded, LeaseHeld, StepMismatch, UnknownPrice, WrapError
 from keel.llm.adapters import (
     ProviderCompletion,
@@ -893,7 +893,8 @@ def wrap(
 
     Raises:
         WrapError: ``spend_cap`` or ``store`` is ``None`` or invalid.
-        ValueError: a loop limit is not a whole number of at least 1.
+        ValueError: a loop limit is not a whole number of at least 1, or ``lease_seconds`` is
+            not a finite number above 0.
     """
 
     if spend_cap is None:
@@ -904,6 +905,7 @@ def wrap(
         )
     amount = _check_spend_cap(spend_cap)
     limits = loop_limits(max_turns, max_tool_calls, max_repeats)
+    check_lease(lease_seconds)
     if schema is None:
         # Before the store is opened: a task started in a named schema gets no wrapper that
         # would keep its run in the default one.
@@ -1082,6 +1084,7 @@ def _wrap_model(
             "wrap needs a model. Pass an object with complete(), or a callable "
             "that takes a CompletionRequest."
         )
+    check_lease(lease_seconds)
     if middleware is None:
         if spend_cap is REQUIRED:
             raise WrapError(

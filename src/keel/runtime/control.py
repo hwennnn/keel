@@ -23,7 +23,15 @@ from keel._checks import as_utc
 from keel._clock import utcnow
 from keel._scope import local_table
 from keel.api import OperatorState, Stored
-from keel.errors import Fenced, InputMismatch, RunCancelled, RunPruned, UnknownStore, WrapError
+from keel.errors import (
+    Fenced,
+    InputMismatch,
+    RunCancelled,
+    RunPruned,
+    UnknownRun,
+    UnknownStore,
+    WrapError,
+)
 from keel.llm.step_bind import current as current_live_step
 from keel.policy import Policy
 from keel.runtime.credentials import scrub_result, store_text
@@ -979,17 +987,48 @@ def _admit_task(conn: Conn, run: str, task: TaskView, now: datetime) -> None:
 def _refuse_pruned(conn: Conn, run: str) -> None:
     """Raise ``RunPruned`` when ``keel runs prune`` removed ``run``: its tombstone is kept."""
 
-    row = conn.execute(
-        "SELECT result FROM idempotency WHERE key = ?", (pruned_key(run),)
-    ).fetchone()
-    if row is None:
-        return
+    row = conn.execute(_TOMBSTONE, (pruned_key(run),)).fetchone()
+    if row is not None:
+        raise RunPruned(f"run {run} was pruned{_pruned_on(_buried(row))}; use a new run id")
+
+
+_TOMBSTONE = "SELECT result FROM idempotency WHERE key = ?"
+
+
+def _buried(row: Row) -> datetime | None:
+    """The moment a tombstone gives, in UTC; None when it cannot be read."""
+
     try:
-        when = str(json.loads(row["result"] or "{}").get("pruned_at") or "")[:10]
+        stamp = json.loads(row["result"] or "{}").get("pruned_at")
     except (ValueError, AttributeError):
-        when = ""
-    on = f" on {when}" if when else ""
-    raise RunPruned(f"run {run} was pruned{on}; use a new run id")
+        return None
+    at = as_utc(stamp) if isinstance(stamp, str) else None
+    return at.astimezone(UTC) if at is not None else None
+
+
+def _pruned_on(at: datetime | None) -> str:
+    return f" on {at.date()}" if at is not None else ""
+
+
+def pruned_at(reader: Reader, run: str) -> datetime | None:
+    """When ``keel runs prune`` removed ``run``, in UTC; None for a run that was not pruned."""
+
+    row = _one(reader, _TOMBSTONE, (pruned_key(run),))
+    return _buried(row) if row is not None else None
+
+
+def unknown_run(reader: Reader, run: str, but: str = "") -> UnknownRun:
+    """The error for a run the store does not hold: that it was pruned and when, or that the
+    store never held it. ``but`` is what was not done (``"no label was stored"``)."""
+
+    row = _one(reader, _TOMBSTONE, (pruned_key(run),))
+    also = f"; {but}" if but else ""
+    if row is None:
+        return UnknownRun(f"run {run} is not in this store{also}")
+    at = _buried(row)
+    err = UnknownRun(f"run {run} was pruned{_pruned_on(at)}; its steps and results are gone{also}")
+    err.pruned_at = at
+    return err
 
 
 def _marked_tenant(conn: Conn, run: str) -> str | None:

@@ -13,6 +13,10 @@ from typing import Any, TypeVar
 
 T = TypeVar("T")
 
+# The longest ``lease_seconds``: a year. Far above it a date or a timer overflows, and a step
+# whose process died would be held for longer than anybody waits.
+MAX_LEASE_SECONDS = 365 * 86400.0
+
 
 def require_text(value: object, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
@@ -79,6 +83,25 @@ def dollars(
         tail = f" {hint}" if hint else ""
         raise error(f"{name} must be a finite number of dollars {bound}, got {value!r}.{tail}")
     return amount
+
+
+def check_lease(value: object) -> float:
+    """A ``lease_seconds`` a caller gave: seconds above 0 and up to ``MAX_LEASE_SECONDS``.
+
+    Zero is refused: a renewal with it stores no deadline, so a step whose process died would
+    be held for good.
+    """
+
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not 0 < value <= MAX_LEASE_SECONDS
+    ):
+        raise ValueError(
+            "lease_seconds must be a number of seconds above 0 and at most "
+            f"{MAX_LEASE_SECONDS:.0f} (a year), not {value!r:.40}"
+        )
+    return float(value)
 
 
 # The input is a text column or None; the result is whatever JSON it held.

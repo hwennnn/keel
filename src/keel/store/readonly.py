@@ -2,8 +2,12 @@
 
 SQLite uses ``mode=ro`` and refuses a path that is not already a file; Postgres sets the
 session read-only and never runs DDL. A SQLite file in WAL mode, which Keel does not use,
-reads as usual unless this process cannot write its directory; then the ``OperationalError``
+reads as usual unless this process cannot write its directory; then the ``StoreUnavailable``
 says so.
+
+A process killed while SQLite writes the file leaves ``<file>-journal``, and until that is
+rolled back nobody can read the store. SQLite does it by itself on a connection that may write,
+so a read that meets one opens such a connection for that alone (``_roll_back``).
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from keel.store.catalog import refuse_unreadable
 from keel.store.dialect import adapt_sql, existing_store, is_postgres, redact_dsn
 from keel.store.forks import StoreLock, keep_copied, refuse_fork_locked
-from keel.store.names import quote_ident, resolve_schema
+from keel.store.names import SqliteRefused, quote_ident, resolve_schema, worded
 from keel.store.owned import OwnsConnection
 from keel.store.types import Params, Row
 
@@ -50,6 +54,8 @@ class ReadStore(OwnsConnection):
         self._conn = conn
         self.schema = schema
         self._postgres = is_postgres(path)
+        # Set by ``open_readonly`` for a store that has no Keel tables.
+        self._empty = False
         self._lock = lock
         self._owns_open = True
         lock.reopen_with(self._reopen)
@@ -86,8 +92,13 @@ class ReadStore(OwnsConnection):
         data_version`` says another connection committed meanwhile. After
         ``_SQLITE_READS - 1`` reads that each saw a commit, one more runs in a read transaction,
         and a writer waits that one read.
+
+        A Postgres database with no Keel tables is read with no transaction: there the first
+        query, which finds no table, would end it and fail every one after it.
         """
 
+        if self._postgres and self._empty:
+            return read()
         if self._postgres:
             with self._held("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"):
                 return read()
@@ -124,7 +135,9 @@ class ReadStore(OwnsConnection):
     def _execute(self, sql: str, params: Params) -> sqlite3.Cursor | psycopg.Cursor[dict[str, Any]]:
         if self._postgres:
             sql, _identity = adapt_sql(sql)
-        return self._conn.execute(sql, params)
+            return self._conn.execute(sql, params)
+        assert isinstance(self._conn, sqlite3.Connection)
+        return _read(self._conn, self.path, sql, params)
 
 
 def open_readonly(
@@ -144,7 +157,8 @@ def open_readonly(
     reader = _open(path, schema)
     if not any_catalog:
         try:
-            refuse_unreadable(reader, postgres=reader._postgres, schema=reader.schema)
+            found = refuse_unreadable(reader, postgres=reader._postgres, schema=reader.schema)
+            reader._empty = not found
         except BaseException:
             reader.close()
             raise
@@ -159,19 +173,115 @@ def _open(path: str | os.PathLike[str], schema: str | None) -> ReadStore:
         return ReadStore(path, _postgres(path, chosen), schema=chosen, lock=lock)
     # Held while the file is first read, so a fork meanwhile refuses this file in the child.
     with lock:
-        conn = _sqlite(path)
-        try:
-            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-        except sqlite3.OperationalError as err:
-            conn.close()
-            if _in_wal_mode(path):
-                raise sqlite3.OperationalError(_WAL_UNREADABLE.format(path=path)) from err
-            raise
-        except Exception:
-            conn.close()
-            raise
+        conn = open_file(path)
     return ReadStore(path, conn, schema=None, lock=lock)
 
+
+def open_file(path: str) -> sqlite3.Connection:
+    """A connection to a SQLite file that may only read, after one read that shows it can.
+
+    A file that cannot be opened raises ``StoreUnavailable``, which says what to do.
+    """
+
+    conn = _sqlite(path)
+    try:
+        _read(conn, path, "SELECT 1 FROM sqlite_master LIMIT 1", ()).fetchall()
+    except sqlite3.OperationalError as err:
+        conn.close()
+        if isinstance(err, SqliteRefused):
+            raise
+        # Not for a locked file: closing it here would drop this process's own locks on it.
+        if not _busy(err) and _in_wal_mode(path):
+            raise SqliteRefused(path, _WAL_UNREADABLE.format(path=path), err) from err
+        told = worded(path, err)
+        if told is err:
+            raise
+        raise told from err
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _read(conn: sqlite3.Connection, path: str, sql: str, params: Params) -> sqlite3.Cursor:
+    """Run a query, after rolling back what a killed writer left when there is any.
+
+    Any read can meet it, not only the first: the writer may die while a reader is open.
+    """
+
+    try:
+        return conn.execute(sql, params)
+    except sqlite3.OperationalError as err:
+        if not _left_half_written(err):
+            raise
+    _roll_back(conn, path)
+    try:
+        return conn.execute(sql, params)
+    except sqlite3.OperationalError as err:
+        if not _left_half_written(err):
+            raise
+        raise _half_written(path, err) from err
+
+
+def _roll_back(conn: sqlite3.Connection, path: str) -> None:
+    """Let SQLite undo the write a killed process left half done in ``conn``'s file.
+
+    SQLite does so before the first read of a connection that may write, and only when no
+    living process holds the write lock: the journal of a writer at work is left alone.
+    ``mode=rw`` never creates the file and ``query_only`` refuses every statement that writes.
+    """
+
+    refuse_fork_locked(path)
+    # The file as it was opened: ``path`` may be relative, and the process may have moved since.
+    file = conn.execute("PRAGMA database_list").fetchone()["file"]
+    try:
+        writer = sqlite3.connect(Path(file).as_uri() + "?mode=rw", uri=True)
+        try:
+            writer.execute("PRAGMA query_only = ON")
+            writer.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        finally:
+            writer.close()
+    except sqlite3.OperationalError as err:
+        if _busy(err):
+            raise
+        if _may_not_write(err):
+            raise _half_written(path, err) from err
+        raise worded(path, err) from err
+
+
+def _left_half_written(err: sqlite3.OperationalError) -> bool:
+    return getattr(err, "sqlite_errorname", None) == "SQLITE_READONLY_ROLLBACK"
+
+
+def _busy(err: sqlite3.OperationalError) -> bool:
+    return str(getattr(err, "sqlite_errorname", "")).startswith("SQLITE_BUSY")
+
+
+def _may_not_write(err: sqlite3.OperationalError) -> bool:
+    """True for a file, a journal or a folder this user may not write or delete from."""
+
+    return str(getattr(err, "sqlite_errorname", "")).startswith(
+        ("SQLITE_READONLY", "SQLITE_CANTOPEN", "SQLITE_IOERR_DELETE", "SQLITE_PERM")
+    )
+
+
+def _half_written(path: str, err: sqlite3.OperationalError) -> SqliteRefused:
+    return SqliteRefused(path, _HALF_WRITTEN.format(path=path), err, _HALF_WRITTEN_PUBLIC)
+
+
+_HALF_WRITTEN = (
+    "store {path} cannot be read yet: a process was killed while it wrote to it, and that "
+    "write must be undone from {path}-journal first. Keel does so by itself for a user who "
+    "may write the file, its folder and the journal; this one may not. Give this user write "
+    "access, or run keel runs list --store {path} once as a user who has it. Do not delete "
+    "the journal: without it the store is damaged."
+)
+_HALF_WRITTEN_PUBLIC = (
+    "the store cannot be read yet: a process was killed while it wrote to it, and that write "
+    "must be undone from the store's -journal file first. The user this server runs as may not "
+    "do that: give it write access to the file, its folder and the journal. Do not delete the "
+    "journal: without it the store is damaged."
+)
 
 _WAL_UNREADABLE = (
     "store {path} is in SQLite's WAL journal mode, which Keel does not support, and this "

@@ -17,6 +17,7 @@ from keel.api import RunStatus, SpendMeasure, SpendTotal
 from keel.runtime.control import (
     Reader,
     RunView,
+    pruned_at,
     stopped_by_cap,
     stopped_by_limit,
     stored_cap,
@@ -44,7 +45,8 @@ def run_status(
     expired reservation is not a charge, a live lease still is. ``status``, ``failed``,
     ``waiting``, ``wait_name`` and ``cancelled`` come from one statement, so they describe the
     run at one moment; the spend figures are read beside it. ``status`` is None when the store
-    has no evidence that the run started. Raises ``UnknownStore`` for a missing SQLite file.
+    has no evidence that the run started, and ``pruned_at`` tells a run that was pruned from one
+    that never ran. Raises ``UnknownStore`` for a missing SQLite file.
     """
 
     return read_run(store, run_id, spend_cap=spend_cap, schema=schema)[0]
@@ -69,6 +71,7 @@ def read_run(
         counted = [run_id] if _has_parent(query, run_id, "?") else tree
         fenced = _fenced(query, _columns(reader, "spans"), "?", counted)
         view = view_run(reader, run_id)
+        pruned = pruned_at(reader, run_id)
         if spend_cap is None:
             spend_cap = stored_cap(reader, run_id)
     measured = measure_spend(
@@ -102,6 +105,7 @@ def read_run(
         child_runs=totals.child_runs,
         stopped_by_cap=stopped_by_cap(view.failed),
         stopped_by_limit=stopped_by_limit(view.failed),
+        pruned_at=pruned,
     )
     return status, view
 

@@ -1,9 +1,72 @@
 ---
 title: Upgrade
-description: What to check before you move Keel to a new minor release, how to upgrade, and every change you may have to act on. From 0.2 to 0.3, and from 0.1 to 0.2.
+description: What to check before you move Keel to a new minor release, how to upgrade, and every change you may have to act on. From 0.3 to 0.4, from 0.2 to 0.3, and from 0.1 to 0.2.
 ---
 
-After this page your agent runs on the new release, with its store and its runs. Read the section for the release you leave. From 0.1.x, do [0.1 to 0.2](#from-01-to-02) first, then come back here.
+After this page your agent runs on the new release, with its store and its runs. Read the section for the release you leave, then each one above it. From 0.1.x, do [0.1 to 0.2](#from-01-to-02) first.
+
+## From 0.3 to 0.4
+
+The store does not change: catalog 19, no new table, nothing to migrate. 0.4 continues a store 0.2.0 or 0.3.0 wrote, and 0.3.0 continues a store 0.4 wrote.
+
+```bash
+pip install --upgrade "keel-runtime>=0.4,<0.5"
+```
+
+Upgrade the package on every worker and restart them. Before you do, look for the rows that name something you use. The [changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md) has every change.
+
+| Change | What to do |
+| --- | --- |
+| `provider_client()` raises `ValueError` for a `KEEL_PROVIDER` it does not know. The prompt went to Anthropic when its key was set. | Use `anthropic`, `openai`, `gemini` or `anthropic-compatible`, or leave it unset. |
+| `POST /runs/<id>/approve` and `deny`, and `POST /holds/<id>/release`, answer `400` for a field they do not take. A misspelt field was dropped. | Fix the field name in your client. |
+| A tool reads `prior` in its stored JSON form on the first start too: a tuple is a list, and a number used as a key is text. | Read `prior` as JSON gives it. A tool that already works after a crash needs no change. |
+| `lease_seconds=0` raises `ValueError`. A call whose process died under it was held for good. | Leave it out for 30 seconds, or pass a number above 0, up to a year. Then look for [runs it left held](#runs-held-by-lease_seconds0). |
+| A SQLite store on a full disk, or one that cannot be opened or written, raises `StoreUnavailable`. It raised `sqlite3.OperationalError`. | Nothing: the new error is one too. |
+
+### Tool results
+
+A tool's result is stored as JSON. The start that ran the tool now gets what the store gives back, as every later start always did.
+
+| Your tool returns | The first start got | Every start gets now |
+| --- | --- | --- |
+| `(1, 2)` | `(1, 2)`, and `[1, 2]` after a restart | `[1, 2]` |
+| `{1: "one"}` | `{1: "one"}`, and `{"1": "one"}` after a restart | `{"1": "one"}` |
+| `{1: "a", "1": "b"}` | both, and `{"1": "b"}` after a restart | `{"1": "b"}`, and a logged warning that names the key |
+| An object, through `encode` with no `decode` | the object, and its JSON after a restart | its JSON |
+
+| Look for | What to do |
+| --- | --- |
+| Code that reads a tool's result by a key that is not text, as in `prior["count"][1]` | Read it by the text key, `prior["count"]["1"]`, or return a list. |
+| Code that needs a tuple, a set of its own or an object back from a `durable_tool` | Pass `decode=` next to `encode=`: every start gets what `decode` makes. |
+| A type checker | A `durable_tool` keeps the type its function declares. Declare what JSON gives back, `list[int]` and not `tuple[int, ...]`. |
+
+Two keys that are one in JSON keep the last value, as before. The call is stored and charged, so it does not run again. The warning is logged and stands on the call's line in the report. Give each value a key of its own. `signal` refuses such a payload with `ToolResultError`, since nothing has run yet.
+
+Results that are already dicts with text keys, lists, strings, numbers, `True`, `False` and `None` are the same as before. So is a stored result: nothing in the store is written again.
+
+### Runs held by `lease_seconds=0`
+
+If you never passed `lease_seconds=0`, skip this. A tool or a paid model call whose process died under it is held with no end, and the upgrade does not free it: every start of that run raises `LeaseHeld`, however long you wait. Keel does not free it for you, because the call may have gone through. For each such run:
+
+1. Look in the real system, such as the payment provider, whether the call went through.
+2. Cancel the run: `keel runs cancel RUN --by NAME --store STORE`. A run with one unpriced call may read as `no such run`; it can be cancelled all the same.
+3. Start the work that is left under a new run id. Leave out the call if it went through.
+
+What the held call reserved stays in the old run and counts toward `KEEL_ACCOUNT_CAP` and the tenant's cap for as long as the store has it. If that is much, raise the cap by it.
+
+### New calls that may replace your own code
+
+| If your code | Use |
+| --- | --- |
+| Reads Keel's own rows to tell a pruned run from one that never ran | `run_status(store, run_id).pruned_at` |
+
+`UnknownRun` for a pruned run says `was pruned on <date>` where it said `is not in this store`. Read `err.pruned_at`, not the text.
+
+### The report
+
+A `durable_tool` called between two starts of a `run()` is a step of its own in `run_report`, named `tool:{name}:{n}`. Code that adds up the `attempts` of the step after it gets that step's own cost now. The total is the same.
+
+To go back, install 0.3.0 again: it continues the same store.
 
 ## From 0.2 to 0.3
 
@@ -22,7 +85,7 @@ Upgrade the package on every worker and restart them. Before you do, look for th
 | A reply that was cut at its output limit and has neither text nor a tool call raises `ValueError`, and the run reads `failed`. It read as an empty answer. The call is charged once and is not sent again by itself. | Set `KEEL_MAX_OUTPUT_TOKENS` higher, or pass a larger `max_output_tokens`, then run the step again with `keel runs retry RUN STEP --by NAME`. A model that reasons at length first needs room for that too. |
 | `provider_client()` sends an output limit on OpenAI and compatible endpoints: the request's `max_output_tokens`, else `KEEL_MAX_OUTPUT_TOKENS`, else 4,096 tokens. It sent none. | Set `KEEL_MAX_OUTPUT_TOKENS` if your replies are longer. A cut reply that has text is returned as it is. |
 | Such a call reserves 4,096 output tokens before it runs, where it reserved 1,024. | Raise a spend cap that only just fit a call, or set `KEEL_MAX_OUTPUT_TOKENS` lower. |
-| A `200` reply whose JSON is an error object, or has no message, raises on Claude, Chat Completions and Responses. It read as an empty answer. | Nothing. Look at the endpoint or proxy that sent it. |
+| A `200` reply that holds no message, such as a proxy's error page or an error object, raises `ValueError`. On Claude and Responses it read as an empty answer; on Chat Completions only a body that is not JSON did. | Nothing. Look at the endpoint or proxy that sent it. |
 
 ### Reading a store
 
@@ -55,10 +118,10 @@ To go back, install 0.2.0 again: it continues the same store.
 
 After the next three sections your 0.1.x agent runs on 0.2.0, with its store and its runs. The store stays at catalog 19 and gets a new table, `spend_total`, with a small helper table on SQLite. SQLite needs nothing from you. Postgres needs [two commands](#upgrade).
 
-## Before you upgrade
+### Before you upgrade
 
 <Steps>
-<Step title="Set an account cap if you spend more than $10 a day">
+<Step title="Set an account cap if you spend more than $10 a day" id="set-an-account-cap-if-you-spend-more-than-10-a-day">
 
 Skip this step if all the runs of your store together spend less than $10 a day, or if you already give an account cap in a policy, `account_cap=` or `keel serve --account-cap`.
 
@@ -73,7 +136,7 @@ export KEEL_ACCOUNT_CAP=500
 For a larger cap per day, give a window in code: `Policy(account_cap=Cap(50, per="day"))`. Your own cap replaces the built-in one. When you give more than one, the smallest refuses.
 
 </Step>
-<Step title="Cancel runs where one approval could cover two calls">
+<Step title="Cancel runs where one approval could cover two calls" id="cancel-runs-where-one-approval-could-cover-two-calls">
 
 **On 0.1.x one approval could let a second call run that nobody was asked about.** 0.2.0 fixes that for new runs. An approval that 0.1.x already stored keeps the fault, because the store does not say which call it was for.
 
@@ -101,7 +164,7 @@ keel runs cancel RUN --by NAME --store "$KEEL_STORE"
 Finishing the run on 0.1.x does not help: 0.1.x has the same fault. **Cancelling does not undo what already ran.** A new run id starts from nothing, so a tool that ran in the old run runs again. Read `keel runs report RUN` first, and leave out the work that is done.
 
 </Step>
-<Step title="Finish runs whose approval has a new name">
+<Step title="Finish runs whose approval has a new name" id="finish-runs-whose-approval-has-a-new-name">
 
 Two kinds of approval are named differently in 0.2.0. A run that waits on one when you upgrade is asked again. It then finishes, and each tool runs once at no extra cost, but the run goes on reading `waiting`:
 
@@ -133,12 +196,12 @@ Decide the request, and start the run again on 0.1.x until it reads `done`. For 
 - **An `id-` step, already run on 0.2.0:** the same command clears it too, and it reads `cancelled`. Keel 0.2.0 itself refuses this cancel, because the run is finished: there it reads `waiting` for good, and `keel runs tick` starts it each time, which repeats no call and costs nothing.
 
 </Step>
-<Step title="Check your model ids">
+<Step title="Check your model ids" id="check-your-model-ids">
 
 A model id has a price only when Keel's table lists it, with or without its snapshot date. 0.1.x also priced an id that only started like a listed one. Such an id now raises `UnknownPrice` before the call. So does a client you pass to `run()` or `wrap` whose model has no price: 0.1.x held it at $15 and $75 per million tokens. So does a call that asks for a faster mode at a higher price, such as `speed="fast"` or `service_tier="priority"`. Give it a price: see [Use a live model](/docs/guides/live-model#give-a-price-to-a-model-keel-does-not-know).
 
 </Step>
-<Step title="Check your policy file">
+<Step title="Check your policy file" id="check-your-policy-file">
 
 A misspelt key is now an error everywhere the file is read. Before, a wrapped client, `run()` and `keel serve` dropped it. This prints nothing when the file is good:
 
@@ -149,7 +212,7 @@ python -c 'from keel import Policy; Policy.from_file("policy.json")'
 </Step>
 </Steps>
 
-## Upgrade
+### Upgrade
 
 ```bash
 pip install --upgrade "keel-runtime>=0.2,<0.3"
@@ -179,11 +242,11 @@ Until both have run, every cap is right but slower. Workers on 0.1.x can go on u
 
 To go back, install 0.1.1 again: it continues the same store.
 
-## What else changed
+### What else changed
 
 Look for the rows that name something you use. The [changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md) has every change.
 
-### Spend
+#### Spend
 
 | Change | What to do |
 | --- | --- |
@@ -196,7 +259,7 @@ Look for the rows that name something you use. The [changelog](https://github.co
 | A cap that is `nan`, `inf`, negative or not a number is refused. | Fix the value. |
 | The LangGraph adapter makes the retries itself. | Nothing. A timeout sends 3 requests, not 9. |
 
-### Approvals and reports
+#### Approvals and reports
 
 | Change | What to do |
 | --- | --- |
@@ -204,7 +267,7 @@ Look for the rows that name something you use. The [changelog](https://github.co
 | An approval request says how many values it masked, in `masked`. | Nothing. Read it if you show requests in your own page. |
 | A report prints a result of several lines on one line, with `\n` in it. | Read `keel runs report --json` in a script. |
 
-### Commands and files
+#### Commands and files
 
 | Change | What to do |
 | --- | --- |
@@ -216,7 +279,7 @@ Look for the rows that name something you use. The [changelog](https://github.co
 | `keel migrate` says `nothing to do` or `nothing changed`. | Change a script that matches the old text. |
 | A wrapped loop, `durable_tool` or wait outside `run()` is refused in a named Postgres schema (`--schema`). | Keep such tasks in the default schema. |
 
-### Python
+#### Python
 
 | Change | What to do |
 | --- | --- |

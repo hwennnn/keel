@@ -385,7 +385,7 @@ Limits:
   its line it is not quoted: a result can still hold `**bold**` or a sentence that reads like
   Keel's. It cannot start a line.
 - `RunStatus` and `GET /runs/<id>` count a root run's child runs in its spend; `keel runs` and
-  the report count the run's own rows.
+  the report count the run's own rows, and give the total with its child runs beside it.
 
 ## R9. Operator control
 

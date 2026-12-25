@@ -38,10 +38,18 @@ from keel.runtime.control import (
     stopped_by_limit,
     stored_task,
     task_view,
+    unknown_run,
     view_run,
 )
 from keel.runtime.keys import check_run_id, is_tool_call, wait_name
-from keel.runtime.loop_tries import is_model_turn, loop_tries
+from keel.runtime.loop_tries import (
+    call_tries,
+    is_model_turn,
+    loop_tries,
+    moment,
+    outside_call,
+    own_charge,
+)
 from keel.runtime.queue import queued_in
 from keel.runtime.secret_names import mask_secrets
 from keel.runtime.status import RunTotals, child_runs_words, read_run, run_totals
@@ -119,15 +127,17 @@ class ReportStep(TypedDict, total=False):
     a pending approval's request (``approve(request=...)``), and ``denied`` is
     ``{system, access, reason, by, at, note}`` for a refused step. A ``durable_tool`` call a
     wrapped loop made is a tool step named ``tool:{name}:{n}``: ``done`` with the value it
-    returned as ``result``, or ``error``. Each of ``attempts`` is
-    ``{at, cause, outcome, charge_usd}`` plus what that try stored (``model``, ``error`` and
-    ``message``, ``reasons``, or ``from`` and ``by``). A try stopped because a provider's bill
-    for a failed call passed a cap also has ``provider_error``, ``{error, message}`` of the
-    provider's own error with credentials redacted. A try charged at Keel's estimate for a
-    failed call that may have been billed has ``estimate_rows``, the ids of those spend rows:
-    ``keel runs void-charge ID`` takes one out when the provider did not bill it. A model
-    turn that settled at its estimate because the provider's token counts were not usable
-    has ``usage_problem``, which says what the provider reported.
+    returned as ``result``, or ``error``. So is one your own code made for a ``run()`` between
+    two starts: it stands after the last step that began before it, with its own cost. Each of
+    ``attempts`` is ``{at, cause, outcome, charge_usd}`` plus what that try stored (``model``,
+    ``error`` and ``message``, ``reasons``, or ``from`` and ``by``). A try stopped because a
+    provider's bill for a failed call passed a cap also has ``provider_error``, ``{error, message}``
+    of the provider's own error with credentials redacted. A try charged at Keel's estimate for a
+    failed call that may have been billed has ``estimate_rows``, the ids of those spend rows: ``keel
+    runs void-charge ID`` takes one out when the provider did not bill it. A try whose stored result
+    lost a value, as two dict keys are one in JSON, has ``warning``, which names the key. A model
+    turn that settled at its estimate because the provider's token counts were not usable has
+    ``usage_problem``, which says what the provider reported.
 
     A settled spend row no try lists is shown on a try too, so the tries add up to the run's settled
     spend. A late bill no try lists is added to the step's last try when that try failed, and
@@ -238,9 +248,9 @@ def run_report(
     whatever its type, also inside text that holds JSON or a Python repr, and every text goes
     through the text patterns (``password=...``, a URL's password, provider keys). A tool's
     output is stored as the tool returned it, for the steps after it, and is cut here.
-    Raises ``UnknownRun``
-    when the store has no evidence that the run started (a signal stored ahead of a run is not
-    evidence), and ``UnknownStore`` for a missing SQLite file.
+    Raises ``UnknownRun`` when the store has no evidence that the run started (a signal stored
+    ahead of a run is not evidence), with the date in ``pruned_at`` when the run was pruned, and
+    ``UnknownStore`` for a missing SQLite file.
     """
 
     run = check_run_id(run_id)
@@ -251,9 +261,9 @@ def run_report(
             lambda: _read(reader, run)
         )
         paused = view_run(reader, run).paused
-    status, failed, _ready = outcome
-    if status is None:
-        raise UnknownRun(f"run {run} is not in this store")
+        status, failed, _ready = outcome
+        if status is None:
+            raise unknown_run(reader, run)
     reserved, _settled, cap = money
     prefix = run + ":"
     # From the rows the tries are charged from, so the tries add up to the total.
@@ -294,7 +304,7 @@ def run_report(
             step = steps.setdefault(key, {"name": key, "kind": "model", "at": at})
             step["status"] = "done"
             step["result"] = _turn_result(body)
-        elif not order and row["status"] == "completed":
+        elif row["status"] == "completed" and (not order or key.startswith("tool:")):
             _loop_step(steps, key, body, row)
     for key, row in stored.items():
         name, _, tail = key.partition(":")
@@ -325,9 +335,17 @@ def run_report(
     estimates = {
         int(row["id"]) for row in paid if str(row["step_key"] or "").endswith(ESTIMATE_TAIL)
     }
+    # What each ``durable_tool`` call outside the steps cost, by spend row: it is on the call's
+    # own line, not on the try of the step that ran next.
+    calls = {
+        int(row["id"]): float(row["cost_usd"])
+        for row in paid
+        if outside_call(run, row["step_key"]) is not None
+    }
     for row in events:
         body = json_or_raw(row["value"])
         if row["field"] == _ATTEMPT and isinstance(body, dict) and body.get("step") in steps:
+            body = own_charge(body, calls)
             tries = steps[body["step"]].setdefault("attempts", [])
             one = {
                 "at": row["recorded_at"],
@@ -354,9 +372,16 @@ def run_report(
                     "at": found[0]["at"],
                     "attempts": found,
                 }
-        _add_unfinished(steps, stored, held, prefix)
+            elif found and found[0]["outcome"] == _UNRECORDED and name.startswith("tool:"):
+                # A paid tool call that stored no outcome.
+                steps[name] = {**_call_line(name, found[0]["at"]), "attempts": found}
+    else:
+        for name, found in call_tries(run, rows, paid).items():
+            steps.setdefault(name, _call_line(name, found[0]["at"]))["attempts"] = found
+    _add_unfinished(steps, stored, held, prefix, loop=not order)
     place = {name: index for index, name in enumerate(order)}
-    _add_unlisted(steps, events, paid, prefix, place)
+    unplaced = [row for row in paid if int(row["id"]) not in calls]
+    _add_unlisted(steps, events, unplaced, prefix, place)
     for step in steps.values():
         named = [item["model"] for item in step.setdefault("attempts", []) if item.get("model")]
         if named:
@@ -382,7 +407,7 @@ def run_report(
     for step in steps.values():
         # Every step has a status: one with no outcome yet has started, and no more is known.
         step.setdefault("status", "started")
-    ordered = sorted(steps.values(), key=lambda step: _place(step, place))
+    ordered = _in_order(steps.values(), place)
     listed = task_view(json_or_raw(stored["task"]["result"]) if "task" in stored else None)
     report: RunReport = {
         "run_id": run,
@@ -589,6 +614,26 @@ def _place(step: ReportStep, place: dict[str, int]) -> tuple[int, str]:
     return place.get(step["name"], len(place)), step.get("at") or ""
 
 
+def _in_order(steps: Iterable[ReportStep], place: dict[str, int]) -> list[ReportStep]:
+    """The steps in task order, each ``durable_tool`` call the run's own code made between two
+    starts after the last step or call that began before it, and first when none did. A step
+    the list does not name goes last, and a run with no step list is in the order its steps
+    were reached."""
+
+    ordered = sorted(steps, key=lambda step: _place(step, place))
+    if not place:
+        return ordered
+    listed = [(moment(step.get("at")), step) for step in ordered if not is_tool_call(step["name"])]
+    calls = [(moment(step.get("at")), step) for step in ordered if is_tool_call(step["name"])]
+    for at, call in calls:
+        after = 0 if at is not None else len(listed)
+        for number, (began, _step) in enumerate(listed, 1):
+            if at is not None and began is not None and began <= at:
+                after = number
+        listed.insert(after, (at, call))
+    return [step for _at, step in listed]
+
+
 def _add_unlisted(
     steps: dict[str, ReportStep],
     events: list[Row],
@@ -673,8 +718,8 @@ def render_report(report: RunReport) -> str:
         f"Status: **{report['status']}**. {_STATUS_WORDS.get(report['status'], '')}".rstrip(),
         *_capped_lines(report),
         *(
-            [f"Paused: {report['paused']}. The run goes on after a resume."]
-            if report.get("paused")
+            [f"Paused: {full_stop(str(report['paused']))} The run goes on after a resume."]
+            if report.get("paused") and report["status"] not in ("done", "cancelled")
             else []
         ),
         f"Spend: {usd(spend['settled_usd'])} settled, "
@@ -694,7 +739,7 @@ def render_report(report: RunReport) -> str:
         lines += ["", "## Labels", ""]
         for item in report["labels"]:
             where = item.get("step") or "whole run"
-            note = f" Note: {_short(item['note'])}." if item.get("note") else ""
+            note = f" Note: {_sentence(item['note'])}" if item.get("note") else ""
             lines.append(f"- {where}: **{item.get('verdict')}** by {item.get('by')}.{note}")
     failed = report.get("failed")
     if isinstance(failed, dict):
@@ -799,6 +844,7 @@ def _step_lines(index: int, step: ReportStep) -> list[str]:
     elif tries and tries[0].get("charge_usd"):
         # One plain try: its line is left out, and what it cost goes on the step's own.
         out[0] += _charged(tries[0])
+    out += [f"   - Warning: {_short(item['warning'])}" for item in tries if item.get("warning")]
     denied = step.get("denied")
     if denied:
         out.append(f"   - Refused: {_short(denied.get('reason'))}")
@@ -911,7 +957,7 @@ def _event_line(event: ReportEvent) -> str:
     field = event["field"]
     if field == "approval":
         word = "approved" if value.get("decision") == "approve" else "denied"
-        note = f" Note: {_short(value['note'])}." if value.get("note") else ""
+        note = f" Note: {_sentence(value['note'])}" if value.get("note") else ""
         return f"- {at}: {value.get('step')} {word} by {value.get('by')}.{note}"
     if field == ASKED_AGAIN:
         why = f": {_short(value['reason'])}" if value.get("reason") else ""
@@ -927,17 +973,17 @@ def _event_line(event: ReportEvent) -> str:
         )
     if field == "check_failed":
         reasons = "; ".join(str(r) for r in value.get("reasons") or [])
-        return f"- {at}: check {value.get('step')} failed: {_short(reasons)}."
+        return f"- {at}: check {value.get('step')} failed: {_sentence(reasons)}"
     if field == "operator_action":
         verb = _ACTION_WORDS.get(str(value.get("action")), str(value.get("action")))
         step = f" {value.get('step')}" if value.get("step") else ""
-        note = f" Note: {_short(value['note'])}." if value.get("note") else ""
+        note = f" Note: {_sentence(value['note'])}" if value.get("note") else ""
         # A retry dropped the rows that said why the run had stopped: its event kept it.
         before = was_words(value.get("was"))
         before = f" Until then {before}." if before else ""
         return f"- {at}: {value.get('by')} {verb}{step}.{before}{note}"
     if field == "permission_denied":
-        return f"- {at}: {value.get('step')} refused: {_short(value.get('reason'))}."
+        return f"- {at}: {value.get('step')} refused: {_sentence(value.get('reason'))}"
     if field == RUN_REOPENED:
         return (
             f"- {at}: the run was done and was started again with {value.get('step')}, "
@@ -946,7 +992,7 @@ def _event_line(event: ReportEvent) -> str:
     if field == START_REFUSED:
         return (
             f"- {at}: a start was refused and changed nothing: "
-            f"{value.get('error')}: {_short(value.get('message')).rstrip('.')}."
+            f"{value.get('error')}: {_sentence(value.get('message'))}"
         )
     return f"- {at}: {field}: {_flat(event['value'])}"
 
@@ -1053,11 +1099,17 @@ def _pydantic_ai_text(content: object) -> str | None:
 
 
 def _add_unfinished(
-    steps: dict[str, ReportStep], stored: Mapping[str, Row], held: Iterable[Row], prefix: str
+    steps: dict[str, ReportStep],
+    stored: Mapping[str, Row],
+    held: Iterable[Row],
+    prefix: str,
+    *,
+    loop: bool,
 ) -> None:
     """List each call of a wrapped loop that began and stored no outcome: ``started``.
 
-    Only for a run with no step list. A ``durable_tool`` call holds its step while its
+    For a run with a step list (``loop`` False), only the ``durable_tool`` calls its own code
+    made outside the steps. A ``durable_tool`` call holds its step while its
     function runs, by its own row or by a reserved spend row under its key, and a model turn
     by its reserved spend row. A worker that died inside the call leaves that hold and nothing
     else, so without this the record would not show a write that may already be out. A held
@@ -1079,22 +1131,24 @@ def _add_unfinished(
         if tail in steps:
             continue
         if tail.startswith("tool:") and is_tool_call(tail):
-            steps[tail] = {
-                "name": tail,
-                "kind": "tool",
-                "tool": tail[len("tool:") :].rpartition(":")[0],
-                "at": at,
-                "attempts": [],
-            }
-        elif is_model_turn(tail):
+            steps[tail] = _call_line(tail, at)
+        elif loop and is_model_turn(tail):
             steps[tail] = {"name": tail, "kind": "model", "at": at, "attempts": []}
+
+
+def _call_line(name: str, at: str | None) -> ReportStep:
+    """The line of a ``durable_tool`` call, ``tool:{name}:{n}``, that stored no outcome."""
+
+    tool = name[len("tool:") :].rpartition(":")[0]
+    return {"name": name, "kind": "tool", "tool": tool, "at": at, "attempts": []}
 
 
 def _loop_step(steps: dict[str, ReportStep], key: str, body: object, row: Row) -> None:
     """List what a wrapped loop finished: a ``wrap_openai`` turn, or a ``durable_tool`` call.
 
-    Only for a run with no step list. A ``wrap_messages`` turn has a key with no ``:``, so
-    ``run_report`` lists it already. A refused call is listed from its denial.
+    For a run with a step list, only a ``durable_tool`` call made outside its steps. A
+    ``wrap_messages`` turn has a key with no ``:``, so ``run_report`` lists it already. A
+    refused call is listed from its denial.
     """
 
     at = str(row["lease_expires_at"] or "") or None
@@ -1187,6 +1241,16 @@ def _flat_item(key: object, item: object) -> str:
 def _short(value: object) -> str:
     text = str(value if value is not None else "")
     return text if len(text) <= _LIMIT else text[: _LIMIT - 1] + "…"
+
+
+def _sentence(value: object) -> str:
+    return full_stop(_short(value))
+
+
+def full_stop(text: str) -> str:
+    """``text`` as a sentence: it ends in one full stop, whether or not its writer put one."""
+
+    return text if text.endswith((".", "!", "?", "…")) else text + "."
 
 
 def _when(value: object, *, seconds: bool = False) -> str:

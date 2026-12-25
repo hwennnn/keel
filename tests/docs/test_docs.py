@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 
 import pytest
-from scripts import gen_api_mdx, gen_run_svg
+from scripts import gen_api_mdx, gen_run_svg, release_check
 from scripts.gen_api_mdx import (
     API_DIR,
     EXTRA,
@@ -65,6 +65,8 @@ _DOCS_CI = _ROOT / ".github" / "workflows" / "docs.yml"
 _RELEASE = _ROOT / ".github" / "workflows" / "release.yml"
 _UPGRADE = _ROOT / ".github" / "workflows" / "upgrade.yml"
 _LOWEST = _ROOT / ".github" / "workflows" / "lowest.yml"
+_PAGES = _ROOT / ".github" / "workflows" / "pages.yml"
+_WORKFLOWS = (_CI, _DOCS_CI, _RELEASE, _UPGRADE, _LOWEST, _PAGES)
 _SITE_URL = "https://hwennnn.github.io/keel/docs"
 _FRONT_PAGES = ("README.md", "PACKAGE.md")
 
@@ -251,53 +253,43 @@ def test_the_type_names_come_from_one_public_module() -> None:
     assert types.Conn is api.Conn
 
 
-def _found_in_tests(pattern: str, sources, resolve) -> set[str]:
-    found: set[str] = set()
-    for source in sources:
-        for name in re.findall(pattern, source.read_text(encoding="utf-8")):
-            found |= resolve(name)
-    return found
+def _names_a_page(source: Path) -> bool:
+    """Whether a test file names a Markdown page of the checkout or a page of the site."""
+
+    for name in re.findall(r"[A-Za-z0-9_./-]+\.mdx?\b", source.read_text(encoding="utf-8")):
+        if any((root / name).is_file() for root in (_ROOT, _ROOT / "docs")):
+            return True
+        if name.endswith(".mdx") and any(_SITE.rglob(name.rsplit("/", 1)[-1])):
+            return True
+    return False
 
 
-def _pages_tests_read() -> set[str]:
-    def resolve(name: str) -> set[str]:
-        if name.startswith("keel/"):
-            return set()
-        if (_ROOT / name).is_file():
-            return {name}
-        return {f"docs/{name}"} if (_ROOT / "docs" / name).is_file() else set()
+def _paths(workflow: Path) -> list[str]:
+    """The paths that start ``workflow``, which a push and a pull request share."""
 
-    return _found_in_tests(r"[A-Za-z0-9_./-]+\.md\b", (_ROOT / "tests").rglob("*.py"), resolve)
+    push, pull = _head(workflow).split("\n  pull_request:\n", 1)
+    listed = re.compile(r'^      - "(.+)"$', re.MULTILINE)
+    assert listed.findall(push) == listed.findall(pull)
+    return listed.findall(push)
 
 
-def _site_pages_tests_read() -> set[str]:
-    """Site pages a test, or a generator a test calls, names by a file name only one page has."""
-
-    def resolve(name: str) -> set[str]:
-        matches = list(_SITE.rglob(name))
-        return {str(matches[0].relative_to(_ROOT))} if len(matches) == 1 else set()
-
-    sources = [*(_ROOT / "tests").rglob("*.py"), *(_ROOT / "scripts").glob("*.py")]
-    return _found_in_tests(r"[A-Za-z0-9_-]+\.mdx\b", sources, resolve)
-
-
-def _listed(section: str) -> set[str]:
-    return set(re.findall(r'^\s+- "([^"!*]+\.mdx?)"$', section, re.MULTILINE))
+def test_a_change_to_a_page_runs_every_test_that_reads_one() -> None:
+    assert {"**/*.md", "docs/**", "website/**", ".github/**"} <= set(_paths(_PAGES))
+    command = _jobs(_PAGES)["pages"].split("- name: Test\n", 1)[1].split("- name:", 1)[0]
+    run = [_ROOT / name for name in re.findall(r"\btests/[\w/.]+", command)]
+    assert run and all(path.exists() for path in run)
+    readers = [path for path in (_ROOT / "tests").rglob("test_*.py") if _names_a_page(path)]
+    assert _ROOT / "tests" / "ops" / "test_telemetry.py" in readers
+    assert [r for r in readers if not any(r.is_relative_to(path) for path in run)] == []
 
 
-@pytest.mark.parametrize(
-    ("read", "one"),
-    [
-        pytest.param(_pages_tests_read, "README.md", id="markdown"),
-        pytest.param(_site_pages_tests_read, "website/content/docs/reference/http.mdx", id="site"),
-    ],
-)
-def test_every_page_a_test_reads_starts_a_run(read, one: str) -> None:
-    push, pull = _read(_CI).split("\n  pull_request:\n", 1)
-    assert _listed(push) == _listed(pull)
-    pages = read()
-    assert one in pages
-    assert pages <= _listed(push), sorted(pages - _listed(push))
+def test_a_change_to_pages_only_does_not_run_the_whole_suite() -> None:
+    paths = _paths(_CI)
+    assert paths[0] == "**"
+    # The last pattern that matches decides, so the two re-included paths come last.
+    assert paths[1:5] == ["!**/*.md", "!docs/**", "!website/**", "!.github/**"]
+    assert paths[5:] == ["docs/snippets/**", ".github/workflows/ci.yml"]
+    assert _paths(_PAGES)[-1] == "!docs/snippets/**"
 
 
 def _jobs(path: Path) -> dict[str, str]:
@@ -314,7 +306,8 @@ def _head(path: Path) -> str:
 
 
 def test_every_job_has_a_time_limit_and_runs_on_linux() -> None:
-    for workflow in (_CI, _DOCS_CI, _RELEASE, _UPGRADE, _LOWEST):
+    assert set((_ROOT / ".github" / "workflows").iterdir()) == set(_WORKFLOWS)
+    for workflow in _WORKFLOWS:
         jobs = _jobs(workflow)
         assert jobs, workflow.name
         for name, block in jobs.items():
@@ -351,11 +344,29 @@ def test_the_test_job_runs_every_claimed_python_and_postgres_on_one() -> None:
 
 
 def test_workflows_cancel_a_superseded_pull_request_run_only_and_tests_only_read() -> None:
-    for workflow in (_CI, _DOCS_CI, _UPGRADE, _LOWEST):
+    for workflow in (_CI, _DOCS_CI, _UPGRADE, _LOWEST, _PAGES):
         assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in _head(workflow)
         assert "github.event.pull_request.number || github.sha" in _head(workflow)
-    assert "\npermissions:\n  contents: read\n" in _head(_CI)
-    assert ": write" not in _read(_CI)
+        assert "\n  push:\n    branches: [main]\n" in _head(workflow)
+        for name, block in _jobs(workflow).items():
+            draft = "if: github.event_name != 'pull_request' || !github.event.pull_request.draft"
+            assert draft in block or (workflow, name) == (_DOCS_CI, "deploy"), name
+
+
+def test_a_pull_request_from_a_fork_gets_a_read_only_token_and_pinned_actions() -> None:
+    writers = []
+    for workflow in _WORKFLOWS:
+        text = _read(workflow)
+        assert "\npermissions:\n  contents: read\n" in _head(workflow), workflow.name
+        assert "pull_request_target" not in text and "workflow_run" not in text
+        assert "secrets." not in text
+        for used in re.findall(r"^ +(?:- )?uses: (.+)$", text, re.MULTILINE):
+            assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+", used), used
+        assert text.count("uses: actions/checkout@") == text.count("persist-credentials: false")
+        writers += [(workflow, name) for name, job in _jobs(workflow).items() if ": write" in job]
+    # Each of these two jobs runs for a push only, never for a pull request.
+    assert writers == [(_DOCS_CI, "deploy"), (_RELEASE, "publish")]
+    assert "if: github.event_name != 'pull_request' && " in _jobs(_DOCS_CI)["deploy"]
 
 
 def test_lint_runs_once_and_the_other_jobs_wait_for_it() -> None:
@@ -387,10 +398,7 @@ def test_lint_runs_once_and_the_other_jobs_wait_for_it() -> None:
 def test_a_side_workflow_is_one_job_that_runs_only_for_the_paths_it_checks(
     workflow: Path, job: str, python: str, needs: list[str]
 ) -> None:
-    push, pull = _read(workflow).split("\n  pull_request:\n", 1)
-    paths = re.compile(r'^      - "(.+)"$', re.MULTILINE)
-    listed = paths.findall(push)
-    assert listed == paths.findall(pull.split("\njobs:\n", 1)[0])
+    listed = _paths(workflow)
     assert "pyproject.toml" in listed and "**" not in listed
     for path in listed:
         assert (_ROOT / path.removesuffix("/**")).exists(), path
@@ -425,20 +433,46 @@ def test_a_release_publishes_from_a_tag_through_the_pypi_environment() -> None:
     assert "pull_request" not in head and "branches" not in head
     assert "\npermissions:\n  contents: read\n" in head
     assert "cancel-in-progress: false" in head
-    assert list(jobs) == ["build", "publish"]
-    build, publish = jobs["build"], jobs["publish"]
+    assert list(jobs) == ["checks", "build", "publish"]
+    checks, build, publish = jobs["checks"], jobs["build"], jobs["publish"]
     for step in ("python -m build", "twine check --strict dist/*", "pytest -m packaging"):
         assert step in build, step
     assert "KEEL_TEST_DIST: ${{ github.workspace }}/dist" in build
     assert "id-token" not in build
-    # Trusted publishing: an OIDC token for this one job, a person's approval in the pypi
-    # environment, and no stored PyPI secret anywhere.
-    assert "    needs: build\n" in publish
+    # Only a commit of main whose own runs are green is published. Nothing else may read the
+    # runs, and no expression is written into a shell line.
+    assert "git merge-base --is-ancestor HEAD origin/main" in checks and "fetch-depth: 0" in checks
+    assert 'python3 scripts/release_check.py version "$TAG"' in checks
+    assert 'python3 scripts/release_check.py runs "$(git rev-parse HEAD)"' in checks
+    assert "    permissions:\n      contents: read\n      actions: read\n" in checks
+    assert text.count("actions: read") == 1
+    assert "continue-on-error" not in text and "always()" not in text
+    for command in re.findall(r"^ +run: (.+(?:\n {10}.+)*)", text, re.MULTILINE):
+        assert "${{" not in command, command
+    waits = re.search(r"^    timeout-minutes: (\d+)$", checks, re.MULTILINE)
+    assert waits is not None and int(waits[1]) * 60 > release_check.WAIT_SECONDS
+    # The files are kept before anything that is not the build is installed.
+    assert build.index("uses: actions/upload-artifact@") < build.index("pip install -e")
+    assert "cache:" not in build
+    # Trusted publishing: an OIDC token for this one job, in the pypi environment, and no
+    # stored PyPI secret anywhere.
+    assert "    needs: checks\n" in build
+    assert "    needs: [checks, build]\n" in publish
     assert "    environment:\n      name: pypi\n" in publish
     assert "      id-token: write\n" in publish
     assert "if: vars.PYPI_PUBLISH == 'true' && startsWith(github.ref, 'refs/tags/v')" in publish
-    assert "uses: pypa/gh-action-pypi-publish@release/v1" in publish
+    assert "uses: pypa/gh-action-pypi-publish@" in publish
     assert "secrets." not in text and "password" not in text
+
+
+def test_each_workflow_a_release_requires_runs_on_main_and_can_be_started_by_hand() -> None:
+    on_main = {
+        path.stem: "\n  workflow_dispatch:\n" in _head(path)
+        for path in _WORKFLOWS
+        if "\n  push:\n    branches: [main]\n" in _head(path)
+    }
+    assert set(on_main) == {"ci", "lowest", "upgrade", "pages", "docs"}
+    assert all(on_main[name] for name in release_check.REQUIRED)
 
 
 def test_pages_deploys_take_turns_and_every_docs_commit_on_main_deploys() -> None:

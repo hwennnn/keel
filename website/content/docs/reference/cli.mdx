@@ -20,8 +20,10 @@ Rules for every command:
 
 - `python -m keel` is the same command. `keel COMMAND --help` prints a command's flags, and `keel --version` prints the version.
 - `--store PATH` names the store: a SQLite path or a Postgres URL. Left out, the command uses `KEEL_STORE`.
-- `--schema S` names another Postgres schema. Every `keel runs` subcommand takes it. Only `run()` stores a run in a named schema: a task that drives a wrapped loop, a `durable_tool` or a wait outside `run()` keeps its run in the default schema, so `keel runs start` and `keel serve` refuse it under `--schema` with `WrapError` before anything is sent.
-- A store file that does not exist prints `no such store: PATH` and exits 1. An unknown run prints `no such run: RUN` and exits 1.
+- `--schema S` names another Postgres schema. Every `keel runs` subcommand and `keel traces`, `serve`, `migrate` and `grants` take it. Only `run()` stores a run in a named schema: a task that drives a wrapped loop, a `durable_tool` or a wait outside `run()` keeps its run in the default schema, so `keel runs start` and `keel serve` refuse it under `--schema` with `WrapError` before anything is sent.
+- A store file that does not exist prints `no such store: PATH` and exits 1. A command that names an unknown run says so and exits 1: `no such run: RUN`, `run RUN is not in this store` or, for `keel traces`, `no spans for RUN`.
+- Exit codes: 0 when the command did what you asked, 1 when it was refused or a check failed, 2 for wrong usage, such as a missing flag or a value a flag does not take.
+- A `keel runs` command that takes `--json` prints a failure as `{"error", "detail"}` on stdout too, with the message on stderr. Wrong usage prints the message only.
 
 The examples ran against the store of the repository's step-list example, with `KEEL_STORE=agent/agent.sqlite` set, so they show no `--store`. In [a clone](/docs/getting-started/examples), `python -m examples.email_agent --dir agent` makes that store.
 
@@ -169,7 +171,7 @@ Stores the payload that ends the wait `NAME`. It takes no `--by`.
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/cli_tour.signal.out</include>
 
-- A signal may arrive before its run, so this is the one command that creates a store file that does not exist, and that accepts a run the store does not hold yet. When nothing waits for `NAME` now, a second line says so, since the run id or the name may be mistyped.
+- A signal may arrive before its run, so this command creates a store file that does not exist, and accepts a run the store does not hold yet. When nothing waits for `NAME` now, a second line says so, since the run id or the name may be mistyped.
 - `--occurrence`, `--step` and `--signal-id` address a `wait_for` in a wrapped loop.
 
 ### `runs retry`
@@ -192,7 +194,7 @@ Cancels the run at its next step. A cancel is final.
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/cli_tour.cancel.out</include>
 
 - Only a `done` run is refused. A `failed` or `denied` run reads `cancelled` afterwards.
-- `--allow-unknown` records a cancel for a run the store does not hold yet.
+- `--allow-unknown` records a cancel for a run the store does not hold yet. The store itself must exist.
 
 ### `runs pause` and `runs resume`
 
@@ -231,7 +233,7 @@ Says when `runs tick` last read the store, and exits 1 when something needs a pe
 
 | Exits 1 when | Detail |
 | --- | --- |
-| Tick is stale | The last tick is older than `--stale-minutes` (`KEEL_TICK_STALE_MINUTES`, default 10) while a run is ready. |
+| Tick is stale | The last tick is older than `--stale-minutes` (`KEEL_TICK_STALE_MINUTES`, default 10), or tick never ran, while a run is ready. |
 | A run is stuck | It lost its worker that long ago and nothing started it again. |
 | A hold is stuck | A reservation with no lease was left by a crash over an hour ago. |
 | A queued run has no server | `keel serve --queue` accepted it, and no `--queue` server took jobs from the store for over a minute. |
@@ -268,6 +270,8 @@ Takes out Keel's estimate for a failed call, once the provider's usage shows the
 `keel runs prune --older-than DURATION [--status S,...] [--dry-run] [--limit N] [--by NAME]`
 
 Deletes every row of runs that finished longer ago than `30d`, `12h` and so on. `--dry-run` prints what would be deleted, with the ids of the first 50 runs, and deletes nothing. See [Store size and retention](/docs/reference/schema#store-size-and-retention).
+
+The store keeps the run's id and when it was pruned. `show`, `report`, `approve` and `deny` then say `run RUN was pruned on DATE` and exit 1, and `--json` adds `pruned_at`.
 
 ### Operator actions in Python, the CLI and HTTP
 
@@ -320,11 +324,11 @@ The grants name Keel's tables in that schema only and set no default privileges,
 
 ## `keel temporal`
 
-`keel temporal worker --app MODULE:ATTR [--task-queue QUEUE]` hosts the tasks in a dict from task name to `App` as Temporal workflows. See [Run on Temporal](/docs/guides/temporal).
+`keel temporal worker --app MODULE:ATTR [--task-queue QUEUE]` hosts the tasks in a dict from task name to `App` as Temporal workflows. `TEMPORAL_ADDRESS` (default `localhost:7233`) and `TEMPORAL_NAMESPACE` (default `default`) name the server. See [Run on Temporal](/docs/guides/temporal).
 
 ## `keel traces`
 
-`keel traces RUN_ID --store PATH` prints one run's span tree. The trace id is the run id. Each step has one `try` line per time it ran; a step restored from its checkpoint is marked `replayed`.
+`keel traces RUN_ID --store PATH [--schema S]` prints one run's span tree. The trace id is the run id. Each step has one `try` line per time it ran; a step restored from its checkpoint is marked `replayed`.
 
 <include cwd lang="text" meta='title="keel traces email-ben --store agent/agent.sqlite"'>../docs/snippets/email-traces.out</include>
 

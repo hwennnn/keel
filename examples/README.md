@@ -1,9 +1,16 @@
 # Examples
 
-Run every command from the repository root, in a checkout with the package installed
-(`pip install .`). None of these files ship in the wheel or the sdist. Every example
-is offline unless it says otherwise: the model is a scripted fake, no provider is called, and
-no API key is read.
+Run every command from the repository root, in a checkout with the package installed in a virtual
+environment:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+python -m pip install .
+```
+
+You need Python 3.11 or newer. From another folder Python says `No module named 'examples'`.
+None of these files ship in the wheel or the sdist. Every example is offline unless it says
+otherwise: the model is a scripted fake, no provider is called, and no API key is read.
 
 ## Start here: an email agent's tool loop
 
@@ -14,8 +21,10 @@ each tool. The page
 it prints and explains each run.
 
 ```bash
-python -m examples.email_loop           # add --dir PATH to keep the store
+python -m examples.email_loop
 ```
+
+Add `--dir PATH` to keep the store.
 
 ## The same agent as a step list
 
@@ -25,8 +34,10 @@ the program, `systems.py` holds the mock CRM, threads, news search and mail serv
 [the step list](https://hwennnn.github.io/keel/docs/add-keel/steps).
 
 ```bash
-python -m examples.email_agent          # add --dir PATH to keep the store
+python -m examples.email_agent
 ```
+
+Add `--dir PATH` to keep the store.
 
 `python -m examples.email_agent.demo --store demo.sqlite` fills a store with 16 runs in every
 state, and keeps its fake systems in `demo.sqlite.systems/` beside it, for [the dashboard](https://hwennnn.github.io/keel/docs/guides/dashboard), which shows
@@ -40,8 +51,10 @@ approval, a check that fails the run, and a `retry_from` that replays seven step
 code is `onboarding/workflow.py`.
 
 ```bash
-python -m examples.onboarding           # add --dir PATH to keep the files
+python -m examples.onboarding
 ```
+
+Add `--dir PATH` to keep the files.
 
 ## Crash and resume
 
@@ -74,8 +87,10 @@ python -m examples.integrations.pydantic_ai_email --dir email-demo
 
 ```bash
 pip install ".[langgraph]"
-python -m examples.integrations.langgraph_email   # add --dir PATH to keep the files
+python -m examples.integrations.langgraph_email
 ```
+
+Add `--dir PATH` to keep the files.
 
 ```bash
 pip install ".[openai-agents]"
@@ -97,7 +112,7 @@ request id to pass as `ID`. The last start sends the email once and prints the r
 `OTEL_EXPORTER_OTLP_ENDPOINT` names. See [Telemetry](https://hwennnn.github.io/keel/docs/guides/telemetry).
 
 ```bash
-pip install -e ".[otel]"
+pip install ".[otel]"
 python -m examples.telemetry_otlp
 ```
 
@@ -107,7 +122,9 @@ python -m examples.telemetry_otlp
   the same id replays both steps. `python examples/note_agent.py --store note.sqlite`
 - `research_agent.py`: plan, fetch, summarise, answer. Each fetch appends one line to a local
   file, keyed by the step, so a crash does not write it twice. `--live
-  --i-understand-this-spends --spend-cap 0.25` calls a real model and spends money.
+  --i-understand-this-spends --spend-cap 0.25` calls a real model and spends money: it needs
+  `ANTHROPIC_API_KEY` and `pip install ".[anthropic]"`, or `OPENAI_API_KEY` and
+  `pip install ".[openai]"`.
   `python -m examples.research_agent --store research.sqlite --effects notes.txt`
 - `serve_tasks.py`: two offline tasks behind `keel serve` (needs the `serve` extra). See
   [Run in production](https://hwennnn.github.io/keel/docs/guides/production).

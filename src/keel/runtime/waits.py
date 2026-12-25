@@ -28,6 +28,7 @@ from keel.errors import (
     RunCancelled,
     RunSuspended,
     SignalConflict,
+    ToolResultError,
     WaitTimedOut,
 )
 from keel.runtime.control import (
@@ -227,11 +228,14 @@ def store_signal(
     label = _clean_name(name)
     slot = _asked_occurrence(occurrence, step, run, label)
     ident = signal_id.strip() if isinstance(signal_id, str) and signal_id.strip() else None
-    stored = packed(
+    stored, lost = packed(
         payload,
         encode,
         f"{label} is not JSON. Pass encode to signal and decode to wait_for, or pass a JSON value.",
     )
+    if lost is not None:
+        # Nothing has run: the sender can still name each value.
+        raise ToolResultError(f"{label}: {lost} Nothing was stored.")
     path = store_path(store, "signal")
     _keep_signal(path, schema, run, label, slot, ident, stored, decision, call_hash, request, also)
 

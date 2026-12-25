@@ -38,7 +38,7 @@ Line by line:
 - **cy** is denied: the next start raises `ApprovalDenied`, the run reads `denied`, and nothing is sent.
 - **ed** is approved, then the address changes before the next start. The decision stands for the arguments sam saw, so the call raises `ApprovedForOtherArguments` and is not run. It is a `StepMismatch`: catch that, since the subclass is not exported from `keel`.
 
-Two emails went out: ana's and ben's. The complete file is [`docs/snippets/add_approval.py`](https://github.com/hwennnn/keel/blob/main/docs/snippets/add_approval.py).
+Two emails went out: ana's and ben's. The last four lines are from the end of the file, which [A wait inside a tool](#a-wait-inside-a-tool) shows. The complete file is [`docs/snippets/add_approval.py`](https://github.com/hwennnn/keel/blob/main/docs/snippets/add_approval.py).
 
 <Warning>
 Let Keel's stops leave your loop. `RunSuspended`, `ApprovalDenied`, `LoopLimit` and `BudgetExceeded` are ordinary exceptions, so a loop that hands every tool error back to the model with `except Exception` catches them too. Put `except KeelError: raise` before the broad `except`. If the loop catches one anyway, Keel refuses every later model call, tool call and wait in the block with the same error, so the loop cannot go on past a pending approval.
@@ -70,7 +70,7 @@ Each row below stores the same decision. The step may be the full name, such as 
 | --- | --- |
 | Python | `approve("pending.sqlite", "email-pat", "review", by="sam", request="5f0c2a9e41b7", note="good to go")`, or `deny(...)` |
 | The shell | `keel runs approve email-pat review --request 5f0c2a9e41b7 --by sam --note "good to go" --store pending.sqlite`, or `keel runs deny` |
-| HTTP | `POST /runs/email-pat/approve` or `/deny` on `keel serve` (needs the `serve` extra), with `request` in the body. See [HTTP](/docs/reference/http). |
+| HTTP | `POST /runs/email-pat/approve` or `/deny` on `keel serve` (needs the `serve` extra), with `step`, `by` and `request` in the body. See [HTTP](/docs/reference/http). |
 | A browser | The buttons on [the dashboard](/docs/guides/dashboard), which send the id of the request the page shows. |
 
 A decision that is refused stores nothing:

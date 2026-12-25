@@ -249,7 +249,10 @@ from keel import ToolResultError
 class ToolResultError(KeelError, TypeError)
 ```
 
-The tool returned a value that cannot be stored.
+The tool returned a value that is not JSON, so it cannot be stored.
+
+`signal` raises it too, for a payload that is not JSON or that has two keys that are one
+in JSON, such as `1` and `"1"`. Nothing was stored.
 
 ### `UnknownRun`
 
@@ -260,7 +263,9 @@ class UnknownRun(KeelError, LookupError)
 
 The store has no evidence that the run started. Nothing was stored.
 
-A signal stored ahead of a run and a label are not evidence.
+A signal stored ahead of a run and a label are not evidence. `pruned_at` is when `keel
+runs prune` removed the run, in UTC, and None for a run id the store never held: a pruned
+run needs nothing, and a run that should be there may mean the wrong store.
 
 ### `UnknownStep`
 

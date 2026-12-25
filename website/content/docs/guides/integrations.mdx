@@ -128,7 +128,7 @@ with guarded_model(
 print(state["messages"][-1].content)
 ```
 
-Build the agent with `create_agent(model, [...])` from `langchain.agents`: LangGraph 1.x deprecates `create_react_agent`. Any LangChain chat model works, such as `ChatAnthropic(...)`. `ChatOpenAI` needs `OPENAI_API_KEY` set. It uses Chat Completions, where `gpt-6-luna` takes tools only with `reasoning_effort="none"`.
+Build the agent with `create_agent(model, [...])` from `langchain.agents`: LangGraph 1.x deprecates `create_react_agent`. Any LangChain chat model works, such as `ChatAnthropic(...)`. `ChatOpenAI` needs `OPENAI_API_KEY` set. With tools it calls OpenAI's Responses API for a `gpt-6` model. With `use_responses_api=False` it calls Chat Completions, where `gpt-6-luna` takes tools only with `reasoning_effort="none"`, so the sample sets it.
 
 Keel makes the retries: `guarded_model` calls a copy of your chat model with its own retries off, so each request sent is charged. A long Claude reply (a large `max_tokens`) needs a timeout on the model, `ChatAnthropic(..., timeout=900)`.
 

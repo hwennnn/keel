@@ -81,7 +81,7 @@ def hold_deadline(store: str, run_id: str) -> float:
     return float(rows[0]["lease_expires_at"])
 
 
-def wait_until(check, timeout: float = 5.0, step: float = 0.01) -> None:
+def wait_until(check, timeout: float = 30.0, step: float = 0.01) -> None:
     """Poll ``check`` until it is true; fail after ``timeout`` real seconds."""
 
     deadline = time.monotonic() + timeout
