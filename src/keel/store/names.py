@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Iterable
 from functools import cache
 from typing import Any
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, unquote_to_bytes
 
 from keel.errors import StoreUnavailable
 from keel.store.patience import STORE_WAIT_ENV, Patience, busy_wait_ms
@@ -148,23 +148,45 @@ def _reads_uris() -> bool:
 
 
 def sqlite_file(path: str) -> tuple[str | None, bool]:
-    """The file SQLite opens for ``path``, and whether it creates a missing one.
+    """The file SQLite opens for ``path``, and whether Keel may create a missing one first.
 
-    The file is None for a database in memory.
+    The file is None for a database in memory. A ``file:`` URI Keel may create is a plain one:
+    this host's, with no ``vfs`` and no ``mode`` but ``rwc``. SQLite refuses most others.
     """
 
     if path == ":memory:":
         return None, False
     if not path.startswith("file:") or not _reads_uris():
-        return path, True
+        return named_file(path), True
     name, _, query = path.removeprefix("file:").partition("#")[0].partition("?")
+    host = ""
     if name.startswith("//"):
-        name = "/" + name[2:].partition("/")[2]
-    name = unquote(name)
-    mode = parse_qs(query).get("mode", ["rwc"])[-1]
-    if mode == "memory" or name in {"", ":memory:"}:
+        host, _, rest = name[2:].partition("/")
+        name = "/" + rest
+    raw = unquote_to_bytes(name)
+    name = named_file(os.fsdecode(raw))
+    given = parse_qs(query, keep_blank_values=True)
+    modes = set(given.get("mode", ["rwc"]))
+    if modes == {"memory"} or name in {"", ":memory:"}:
         return None, False
-    return name, mode == "rwc"
+    plain = host in {"", "localhost"} and "vfs" not in given and modes == {"rwc"}
+    return name, plain and _is_utf8(raw)
+
+
+def named_file(file: str) -> str:
+    """``file``, or ``ValueError`` for a name no file can have."""
+
+    if "\0" in file:
+        raise ValueError("the store's file name holds a null character. Nothing was created.")
+    return file
+
+
+def _is_utf8(name: bytes) -> bool:
+    try:
+        name.decode()
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 def _create_private(path: str) -> None:

@@ -34,7 +34,7 @@ from keel.spend.guard import SpendGuard
 from keel.spend.ledger import SpendLedger
 from keel.store.db import Store, open_store
 from keel.store.migrate import main as migrate_main
-from keel.store.names import SqliteConnection, reopen_sqlite
+from keel.store.names import SqliteConnection, _reads_uris, reopen_sqlite, sqlite_file
 from keel.store.patience import STORE_WAIT_ENV, Patience, store_wait
 
 _INSERT = (
@@ -647,6 +647,50 @@ def test_a_store_named_by_a_file_uri_is_for_its_owner_only(
             opener(f"file:none.sqlite?mode={mode}")
     opener("file:none.sqlite?mode=memory").close()
     assert not (tmp_path / "none.sqlite").exists()
+
+
+@pytest.mark.skipif(not _reads_uris(), reason="this SQLite reads no file: URI")
+@pytest.mark.parametrize(
+    ("name", "file", "creates"),
+    [
+        (":memory:", None, False),
+        ("a.db", "a.db", True),
+        ("file:a.db", "a.db", True),
+        ("file:a%20b.db?cache=private#part", "a b.db", True),
+        ("file:///d/a.db", "/d/a.db", True),
+        ("file://localhost/d/a.db?mode=rwc", "/d/a.db", True),
+        ("file:", None, False),
+        ("file::memory:?cache=shared", None, False),
+        ("file:a.db?mode=memory", None, False),
+        # SQLite creates no file for these, or not a plain one, so Keel makes none first.
+        ("file://data/a.db", "/a.db", False),
+        ("file:a.db?mode=ro", "a.db", False),
+        ("file:a.db?mode=ro&mode=rwc", "a.db", False),
+        ("file:a.db?mode=rwc&mode=ro", "a.db", False),
+        ("file:a.db?mode=", "a.db", False),
+        ("file:a.db?mode", "a.db", False),
+        ("file:a.db?vfs=memdb", "a.db", False),
+        ("file:a%ff.db", os.fsdecode(b"a\xff.db"), False),
+    ],
+)
+def test_the_file_a_store_name_stands_for(name: str, file: str | None, creates: bool) -> None:
+    assert sqlite_file(name) == (file, creates)
+
+
+@pytest.mark.parametrize("opener", [Store, SpendLedger])
+def test_a_store_name_sqlite_refuses_leaves_no_file_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opener: Any
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    if _reads_uris():
+        for name in ("file:a.db?vfs=nope", "file:a.db?mode=", "file:a.db?mode=ro&mode=rwc"):
+            with pytest.raises(sqlite3.OperationalError):
+                opener(name)
+        with pytest.raises(ValueError, match="holds a null character"):
+            opener("file:a%00b.db")
+    with pytest.raises(ValueError, match="holds a null character"):
+        opener("a\0b.db")
+    assert list(tmp_path.iterdir()) == []
 
 
 def _verify(opener: Any) -> dict[str, str]:

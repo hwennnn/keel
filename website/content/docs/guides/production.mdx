@@ -227,7 +227,7 @@ Every way out masks secrets on display, but anyone who reads the database reads 
 So:
 
 - Give only the workers and the operators who need it access to the database, its backups and its replicas. The `reader` role still reads every value.
-- A new SQLite store file is created for its owner only (mode `0600`), so another user on the host cannot read it, and SQLite gives the `-journal`, `-wal` and `-shm` files beside it the same mode. Keel does not change a file that exists: check an older store with `ls -l`, and `chmod 600` it unless a group shares it on purpose. Up to 0.4.0, a store first created by `wrap()` or a spend ledger got the umask's mode.
+- A new SQLite store file is created for its owner only (mode `0600`), so another user on the host cannot read it, and SQLite gives the `-journal`, `-wal` and `-shm` files beside it the same mode. If another user reads a new store, such as a dashboard or a second worker, create it first and give the group access: `chmod 660` on the file, in a folder the group may write to. Keel does not change a file that exists: check an older store with `ls -l`, and `chmod 600` it unless a group shares it on purpose. Up to 0.4.0, a store first created by `wrap()` or a spend ledger got the umask's mode.
 - Encrypt it at rest: an encrypted volume for a SQLite file, your provider's storage encryption for Postgres.
 - Prune finished runs on a schedule, so old secrets do not stay: `keel runs prune --older-than 30d` from cron. On Postgres run it with the migrator's URL: the writer may not delete from most tables.
 

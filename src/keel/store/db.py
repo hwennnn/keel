@@ -11,7 +11,6 @@ import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from keel._clock import utcnow
@@ -240,7 +239,7 @@ def refuse_missing(path: str, migrate: str, policy: Policy | None) -> None:
     the store: ``verify`` and ``off`` must not create it."""
 
     file, _ = sqlite_file(path)
-    if migrate not in {"verify", "off"} or file is None or Path(file).is_file():
+    if migrate not in {"verify", "off"} or file is None or os.path.isfile(file):
         return
     if policy is not None:
         raise NoCatalog(
