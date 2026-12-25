@@ -1025,6 +1025,16 @@ def test_a_guard_built_by_hand_charges_the_prices_the_environment_sets(
     guard.ledger.close()
 
 
+def test_an_empty_env_given_in_code_does_not_read_the_process_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listed = rates_for("claude-haiku-5-5", 1000, {})
+    monkeypatch.setenv("KEEL_PRICE_IN_PER_MTOK", "1000")
+    monkeypatch.setenv("KEEL_PRICE_OUT_PER_MTOK", "2000")
+    assert rates_for("claude-haiku-5-5", 1000, {}) == listed
+    assert rates_for("claude-haiku-5-5", 1000) == (1000, 2000)
+
+
 def test_a_price_given_in_code_wins_over_the_environments(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
