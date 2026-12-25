@@ -182,89 +182,35 @@ class TraceLog:
         *,
         trace_id: str,
         span_id: str,
-        parent_id: str = "",
         status: str = "ok",
-        detail: str = "",
         move_parents: bool = True,
-    ) -> Span:
+    ) -> None:
         """Set ``ended_ns``, moving an already-ended parent forward to cover it.
 
-        A cancel passes ``move_parents=False`` so finished ancestors keep their end.
+        A cancel passes ``move_parents=False`` so finished ancestors keep their end. A span
+        that is not there, since its run was pruned meanwhile, stays gone.
         """
 
         now = _unix_nano(self.store.clock())
         with self.store.transaction() as conn:
             existing = conn.execute(
-                "SELECT ordinal, trace_id, parent_id, kind, name, detail, started_ns "
-                "FROM spans WHERE span_id = ?",
-                (span_id,),
+                "SELECT parent_id, started_ns FROM spans WHERE span_id = ?", (span_id,)
             ).fetchone()
             if existing is None:
-                ordinal = self._next_ordinal(conn, trace_id)
-                ended = now
-                conn.execute(
-                    "INSERT INTO spans("
-                    "span_id, trace_id, parent_id, kind, name, status, detail, ordinal, "
-                    "started_ns, ended_ns"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        span_id,
-                        trace_id,
-                        parent_id,
-                        "span",
-                        span_id,
-                        status,
-                        detail,
-                        ordinal,
-                        now,
-                        ended,
-                    ),
-                )
-                if move_parents:
-                    self._extend_ancestors(conn, parent_id, ended)
-                return Span(
-                    span_id,
-                    trace_id,
-                    parent_id,
-                    "span",
-                    span_id,
-                    status,
-                    detail,
-                    ordinal,
-                    now,
-                    ended,
-                )
-            ordinal = int(existing["ordinal"])
-            started = int(existing["started_ns"])
-            ended = max(started + 1, now)
+                return
+            ended = max(int(existing["started_ns"]) + 1, now)
             child_end = conn.execute(
                 "SELECT MAX(ended_ns) AS n FROM spans WHERE parent_id = ?",
                 (span_id,),
             ).fetchall()[0]["n"]
             if child_end is not None:
                 ended = max(ended, int(child_end))
-            stored_detail = detail if detail else existing["detail"]
             conn.execute(
-                "UPDATE spans SET status = ?, detail = ?, started_ns = ?, ended_ns = ? "
-                "WHERE span_id = ?",
-                (status, stored_detail, started, ended, span_id),
+                "UPDATE spans SET status = ?, ended_ns = ? WHERE span_id = ?",
+                (status, ended, span_id),
             )
-            # The stored parent is the ancestry. A close argument cannot retarget it.
-            parent = existing["parent_id"]
             if move_parents:
-                self._extend_ancestors(conn, parent, ended)
-            return Span(
-                span_id,
-                existing["trace_id"],
-                parent,
-                existing["kind"],
-                existing["name"],
-                status,
-                stored_detail,
-                ordinal,
-                started,
-                ended,
-            )
+                self._extend_ancestors(conn, existing["parent_id"], ended)
 
     def open_spans(self, trace_id: str) -> list[Span]:
         """Spans that have a start and no end."""

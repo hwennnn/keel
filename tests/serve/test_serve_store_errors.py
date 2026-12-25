@@ -13,6 +13,7 @@ import pytest
 from tests.support import reserve_hold, store_case
 
 import keel.ops.tick as ticking
+import keel.runtime.queue as queueing
 import keel.serve.app as serve
 from keel import (
     App,
@@ -56,11 +57,11 @@ def _away(backend: str) -> Exception:
 
 # The reads between the 202 and the task function, by what each asks the store for.
 _READS = {
-    "the job": lambda sql, params, run: params == _QUEUE_RANGE,
+    "the queue": lambda sql, params, run: params == prefix_range(QUEUED_HEAD),
+    "the job": lambda sql, params, run: params == (QUEUED_HEAD + run,),
     "the fence": lambda sql, params, run: "run_fence" in sql and params == (run,),
     "the stored input": lambda sql, params, run: params == (f"{run}:task",),
 }
-_QUEUE_RANGE = prefix_range(QUEUED_HEAD)
 
 
 class _Flaky:
@@ -71,6 +72,15 @@ class _Flaky:
         for owner in (ReadStore, Store):
             for name in ("fetchone", "fetchall"):
                 self._wrap(patch, owner, name, backend, read, run_id)
+        real = queueing._one
+
+        def one(conn: Any, key: str) -> Any:
+            if self.left > 0 and _READS[read]("", (key,), run_id):
+                self.left -= 1
+                raise _away(backend)
+            return real(conn, key)
+
+        patch.setattr(queueing, "_one", one)
 
     def _wrap(self, patch: Any, owner: Any, name: str, backend: str, read: str, run: str) -> None:
         real = getattr(owner, name)
@@ -124,7 +134,7 @@ def _work(service: Service, run_id: str) -> None:
     service._run_job(job)
 
 
-@pytest.mark.parametrize("read", list(_READS))
+@pytest.mark.parametrize("read", ["the job", "the fence", "the stored input"])
 def test_a_queued_job_outlives_a_store_error_before_its_task_starts(
     tmp_path: Path,
     backend: str,
@@ -228,7 +238,7 @@ def test_the_log_says_that_the_queue_cannot_be_read(
     store, run_id = store_case(tmp_path, "sqlite", "unread")
     _accept(store, run_id)
     service = Service(store, queue=True, tasks={"t": _task([])})
-    flaky = _Flaky(monkeypatch, "sqlite", "the job", run_id)
+    flaky = _Flaky(monkeypatch, "sqlite", "the queue", run_id)
     flaky.left = 5
     for _ in range(5):
         assert service._pump() is False
@@ -760,9 +770,17 @@ def test_tick_starts_the_other_runs_when_a_failure_cannot_be_stored(
         if call.run_id == "q1":
             shell.execute("BEGIN IMMEDIATE")
             raise ValueError("bad task")
-        shell.execute("ROLLBACK")
         return _app(store).run(call.run_id)
 
+    real = ticking.store_end
+
+    def end(*args: Any, **kwargs: Any) -> None:
+        try:
+            real(*args, **kwargs)
+        finally:
+            shell.execute("ROLLBACK")
+
+    monkeypatch.setattr(ticking, "store_end", end)
     with fake_clock() as clock:
         _accept(store, "q1")
         clock.advance(seconds=1)
@@ -890,7 +908,7 @@ def test_the_log_repeats_that_the_queue_cannot_be_read(
     store, run_id = store_case(tmp_path, "sqlite", "again")
     _accept(store, run_id)
     service = Service(store, queue=True, tasks={"t": _task([])})
-    _Flaky(monkeypatch, "sqlite", "the job", run_id).left = 3
+    _Flaky(monkeypatch, "sqlite", "the queue", run_id).left = 3
     for ago in (0.0, 31.0):
         if service._unread_logged is not None:
             service._unread_logged -= ago

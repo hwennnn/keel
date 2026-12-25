@@ -41,7 +41,6 @@ import time
 import weakref
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from datetime import datetime
 from functools import partial
 from typing import Any
 
@@ -65,6 +64,7 @@ from keel.store.patience import (
     CallersTransaction,
     Patience,
     WriteLost,
+    env_seconds,
     opening_waits,
     opens_wait,
     rerun,
@@ -74,10 +74,6 @@ from keel.store.types import Params, Row
 
 logger = logging.getLogger(__name__)
 
-# The write lock's first key. Its second is ``schema_lock_key(schema)``: the statements assume
-# a single writer per store, and two stores in one database (two schemas) do not wait for
-# each other.
-_WRITE_LOCK_NS = WRITE_LOCK_NS
 _CONNECT_ATTEMPTS = 3
 # Seconds one attempt to connect may take. The driver takes any time under two as two.
 _CONNECT_SECONDS = 5
@@ -103,24 +99,13 @@ _REACHED: set[str] = set()
 
 
 def write_lock_args(schema: str) -> tuple[int, int]:
-    """The two advisory lock keys of the write lock of the store in ``schema``."""
+    """The two advisory lock keys of the write lock of the store in ``schema``.
 
-    return (_WRITE_LOCK_NS, schema_lock_key(schema))
+    The statements assume a single writer per store. The second key is the schema's, so two
+    stores in one database do not wait for each other.
+    """
 
-
-def _env_seconds(name: str, default: float) -> float:
-    """Seconds from ``name``, ``default`` when unset; zero turns the limit off."""
-
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        value = -1.0
-    if value < 0 or not math.isfinite(value):
-        raise ValueError(f"{name} must be zero or more seconds. Got {raw!r}.")
-    return value
+    return (WRITE_LOCK_NS, schema_lock_key(schema))
 
 
 def _ms(seconds: float) -> str:
@@ -154,7 +139,7 @@ def with_dead_peer(dsn: str) -> str:
     elsewhere libpq ignores it). A setting the URL already names is left to the URL.
     """
 
-    seconds = _env_seconds(_DEAD_PEER_ENV, DEAD_PEER_SECONDS)
+    seconds = env_seconds(_DEAD_PEER_ENV, DEAD_PEER_SECONDS)
     if seconds <= 0:
         return dsn
     options = {
@@ -593,11 +578,11 @@ class PgConnection:
     A transaction the server ended for sitting idle is a lost connection too. A borrowed session
     with no factory cannot be replaced, so it raises.
 
-    ``idle_seconds`` and ``lock_wait_seconds`` default to ``KEEL_PG_IDLE_TRANSACTION_SECONDS``
-    and ``KEEL_PG_LOCK_WAIT_SECONDS``, or 10 and 20 seconds when those are unset; zero turns
-    the limit off. ``begin_catalog`` waits ``KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS``, 120 unset. A
-    session this object opens itself drops a silent server (``with_dead_peer``); a borrowed
-    one keeps the caller's settings.
+    A transaction may sit idle for ``KEEL_PG_IDLE_TRANSACTION_SECONDS``, 10 unset, and a write
+    waits ``KEEL_PG_LOCK_WAIT_SECONDS`` for its lock, 20 unset; zero turns the limit off.
+    ``begin_catalog`` waits ``KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS``, 120 unset. A session this
+    object opens itself drops a silent server (``with_dead_peer``); a borrowed one keeps the
+    caller's settings.
     """
 
     def __init__(
@@ -607,19 +592,15 @@ class PgConnection:
         connect: Callable[..., psycopg.Connection[Any]] | None = None,
         retry_sleep: float = 0.05,
         raw: psycopg.Connection[Any] | None = None,
-        owned: bool = True,
         schema: str = "keel",
         factory: Callable[[], psycopg.Connection[Any]] | None = None,
         defer_search_path: bool = False,
-        idle_seconds: float | None = None,
-        lock_wait_seconds: float | None = None,
     ) -> None:
         self._dsn = dsn
         self._connect = connect or psycopg.connect
         # A caller's own connect may not go to the URL's host at all.
         self._dials_url = connect is None
         self._retry_sleep = retry_sleep
-        self._owned = owned
         self._factory = factory
         self._borrowed: psycopg.Connection[Any] | None = None
         self._saved: tuple[bool, str, str] | None = None
@@ -634,13 +615,9 @@ class PgConnection:
         # connection beside it.
         self._home: tuple[str, ...] = ()
         self._told: set[str] = set()
-        if idle_seconds is None:
-            idle_seconds = _env_seconds(_IDLE_ENV, IDLE_TRANSACTION_SECONDS)
-        if lock_wait_seconds is None:
-            lock_wait_seconds = _env_seconds(_LOCK_WAIT_ENV, LOCK_WAIT_SECONDS)
-        self._idle = _ms(idle_seconds)
-        self._lock_wait_seconds = lock_wait_seconds
-        self._schema_wait_seconds = _env_seconds(_SCHEMA_LOCK_WAIT_ENV, SCHEMA_LOCK_WAIT_SECONDS)
+        self._idle = _ms(env_seconds(_IDLE_ENV, IDLE_TRANSACTION_SECONDS))
+        self._lock_wait_seconds = env_seconds(_LOCK_WAIT_ENV, LOCK_WAIT_SECONDS)
+        self._schema_wait_seconds = env_seconds(_SCHEMA_LOCK_WAIT_ENV, SCHEMA_LOCK_WAIT_SECONDS)
         self._patience = Patience()
         self.schema = schema
         # What the catalog step of ``open_postgres`` changed, for ``keel migrate`` to print.
@@ -816,29 +793,18 @@ class PgConnection:
         """Replace a session this store owns. A borrowed session stays the caller's."""
 
         self._open, self._server, self._recovering = False, None, True
-        if self._borrowed is not None and self._conn is self._borrowed:
-            if self._factory is None:
-                raise psycopg.OperationalError("borrowed postgres connection lost")
-            self._conn = self._factory()
-            self._conn.autocommit = True
-            self._apply_search_path()
-            return
-        if self._borrowed is not None:
+        if self._conn is not self._borrowed:
             try:
                 self._conn.close()
             except Exception:
                 pass
-            if self._factory is None:
-                raise psycopg.OperationalError("borrowed postgres connection lost")
+        if self._borrowed is None:
+            self._conn = self._open_conn()
+        elif self._factory is None:
+            raise psycopg.OperationalError("borrowed postgres connection lost")
+        else:
             self._conn = self._factory()
             self._conn.autocommit = True
-            self._apply_search_path()
-            return
-        try:
-            self._conn.close()
-        except Exception:
-            pass
-        self._conn = self._open_conn()
         self._apply_search_path()
 
     def _apply_search_path(self) -> None:
@@ -852,7 +818,7 @@ class PgConnection:
         self._conn.execute(f"SET search_path TO {quote_ident(self.schema, 'schema')}")
         self._conn.execute(f"SET idle_in_transaction_session_timeout = '{self._idle}'")
 
-    def set_up(self, migrate: str, clock: Callable[[], datetime] | None = None) -> None:
+    def set_up(self, migrate: str) -> None:
         """Point the session at the schema and apply or check the catalog, as ``open_postgres``
         says. A connection lost meanwhile starts it over, but not for ``create``: ``keel
         migrate`` prints what it changed, so it says that it was cut off."""
@@ -861,7 +827,7 @@ class PgConnection:
             self._apply_search_path()
             if migrate != "off":
                 self.catalog_changes = migrate_conn(
-                    self, mode=migrate, postgres=True, schema=self.schema, clock=clock
+                    self, mode=migrate, postgres=True, schema=self.schema
                 )
 
         def again() -> None:
@@ -1002,8 +968,8 @@ class PgConnection:
         Returns the transaction's id, by which a lost ``COMMIT`` is asked about, or None with
         ``schema_lock``: opening a store mostly reads, and an id would be used up each time.
 
-        The wait for the lock is ``lock_wait_seconds``, or, inside a lease renewal, the time
-        ``keel.store.renewal`` leaves it. With ``schema_lock`` the transaction takes that lock
+        The wait for the lock is ``KEEL_PG_LOCK_WAIT_SECONDS``, or, inside a lease renewal, the
+        time ``keel.store.renewal`` leaves it. With ``schema_lock`` the transaction takes that lock
         first, and the wait for both is the schema lock wait, or the renewal's time when that
         is shorter.
         """
@@ -1286,9 +1252,7 @@ def open_postgres(
     migrate: str = "init",
     schema: str = "keel",
     connection: psycopg.Connection[Any] | PgConnection | None = None,
-    owned: bool = True,
     factory: Callable[[], psycopg.Connection[Any]] | None = None,
-    clock: Callable[[], datetime] | None = None,
 ) -> PgConnection:
     """Connect and, unless ``migrate`` is ``off``, apply or check the catalog.
 
@@ -1304,13 +1268,12 @@ def open_postgres(
         opened = PgConnection(
             dsn,
             raw=connection,
-            owned=owned if connection is not None else True,
             schema=schema,
             factory=factory if connection is not None else None,
             defer_search_path=True,
         )
     try:
-        opened.set_up(migrate, clock)
+        opened.set_up(migrate)
     except Exception:
         if not isinstance(connection, PgConnection):
             opened.close()

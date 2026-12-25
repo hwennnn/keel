@@ -72,6 +72,7 @@ from keel.store.names import (
     resolve_schema,
     rollback,
     take_connection,
+    write_transaction,
 )
 from keel.store.owned import OwnsConnection
 from keel.store.patience import busy_wait_ms, rerun, store_wait
@@ -401,7 +402,6 @@ class SpendLedger(OwnsConnection):
                 migrate=migrate,
                 schema=resolve_schema(schema),
                 connection=connection,
-                owned=owned,
                 factory=factory,
             )
             self.schema = self._conn.schema
@@ -540,20 +540,15 @@ class SpendLedger(OwnsConnection):
         self._require_write()
         self.stop_loose(row_id)
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
+            with write_transaction(self._conn):
                 billed = self._insert(
                     (run_id, provider, model, 0, 0, cost_usd), "settled", False, step_key
                 )
                 released = self._change(
                     row_id, cost=None, tokens=None, owner=owner_token, holds="drop"
                 )
-                self._conn.execute("COMMIT")
-                if released:
-                    self._forget(row_id)
-            except BaseException:
-                rollback(self._conn)
-                raise
+            if released:
+                self._forget(row_id)
         self._tell_reserved(billed, run_id, provider, model, cost_usd, 0, 0, settled=True)
 
     @rerun
@@ -603,8 +598,7 @@ class SpendLedger(OwnsConnection):
         if not settled:
             require_countable(cost_usd, "a reservation")
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
+            with write_transaction(self._conn):
                 if replacing is not None:
                     released = self._conn.execute(
                         "UPDATE spend SET status = 'released' "
@@ -661,17 +655,13 @@ class SpendLedger(OwnsConnection):
                 row_id = _new_id(cursor)
                 _remember_hold(self.path, run_id, owner_token, 0)
                 self._drop_stop(old_stop)
-                self._conn.execute("COMMIT")
-                if old_stop is not None:
-                    old_stop.gone = True
-                if replacing is not None:
-                    self._forget(replacing[0])
-                if not settled:
-                    self._fences[row_id] = 0
-                    self._caps[row_id] = account_cap, spend_cap, provider_cap
-            except BaseException:
-                rollback(self._conn)
-                raise
+            if old_stop is not None:
+                old_stop.gone = True
+            if replacing is not None:
+                self._forget(replacing[0])
+            if not settled:
+                self._fences[row_id] = 0
+                self._caps[row_id] = account_cap, spend_cap, provider_cap
         loose = not settled and step_key is None and owner_token is None and not lease_seconds
         if loose and keep_alive is not None:
             # No lease: this process marks it live while its call does.
@@ -726,17 +716,8 @@ class SpendLedger(OwnsConnection):
             return
         scoped = self._sum(provider=provider)
         if exceeds_cap(scoped, cost_usd, provider_cap):
-            shown = usd_over_cap(scoped, cost_usd, provider_cap)
-            raise BudgetExceeded(
-                f"{provider} spend {shown[0]} plus {shown[1]} exceeds "
-                f"{provider_cap_name(provider)} {shown[2]}",
-                holder=f"{provider} spend",
-                cap=f"{provider_cap_name(provider)} ({usd(provider_cap)})",
-                kind="provider",
-                spent=scoped,
-                amount=float(cost_usd),
-                limit=float(provider_cap),
-            )
+            who, amount, cap = f"{provider} spend", float(cost_usd), float(provider_cap)
+            raise _over_cap("provider", who, scoped, amount, cap, provider_cap_name(provider), who)
 
     def _transition(
         self,
@@ -931,16 +912,10 @@ class SpendLedger(OwnsConnection):
         """
 
         self._require_write()
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                if not self._renew(row_id, owner_token, lease_seconds, revive=False):
-                    raise HoldLost(row_id)
-                write(self._conn)
-                self._conn.execute("COMMIT")
-            except BaseException:
-                rollback(self._conn)
-                raise
+        with self._lock, write_transaction(self._conn):
+            if not self._renew(row_id, owner_token, lease_seconds, revive=False):
+                raise HoldLost(row_id)
+            write(self._conn)
 
     def settle(
         self,
@@ -1125,8 +1100,7 @@ class SpendLedger(OwnsConnection):
         self._require_write()
         self.stop_loose(row_id)
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
+            with write_transaction(self._conn):
                 sql = "SELECT * FROM spend WHERE id = ? AND status IN ('reserved', ?)"
                 params: list[object] = [row_id, ABANDONED]
                 if owner_token is not None:
@@ -1135,7 +1109,6 @@ class SpendLedger(OwnsConnection):
                     sql, params = _and_fence(sql, params, self._fences.get(row_id))
                 row = self._conn.execute(sql, params).fetchone()
                 if row is None:
-                    self._conn.execute("COMMIT")
                     return False
                 late = 1 if row["status"] == ABANDONED or row["late_billed"] else 0
                 self._conn.execute(
@@ -1159,11 +1132,7 @@ class SpendLedger(OwnsConnection):
                     ),
                 )
                 settled_id = _new_id(cursor)
-                self._conn.execute("COMMIT")
-                self._forget(row_id)
-            except BaseException:
-                rollback(self._conn)
-                raise
+            self._forget(row_id)
         # The ``#billed`` row is new to telemetry, so it carries what its reservation told.
         telemetry.event(
             "spend.settled",
@@ -1350,14 +1319,8 @@ class SpendLedger(OwnsConnection):
         if not parent_run_id or parent_run_id == run_id:
             raise ValueError("a run cannot parent itself")
         self._require_write()
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._link_parent(run_id, parent_run_id)
-                self._conn.execute("COMMIT")
-            except BaseException:
-                rollback(self._conn)
-                raise
+        with self._lock, write_transaction(self._conn):
+            self._link_parent(run_id, parent_run_id)
 
     def _link_parent(self, run_id: str, parent_run_id: str) -> None:
         existing = self._conn.execute(
@@ -1523,8 +1486,7 @@ class SpendLedger(OwnsConnection):
             if cost is not None:
                 require_countable(cost, "a reservation")
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
+            with write_transaction(self._conn):
                 # Whether the lease has run out is read once. A second reading could take a row
                 # that the caps still counted as live, and so did not check, at the first.
                 due_sql, due_params = _lease_due(self.path, self._now())
@@ -1534,7 +1496,6 @@ class SpendLedger(OwnsConnection):
                     (row_id, step_key, *due_params),
                 ).fetchone()
                 if due is None:
-                    self._conn.execute("COMMIT")
                     return False
                 if run_id is not None:
                     self._check_reclaim(
@@ -1577,15 +1538,11 @@ class SpendLedger(OwnsConnection):
                 self._remember_fence(row_id)
                 self._note_claimed(row_id, token)
                 self._drop_stop(old_stop)
-                self._conn.execute("COMMIT")
-                if old_stop is not None:
-                    old_stop.gone = True
-                self._caps[row_id] = account_cap, spend_cap, call.provider_cap if call else None
-                self._revived.discard(row_id)
-                return True
-            except BaseException:
-                rollback(self._conn)
-                raise
+            if old_stop is not None:
+                old_stop.gone = True
+            self._caps[row_id] = account_cap, spend_cap, call.provider_cap if call else None
+            self._revived.discard(row_id)
+            return True
 
     def _check_reclaim(
         self,
@@ -1635,32 +1592,16 @@ class SpendLedger(OwnsConnection):
 
     def _check_account_part(self, spent: float, amount: float, cap: float) -> None:
         if exceeds_cap(spent, amount, cap):
-            words = window_words(cap)
-            shown = usd_over_cap(spent, amount, cap)
             name, change = account_cap_said(cap)
-            raise BudgetExceeded(
-                f"account spend{words} {shown[0]} plus {shown[1]} exceeds {name} {shown[2]}"
-                f"{change}",
-                holder="the account",
-                cap=f"{name} ({usd(cap)}{words})",
-                kind="account",
-                window=cap_window(cap),
-                spent=spent,
-                amount=amount,
-                limit=float(cap),
+            raise _over_cap(
+                "account", "account spend", spent, amount, cap, name, "the account", change
             )
 
     def _check_run(self, root: str, spent: float, amount: float, cap: float) -> None:
         if exceeds_cap(spent, amount, cap):
-            shown = usd_over_cap(spent, amount, cap)
-            raise BudgetExceeded(
-                f"run {root} spend {shown[0]} plus {shown[1]} exceeds {cap_name(1)} {shown[2]}",
-                holder=f"run {root}",
-                cap=f"{cap_name(1)} ({usd(cap)})",
-                kind="run",
-                spent=spent,
-                amount=amount,
-                limit=float(cap),
+            holder = f"run {root}"
+            raise _over_cap(
+                "run", f"{holder} spend", spent, amount, float(cap), cap_name(1), holder
             )
 
     def _check_tenant(self, amount: float) -> None:
@@ -1669,20 +1610,17 @@ class SpendLedger(OwnsConnection):
             return
         tenant_id, held = tenant
         for tenant_cap in cap_parts(held):
-            words = window_words(tenant_cap)
             tenant_spent = self._sum_tenant(tenant_id, window_since(tenant_cap))
             if exceeds_cap(tenant_spent, amount, tenant_cap):
-                shown = usd_over_cap(tenant_spent, amount, tenant_cap)
-                raise BudgetExceeded(
-                    f"tenant {tenant_id} spend{words} {shown[0]} plus {shown[1]} "
-                    f"exceeds the tenant cap {shown[2]}",
-                    holder=f"tenant {tenant_id}",
-                    cap=f"the tenant cap ({usd(tenant_cap)}{words})",
-                    kind="tenant",
-                    window=cap_window(tenant_cap),
-                    spent=tenant_spent,
-                    amount=amount,
-                    limit=float(tenant_cap),
+                holder = f"tenant {tenant_id}"
+                raise _over_cap(
+                    "tenant",
+                    f"{holder} spend",
+                    tenant_spent,
+                    amount,
+                    tenant_cap,
+                    "the tenant cap",
+                    holder,
                 )
 
     def still_held(self, row_id: int, token: str, lease_seconds: float) -> bool:
@@ -1731,30 +1669,24 @@ class SpendLedger(OwnsConnection):
 
     @rerun
     def _renew_to_call(self, row_id: int, token: str, lease_seconds: float) -> bool:
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                due_sql, due_params = _lease_due(self.path, self._now())
-                owned, params = _and_fence(
-                    "id = ? AND owner_token = ?", [row_id, token], self._fences.get(row_id)
-                )
-                row = self._conn.execute(
-                    "SELECT run_id, provider, model, input_tokens, output_tokens, cost_usd, "
-                    f"{due_sql} AS ran_out FROM spend WHERE status = 'reserved' AND {owned}",
-                    (*due_params, *params),
-                ).fetchone()
-                if row is not None and (row["ran_out"] or row_id in self._revived):
-                    if not row["ran_out"]:
-                        # The sums count it again, so it is taken out of them for the check.
-                        self._conn.execute(
-                            "UPDATE spend SET lease_expires_at = 0 WHERE id = ?", (row_id,)
-                        )
-                    self._check_renewal(row_id, row)
-                kept = row is not None and self._renew(row_id, token, lease_seconds)
-                self._conn.execute("COMMIT")
-            except BaseException:
-                rollback(self._conn)
-                raise
+        with self._lock, write_transaction(self._conn):
+            due_sql, due_params = _lease_due(self.path, self._now())
+            owned, params = _and_fence(
+                "id = ? AND owner_token = ?", [row_id, token], self._fences.get(row_id)
+            )
+            row = self._conn.execute(
+                "SELECT run_id, provider, model, input_tokens, output_tokens, cost_usd, "
+                f"{due_sql} AS ran_out FROM spend WHERE status = 'reserved' AND {owned}",
+                (*due_params, *params),
+            ).fetchone()
+            if row is not None and (row["ran_out"] or row_id in self._revived):
+                if not row["ran_out"]:
+                    # The sums count it again, so it is taken out of them for the check.
+                    self._conn.execute(
+                        "UPDATE spend SET lease_expires_at = 0 WHERE id = ?", (row_id,)
+                    )
+                self._check_renewal(row_id, row)
+            kept = row is not None and self._renew(row_id, token, lease_seconds)
         self._revived.discard(row_id)
         return kept
 
@@ -1851,8 +1783,7 @@ class SpendLedger(OwnsConnection):
 
         @rerun
         def renew(conn: SqliteConnection | PgConnection) -> set[tuple[int, str]]:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            with write_transaction(conn):
                 rows = conn.execute(f"SELECT id FROM spend WHERE {match}", ids).fetchall()
                 found = [int(row["id"]) for row in rows]
                 if found:
@@ -1862,10 +1793,6 @@ class SpendLedger(OwnsConnection):
                         + ")",
                         [_stamp(), *found],
                     )
-                conn.execute("COMMIT")
-            except BaseException:
-                rollback(conn)
-                raise
             return {(row_id, "") for row_id in found}
 
         if not self._own_beat_conn:
@@ -1958,8 +1885,7 @@ class SpendLedger(OwnsConnection):
 
         @rerun
         def renew() -> list[Row]:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            with write_transaction(conn):
                 due_sql, due_params = _lease_due(self.path, self._now())
                 rows = conn.execute(
                     f"SELECT id, owner_token, {due_sql} AS ran_out FROM spend WHERE "
@@ -1977,10 +1903,6 @@ class SpendLedger(OwnsConnection):
                         f"UPDATE spend SET lease_expires_at = {deadline_sql} WHERE id IN ({marks})",
                         [*deadline_params, *(int(row["id"]) for row in rows)],
                     )
-                conn.execute("COMMIT")
-            except BaseException:
-                rollback(conn)
-                raise
             return rows
 
         rows = renew()
@@ -2136,6 +2058,33 @@ def _lease_deadline(
     if lease_seconds == 0:
         return f"({expr} - 1)", params
     return f"({expr} + ?)", [*params, float(lease_seconds)]
+
+
+def _over_cap(
+    kind: Any,
+    who: str,
+    spent: float,
+    amount: float,
+    cap: float,
+    name: str,
+    holder: str,
+    change: str = "",
+) -> BudgetExceeded:
+    """The refusal of ``amount`` on top of what ``who`` spent under ``cap``. ``name`` is what
+    the cap is called and ``change`` how to change it."""
+
+    words = window_words(cap)
+    shown = usd_over_cap(spent, amount, cap)
+    return BudgetExceeded(
+        f"{who}{words} {shown[0]} plus {shown[1]} exceeds {name} {shown[2]}{change}",
+        holder=holder,
+        cap=f"{name} ({usd(cap)}{words})",
+        kind=kind,
+        window=cap_window(cap),
+        spent=spent,
+        amount=amount,
+        limit=float(cap),
+    )
 
 
 def _lease_due(path: str, now: float | None) -> tuple[str, list[object]]:

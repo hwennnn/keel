@@ -1744,7 +1744,8 @@ def _pydantic_ai_turn(store: str, run_id: str, reply: Any, block: bool) -> tuple
             spend_cap=1.0,
             priced_as="claude-haiku-5-5",
         ) as model:
-            return Agent(model).run_sync("go", message_history=[message]).output
+            # ``asyncio.run`` closes its loop; ``run_sync`` leaves one open.
+            return asyncio.run(Agent(model).run("go", message_history=[message])).output
 
     def message(text: str) -> Any:
         return ModelRequest([UserPromptPart([text] if block else text)])

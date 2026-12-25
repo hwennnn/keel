@@ -241,18 +241,27 @@ def test_calls_side_by_side_that_settle_for_less_finish_over_a_few_ticks(
     store, run_id = store_case(tmp_path, backend, f"ticks-beside-{ends}")
     ran: list[str] = []
 
-    def one(name: str) -> Any:
-        async def pay() -> str:
-            ran.append(name)
-            await asyncio.sleep(0.1)
-            if ends == "broken":
-                raise ValueError(name)
-            note_tool_cost(0.05)
-            return name
-
-        return durable_tool(pay, name=name, cost=0.6)()
-
     async def three() -> None:
+        # The call that got the room keeps it until the other two have their answer. On a slow
+        # machine they could reserve after it had settled, and one more would rightly fit.
+        waiting, alone = set("abc"), asyncio.Event()
+
+        async def one(name: str) -> Any:
+            async def pay() -> str:
+                ran.append(name)
+                await asyncio.wait_for(alone.wait(), 30)
+                if ends == "broken":
+                    raise ValueError(name)
+                note_tool_cost(0.05)
+                return name
+
+            try:
+                return await durable_tool(pay, name=name, cost=0.6)()
+            finally:
+                waiting.discard(name)
+                if len(waiting) == 1:
+                    alone.set()
+
         found = await asyncio.gather(*map(one, "abc"), return_exceptions=True)
         for each in found:
             if isinstance(each, BudgetExceeded):

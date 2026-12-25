@@ -11,6 +11,7 @@ is not created in the repo. ``PYTHONUSERBASE`` stays on the real user
 base so a subprocess can still import the tools installed there.
 """
 
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -171,6 +172,33 @@ def _queue_claims_released():
         from tests.serve_support import _hold_claims
 
         _hold_claims(None)
+
+
+@pytest.fixture(autouse=True)
+def _provider_clients_closed(monkeypatch: pytest.MonkeyPatch):
+    """Close the SDK clients Keel built in the test. The SDK closes one that was dropped open
+    when it is collected, which fails whichever later test runs then: Temporal, for one, refuses
+    it while it evicts a workflow."""
+
+    from keel.llm import factory
+
+    build, made = factory.build_provider_client, []
+
+    def noted(*args, **kwargs):
+        client = build(*args, **kwargs)
+        model = client._model
+        made.append(model.client if hasattr(model, "client") else model._client)
+        return client
+
+    monkeypatch.setattr(factory, "build_provider_client", noted)
+    yield
+    if made:
+
+        async def close() -> None:
+            for sdk_client in made:
+                await sdk_client.close()
+
+        asyncio.run(close())
 
 
 @pytest.fixture(autouse=True)

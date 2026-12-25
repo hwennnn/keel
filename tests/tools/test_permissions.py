@@ -126,8 +126,7 @@ def test_the_refusal_names_every_missing_grant_and_the_report_lists_each_step(
 
 def test_a_tenant_without_the_grant_is_refused_at_the_start(tmp_path: Path, backend: str) -> None:
     hire = _Hire(tmp_path, backend, "g3")
-    if backend == "sqlite":
-        empty_store(hire.store)  # With a policy, a run does not create its store.
+    empty_store(hire.store)  # With a policy, a run does not create its store.
     hire.allow = None
     hire.tenant = "globex"
     hire.policy = Policy(

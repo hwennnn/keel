@@ -37,19 +37,25 @@ _LONGEST_PAUSE = 1.0
 _opens_wait: ContextVar[bool] = ContextVar("keel_opens_wait", default=False)
 
 
-def store_wait() -> float:
-    """Seconds a store call waits for a store that is away: ``KEEL_STORE_WAIT_SECONDS``."""
+def env_seconds(name: str, default: float) -> float:
+    """Seconds from the environment variable ``name``, ``default`` when it is unset."""
 
-    raw = os.environ.get(STORE_WAIT_ENV, "").strip()
+    raw = os.environ.get(name, "").strip()
     if not raw:
-        return STORE_WAIT_SECONDS
+        return default
     try:
         value = float(raw)
     except ValueError:
         value = -1.0
     if value < 0 or not math.isfinite(value):
-        raise ValueError(f"{STORE_WAIT_ENV} must be zero or more seconds. Got {raw!r}.")
+        raise ValueError(f"{name} must be zero or more seconds. Got {raw!r}.")
     return value
+
+
+def store_wait() -> float:
+    """Seconds a store call waits for a store that is away: ``KEEL_STORE_WAIT_SECONDS``."""
+
+    return env_seconds(STORE_WAIT_ENV, STORE_WAIT_SECONDS)
 
 
 def busy_wait_ms(longest: int) -> int:
