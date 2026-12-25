@@ -9,6 +9,7 @@ All notable changes to this project are recorded here. The format follows
 ### Changed
 
 - **`list_runs`, `keel runs tick`, `keel runs health` and a filtered `keel runs list` no longer send statements for each run in the store.** They read all runs in a few statements, however many there are, and give the same answer. `list_runs` sent about 8 statements a run: on Postgres 1 ms away, a store of 300 runs took 4.6 seconds and now takes 0.05. In exchange it holds the status rows of every run in memory at once, about 20 MB for 5,000 runs. `keel runs list` without a filter or `--limit` still reads each run in full.
+- **Tokens written to a prompt cache cost what the provider bills under Pydantic AI and LangGraph.** Under Pydantic AI, a write to OpenAI's 12-hour cache was charged at the 30-minute price, half of what it costs, so a run could pass its cap. So was a write to Claude's 1-hour cache through a provider other than Anthropic, at the 5-minute price. Under LangGraph, a write to OpenAI's 30-minute cache was charged at the 12-hour price, twice what it costs, and a flex or priority reply's cached tokens were charged as plain input. Neither SDK passes on which cache a reply wrote to, so Keel now reads it from the request: one that asks for the long cache anywhere is charged the long price for all it wrote. No stored turn changes.
 
 ## 0.4.1 - 2026-12-25
 

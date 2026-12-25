@@ -31,7 +31,16 @@ from collections.abc import Callable, Mapping
 from types import TracebackType
 from typing import Any, Literal
 
-from keel.integrations._guard import as_sent, guard, missing, sdk_call, unnamed, wait
+from keel.integrations._guard import (
+    as_sent,
+    asks_cache,
+    guard,
+    long_cache,
+    missing,
+    sdk_call,
+    unnamed,
+    wait,
+)
 
 try:
     from langchain_core.language_models.chat_models import BaseChatModel
@@ -54,8 +63,9 @@ from keel.wrappers.middleware import wrap
 
 __all__ = ["KeelModel", "KeelTool", "guarded_model", "guarded_tool"]
 
-# The real call of the chat model for the turn ``wrap`` is inside, sync or async.
-_live: contextvars.ContextVar[Callable[[], Any] | None] = contextvars.ContextVar(
+# For the turn ``wrap`` is inside: the real call of the chat model, sync or async, and what the
+# request carries, its settings and its messages' content.
+_live: contextvars.ContextVar[tuple[Callable[[], Any], list[Any]] | None] = contextvars.ContextVar(
     "keel_langchain_live", default=None
 )
 _DEFAULT_OUTPUT_TOKENS = 1024
@@ -72,12 +82,13 @@ class _Turn:
         self.model = model
 
     async def complete(self, request: CompletionRequest) -> Completion:
-        call = _live.get()
-        if call is None:
+        live = _live.get()
+        if live is None:
             raise RuntimeError(
                 "KeelModel sets the live call before the turn, and none is set. "
                 "This is a bug in Keel; please report it."
             )
+        call, sent = live
         reply = call()
         if inspect.isawaitable(reply):
             reply = await reply
@@ -92,21 +103,36 @@ class _Turn:
             output_tokens=usage.get("output_tokens"),
             response_id=reply.id,
         )
-        # Tokens written to the cache: the 5-minute ones, and the 1-hour ones with any the
-        # reply does not split (``cache_creation``), which are billed the 1-hour rate.
+        # Tokens written to the cache: Anthropic's 5-minute and 1-hour ones, and the ones the
+        # reply does not split (``cache_creation``). Those are billed Anthropic's 1-hour rate.
+        # LangChain never splits OpenAI's: they are for 30 minutes, the default, unless the
+        # request asks for 12 hours.
+        name = request.model or self.model
         details = usage.get("input_token_details") or {}
         short = attr_count(details, "ephemeral_5m_input_tokens") or 0
         long = attr_count(details, "ephemeral_1h_input_tokens") or 0
+        unsplit = _cache_tokens(details, "cache_creation")
+        if long_cache(name) == "12h" and not asks_cache(sent, "12h"):
+            short += unsplit
+        else:
+            long += unsplit
         return checked_counts(
             completion,
-            request.model or self.model,
+            name,
             replied=bool(completion.content or completion.tool_calls),
-            cache_writes=(short, long + (attr_count(details, "cache_creation") or 0)),
+            cache_writes=(short, long),
             # Tokens read from the cache, at Anthropic's read rate when the model is Claude.
             cache_reads=anthropic_cache_reads(
-                self.provider, request.model or self.model, attr_count(details, "cache_read")
+                self.provider, name, _cache_tokens(details, "cache_read")
             ),
         )
+
+
+def _cache_tokens(details: Any, name: str) -> int:
+    """A cached count from LangChain's ``input_token_details``. ``ChatOpenAI`` puts the service
+    tier the reply names in front of it: ``flex_cache_creation``."""
+
+    return sum(attr_count(details, tier + name) or 0 for tier in ("", "flex_", "priority_"))
 
 
 class KeelModel(BaseChatModel):
@@ -182,6 +208,9 @@ class KeelModel(BaseChatModel):
         )
         return as_sent(request, _settings(self.inner, options))
 
+    def _sent(self, messages: list[BaseMessage], options: Mapping[str, Any]) -> list[Any]:
+        return [_settings(self.inner, options), [message.content for message in messages]]
+
     def _generate(
         self,
         messages: list[BaseMessage],
@@ -189,7 +218,9 @@ class KeelModel(BaseChatModel):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> ChatResult:
-        token = _live.set(lambda: self.inner.invoke(messages, stop=stop, **kwargs))
+        token = _live.set(
+            (lambda: self.inner.invoke(messages, stop=stop, **kwargs), self._sent(messages, kwargs))
+        )
         try:
             completion = wait(self.wrapped.complete(self._request(messages, stop, kwargs)))
         finally:
@@ -203,7 +234,12 @@ class KeelModel(BaseChatModel):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> ChatResult:
-        token = _live.set(lambda: self.inner.ainvoke(messages, stop=stop, **kwargs))
+        token = _live.set(
+            (
+                lambda: self.inner.ainvoke(messages, stop=stop, **kwargs),
+                self._sent(messages, kwargs),
+            )
+        )
         try:
             completion = await self.wrapped.complete(self._request(messages, stop, kwargs))
         finally:
@@ -413,7 +449,15 @@ def _quiet(model: BaseChatModel) -> tuple[BaseChatModel, RetryPolicy | None]:
 
 
 # The settings of a LangChain chat model that change what a turn costs, by its field's name.
-_COST_FIELDS = ("max_tokens", "max_output_tokens", "n", "service_tier", "speed", "extra_body")
+_COST_FIELDS = (
+    "max_tokens",
+    "max_output_tokens",
+    "n",
+    "service_tier",
+    "speed",
+    "extra_body",
+    "prompt_cache_options",
+)
 
 
 def _settings(model: Any, options: Mapping[str, Any]) -> dict[str, Any]:

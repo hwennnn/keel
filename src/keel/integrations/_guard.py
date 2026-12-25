@@ -18,7 +18,7 @@ from keel.errors import MissingExtra
 from keel.llm.types import CompletionRequest
 from keel.runtime.tool_step import durable_tool
 from keel.spend.guard import estimate_input_tokens
-from keel.spend.pricing import UnknownPrice
+from keel.spend.pricing import OPENAI_WRITES, UnknownPrice, cache_factors
 from keel.wrappers.byo import (
     StreamRefused,
     check_no_stream,
@@ -83,6 +83,33 @@ def as_sent(request: CompletionRequest, settings: Mapping[str, Any]) -> Completi
         )
     model = named_model(sent, request.model or "")
     return replace(request, model=model, max_output_tokens=max(limits) or None, **fields)
+
+
+def long_cache(model: str) -> str:
+    """The lifetime a request names for the dearer of the two caches ``model`` is billed for:
+    OpenAI's ``"12h"``, or Anthropic's ``"1h"``, which an unlisted model is priced by."""
+
+    return "12h" if (cache_factors(model) or ())[:2] == OPENAI_WRITES else "1h"
+
+
+# Where a request says how long its cache is kept, each as ``{"ttl": ...}``.
+_CACHE_FIELDS = ("prompt_cache_options", "prompt_cache_breakpoint", "cache_control")
+
+
+def asks_cache(sent: object, ttl: str) -> bool:
+    """Whether what the request carries asks anywhere for a cache kept for ``ttl``.
+
+    The SDKs drop from a reply which cache its tokens were written to. The request still says
+    it, on the whole request or on one content block.
+    """
+
+    if isinstance(sent, Mapping):
+        return any(
+            (name in _CACHE_FIELDS and isinstance(value, Mapping) and value.get("ttl") == ttl)
+            or asks_cache(value, ttl)
+            for name, value in sent.items()
+        )
+    return isinstance(sent, (list, tuple)) and any(asks_cache(item, ttl) for item in sent)
 
 
 def missing(error: ModuleNotFoundError, package: str, extra: str, what: str) -> NoReturn:

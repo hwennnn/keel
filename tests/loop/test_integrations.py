@@ -1283,13 +1283,10 @@ def test_checked_counts_reads_an_sdk_s_cache_split() -> None:
     assert (missing.usage_problem, missing.input_tokens) == (None, None)
 
 
-def _agents_model(api: str, used: dict[str, int], details: dict[str, Any]) -> Any:
-    """The Agents SDK's own ``gpt-6-luna`` for ``api``, answered with this usage by a function."""
+def _openai_client(api: str, used: dict[str, int], details: dict[str, Any]) -> Any:
+    """The real ``AsyncOpenAI``, its every request answered with this usage by a function."""
 
-    pytest.importorskip("agents")
     import openai
-    from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
-    from agents.models.openai_responses import OpenAIResponsesModel
 
     http = openai.DefaultAsyncHttpxClient
     lib = importlib.import_module(http.__mro__[1].__module__.split(".")[0])
@@ -1335,11 +1332,21 @@ def _agents_model(api: str, used: dict[str, int], details: dict[str, Any]) -> An
         },
     }
     body = chat if api == "chat" else responses
-    client = openai.AsyncOpenAI(
+    return openai.AsyncOpenAI(
         api_key="k",
         max_retries=0,
         http_client=http(transport=lib.MockTransport(lambda _: lib.Response(200, json=body))),
     )
+
+
+def _agents_model(api: str, used: dict[str, int], details: dict[str, Any]) -> Any:
+    """The Agents SDK's own ``gpt-6-luna`` for ``api``, answered with this usage by a function."""
+
+    pytest.importorskip("agents")
+    from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
+    from agents.models.openai_responses import OpenAIResponsesModel
+
+    client = _openai_client(api, used, details)
     made = OpenAIChatCompletionsModel if api == "chat" else OpenAIResponsesModel
     return made(model="gpt-6-luna", openai_client=client)
 
@@ -1381,6 +1388,121 @@ def test_an_agents_sdk_turn_is_charged_the_cache_prices(
     with guarded_model(inner, store=store, run_id="r", spend_cap=1.0) as model:
         asyncio.run(run_agent(Agent(name="a", model=model), "hi"))
     assert run_status(store, "r").settled_usd == pytest.approx(owed)
+
+
+_HALF_DAY = {"ttl": "12h"}
+
+
+@pytest.mark.parametrize(
+    ("api", "settings", "owed"),
+    [
+        ("chat", {}, 0.012505),
+        ("responses", {}, 0.012505),
+        ("responses", {"openai_prompt_cache_options": {"ttl": "30m"}}, 0.012505),
+        ("responses", {"openai_prompt_cache_options": _HALF_DAY}, 0.025005),
+        ("responses", {"openai_prompt_cache_options": {**_HALF_DAY, "mode": "explicit"}}, 0.025005),
+        ("responses", {"extra_body": {"prompt_cache_options": _HALF_DAY}}, 0.025005),
+        ("responses", {"cache": "12h"}, 0.025005),
+        # Pydantic AI asks OpenAI for its 30-minute cache here: it has none for 1 hour.
+        ("responses", {"cache": "1h"}, 0.012505),
+    ],
+)
+def test_a_pydantic_ai_turn_pays_for_the_openai_cache_it_asked_for(
+    tmp_path: Path, api: str, settings: dict[str, Any], owed: float
+) -> None:
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai import Agent
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    from keel.integrations.pydantic_ai import guarded_model
+
+    # 100,000 tokens of gpt-6-luna written to a cache: $0.125 a million for 30 minutes, $0.25
+    # for 12 hours. Pydantic AI drops the reply's own split.
+    twelve = owed > 0.02
+    split = {"ttl_30m_tokens": 0 if twelve else 100_000, "ttl_12h_tokens": 100_000 * twelve}
+    details = {**_WRITTEN, "cache_write_tokens_details": split}
+    client = _openai_client(api, {"input": 100_000, "output": 10}, details)
+    made = OpenAIChatModel if api == "chat" else OpenAIResponsesModel
+    inner = made("gpt-6-luna", provider=OpenAIProvider(openai_client=client))
+    store = str(tmp_path / "k.sqlite")
+    with guarded_model(inner, store=store, run_id="r", spend_cap=1.0) as model:
+        asyncio.run(Agent(model).run("hi", model_settings=settings))
+    assert run_status(store, "r").settled_usd == pytest.approx(owed)
+
+
+@pytest.mark.parametrize(("ttl", "owed"), [("5m", 0.375), ("1h", 0.6)])
+def test_a_pydantic_ai_turn_pays_for_the_claude_cache_it_asked_a_gateway_for(
+    tmp_path: Path, ttl: str, owed: float
+) -> None:
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import CachePoint
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    from keel.integrations.pydantic_ai import guarded_model
+
+    # Claude behind an OpenAI-shaped gateway: $3.75 a million for 5 minutes, $6 for 1 hour.
+    client = _openai_client("chat", {"input": 100_000, "output": 10}, _WRITTEN)
+    inner = OpenAIChatModel("anthropic/claude", provider=OpenAIProvider(openai_client=client))
+    store = str(tmp_path / "k.sqlite")
+    with guarded_model(
+        inner, store=store, run_id="r", spend_cap=9.0, priced_as="claude-sonnet-4-5"
+    ) as model:
+        asyncio.run(Agent(model).run(["hi", CachePoint(ttl=ttl)]))
+    assert run_status(store, "r").settled_usd == pytest.approx(owed + 0.00015)
+
+
+_LONG_BLOCK = {
+    "type": "text",
+    "text": "hi",
+    "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "12h"},
+}
+
+
+@pytest.mark.parametrize(
+    ("priced_as", "name", "content", "options", "owed"),
+    [
+        ("gpt-6-luna", "cache_creation", "hi", {}, 0.012505),
+        ("gpt-6-luna", "flex_cache_creation", "hi", {}, 0.012505),
+        ("gpt-6-luna", "cache_creation", "hi", {"prompt_cache_options": _HALF_DAY}, 0.025005),
+        ("gpt-6-luna", "cache_creation", [_LONG_BLOCK], {}, 0.025005),
+        ("gpt-6-luna", "flex_cache_read", "hi", {}, 0.001005),
+        # A Claude reply that does not split its writes stays at the 1-hour rate.
+        ("claude-sonnet-4-5", "cache_creation", "hi", {}, 0.60015),
+    ],
+    ids=["30-minutes", "flex", "12-hours", "12-hour-block", "flex-read", "claude"],
+)
+def test_a_langgraph_turn_pays_for_the_openai_cache_it_asked_for(
+    tmp_path: Path, priced_as: str, name: str, content: Any, options: dict[str, Any], owed: float
+) -> None:
+    d = _sdk("langgraph", tmp_path)
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from keel.integrations.langgraph import guarded_model
+
+    # What ``ChatOpenAI`` makes of a reply that wrote 100,000 tokens: one count, not split by
+    # how long they are kept, under the service tier's name when the reply names a tier.
+    usage = {
+        "input_tokens": 100_000,
+        "output_tokens": 10,
+        "total_tokens": 100_010,
+        "input_token_details": {name: 100_000},
+    }
+    reply = AIMessage(content="Hi.", usage_metadata=usage)
+    with guarded_model(
+        d.ex.ScriptedChat(systems=d.world, turns=[reply, reply]),
+        store=d.store,
+        run_id="r",
+        spend_cap=9.0,
+        priced_as=priced_as,
+    ) as model:
+        model.invoke([HumanMessage(content)], **options)
+        assert run_status(d.store, "r").settled_usd == pytest.approx(owed)
+        later = [HumanMessage(content), reply, HumanMessage("more")]
+        asyncio.run(model.ainvoke(later, **options))
+    assert run_status(d.store, "r").settled_usd == pytest.approx(2 * owed)
 
 
 def test_the_guide_shows_the_offline_fake_the_example_and_its_crash_tests_use(
