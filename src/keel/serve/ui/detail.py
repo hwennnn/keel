@@ -16,7 +16,7 @@ from markupsafe import Markup
 
 from keel._money import usd
 from keel._printed import printable
-from keel.ops.approval import ASKED_AGAIN, cut_note
+from keel.ops.approval import ASKED_AGAIN, cut_note, hidden_note
 from keel.ops.approval_view import masked_note
 from keel.ops.readmodel import redact_shown
 from keel.ops.report import RunReport, full_stop
@@ -385,6 +385,7 @@ def _input(
         return {
             "type": "asked",
             "cut": cut_note(asked),
+            "hidden": hidden_note(asked),
             "masked": masked_note(asked),
             "tool": None if asked.get("tool") is None else str(asked.get("tool")),
             "arguments": _pre(asked.get("arguments"), limit=3000),
