@@ -51,7 +51,7 @@ from keel.spend.caps import (
 )
 from keel.spend.hold_beat import Hold, HoldBeat, HoldBeats
 from keel.store.catalog import migrate_conn, totals_state
-from keel.store.db import open_mode
+from keel.store.db import open_mode, refuse_missing
 from keel.store.dialect import (
     KEY_STARTS,
     counted_since,
@@ -397,6 +397,8 @@ class SpendLedger(OwnsConnection):
                 self._lock.reopen_with(self._reopen)
             return
         refuse_keyword_dsn(raw)
+        if connection is None:
+            refuse_missing(raw, migrate, policy)
         self.path = raw
         refuse_fork_locked(raw)
         # Held while the catalog is read or created, so a fork meanwhile refuses this file in

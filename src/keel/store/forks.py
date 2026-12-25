@@ -35,6 +35,7 @@ from types import TracebackType
 from keel.errors import ForkedStore
 from keel.store import catalog
 from keel.store.dialect import is_postgres, redact_dsn
+from keel.store.names import named_file
 
 _HOW = (
     "Open stores in the child after the fork, and fork only while no Keel call is in "
@@ -176,7 +177,7 @@ def _what(path: str) -> str:
 def _sqlite_file(path: str) -> str | None:
     if is_postgres(path) or path == ":memory:" or path.startswith("file:"):
         return None
-    return os.path.realpath(path)
+    return os.path.realpath(named_file(path))
 
 
 # Every live lock, read in a forked child to see which were held at the fork.
