@@ -24,6 +24,7 @@ from keel._clock import utcnow
 from keel._scope import local_table
 from keel.api import OperatorState, Stored
 from keel.errors import (
+    BudgetExceeded,
     Fenced,
     InputMismatch,
     RunCancelled,
@@ -186,7 +187,8 @@ def operator_status(
     2. ``{run}:retry_from`` is ``queued`` until the run starts again.
     3. A ``{run}:{step}:denied`` mark is ``denied``: a refused step or a denied approval.
        A refused ``durable_tool`` call (``{run}:tool:{name}:{n}:denied``) is rule 11.
-    4. A pending wait is ``waiting``.
+    4. A pending wait is ``waiting``. When every pending wait has its answer and a spend cap
+       stopped the start that came for it, rule 5 comes first.
     5. ``{run}:failed`` is ``failed``.
     6. A timed-out wait is ``failed``, unless the wait continues on timeout.
     7. ``{run}:done`` (a wrapped block returned) is ``done``.
@@ -296,6 +298,12 @@ def wait_due(
     if due.tzinfo is None and now.tzinfo is not None:
         due = due.replace(tzinfo=now.tzinfo)
     return now >= due
+
+
+def _signal_of(run: str, key: str) -> str:
+    """The key of the signal or decision that answers the wait stored under ``key``."""
+
+    return f"{run}:signal:{key.removeprefix(f'{run}:wait:')}"
 
 
 def in_task_order(
@@ -507,10 +515,7 @@ def _view(run: str, rows: list[Row], now: datetime) -> RunView:
             failed = failed_view(_row_body(marks["failed"]["result"]))
         movable = status in ("queued", "interrupted") or (
             status == "waiting"
-            and any(
-                wait_due(body, signals.get(head + "signal:" + key[len(head) + 5 :]), now)
-                for key, body in pending
-            )
+            and any(wait_due(body, signals.get(_signal_of(run, key)), now) for key, body in pending)
         )
         # A paused run is never ready. ``held_by_pause``: a start would move it but for the pause.
         ready = movable and not paused
@@ -536,7 +541,19 @@ def _view(run: str, rows: list[Row], now: datetime) -> RunView:
     if denied_at:
         return view("denied", max((at for at in denied_at if at is not None), default=None))
     if pending:
-        return view("waiting")
+        mark = failed_view(_row_body(marks["failed"]["result"])) if "failed" in marks else None
+        opened = [as_utc(at) for _key, body, at in waits if body.get("status") == "pending"]
+        stopped = written("failed") if stopped_by_cap(mark) else None
+        # A mark older than a wait is from a start before it: Keel 0.4 and earlier left it there.
+        if (
+            stopped is None
+            or any(at is not None and at > stopped for at in opened)
+            or not all(
+                wait_due(body, signals.get(_signal_of(run, key)), now) for key, body in pending
+            )
+        ):
+            return view("waiting")
+        wait, wait_deadline = "", None  # Answered: nobody is waited for.
     if "failed" in marks:
         return view("failed", written("failed"), True)
     if timed_out:
@@ -636,9 +653,10 @@ def cap_mark(reader: Reader, key: str) -> float | None:
 
 # The cap marks, each ``{"kind": kind, "cap": amount}``: ``{run}:wrap_cap``, the cap a wrapped
 # block last opened with; ``{run}:spend_cap``, the cap a ``run()`` start passed (stored without a
-# ``cap`` when it passed none); ``{run}:wrapped_cap``, the smallest cap a plain ``wrap``
-# charging the run was checked against, so it only goes down; and ``{head}{tenant}``, the cap a
-# tenant's latest wrapped run was held to, which also keeps ``tenant`` and a window's ``per``.
+# ``cap`` when it passed none); ``{run}:wrapped_cap``, the smallest cap a plain ``wrap`` or a
+# ``durable_tool`` outside a block gave the run, with ``by``, the cap each of them gave; and
+# ``{head}{tenant}``, the cap a tenant's latest wrapped run was held to, which also keeps
+# ``tenant`` and a window's ``per``.
 WRAP_CAP = "wrap_cap"
 TENANT_CAP = "tenant_cap"
 TENANT_CAP_HEAD = "keel|cap|tenant|"
@@ -653,6 +671,7 @@ def record_cap(
     kind: str = WRAP_CAP,
     schema: str | None = None,
     policy: Policy | None = None,
+    by: str = "",
 ) -> None:
     """Store ``cap`` on the ``kind`` cap mark of ``owner``: a run id, or a tenant for
     ``TENANT_CAP``.
@@ -661,8 +680,10 @@ def record_cap(
     restart with a higher or lower ``spend_cap`` holds the run to that cap, as a ``run()``
     start does: model calls use the wrapper's cap, and priced tools read this row.
 
-    ``WRAPPED_CAP``: the cap a plain ``wrap`` reserves against, if smaller than the stored one.
-    Two wrappers with different caps store the same one whichever charges first.
+    ``WRAPPED_CAP``: the smallest cap given to the run (``_smallest_cap``). ``by`` names the
+    tool call that gives this one, and a later start of that call replaces its own cap only.
+    A plain ``wrap`` names nothing: two wrappers with different caps store the same one
+    whichever charges first.
 
     ``TENANT_CAP``: the cap a wrapped run of the tenant is held to, for the dashboard to show.
     The cap is set in the run's code (a ``Policy``) or the policy file, and a server started
@@ -683,16 +704,22 @@ def record_cap(
         db.transaction() as conn,
     ):
         # The transaction holds every other writer off, so the read and the write cannot race.
-        _put_cap(conn, key, kind, cap, db.clock().isoformat(), tenant=owner)
+        _put_cap(conn, key, kind, cap, db.clock().isoformat(), tenant=owner, by=by)
 
 
 def _put_cap(
-    conn: Conn, key: str, kind: str, cap: float | None, clock_iso: str, *, tenant: str = ""
+    conn: Conn,
+    key: str,
+    kind: str,
+    cap: float | None,
+    clock_iso: str,
+    *,
+    tenant: str = "",
+    by: str = "",
 ) -> None:
     """Write the cap mark at ``key`` in the caller's transaction, as ``record_cap`` says.
 
-    No row is made for a None cap; a stored one is replaced only when the new one differs,
-    and a ``WRAPPED_CAP`` only when it is lower.
+    No row is made for a None cap, and a stored one is replaced only when the new one differs.
     """
 
     amount = None if cap is None else float(cap)
@@ -702,18 +729,35 @@ def _put_cap(
         if cap is not None and cap_window(cap) != "lifetime":
             body["per"] = cap_window(cap)
     row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
+    stored = {} if row is None else _row_body(row["result"]) or {}
+    if kind == WRAPPED_CAP and amount is not None:
+        body.update(_smallest_cap(stored, amount, by))
     if row is None:
         if cap is not None:
             _insert(conn, key, body, clock_iso)
         return
-    stored = _row_body(row["result"]) or {}
     held = _cap_amount(stored)
     if kind == WRAPPED_CAP:
-        replace = held is None or (amount is not None and amount < held)
+        replace = amount is not None and stored != body
     else:
         replace = (held, stored.get("per")) != (amount, body.get("per"))
     if replace:
         conn.execute("UPDATE idempotency SET result = ? WHERE key = ?", (json.dumps(body), key))
+
+
+def _smallest_cap(stored: Mapping[str, Any], amount: float, by: str) -> dict[str, object]:
+    """The ``cap`` and ``by`` of a ``WRAPPED_CAP`` mark once ``by`` has given ``amount``.
+
+    The caps nobody is named for share the entry ``""``, which only goes down: a plain
+    ``wrap``'s, and the number of a mark without ``by``, which Keel 0.4.0 and earlier wrote.
+    """
+
+    held, given = _cap_amount(stored), stored.get("by")
+    caps: dict[str, float] = given if isinstance(given, dict) else {}
+    if not caps and held is not None:
+        caps = {"": held}
+    caps = {**caps, by: amount if by else min(amount, caps.get("", amount))}
+    return {"cap": min(caps.values()), "by": caps}
 
 
 def _cap_amount(body: Mapping[str, Any]) -> float | None:
@@ -1298,7 +1342,8 @@ def mark_failed(
     keep_done: bool = False,
     cap: dict[str, Any] | None = None,
 ) -> None:
-    """Record why the run stopped, unless a pending wait or a cancel wins.
+    """Record why the run stopped, unless a pending wait or a cancel wins. A spend cap's refusal
+    is recorded beside a pending wait too, once that wait has its answer.
 
     Stores the error's type name, and for a ``run()`` step also ``step``, the error
     ``message`` and a failed check's ``reasons``. The caller redacts the credentials it knows
@@ -1336,6 +1381,16 @@ def mark_failed(
         )
 
 
+def write_cap_stop(conn: Conn, run: str, over: BudgetExceeded, now: str, message: str) -> None:
+    """Store a cap's refusal of a call outside a block, if the run stands at a wait.
+
+    Nothing else says why such a run stopped, and the start that takes the answer drops the mark.
+    """
+
+    if _pending_wait(conn, run):
+        write_failed(conn, run, type(over).__name__, now, message=message, cap=over.refusal())
+
+
 def write_failed(
     conn: Conn,
     run: str,
@@ -1357,7 +1412,9 @@ def write_failed(
     reader = ConnReader(conn)
     if done_by_later_start(reader, run) or (keep_done and outcome_stands(reader, run)):
         return
-    if _pending_wait(conn, run) or _exists(conn, f"{run}:cancel"):
+    if _exists(conn, f"{run}:cancel"):
+        return
+    if _pending_wait(conn, run) and (cap is None or _unanswered(conn, run, now)):
         return
     body: dict[str, Any] = {"kind": "failed", "error_type": label[:80]}
     if step is not None:
@@ -2093,6 +2150,19 @@ def mark_done(store: str, run_id: str) -> None:
 def _pending_wait(conn: Conn, run: str) -> bool:
     return any(
         payload.get("status") == "pending" for payload, _at in _wait_rows(ConnReader(conn), run)
+    )
+
+
+def _unanswered(conn: Conn, run: str, now: str) -> bool:
+    """True while a pending wait has no answer and its deadline has not passed."""
+
+    rows = _status_rows(ConnReader(conn), run)
+    bodies = {str(row["key"]): _row_body(row["result"]) for row in rows if row["result"]}
+    return any(
+        body.get("status") == "pending"
+        and not wait_due(body, bodies.get(_signal_of(run, key)), datetime.fromisoformat(now))
+        for key, body in bodies.items()
+        if body is not None and wait_name(run, key) is not None
     )
 
 

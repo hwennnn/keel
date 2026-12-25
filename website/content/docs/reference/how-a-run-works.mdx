@@ -51,7 +51,7 @@ Find the row for the moment the process died. The last column is what starting t
 | `status` | Meaning |
 | --- | --- |
 | `done` | Every step finished. |
-| `waiting` | The run reached a wait or an approval. `waiting_on` names it. No process is held. |
+| `waiting` | The run reached a wait or an approval. `waiting_on` names it. No process is held. A run that a spend cap stops after the answer came reads `failed`. |
 | `denied` | A person denied an approval. Read from the store: also a run whose tool step the allow list refused. |
 | `failed` | A check failed or a wait passed its deadline. Read from the store: also a run whose last start raised. |
 | `cancelled` | An operator cancelled the run. It does not start again. |

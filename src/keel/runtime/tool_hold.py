@@ -21,13 +21,16 @@ close) does nothing there.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import os
+import threading
 import time
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable
-from contextvars import ContextVar
-from typing import TYPE_CHECKING, TypeVar
+from contextvars import ContextVar, Token
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from keel._aio import off_loop
 from keel._checks import dollars
@@ -63,8 +66,126 @@ T = TypeVar("T")
 R = TypeVar("R")
 
 
-# What ``note_tool_cost`` set inside the running call, in dollars.
-noted_cost: ContextVar[float | None] = ContextVar("keel_tool_cost", default=None)
+_log = logging.getLogger(__name__)
+
+
+class _Slot:
+    """The note of one task or thread of a call. Its last note counts."""
+
+    def __init__(self) -> None:
+        self._thread = weakref.ref(threading.current_thread())
+        task = _task()
+        self._task = None if task is None else weakref.ref(task)
+        self.cost = 0.0
+
+    def mine(self) -> bool:
+        """True in the task and the thread that made it. A child has a copy of the context, so
+        it sees the slot of its parent."""
+
+        if self._thread() is not threading.current_thread():
+            return False
+        task = _task()
+        return task is None if self._task is None else task is not None and self._task() is task
+
+
+class _Call:
+    """What the tasks and threads of one tool call noted with ``note_tool_cost``."""
+
+    def __init__(self, run_id: str, tool: str) -> None:
+        self.run_id = run_id
+        self.tool = tool
+        self.pid = os.getpid()
+        self._lock = threading.Lock()
+        self._slots: list[_Slot] = []
+        self._read = False
+
+    def note(self, slot: _Slot | None, cost: float) -> _Slot | None:
+        """Keep ``cost`` in ``slot``, or in a new one. None once the call's cost was read."""
+
+        with self._lock:
+            if self._read:
+                return None
+            if slot is None:
+                slot = _Slot()
+                self._slots.append(slot)
+            slot.cost = cost
+            return slot
+
+    def read(self) -> float | None:
+        """The notes of all of them added up. One that comes later is too late to be billed."""
+
+        with self._lock:
+            self._read = True
+            return math.fsum(slot.cost for slot in self._slots) if self._slots else None
+
+
+def _task() -> asyncio.Task[Any] | None:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+# The running call, and the slot of the task or thread that runs. A child task, and a thread
+# with a copied context, sees both.
+_noting: ContextVar[tuple[_Call, _Slot | None] | None] = ContextVar("keel_tool_cost", default=None)
+
+
+def begin_note(run_id: str, tool: str) -> Token[tuple[_Call, _Slot | None] | None]:
+    """Start a call with no noted cost. Give the token to ``end_note``."""
+
+    return _noting.set((_Call(run_id, tool), None))
+
+
+def end_note(token: Token[tuple[_Call, _Slot | None] | None]) -> None:
+    noted_cost()
+    _noting.reset(token)
+
+
+def note_cost(cost: float) -> None:
+    """Note ``cost`` on the running call. It never raises: the money is spent."""
+
+    noting = _noting.get()
+    if noting is None:
+        _log.warning(
+            "note_tool_cost(%s) ran outside a durable_tool call, so nothing is billed for it. A "
+            "thread knows its call only in a copied context: use asyncio.to_thread, or "
+            "contextvars.copy_context().run.",
+            cost,
+        )
+        return
+    call, slot = noting
+    if call.pid != os.getpid():
+        # First: a lock copied by the fork can be held for ever.
+        _log.warning(
+            "A cost of %s was noted for tool %r of run %r in a forked process, so it is not "
+            "billed. Return the cost to the process that called the tool and note it there.",
+            cost,
+            call.tool,
+            call.run_id,
+        )
+        return
+    kept = call.note(slot if slot is not None and slot.mine() else None, cost)
+    if kept is None:
+        _log.warning(
+            "A cost of %s was noted for tool %r of run %r after that call had ended, so it is not "
+            "billed there. If the work was for another call, return its cost and note it in the "
+            "tool that asked for it.",
+            cost,
+            call.tool,
+            call.run_id,
+        )
+        return
+    _noting.set((call, kept))
+
+
+def noted_cost() -> float | None:
+    """The cost the running call noted, or None."""
+
+    noting = _noting.get()
+    return None if noting is None else noting[0].read()
+
+
 # A stop, rather than a failure, of the call or the wait around it.
 STOPS = (KeyboardInterrupt, asyncio.CancelledError)
 
@@ -455,21 +576,48 @@ def settle_stopped(bill: Bill) -> None:
     before it runs the function.
     """
 
-    if noted_cost.get() is None or bill.hold:
+    if noted_cost() is None or bill.hold:
         return
-    bill_noted_failure(bill)
-    release_tool(bill)
+    release_noted(bill)
+
+
+def release_noted(bill: Bill | None) -> None:
+    """Release ``bill`` and bill what its function noted, in one write (``release_billed``)."""
+
+    cost = _noted(bill)
+    if cost is None or bill is None or bill.row_id is None:
+        release_tool(bill)
+        return
+    bill.ledger.release_billed(
+        bill.row_id,
+        owner_token=bill.token,
+        run_id=bill.run_id,
+        provider="tool",
+        model=bill.name,
+        cost_usd=cost,
+        step_key=billed_key(bill.key),
+    )
+
+
+def _noted(bill: Bill | None) -> float | None:
+    """The cost the call noted that ``bill`` has to charge, or None."""
+
+    if bill is None or bill.hold or bill.row_id is None or bill.forked():
+        return None
+    return noted_cost()
 
 
 def bill_noted_failure(bill: Bill | None) -> None:
-    """Bill the cost a function noted before it raised, on a settled row keyed ``{key}#billed``.
+    """Bill the cost a function noted before it raised, on a settled row keyed
+    ``{key}#billed``.
 
-    The step's own row is still released, so a later attempt reserves it again; this row is the
-    failed attempt's own charge, kept whatever the caps say, as a noted cost on success is.
+    The step's own row is released apart from this, with the stored failure or before the next
+    attempt; this row is the failed attempt's own charge, kept whatever the caps say, as a
+    noted cost on success is. Where the row is released right away, ``release_noted`` does both.
     """
 
-    cost = noted_cost.get()
-    if cost is None or bill is None or bill.hold or bill.row_id is None or bill.forked():
+    cost = _noted(bill)
+    if cost is None or bill is None:
         return
     bill.ledger.reserve(
         run_id=bill.run_id,

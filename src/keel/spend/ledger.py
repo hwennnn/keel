@@ -51,7 +51,7 @@ from keel.spend.caps import (
 )
 from keel.spend.hold_beat import Hold, HoldBeat, HoldBeats
 from keel.store.catalog import migrate_conn, totals_state
-from keel.store.db import open_mode
+from keel.store.db import open_mode, refuse_missing
 from keel.store.dialect import (
     KEY_STARTS,
     counted_since,
@@ -397,6 +397,8 @@ class SpendLedger(OwnsConnection):
                 self._lock.reopen_with(self._reopen)
             return
         refuse_keyword_dsn(raw)
+        if connection is None:
+            refuse_missing(raw, migrate, policy)
         self.path = raw
         refuse_fork_locked(raw)
         # Held while the catalog is read or created, so a fork meanwhile refuses this file in
@@ -482,30 +484,70 @@ class SpendLedger(OwnsConnection):
 
         self._require_write()
         settled = settled or late
+        row = (run_id, provider, model, input_tokens, output_tokens, cost_usd)
         with self._lock:
-            cursor = self._conn.execute(
-                "INSERT INTO spend("
-                "at, run_id, provider, model, input_tokens, output_tokens, cost_usd, status, "
-                "late_billed, step_key"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    utcnow().isoformat(),
-                    run_id,
-                    provider,
-                    model,
-                    input_tokens,
-                    output_tokens,
-                    cost_usd,
-                    "settled" if settled else "reserved",
-                    1 if late else 0,
-                    step_key,
-                ),
-            )
-            row_id = _new_id(cursor)
+            row_id = self._insert(row, "settled" if settled else "reserved", late, step_key)
         self._tell_reserved(
             row_id, run_id, provider, model, cost_usd, input_tokens, output_tokens, settled, late
         )
         return row_id
+
+    def _insert(
+        self,
+        row: tuple[str, str, str, int, int, float],
+        status: str,
+        late: bool,
+        step_key: str | None,
+    ) -> int:
+        """Insert ``(run_id, provider, model, input_tokens, output_tokens, cost_usd)`` and return
+        its id. Caller holds the lock."""
+
+        cursor = self._conn.execute(
+            "INSERT INTO spend("
+            "at, run_id, provider, model, input_tokens, output_tokens, cost_usd, status, "
+            "late_billed, step_key"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (utcnow().isoformat(), *row, status, 1 if late else 0, step_key),
+        )
+        return _new_id(cursor)
+
+    @rerun
+    def release_billed(
+        self,
+        row_id: int,
+        *,
+        owner_token: str,
+        run_id: str,
+        provider: str,
+        model: str,
+        cost_usd: float,
+        step_key: str | None,
+    ) -> None:
+        """Release a reserved row and bill what its call spent on a settled row under
+        ``step_key``, in one transaction: no cap counts both, and no kill leaves one alone.
+
+        A row ``owner_token`` no longer holds is another worker's and stays as it is. The call
+        was made all the same, so it is billed.
+        """
+
+        self._require_write()
+        self.stop_loose(row_id)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                billed = self._insert(
+                    (run_id, provider, model, 0, 0, cost_usd), "settled", False, step_key
+                )
+                released = self._change(
+                    row_id, cost=None, tokens=None, owner=owner_token, holds="drop"
+                )
+                self._conn.execute("COMMIT")
+                if released:
+                    self._forget(row_id)
+            except BaseException:
+                rollback(self._conn)
+                raise
+        self._tell_reserved(billed, run_id, provider, model, cost_usd, 0, 0, settled=True)
 
     @rerun
     def reserve_within(

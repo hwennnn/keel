@@ -133,7 +133,9 @@ the same lease, renewed while `fn` runs, so a second caller gets `LeaseHeld`. Dr
 
 `spend_cap` gives a priced tool a cap of its own, for a run nothing else capped: a tool
 pinned with `store` and `run_id` outside a wrapped block. The run's total spend is
-checked against it. When the run has a cap already, the smaller of the two applies.
+checked against it. When the run has a cap already, the smaller of the two applies. A
+new cap replaces the one the same call of the tool gave on an earlier start, not one that
+another call, another tool or a plain `wrap` gave.
 
 `system` and `access` (`"read"` or `"write"`, a write by default) say what the tool
 touches, in the words a `Step` uses. When the operator set an allow list
@@ -221,11 +223,23 @@ def note_tool_cost(cost_usd: float) -> None
 
 From inside a tool, settle this call at `cost_usd` instead of the estimate.
 
-Applies only when `durable_tool` was given `cost=`. A replay skips the tool and the note.
-A tool that raises, is cancelled or gets `KeyboardInterrupt`, or returns a result that
-cannot be stored, after the note is billed the noted cost on a settled row keyed
-`{step}#billed`, beside the step's released reservation; a resume reserves and runs the
-step again. A stop before any note leaves the spend reserved until its lease runs out.
+Note only what is spent already, not a price the tool may pay later: a call that ends
+before it paid is charged the note too. A second note replaces the first.
+
+Each child task, and each thread that knows its call (`asyncio.to_thread`, or
+`contextvars.copy_context().run`), has a note of its own, and the notes are added up. So
+let each child note what it paid, right after it paid, and do not note their sum as well. A
+note that comes after the call ended, from a thread that does not know its call, or from a
+forked process is not billed, and is logged. Work that several calls share returns its cost,
+and each tool notes its own part.
+
+Applies only when `durable_tool` was given `cost=`, and not to a call that returns a
+`ToolCost`. A replay skips the tool and the note.
+A tool that raises, asks for a wait or an approval, is cancelled or gets
+`KeyboardInterrupt`, or returns a result that cannot be stored, after the note is billed
+the noted cost on a settled row keyed `{step}#billed`, beside the step's released
+reservation; a resume reserves and runs the step again. A stop before any note leaves the
+spend reserved until its lease runs out.
 
 ### `Retry`
 

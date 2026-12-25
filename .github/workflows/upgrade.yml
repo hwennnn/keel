@@ -2,13 +2,18 @@ name: upgrade
 
 # Continues stores written by the released versions of Keel, installed from PyPI, with this
 # checkout's code: one job, a few minutes, on SQLite and Postgres. It runs only when the store,
-# the test or the dependencies change, so it has a workflow of its own: ci.yml's jobs share
-# one path list. The manual trigger is for the release checklist, docs/RELEASING.md.
+# what a stored step or approval is compared by, the test or the dependencies change, so it has
+# a workflow of its own: ci.yml's jobs share one path list. The manual trigger is for the
+# release checklist, docs/RELEASING.md.
 on:
   push:
     branches: [main]
     paths:
       - "src/keel/store/**"
+      - "src/keel/ops/approval.py"
+      - "src/keel/runtime/arguments.py"
+      - "src/keel/runtime/covered.py"
+      - "src/keel/runtime/tool_step.py"
       - "tests/upgrade/**"
       - "pyproject.toml"
       - ".github/workflows/upgrade.yml"
@@ -16,6 +21,10 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "src/keel/store/**"
+      - "src/keel/ops/approval.py"
+      - "src/keel/runtime/arguments.py"
+      - "src/keel/runtime/covered.py"
+      - "src/keel/runtime/tool_step.py"
       - "tests/upgrade/**"
       - "pyproject.toml"
       - ".github/workflows/upgrade.yml"

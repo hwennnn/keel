@@ -397,6 +397,8 @@ def _chat_completion(response: ModelResponse, model: str) -> SimpleNamespace:
     usage = SimpleNamespace(
         prompt_tokens=response.usage.input_tokens,
         completion_tokens=response.usage.output_tokens,
+        # Tokens written to and read from the cache, which have their own prices.
+        prompt_tokens_details=response.usage.input_tokens_details,
     )
     choice = SimpleNamespace(finish_reason="tool_calls" if calls else "stop", message=message)
     return SimpleNamespace(model=model, usage=usage, choices=[choice])

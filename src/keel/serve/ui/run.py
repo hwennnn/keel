@@ -19,7 +19,7 @@ from keel._clock import utcnow
 from keel._money import usd
 from keel._printed import one_line
 from keel.api import SpendMeasure
-from keel.ops.approval import cut_note
+from keel.ops.approval import cut_note, hidden_note
 from keel.ops.approval_view import masked_note
 from keel.ops.overview import RunLine
 from keel.ops.readmodel import RunGraph, redact_shown
@@ -478,6 +478,8 @@ def call_line(asked: Mapping[str, Any], limit: int | None = None) -> dict[str, s
         "shows": shows,
         # A value too long to show whole is named before anything clipped (``cut_note``).
         "cut": cut_note(asked),
+        # Then where a value's own type keeps it back (``hidden_note``).
+        "hidden": hidden_note(asked),
         # And how many values the approval view hid, by argument (``masked_note``).
         "masked": masked_note(asked),
     }

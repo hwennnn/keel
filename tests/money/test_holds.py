@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
+import functools
 import gc
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -14,6 +18,7 @@ import textwrap
 import threading
 import time
 import uuid
+import warnings
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -23,20 +28,38 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.chaos_run import expire_leases
 from tests.left_by_0_1 import outcome_alone, store_reply
 from tests.race import Killed
 from tests.support import empty_store, expire_spend, reserve_hold, store_case, wait_until
 
-from keel import App, Cap, Retry, Step, durable_tool, note_tool_cost, wrap_messages
+from keel import (
+    App,
+    Cap,
+    FakeMessages,
+    Retry,
+    RunSuspended,
+    Step,
+    approve,
+    durable_tool,
+    note_tool_cost,
+    pending_approvals,
+    run_status,
+    signal,
+    wait_for,
+    wait_for_approval,
+    wrap_messages,
+)
 from keel._clock import with_retry_clock
-from keel.errors import BudgetExceeded, HoldLost
+from keel.errors import BudgetExceeded, HoldLost, WaitTimedOut
 from keel.llm.factory import live_complete
 from keel.llm.types import Completion
 from keel.ops.cli import main as runs_main
 from keel.ops.health import check_health
 from keel.ops.holds import release_stuck_hold, stuck_holds
 from keel.ops.overview import scan
-from keel.runtime.control import record_cap
+from keel.runtime import tool_hold
+from keel.runtime.control import WRAPPED_CAP, record_cap
 from keel.serve.page import render_overview
 from keel.spend import hold_beat
 from keel.spend import ledger as ledger_mod
@@ -1745,8 +1768,578 @@ def test_each_failed_attempt_that_noted_its_cost_is_billed_beside_the_one_that_r
     ]
 
 
-def test_a_stop_after_the_note_on_a_row_a_peer_took_bills_the_note_beside_it(
+def _pay(cost: float) -> None:
+    note_tool_cost(cost)
+
+
+async def _pay_async(cost: float) -> None:
+    note_tool_cost(cost)
+
+
+async def _in_child_task() -> None:
+    await asyncio.create_task(_pay_async(0.1))
+
+
+async def _in_gather() -> None:
+    await asyncio.gather(_pay_async(0.1), asyncio.sleep(0))
+
+
+async def _in_a_thread_of_asyncio() -> None:
+    await asyncio.to_thread(_pay, 0.1)
+
+
+async def _in_a_copied_context() -> None:
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(_pay, 0.1))
+    thread.start()
+    thread.join()
+
+
+@pytest.mark.parametrize(
+    "pay", [_in_child_task, _in_gather, _in_a_thread_of_asyncio, _in_a_copied_context]
+)
+@pytest.mark.parametrize("end", ["returns", "waits", "raises"])
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_a_cost_noted_in_a_child_task_or_thread_is_billed(
+    tmp_path: Path, backend: str, kind: str, end: str, pay: Callable[[], Any]
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, f"child-note-{kind}-{end}-{pay.__name__}")
+
+    def finish() -> str:
+        if end == "waits":
+            wait_for("go", store=store, run_id=run_id)
+        if end == "raises":
+            raise _Flaky("charged, then failed")
+        return "ok"
+
+    def sync() -> str:
+        asyncio.run(pay())
+        return finish()
+
+    async def in_loop() -> str:
+        await pay()
+        return finish()
+
+    call = _tool(store, run_id, sync if kind == "sync" else in_loop)
+    try:
+        _call(call, kind)
+    except (RunSuspended, _Flaky):
+        assert end != "returns"
+    paid = "0" if end == "returns" else "0#billed"
+    assert ("settled", paid, 0.1) in _by_key(store, run_id)
+    assert _spent(store, run_id) == pytest.approx(0.1)
+
+
+def _in_two_threads_of_a_pool() -> None:
+    with ThreadPoolExecutor(1) as pool:  # One thread, used twice.
+        for cost in (0.1, 0.2):
+            pool.submit(contextvars.copy_context().run, _pay, cost).result()
+
+
+async def _gathered() -> None:
+    await asyncio.gather(_pay_async(0.1), _pay_async(0.2))
+
+
+async def _one_thread_after_the_other() -> None:
+    await asyncio.to_thread(_pay, 0.1)
+    await asyncio.to_thread(_pay, 0.2)
+
+
+@pytest.mark.parametrize(
+    "pay",
+    [_gathered, _one_thread_after_the_other, _in_two_threads_of_a_pool],
+    ids=lambda pay: pay.__name__,
+)
+def test_the_notes_of_the_children_of_a_call_are_added_up(
+    tmp_path: Path, backend: str, pay: Callable[[], Any]
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, f"sum-{pay.__name__}")
+
+    def buy() -> str:
+        note_tool_cost(0.7)
+        note_tool_cost(0.4)  # The same task: this one counts.
+        paid = pay()
+        if paid is not None:
+            asyncio.run(paid)
+        return "ok"
+
+    assert _tool(store, run_id, buy)() == "ok"
+    assert _by_key(store, run_id) == [("settled", "0", 0.7)]
+
+
+def test_children_that_paid_are_charged_when_another_one_fails(
     tmp_path: Path, backend: str
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, "one-child-fails")
+
+    async def fails() -> None:
+        await asyncio.sleep(0.01)
+        raise _Flaky("no answer")
+
+    async def fan_out() -> None:
+        await asyncio.gather(_pay_async(0.1), _pay_async(0.2), fails())
+
+    with pytest.raises(_Flaky):
+        asyncio.run(_tool(store, run_id, fan_out)())
+    assert ("settled", "0#billed", 0.3) in _by_key(store, run_id)
+
+
+def test_a_call_that_notes_again_after_an_inner_tool_replaces_its_own_note(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, "note-around-inner")
+
+    def outer() -> str:
+        note_tool_cost(0.1)
+        _tool(store, run_id, functools.partial(_pay, 0.2), "inner")()
+        note_tool_cost(0.3)
+        return "ok"
+
+    assert _tool(store, run_id, outer, "outer")() == "ok"
+    paid = {(row.model, round(row.cost_usd, 2)) for row in _tool_rows(store, run_id)}
+    assert paid == {("outer", 0.3), ("inner", 0.2)}
+
+
+def test_a_note_from_a_thread_that_does_not_know_its_call_is_logged(
+    tmp_path: Path, backend: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, "plain-thread")
+
+    def in_a_pool() -> str:
+        with ThreadPoolExecutor(1) as pool:
+            # An empty context, as a plain thread has it. Some tracing packages, and an option
+            # of Python 3.14, pass the caller's context on.
+            pool.submit(contextvars.Context().run, note_tool_cost, 0.1).result()
+        return "ok"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # Nothing may raise after the tool paid.
+        assert _tool(store, run_id, in_a_pool)() == "ok"
+    assert "ran outside a durable_tool call" in caplog.text
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_note_from_a_forked_process_is_logged_and_not_billed(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, "forked-note")
+    seen = tmp_path / "log"
+
+    def forks() -> str:
+        child = os.fork()
+        if not child:
+            try:
+                logging.getLogger("keel").addHandler(logging.FileHandler(seen))
+                note_tool_cost(0.3)
+            finally:
+                os._exit(0)
+        os.waitpid(child, 0)
+        note_tool_cost(0.2)
+        return "ok"
+
+    assert _tool(store, run_id, forks, "scan")() == "ok"
+    assert f"tool 'scan' of run '{run_id}' in a forked process" in seen.read_text()
+    assert _by_key(store, run_id) == [("settled", "0", 0.2)]
+
+
+@pytest.mark.parametrize("cost", [_COST, None], ids=["priced", "no-cost"])
+@pytest.mark.parametrize("fails", [False, True], ids=["returned", "failed"])
+@pytest.mark.parametrize("retry", [None, Retry(max_attempts=1)], ids=["once", "retry"])
+def test_a_note_made_after_its_call_ended_is_logged_and_not_billed(
+    tmp_path: Path,
+    backend: str,
+    caplog: pytest.LogCaptureFixture,
+    retry: Retry | None,
+    fails: bool,
+    cost: float | None,
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, f"late-{retry is None}-{fails}-{cost}")
+    late: list[contextvars.Context] = []
+
+    def leaves_work_behind() -> str:
+        late.append(contextvars.copy_context())
+        if fails:
+            raise _Flaky("gone")
+        return "ok"
+
+    call = _tool(store, run_id, leaves_work_behind, "scan", retry=retry, cost=cost)
+    with pytest.raises(_Flaky) if fails else contextlib.nullcontext():
+        call()
+    before = _by_key(store, run_id)
+    late[0].run(note_tool_cost, 0.1)
+    assert f"0.1 was noted for tool 'scan' of run '{run_id}' after that call" in caplog.text
+    assert _by_key(store, run_id) == before
+
+
+def _look_then(ask: Callable[[], Any], kind: str) -> Callable[[], Any]:
+    def look() -> object:
+        note_tool_cost(0.1)
+        ask()
+        return "ok"
+
+    async def look_async() -> object:
+        return look()
+
+    return look if kind == "sync" else look_async
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize(
+    "retry", [None, True, Retry(max_attempts=2)], ids=["once", "true", "retry"]
+)
+@pytest.mark.parametrize("asks", ["wait", "approval"])
+def test_a_cost_noted_before_a_wait_is_billed_on_every_start_that_spent_it(
+    tmp_path: Path, backend: str, kind: str, retry: Retry | bool | None, asks: str
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, f"noted-wait-{kind}-{asks}")
+
+    def ask() -> object:
+        if asks == "wait":
+            return wait_for("go", store=store, run_id=run_id)
+        return wait_for_approval("go", store=store, run_id=run_id)
+
+    def start() -> object:
+        return _call(_tool(store, run_id, _look_then(ask, kind), "look", retry=retry), kind)
+
+    for starts in (1, 2):
+        with pytest.raises(RunSuspended):
+            start()
+        assert _spent(store, run_id) == round(0.1 * starts, 2)
+    if asks == "wait":
+        signal(store, run_id, "go", {})
+    else:
+        (asked,) = pending_approvals(store, run_id)
+        approve(store, run_id, asked["step"], by="sam", request=asked["request"])
+    for _start_or_replay in range(2):
+        assert start() == "ok"
+        assert _spent(store, run_id) == 0.3
+    assert not any(row.status == "reserved" for row in _tool_rows(store, run_id))
+
+
+def _spent(store: str, run_id: str) -> float:
+    return round(run_status(store, run_id).charged_usd, 2)
+
+
+@_ONCE_OR_RETRY
+def test_a_cap_stops_a_tool_that_spends_before_each_wait(
+    tmp_path: Path, backend: str, retry: Retry | None
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, "noted-wait-cap")
+    calls: list[int] = []
+
+    def look() -> object:
+        calls.append(1)
+        note_tool_cost(0.1)
+        return wait_for("go", store=store, run_id=run_id)
+
+    tool = _tool(store, run_id, look, cost=0.1, spend_cap=0.25, retry=retry)
+    for _ in range(2):
+        with pytest.raises(RunSuspended):
+            tool()
+    for _ in range(2):
+        with pytest.raises(BudgetExceeded):
+            tool()
+    assert (len(calls), _spent(store, run_id)) == (2, 0.2)
+
+
+@_ONCE_OR_RETRY
+@pytest.mark.parametrize(("dies", "billed"), [("before", 0), ("inside", 0), ("after", 1)])
+def test_a_kill_around_the_bill_of_a_call_that_waits_never_bills_its_note_twice(
+    tmp_path: Path,
+    backend: str,
+    dies: str,
+    billed: int,
+    retry: Retry | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, "noted-wait-kill")
+
+    def start() -> object:
+        look = _look_then(lambda: wait_for("go", store=store, run_id=run_id), "sync")
+        return _tool(store, run_id, look, "look", retry=retry)()
+
+    def die(*_: object, **__: object) -> None:
+        os._exit(9)
+
+    def bill_then_die(bill: tool_hold.Bill) -> None:
+        tool_hold.release_noted(bill)
+        os._exit(9)
+
+    pid = os.fork()
+    if pid == 0:
+        if dies == "inside":  # after the bill's insert, before the row's release
+            monkeypatch.setattr(SpendLedger, "_change", die)
+        else:
+            step = die if dies == "before" else bill_then_die
+            monkeypatch.setattr("keel.runtime.tool_step.release_noted", step)
+        try:
+            start()
+        finally:
+            os._exit(1)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
+    # One write: the note is billed and the row let go, or neither.
+    held = [] if billed else [("reserved", "0", _COST)]
+    settled = [row for row in _by_key(store, run_id) if row[0] != "released"]
+    assert settled == held + [("settled", "0#billed", 0.1)] * billed
+    expire_leases(store, run_id)  # The dead process's.
+    signal(store, run_id, "go", {})
+    assert start() == "ok"
+    # This start's own note, and the dead call's when it was billed before the kill.
+    assert _spent(store, run_id) == round(0.1 * (1 + billed), 2)
+
+
+def test_a_run_a_cap_stops_after_its_wait_was_answered_reads_failed(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "noted-wait-status")
+
+    def look() -> object:
+        note_tool_cost(0.6)
+        wait_for_approval("ok")
+        return wait_for("go")
+
+    def start(cap: float) -> object:
+        with wrap_messages(FakeMessages([]), store=store, run_id=run_id, spend_cap=cap):
+            return durable_tool(look, name="look", cost=0.6)()
+
+    with pytest.raises(RunSuspended):
+        start(1.0)
+    with pytest.raises(BudgetExceeded):
+        start(1.0)
+    assert run_status(store, run_id).status == "waiting"  # Nobody has decided yet.
+    (asked,) = pending_approvals(store, run_id)
+    approve(store, run_id, asked["step"], by="sam", request=asked["request"])
+    assert run_status(store, run_id).ready
+
+    with pytest.raises(BudgetExceeded):
+        start(1.0)
+    stopped = run_status(store, run_id)
+    assert (stopped.status, stopped.stopped_by_cap) == ("failed", True)
+    assert (stopped.waiting, stopped.wait_name, stopped.ready) == (False, "", False)
+
+    # With room again the run goes on. The next wait is what it stands at, not the old stop.
+    with pytest.raises(RunSuspended):
+        start(5.0)
+    signal(store, run_id, "go", {})
+    assert (run_status(store, run_id).status, run_status(store, run_id).ready) == ("waiting", True)
+    start(5.0)
+    assert (run_status(store, run_id).status, _spent(store, run_id)) == ("done", 1.8)
+
+
+def _lone(store: str, run_id: str, name: str, cap: float | None, fn: Callable[[], Any]) -> Any:
+    """A ``durable_tool`` outside a block that costs $0.30 a call."""
+    return durable_tool(fn, name=name, store=store, run_id=run_id, cost=0.3, spend_cap=cap)
+
+
+def _pays_and_waits(store: str, run_id: str) -> Callable[[], Any]:
+    def pay() -> object:
+        note_tool_cost(0.3)
+        wait_for("go", store=store, run_id=run_id)
+        return "paid"
+
+    return pay
+
+
+def _paid_and_answered(tmp_path: Path, backend: str, name: str) -> tuple[str, str]:
+    """A run whose tool ``pay`` paid $0.30 of its cap of $0.50 and waits, with the answer in."""
+    store, run_id = store_case(tmp_path, backend, name)
+    with pytest.raises(RunSuspended):
+        _lone(store, run_id, "pay", 0.5, _pays_and_waits(store, run_id))()
+    signal(store, run_id, "go", {})
+    return store, run_id
+
+
+def test_a_tool_outside_a_block_goes_on_at_a_higher_cap_after_its_cap_stopped_it(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = _paid_and_answered(tmp_path, backend, "lone-raised")
+    pay = _pays_and_waits(store, run_id)
+    for _ in range(2):
+        with pytest.raises(BudgetExceeded, match=r"exceeds the spend cap \$0.50$"):
+            _lone(store, run_id, "pay", 0.5, pay)()
+        now = run_status(store, run_id)
+        assert (now.status, now.stopped_by_cap, now.ready) == ("failed", True, False)
+    assert _lone(store, run_id, "pay", 5.0, pay)() == "paid"
+    now = run_status(store, run_id)
+    assert (now.stopped_by_cap, now.spend_cap, _spent(store, run_id)) == (False, 5.0, 0.6)
+
+
+def _other_cap(store: str, run_id: str, who: str) -> None:
+    """Someone else gives the run a cap of $0.50."""
+    if who == "wrap":
+        record_cap(store, run_id, 0.5, kind=WRAPPED_CAP)
+    elif who in ("other tool", "same name"):
+
+        def other() -> object:
+            raise AssertionError("never called")
+
+        with pytest.raises(BudgetExceeded):
+            _lone(store, run_id, "pay" if who == "same name" else "look", 0.5, other)()
+    else:  # Keel 0.4.0 or earlier wrote a lower cap, or the only one, and names nobody.
+        with Store(store, policy=None) as db, db.transaction() as conn:
+            conn.execute(
+                "UPDATE idempotency SET result = ? WHERE key = ?",
+                (json.dumps({"kind": WRAPPED_CAP, "cap": 0.5}), f"{run_id}:wrapped_cap"),
+            )
+
+
+@pytest.mark.parametrize("who", ["wrap", "other tool", "same name", "0.4.0"])
+def test_a_higher_cap_does_not_lift_the_lower_cap_another_caller_gave(
+    tmp_path: Path, backend: str, who: str
+) -> None:
+    store, run_id = _paid_and_answered(tmp_path, backend, f"lone-{who.replace(' ', '-')}")
+    _other_cap(store, run_id, who)
+    pay = _pays_and_waits(store, run_id)
+    for cap in (5.0, None, 9.0):
+        with pytest.raises(BudgetExceeded, match=r"\$0.50\. Another call .* wrap_messages"):
+            _lone(store, run_id, "pay", cap, pay)()
+        assert run_status(store, run_id).stopped_by_cap
+    # The way out the refusal names.
+    with wrap_messages(FakeMessages([]), store=store, run_id=run_id, spend_cap=5.0):
+        assert _lone(store, run_id, "pay", 5.0, pay)() == "paid"
+
+
+def test_a_start_without_a_cap_keeps_the_one_the_tool_gave(tmp_path: Path, backend: str) -> None:
+    store, run_id = _paid_and_answered(tmp_path, backend, "lone-no-cap")
+    pay = _pays_and_waits(store, run_id)
+    with pytest.raises(BudgetExceeded, match=r"exceeds the spend cap \$0.50"):
+        _lone(store, run_id, "pay", None, pay)()
+    assert run_status(store, run_id).spend_cap == 0.5
+
+
+def test_caps_given_at_the_same_moment_are_all_kept(tmp_path: Path, backend: str) -> None:
+    store, run_id = store_case(tmp_path, backend, "caps-at-once")
+    caps = [5.0, 0.5, 3.0, 2.0, 4.0, 1.0]
+
+    def give(cap: float) -> None:
+        record_cap(store, run_id, cap, kind=WRAPPED_CAP, by=f"tool-{cap}")
+
+    with ThreadPoolExecutor(len(caps)) as pool:
+        list(pool.map(give, caps))
+    assert run_status(store, run_id).spend_cap == 0.5
+    record_cap(store, run_id, 9.0, kind=WRAPPED_CAP, by="tool-0.5")
+    assert run_status(store, run_id).spend_cap == 1.0
+
+
+def test_a_cap_refusal_outside_a_block_leaves_no_stop_on_a_run_that_does_not_wait(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "lone-no-wait")
+    with pytest.raises(BudgetExceeded):
+        _lone(store, run_id, "pay", 0.1, lambda: "never")()
+    assert not run_status(store, run_id).stopped_by_cap
+    assert _lone(store, run_id, "pay", 1.0, lambda: "paid")() == "paid"
+
+
+def _put_cap_stop(store: str, run_id: str, at: datetime) -> None:
+    """The mark a spend cap's refusal leaves, written at ``at`` beside whatever is there."""
+    body = {"kind": "failed", "error_type": "BudgetExceeded"}
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
+            "VALUES (?, 'test', 'completed', ?, ?)",
+            (f"{run_id}:failed", json.dumps(body), at.isoformat()),
+        )
+
+
+def test_a_cap_stop_from_before_the_wait_does_not_hide_that_the_run_is_ready(
+    tmp_path: Path, backend: str
+) -> None:
+    """Keel 0.4 left the mark of an earlier start beside a wait it opened later."""
+    store, run_id = _tool_case(tmp_path, backend, "old-cap-stop")
+    with pytest.raises(RunSuspended):
+        _tool(store, run_id, lambda: wait_for("go", store=store, run_id=run_id))()
+    signal(store, run_id, "go", {})
+    _put_cap_stop(store, run_id, datetime.now(UTC) - timedelta(minutes=5))
+    now = run_status(store, run_id)
+    assert (now.status, now.ready, now.stopped_by_cap) == ("waiting", True, False)
+
+
+@pytest.mark.parametrize("answered", [[], ["a"], ["b"], ["a", "b"]], ids="-".join)
+def test_a_cap_stop_shows_only_once_every_wait_has_its_answer(
+    tmp_path: Path, backend: str, answered: list[str]
+) -> None:
+    store, run_id = _tool_case(tmp_path, backend, f"open-waits-{'-'.join(answered)}")
+    for name in ("a", "b"):
+        ask = functools.partial(wait_for, name, store=store, run_id=run_id)
+        with pytest.raises(RunSuspended):
+            _tool(store, run_id, ask, name)()
+    for name in answered:
+        signal(store, run_id, name, {})
+    _put_cap_stop(store, run_id, datetime.now(UTC) + timedelta(seconds=1))
+    assert run_status(store, run_id).status == ("failed" if len(answered) == 2 else "waiting")
+
+
+def test_a_start_that_got_past_the_cap_clears_the_stop_while_another_wait_is_open(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "two-waits-stop")
+
+    def start(name: str, cap: float) -> object:
+        def look() -> object:
+            note_tool_cost(0.6)
+            return wait_for(name)
+
+        with wrap_messages(FakeMessages([]), store=store, run_id=run_id, spend_cap=cap):
+            return durable_tool(look, name=name, cost=0.6)()
+
+    for name in ("a", "b"):
+        with pytest.raises(RunSuspended):
+            start(name, 5.0)
+        signal(store, run_id, name, {})
+    with pytest.raises(BudgetExceeded):
+        start("a", 1.0)
+    assert run_status(store, run_id).stopped_by_cap
+    start("a", 9.0)
+    now = run_status(store, run_id)
+    assert (now.status, now.ready, now.stopped_by_cap) == ("waiting", True, False)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.parametrize("answer", ["signal", "timeout"])
+def test_a_start_that_took_the_answer_and_died_does_not_read_as_the_old_cap_stop(
+    tmp_path: Path, backend: str, answer: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, f"noted-wait-died-{answer}")
+    limit = None if answer == "signal" else 0.05
+
+    def look() -> object:
+        note_tool_cost(0.6)
+        try:
+            return wait_for("go", timeout=limit)
+        except WaitTimedOut:
+            return "nobody answered"
+
+    def start(cap: float, dies: bool = False) -> None:
+        with wrap_messages(FakeMessages([]), store=store, run_id=run_id, spend_cap=cap):
+            durable_tool(look, name="look", cost=0.6)()
+            if dies:
+                os._exit(0)
+
+    with pytest.raises(RunSuspended):
+        start(1.0)
+    if answer == "signal":
+        signal(store, run_id, "go", {})
+    else:
+        time.sleep(0.1)
+    with pytest.raises(BudgetExceeded):
+        start(1.0)
+    assert run_status(store, run_id).stopped_by_cap
+
+    child = os.fork()
+    if not child:
+        try:
+            start(5.0, dies=True)
+        finally:
+            os._exit(1)
+    assert os.waitpid(child, 0)[1] == 0
+    after = run_status(store, run_id)
+    assert (after.status, after.stopped_by_cap) != ("failed", True), after
+
+
+@_ONCE_OR_RETRY
+@pytest.mark.parametrize("ends", [KeyboardInterrupt, RunSuspended])
+def test_a_call_that_ends_after_the_note_on_a_row_a_peer_took_bills_the_note_beside_it(
+    tmp_path: Path, backend: str, ends: type[BaseException], retry: Retry | None
 ) -> None:
     store, run_id = _tool_case(tmp_path, backend, "noted-lost")
 
@@ -1757,10 +2350,12 @@ def test_a_stop_after_the_note_on_a_row_a_peer_took_bills_the_note_beside_it(
                 "UPDATE spend SET owner_token = 'peer' WHERE run_id = ? AND status = ?",
                 (run_id, "reserved"),
             )
+        if ends is RunSuspended:
+            wait_for("go", store=store, run_id=run_id)
         raise KeyboardInterrupt
 
-    with pytest.raises(KeyboardInterrupt):
-        _tool(store, run_id, charge)()
+    with pytest.raises(ends):
+        _tool(store, run_id, charge, retry=retry)()
     assert _by_key(store, run_id) == [("reserved", "0", _COST), ("settled", "0#billed", 0.1)]
 
 
