@@ -8,11 +8,15 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+<<<<<<< HEAD
 - **Keel no longer commits a transaction of yours on a Postgres connection you gave it.** This concerns you if you pass `connection=` and use that connection yourself, for example inside a tool.
   - A Keel call inside your open transaction stored your rows at once, so your own `ROLLBACK` came too late. It now raises `RuntimeError` and writes nothing, and your transaction stays yours. If your code left the transaction open for Keel to commit, commit it yourself before the call. After a tool that leaves one open, the run stops: its result is not stored, and the tool runs again at a later start.
   - In a run that lasted longer than a third of its lease, the renewal of that lease did the same in the middle of your tool. It now waits for its next turn. A tool whose transaction stays open longer than the lease can lose the run to another worker.
   - The renewal could also commit half of one of Keel's own writes on that connection. Such writes now take turns.
   - `Store.close` rolled your open transaction back. It now leaves it open, logs a warning, and does not put the session's settings back.
+=======
+- **A child process forked in a task of a plain `keel serve` no longer answers the client.** If a task or one of its tools forked during `POST /runs`, and the child came back from it instead of exiting, the child sent its own reply on the parent's connection, often a `500`, while the parent finished the run as `done`. The client then read an error for a run that went through, and might send it again. The child is now ended where it comes back from the task, and one line on stderr says so. A server with `--queue` was not affected.
+>>>>>>> origin/main
 
 ## 0.4.2 - 2026-12-26
 

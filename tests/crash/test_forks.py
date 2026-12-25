@@ -643,6 +643,95 @@ def test_a_child_forked_in_a_queued_task_neither_fails_the_run_nor_finishes_the_
     assert lines[4] == "job left: []", lines
 
 
+# A task of a ``keel serve`` with no queue forks. HOW says what the child does there. The parent
+# waits until the child has ended, so what the child sent on their connection comes first.
+_SERVED_SCRIPT = """
+import http.client, json, time
+from keel import Step, Tool, run
+from keel.serve.app import Service
+
+STORE, RUN, HOW = sys.argv[1:4]
+seen = {}
+
+def fork():
+    seen["before"] = snapshot(STORE, RUN)
+    pid = os.fork()
+    if pid:
+        seen["code"] = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        seen["after"] = snapshot(STORE, RUN)
+        return
+    signal.alarm(20)
+    if HOW == "raises":
+        raise ChildFailed("the child's own")
+    if HOW == "exits":
+        sys.exit(7)
+
+def send():
+    if HOW == "in a tool":
+        fork()
+    return {"sent": True}
+
+def notify(call):
+    result = run(
+        name="notify",
+        goal="Tell the team",
+        steps=(Step("send", tool="send", system="chat"),),
+        tools=(Tool("send", send),),
+        store=call.store,
+        model=lambda step: "unused",
+        run_id=call.run_id,
+        tool_allow={"chat"},
+    )
+    if HOW != "in a tool":
+        fork()
+    return result
+
+service = Service(STORE, tasks={"notify": notify}, token="t")
+threading.Thread(target=service.serve_forever, daemon=True).start()
+while service.httpd is None:
+    time.sleep(0.01)
+client = http.client.HTTPConnection(*service.httpd.server_address[:2], timeout=60)
+body = json.dumps({"task": "notify", "run_id": RUN, "input": {}})
+sent = {"Authorization": "Bearer t", "Content-Type": "application/json"}
+for ask in ("first", "same connection"):
+    client.request("POST" if ask == "first" else "GET", "/runs" if ask == "first" else "/pool",
+                   body if ask == "first" else None, sent)
+    reply = client.getresponse()
+    got = json.loads(reply.read())
+    print(ask, reply.status, got.get("status", ""), flush=True)
+print("child ended with", seen["code"], flush=True)
+print("child wrote nothing:", seen["before"] == seen["after"], flush=True)
+os._exit(0)
+"""
+
+
+@needs_fork
+@pytest.mark.parametrize(
+    ("how", "code", "said"),
+    [
+        ("in a tool", 1, "raised ForkedStore"),
+        ("returns", 1, "returned"),
+        ("raises", 1, "raised ChildFailed"),
+        ("exits", 7, ""),
+    ],
+)
+def test_a_child_forked_in_a_served_task_leaves_the_reply_to_its_parent(
+    tmp_path: Path, backend: str, how: str, code: int, said: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "fork-serve")
+
+    done = _run_script(_SERVED_SCRIPT, store, run_id, how)
+
+    assert done.stdout.splitlines() == [
+        "first 200 done",
+        "same connection 200 ",
+        f"child ended with {code}",
+        "child wrote nothing: True",
+    ], done.stderr
+    ended = [line for line in done.stderr.splitlines() if "forked inside a task" in line]
+    assert [said in line for line in ended] == [True] * bool(said), done.stderr
+
+
 # ``tick`` starts two ready runs, and the first one's task forks. HOW says what the child does
 # there; FROM is "ready" for two runs that wait on a signal, "queued" for two whose queue server
 # is gone, "capped" for two that a spend cap stopped and that now fit.
