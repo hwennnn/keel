@@ -66,7 +66,6 @@ def mail_server(email: dict) -> None:
         os._exit(1)
 
 
-# region tools
 def read_contact(contact: str) -> dict:
     return {"name": contact.title(), "email": f"{contact}@oakline.example"}
 
@@ -95,9 +94,6 @@ def find_sent(to: str, subject: str, body: str) -> str | None:
 # a person reviews these
 def first_contact(to: str, subject: str, body: str) -> bool:
     return not past_threads(to.split("@")[0])
-
-
-# endregion
 
 
 # region loop

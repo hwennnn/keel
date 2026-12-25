@@ -30,29 +30,20 @@ from examples.email_agent.agent import (
     CALL_COST,
     POLICY,
     POLICY_FILE,
-    REVIEWERS,
     STEPS,
     TASKS,
     TOOLS,
-    email_task,
     follow_up,
-    model,
 )
-from examples.email_agent.systems import CONTACTS, MailDown, Systems, email_of
+from examples.email_agent.systems import Systems
 
 __all__ = [
     "CALL_COST",
-    "CONTACTS",
     "POLICY",
     "POLICY_FILE",
-    "REVIEWERS",
     "STEPS",
     "TASKS",
     "TOOLS",
-    "MailDown",
     "Systems",
-    "email_of",
-    "email_task",
     "follow_up",
-    "model",
 ]

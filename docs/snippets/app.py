@@ -24,7 +24,6 @@ app = App(
 )
 # endregion
 
-# region run
 first = app.run("note-1")
 again = app.run("note-1")
 status = run_status("plugin-note.sqlite", "note-1", spend_cap=0.50)
@@ -32,4 +31,3 @@ print(first.status, "lookup:", first.outputs["lookup"]["value"])
 print("second run replayed:", again.replayed)
 print(f"settled={status.settled} charged=${status.charged_usd:.2f}")
 print(first.outputs["answer"]["text"])
-# endregion

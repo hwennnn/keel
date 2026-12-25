@@ -142,8 +142,8 @@ chaos soak on real workers is a test harness: `python -m tests.soak --help`.
 ## Notes
 
 - The examples import only public names: the ones on the
-  [Python API page](https://hwennnn.github.io/keel/docs/reference/python-api).
-  `tests/docs/test_docs.py` checks that.
+  [Python API page](https://hwennnn.github.io/keel/docs/reference/python-api). The one
+  exception is the fake clock in `crash_resume.py`. `tests/docs/test_docs.py` checks both.
 - `KEEL_TOOL_ALLOW` and `KEEL_POLICY` narrow what every run may touch, so an example's tool
   steps can be refused. Unset them to run the examples as written.
 - Without `--store`, the examples meant to be run again (crash, note, research) keep their store

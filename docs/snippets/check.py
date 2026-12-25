@@ -6,7 +6,6 @@ STORE = "check.sqlite"
 messages: list[str] = []  # stands in for a chat system
 
 
-# region check
 def notify() -> str:
     messages.append("wrong-person")  # a bug: the manager is never messaged
     return "sent"
@@ -40,21 +39,14 @@ def onboard():
 
 first = onboard()
 print(f"{first.status}: {first.reason}")
-# endregion
 
 print("::part report-failed")
-# region report-failed
 print(render_report(run_report(STORE, "onboard-1")))
-# endregion
 
 print("::end")
-# region fix
 messages.append("manager")  # someone fixes it in the real system
 result = onboard()  # earlier steps replay; only the check runs again
 print("replayed:", result.replayed, "verify:", result.outputs["verify"])
-# endregion
 
 print("::part report")
-# region report
 print(render_report(run_report(STORE, "onboard-1")))
-# endregion
