@@ -62,7 +62,7 @@ from keel.temporal import Decision, RunWorkflow, WaitSignal, build_worker, start
 from keel.temporal import workflow as workflow_module
 from keel.temporal.cli import load_apps
 from keel.temporal.cli import main as main_temporal
-from keel.temporal.worker import Activities, _deliver, _public, _public_details
+from keel.temporal.worker import Activities, _deliver, _public
 from keel.temporal.workflow import REFUSED_KEPT, Delivery, RunRequest
 
 pytest.importorskip("temporalio")
@@ -643,7 +643,7 @@ def test_a_long_detail_is_cut_with_a_note_and_a_key_the_cut_splits_is_dropped_wh
     key = "s" + "k-proj-" + base64.urlsafe_b64encode(rng.randbytes(90)).decode().rstrip("=")
     text = "y " * ((SCRUB_HEAD - before) // 2) + key + " tail" * 20_000
 
-    [converted] = _public_details([text], None)
+    converted = _public([text], None)
 
     found = re.search(
         r"\[(\d+) more characters cut: details are kept to (\d+) characters\]$", converted
@@ -663,7 +663,7 @@ def test_compact_json_details_show_no_part_of_a_key() -> None:
         rng.shuffle(body)
         keys.append({"id": at, "auth": "s" + "k-proj-" + "".join(body)})
 
-    [converted] = _public_details([keys], None)
+    converted = _public([keys], None)
 
     assert not re.search(r"sk-proj-[A-Za-z0-9]{4,}", converted)
 
