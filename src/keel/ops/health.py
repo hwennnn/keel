@@ -30,10 +30,10 @@ from datetime import datetime, timedelta
 from keel._checks import as_utc
 from keel._clock import utcnow
 from keel._money import usd
+from keel.ops.all_views import all_views
 from keel.ops.holds import StuckHold, stuck_holds
-from keel.ops.readmodel import all_run_ids
 from keel.runtime.cap_gate import stopped_by_provider_cap
-from keel.runtime.control import RunView, stopped_by_cap, view_run
+from keel.runtime.control import RunView, stopped_by_cap
 from keel.runtime.queue import UNSERVED_SECONDS, queued_in, unserved
 from keel.store.db import Store
 from keel.store.dialect import missing_relation
@@ -224,8 +224,7 @@ def check_health(
     ready = 0
     capped = 0
     stuck: list[str] = []
-    for run_id in all_run_ids(reader):
-        view = view_run(reader, run_id)
+    for run_id, (view, _task, _waits) in all_views(reader).items():
         if view.ready:
             ready += 1
         elif tick_retries_cap_stop(view):
