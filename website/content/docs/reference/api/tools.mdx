@@ -134,7 +134,8 @@ the same lease, renewed while `fn` runs, so a second caller gets `LeaseHeld`. Dr
 `spend_cap` gives a priced tool a cap of its own, for a run nothing else capped: a tool
 pinned with `store` and `run_id` outside a wrapped block. The run's total spend is
 checked against it. When the run has a cap already, the smaller of the two applies. A
-restart that gives the same tool another cap replaces the one it gave before.
+new cap replaces the one the same call of the tool gave on an earlier start, not one that
+another call, another tool or a plain `wrap` gave.
 
 `system` and `access` (`"read"` or `"write"`, a write by default) say what the tool
 touches, in the words a `Step` uses. When the operator set an allow list
