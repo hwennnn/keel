@@ -175,7 +175,8 @@ def test_a_running_server_starts_the_job_once_the_store_is_back(
         assert _until(lambda: job_view(store, run_id) is None, 30)
     finally:
         service.stop()
-    assert ran == [(run_id, {"who": "Dana"})]
+    # Its server also runs the jobs other tests left in a shared database.
+    assert [job for job in ran if job[0] == run_id] == [(run_id, {"who": "Dana"})]
     assert run_status(store, run_id).status == "done"
 
 
