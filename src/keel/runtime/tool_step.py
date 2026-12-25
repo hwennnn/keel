@@ -112,6 +112,7 @@ from keel.runtime.tool_hold import (
     noted_cost,
     release_failed_tool,
     release_hold,
+    release_noted,
     release_stopped,
     release_tool,
     renew_bill,
@@ -441,6 +442,9 @@ def calling(key: str, attempt: int) -> Iterator[None]:
 
 def note_tool_cost(cost_usd: float) -> None:
     """From inside a tool, settle this call at ``cost_usd`` instead of the estimate.
+
+    Note only what is spent already, not a price the tool may pay later: a call that ends
+    before it paid is charged the note too. A second note in one call replaces the first.
 
     Applies only when ``durable_tool`` was given ``cost=``. A replay skips the tool and the note.
     A tool that raises, asks for a wait or an approval, is cancelled or gets
@@ -1302,8 +1306,7 @@ class _ToolBase:
             if lost is not None:
                 lost = store_text(lost, scope_secrets(), MESSAGE_LIMIT)
         except Exception:
-            bill_noted_failure(bill)
-            release_tool(bill)
+            release_noted(bill)
             raise
         payload: Stored = {
             "ok": True,
@@ -1375,17 +1378,16 @@ class _ToolBase:
             # run now waits. That is not the tool's failure: nothing is stored, so the start
             # after the signal or the decision calls the function again from its first line.
             # What this call noted is spent all the same.
-            bill_noted_failure(bill)
-            release_tool(bill)
+            release_noted(bill)
+            if isinstance(index, int):
+                state.note_retry(self._name, index)
+            return
+        if self._retry is True:
+            release_noted(bill)
             if isinstance(index, int):
                 state.note_retry(self._name, index)
             return
         bill_noted_failure(bill)
-        if self._retry is True:
-            release_tool(bill)
-            if isinstance(index, int):
-                state.note_retry(self._name, index)
-            return
         failure = {
             "ok": False,
             "args_hash": digest,
@@ -1684,8 +1686,7 @@ class _ToolBase:
             raise exc
         if isinstance(exc, RunSuspended):
             # A wait the function asked for is not a failed try (``_fail``).
-            bill_noted_failure(bill)
-            release_tool(bill)
+            release_noted(bill)
             raise exc
         bill_noted_failure(bill)
         done += 1

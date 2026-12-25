@@ -430,6 +430,8 @@ def _decide(
                 # A new id for each request a person is asked: a decision names the one it
                 # was made on, so it never lands on a request asked again since.
                 kept["request"] = new_request_id()
+            # The run waits now, whatever stopped a start before this one.
+            conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run_id}:failed",))
             put_completed(
                 conn,
                 key,

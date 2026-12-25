@@ -32,6 +32,7 @@ from durable_tool_support import _rows as _tool_rows
 from keel import (
     App,
     Cap,
+    FakeMessages,
     Retry,
     RunSuspended,
     Step,
@@ -53,6 +54,7 @@ from keel.ops.cli import main as runs_main
 from keel.ops.health import check_health
 from keel.ops.holds import release_stuck_hold, stuck_holds
 from keel.ops.overview import scan
+from keel.runtime import tool_hold
 from keel.runtime.control import record_cap
 from keel.serve.page import render_overview
 from keel.spend import hold_beat
@@ -1846,28 +1848,45 @@ def test_a_cap_stops_a_tool_that_spends_before_each_wait(
     assert (len(calls), _spent(store, run_id)) == (2, 0.2)
 
 
-@pytest.mark.parametrize(
-    ("dies_in", "billed"), [("bill_noted_failure", 0), ("release_tool", 1)], ids=["before", "after"]
-)
+@_ONCE_OR_RETRY
+@pytest.mark.parametrize(("dies", "billed"), [("before", 0), ("inside", 0), ("after", 1)])
 def test_a_kill_around_the_bill_of_a_call_that_waits_never_bills_its_note_twice(
-    tmp_path: Path, backend: str, dies_in: str, billed: int, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    backend: str,
+    dies: str,
+    billed: int,
+    retry: Retry | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store, run_id = _tool_case(tmp_path, backend, "noted-wait-kill")
 
     def start() -> object:
         look = _look_then(lambda: wait_for("go", store=store, run_id=run_id), "sync")
-        return _tool(store, run_id, look, "look")()
+        return _tool(store, run_id, look, "look", retry=retry)()
+
+    def die(*_: object, **__: object) -> None:
+        os._exit(9)
+
+    def bill_then_die(bill: tool_hold.Bill) -> None:
+        tool_hold.release_noted(bill)
+        os._exit(9)
 
     pid = os.fork()
     if pid == 0:
-        monkeypatch.setattr(f"keel.runtime.tool_step.{dies_in}", lambda *_: os._exit(9))
+        if dies == "inside":  # after the bill's insert, before the row's release
+            monkeypatch.setattr(SpendLedger, "_change", die)
+        else:
+            step = die if dies == "before" else bill_then_die
+            monkeypatch.setattr("keel.runtime.tool_step.release_noted", step)
         try:
             start()
         finally:
             os._exit(1)
     assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
-    notes = [row for row in _tool_rows(store, run_id) if (row.step_key or "").endswith("#billed")]
-    assert len(notes) == billed
+    # One write: the note is billed and the row let go, or neither.
+    held = [] if billed else [("reserved", "0", _COST)]
+    settled = [row for row in _by_key(store, run_id) if row[0] != "released"]
+    assert settled == held + [("settled", "0#billed", 0.1)] * billed
     expire_leases(store, run_id)  # The dead process's.
     signal(store, run_id, "go", {})
     assert start() == "ok"
@@ -1875,8 +1894,48 @@ def test_a_kill_around_the_bill_of_a_call_that_waits_never_bills_its_note_twice(
     assert _spent(store, run_id) == round(0.1 * (1 + billed), 2)
 
 
-def test_a_stop_after_the_note_on_a_row_a_peer_took_bills_the_note_beside_it(
+def test_a_run_a_cap_stops_after_its_wait_was_answered_reads_failed(
     tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "noted-wait-status")
+
+    def look() -> object:
+        note_tool_cost(0.6)
+        wait_for_approval("ok")
+        return wait_for("go")
+
+    def start(cap: float) -> object:
+        with wrap_messages(FakeMessages([]), store=store, run_id=run_id, spend_cap=cap):
+            return durable_tool(look, name="look", cost=0.6)()
+
+    with pytest.raises(RunSuspended):
+        start(1.0)
+    with pytest.raises(BudgetExceeded):
+        start(1.0)
+    assert run_status(store, run_id).status == "waiting"  # Nobody has decided yet.
+    (asked,) = pending_approvals(store, run_id)
+    approve(store, run_id, asked["step"], by="sam", request=asked["request"])
+    assert run_status(store, run_id).ready
+
+    with pytest.raises(BudgetExceeded):
+        start(1.0)
+    stopped = run_status(store, run_id)
+    assert (stopped.status, stopped.stopped_by_cap) == ("failed", True)
+    assert (stopped.waiting, stopped.wait_name, stopped.ready) == (False, "", False)
+
+    # With room again the run goes on. The next wait is what it stands at, not the old stop.
+    with pytest.raises(RunSuspended):
+        start(5.0)
+    signal(store, run_id, "go", {})
+    assert (run_status(store, run_id).status, run_status(store, run_id).ready) == ("waiting", True)
+    start(5.0)
+    assert (run_status(store, run_id).status, _spent(store, run_id)) == ("done", 1.8)
+
+
+@_ONCE_OR_RETRY
+@pytest.mark.parametrize("ends", [KeyboardInterrupt, RunSuspended])
+def test_a_call_that_ends_after_the_note_on_a_row_a_peer_took_bills_the_note_beside_it(
+    tmp_path: Path, backend: str, ends: type[BaseException], retry: Retry | None
 ) -> None:
     store, run_id = _tool_case(tmp_path, backend, "noted-lost")
 
@@ -1887,10 +1946,12 @@ def test_a_stop_after_the_note_on_a_row_a_peer_took_bills_the_note_beside_it(
                 "UPDATE spend SET owner_token = 'peer' WHERE run_id = ? AND status = ?",
                 (run_id, "reserved"),
             )
+        if ends is RunSuspended:
+            wait_for("go", store=store, run_id=run_id)
         raise KeyboardInterrupt
 
-    with pytest.raises(KeyboardInterrupt):
-        _tool(store, run_id, charge)()
+    with pytest.raises(ends):
+        _tool(store, run_id, charge, retry=retry)()
     assert _by_key(store, run_id) == [("reserved", "0", _COST), ("settled", "0#billed", 0.1)]
 
 

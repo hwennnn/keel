@@ -186,7 +186,8 @@ def operator_status(
     2. ``{run}:retry_from`` is ``queued`` until the run starts again.
     3. A ``{run}:{step}:denied`` mark is ``denied``: a refused step or a denied approval.
        A refused ``durable_tool`` call (``{run}:tool:{name}:{n}:denied``) is rule 11.
-    4. A pending wait is ``waiting``.
+    4. A pending wait is ``waiting``. When every pending wait has its answer and a spend cap
+       stopped the start that came for it, rule 5 comes first.
     5. ``{run}:failed`` is ``failed``.
     6. A timed-out wait is ``failed``, unless the wait continues on timeout.
     7. ``{run}:done`` (a wrapped block returned) is ``done``.
@@ -296,6 +297,12 @@ def wait_due(
     if due.tzinfo is None and now.tzinfo is not None:
         due = due.replace(tzinfo=now.tzinfo)
     return now >= due
+
+
+def _signal_of(run: str, key: str) -> str:
+    """The key of the signal or decision that answers the wait stored under ``key``."""
+
+    return f"{run}:signal:{key.removeprefix(f'{run}:wait:')}"
 
 
 def in_task_order(
@@ -507,10 +514,7 @@ def _view(run: str, rows: list[Row], now: datetime) -> RunView:
             failed = failed_view(_row_body(marks["failed"]["result"]))
         movable = status in ("queued", "interrupted") or (
             status == "waiting"
-            and any(
-                wait_due(body, signals.get(head + "signal:" + key[len(head) + 5 :]), now)
-                for key, body in pending
-            )
+            and any(wait_due(body, signals.get(_signal_of(run, key)), now) for key, body in pending)
         )
         # A paused run is never ready. ``held_by_pause``: a start would move it but for the pause.
         ready = movable and not paused
@@ -536,7 +540,12 @@ def _view(run: str, rows: list[Row], now: datetime) -> RunView:
     if denied_at:
         return view("denied", max((at for at in denied_at if at is not None), default=None))
     if pending:
-        return view("waiting")
+        mark = failed_view(_row_body(marks["failed"]["result"])) if "failed" in marks else None
+        if not stopped_by_cap(mark) or not all(
+            wait_due(body, signals.get(_signal_of(run, key)), now) for key, body in pending
+        ):
+            return view("waiting")
+        wait, wait_deadline = "", None  # Answered: nobody is waited for.
     if "failed" in marks:
         return view("failed", written("failed"), True)
     if timed_out:
@@ -1298,7 +1307,8 @@ def mark_failed(
     keep_done: bool = False,
     cap: dict[str, Any] | None = None,
 ) -> None:
-    """Record why the run stopped, unless a pending wait or a cancel wins.
+    """Record why the run stopped, unless a pending wait or a cancel wins. A spend cap's refusal
+    is recorded beside a pending wait too, once that wait has its answer.
 
     Stores the error's type name, and for a ``run()`` step also ``step``, the error
     ``message`` and a failed check's ``reasons``. The caller redacts the credentials it knows
@@ -1357,7 +1367,9 @@ def write_failed(
     reader = ConnReader(conn)
     if done_by_later_start(reader, run) or (keep_done and outcome_stands(reader, run)):
         return
-    if _pending_wait(conn, run) or _exists(conn, f"{run}:cancel"):
+    if _exists(conn, f"{run}:cancel"):
+        return
+    if _pending_wait(conn, run) and (cap is None or _unanswered(conn, run, now)):
         return
     body: dict[str, Any] = {"kind": "failed", "error_type": label[:80]}
     if step is not None:
@@ -2093,6 +2105,19 @@ def mark_done(store: str, run_id: str) -> None:
 def _pending_wait(conn: Conn, run: str) -> bool:
     return any(
         payload.get("status") == "pending" for payload, _at in _wait_rows(ConnReader(conn), run)
+    )
+
+
+def _unanswered(conn: Conn, run: str, now: str) -> bool:
+    """True while a pending wait has no answer and its deadline has not passed."""
+
+    rows = _status_rows(ConnReader(conn), run)
+    bodies = {str(row["key"]): _row_body(row["result"]) for row in rows if row["result"]}
+    return any(
+        body.get("status") == "pending"
+        and not wait_due(body, bodies.get(_signal_of(run, key)), datetime.fromisoformat(now))
+        for key, body in bodies.items()
+        if body is not None and wait_name(run, key) is not None
     )
 
 

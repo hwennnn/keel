@@ -9,6 +9,7 @@ All notable changes to this project are recorded here. The format follows
 ### Fixed
 
 - **A tool that pays and then waits is charged for what it paid.** A `durable_tool` with `cost=` that called `note_tool_cost` and then `wait_for` or `wait_for_approval` in the same function was not charged for that call. The function runs again from its first line on each start, so each start could pay the vendor while the report and every cap saw only the last one. Each call is now charged its note, so the run can reach its cap where it did not before. This concerns you if a priced tool waits inside its own function. Costs that earlier versions missed are not added.
+- **A run that a spend cap stops after its wait was answered reads `failed`, with the cap as the reason.** It read `waiting`, with nothing left to answer, so nobody could see why it stood still. `keel runs tick` starts it again once the cap has room, as it does for every run a cap stopped.
 
 ## 0.4.0 - 2026-12-25
 

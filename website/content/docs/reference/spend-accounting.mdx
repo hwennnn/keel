@@ -140,8 +140,9 @@ A paid tool (`durable_tool(..., cost=)`) is treated the other way round from a m
 
 - **A tool call the cap refuses stops the run,** as a refused model call does. Inside a wrapped block every later model call, tool call and wait raises the same `BudgetExceeded`, also when the loop caught the first one.
 - **A tool call that raises is charged only what it noted** with `note_tool_cost` before the error. One that noted nothing is charged nothing: its `cost=` reservation is released. That holds when the vendor did the work before the error too, such as a search that timed out after it ran, and for every retry of it.
-- **A tool that waits is charged what it noted too.** `wait_for` and `wait_for_approval` inside the tool stop the function, and the next start calls it again from its first line: each of these calls is charged its own note. Put the paid part in a `durable_tool` of its own to pay for it once.
-- **So if your vendor bills a call that can still fail,** call `note_tool_cost(amount)` as soon as the vendor has the request.
+- **A tool that waits is charged what it noted too.** `wait_for` and `wait_for_approval` inside the tool stop the function, and the next start calls it again from its first line: each of these calls is charged its own note. Each start needs room under the caps for the tool's `cost=`, so an approved run can still stop at a cap: it reads `failed`, and goes on when you start it with a higher one. Put the paid part in a `durable_tool` of its own to pay for it once.
+- **So if your vendor bills a call that can still fail,** call `note_tool_cost(amount)` as soon as the vendor has the request, and not before: a call that asks for a wait or fails is charged its note, whether it paid or not. A second note in the same call replaces the first, so note the sum.
+- **A process that is killed right after a note** loses it, since the note is billed when the call ends. The reservation counts against the caps until its lease runs out, and then nothing is charged for that call.
 - `note_tool_cost` raises `ValueError` for an amount that is negative or not a finite number. Unless the tool catches it, that error fails the call like any other.
 
 ## Next

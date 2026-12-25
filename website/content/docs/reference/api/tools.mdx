@@ -221,6 +221,9 @@ def note_tool_cost(cost_usd: float) -> None
 
 From inside a tool, settle this call at `cost_usd` instead of the estimate.
 
+Note only what is spent already, not a price the tool may pay later: a call that ends
+before it paid is charged the note too. A second note in one call replaces the first.
+
 Applies only when `durable_tool` was given `cost=`. A replay skips the tool and the note.
 A tool that raises, asks for a wait or an approval, is cancelled or gets
 `KeyboardInterrupt`, or returns a result that cannot be stored, after the note is billed
