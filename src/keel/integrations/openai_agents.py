@@ -49,7 +49,7 @@ except ModuleNotFoundError as error:
 from keel.errors import KeelError
 from keel.policy import Policy
 from keel.spend.pricing import PRICED_AS_HINT, require_price
-from keel.wrappers.byo import ADDED, quiet_copy, retry_count
+from keel.wrappers.byo import ADDED, is_unset, quiet_copy, retry_count
 from keel.wrappers.openai_loop import wrap_async_openai
 
 __all__ = ["KeelModel", "guarded_model", "guarded_tool", "run_agent"]
@@ -156,6 +156,9 @@ class KeelModel(Model):
             request["max_tokens"] = model_settings.max_tokens
         extra_body = getattr(model_settings, "extra_body", None)
         added = {"extra_body": extra_body, **(getattr(model_settings, "extra_args", None) or {})}
+        schema = Converter.convert_response_format(output_schema)
+        if not is_unset(schema):
+            added["response_format"] = schema
         if any(value is not None for value in added.values()):
             # The SDK sends these too, so the estimate counts them.
             request[ADDED] = added
@@ -397,6 +400,8 @@ def _chat_completion(response: ModelResponse, model: str) -> SimpleNamespace:
     usage = SimpleNamespace(
         prompt_tokens=response.usage.input_tokens,
         completion_tokens=response.usage.output_tokens,
+        # Tokens written to and read from the cache, which have their own prices.
+        prompt_tokens_details=response.usage.input_tokens_details,
     )
     choice = SimpleNamespace(finish_reason="tool_calls" if calls else "stop", message=message)
     return SimpleNamespace(model=model, usage=usage, choices=[choice])

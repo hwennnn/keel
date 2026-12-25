@@ -17,12 +17,14 @@ import time
 import tomllib
 import warnings
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 from scripts.gen_api_mdx import API_DIR, INTEGRATIONS, INTEGRATIONS_GUIDE, INTEGRATIONS_PAGE
-from tests.support import request_of, wait_until
+from tests import agent_sdks
+from tests.support import request_of, store_case, wait_until
 
 from keel import (
     ApprovalDenied,
@@ -1281,6 +1283,86 @@ def test_checked_counts_reads_an_sdk_s_cache_split() -> None:
     assert (plain.priced_usd, plain.usage_problem, plain.input_tokens) == (None, None, 10)
     missing = checked_counts(Completion("ok"), "claude-sonnet-4-5", replied=True)
     assert (missing.usage_problem, missing.input_tokens) == (None, None)
+
+
+# --- what the request hash and the estimate hold ------------------------------------------------
+
+# The hash 0.2.0 to 0.4.0 stored for the one-message question of ``tests/agent_sdks.py``,
+# whatever kind of answer it asked for.
+_PLAIN_HASH = {
+    "pydantic_ai": "e86df8f582707f5d8500fc9eee4074224a87fd29cbfab54414347215a95c19cb",
+    "langgraph": "292c83a1adb442889dceb6e2943316293c592a135c72638a9ad7bd8f7e3a8a3e",
+    "openai_agents": "e3da9da37886e9d9f226123668c01ac37a0e8a75f7349e43736f6dc17708ff45",
+}
+
+
+class _Ask:
+    """``ask(name, kinds)`` starts the run ``name`` again, under one SDK and on one backend."""
+
+    def __init__(self, sdk: str, backend: str, folder: Path) -> None:
+        self.sdk, self.backend, self.folder = sdk, backend, folder
+        self.runs: dict[str, tuple[str, str]] = {}
+
+    def run(self, name: str) -> tuple[str, str]:
+        if name not in self.runs:
+            self.runs[name] = store_case(self.folder, self.backend, name)
+        return self.runs[name]
+
+    def __call__(self, name: str, kinds: Sequence[Any], **options: Any) -> dict[str, Any]:
+        store, run_id = self.run(name)
+        return agent_sdks.ask(self.sdk, store, list(kinds), run_id=run_id, **options)
+
+
+@pytest.fixture
+def ask(sdk: str, backend: str, tmp_path: Path) -> _Ask:
+    pytest.importorskip(_PACKAGES[sdk])
+    return _Ask(sdk, backend, tmp_path)
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_a_turn_keeps_the_hash_older_versions_gave_it(ask: _Ask) -> None:
+    for kind in ("text", "none", "city"):
+        assert ask(kind, [kind])["hash"] == _PLAIN_HASH[ask.sdk], kind
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_the_reservation_counts_the_output_schema(ask: _Ask) -> None:
+    large = agent_sdks.output_type("city", **{f"field_{i}": (str, "") for i in range(2_000)})
+    with pytest.raises(BudgetExceeded):
+        ask("large", [large], cap=0.02)
+    assert run_status(*ask.run("large")).charged_usd == 0
+    assert ask("small", ["city"], cap=0.02)["sent"] == 1
+
+
+@pytest.mark.parametrize(
+    ("details", "owed"),
+    [
+        ({}, 0.010005),
+        ({"cached_tokens": 100_000}, 0.001005),
+        ({"cached_tokens": 0, "cache_write_tokens": 100_000}, 0.012505),
+    ],
+    ids=["plain", "read", "write"],
+)
+def test_an_agents_sdk_turn_is_charged_the_cache_prices(
+    tmp_path: Path, details: dict[str, int], owed: float
+) -> None:
+    pytest.importorskip("agents")
+    from agents import Agent, set_tracing_disabled
+    from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
+
+    from keel.integrations.openai_agents import guarded_model, run_agent
+
+    set_tracing_disabled(True)
+    # 100,000 input tokens of gpt-6-luna at $0.10 a million, reads at $0.01, writes at $0.125.
+    usage: dict[str, Any] = {"prompt_tokens": 100_000, "completion_tokens": 10}
+    usage |= {"total_tokens": 100_010, "prompt_tokens_details": details}
+    inner = OpenAIChatCompletionsModel(
+        model="gpt-6-luna", openai_client=agent_sdks.client([], usage)
+    )
+    store = str(tmp_path / "k.sqlite")
+    with guarded_model(inner, store=store, run_id="r", spend_cap=1.0) as model:
+        asyncio.run(run_agent(Agent(name="a", model=model), "hi"))
+    assert run_status(store, "r").settled_usd == pytest.approx(owed)
 
 
 def test_the_guide_shows_the_offline_fake_the_example_and_its_crash_tests_use(

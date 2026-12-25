@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **A turn under an agent SDK is priced from all it sends.** Under the OpenAI Agents SDK, cached tokens cost what the provider bills: cache writes were charged too little, so a run could pass its cap, and cache reads too much. Under the Agents SDK, Pydantic AI and LangGraph, the reservation counts the output schema, which was left out: a turn that no longer fits its cap is refused before it is sent. No stored turn changes, and nothing is charged again.
+
 ## 0.4.0 - 2026-12-25
 
 Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.

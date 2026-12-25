@@ -160,7 +160,8 @@ class KeelModel(WrapperModel):
         settings = {**(self.wrapped.settings or {}), **(model_settings or {})}
         request = CompletionRequest(
             messages=transcript,
-            tools=tools,
+            # The schemas of ``output_type=`` go out with the request, so the estimate counts them.
+            tools=[*tools, *_output_schemas(model_request_parameters)],
             model=self.keel.model,
             step=f"turn-{turn}",
             request_hash=_digest(transcript, tools),
@@ -474,6 +475,19 @@ def _entries(message: ModelMessage) -> list[Message]:
             role = "system" if part.part_kind == "system-prompt" else "user"
             entries.append(Message(role, body))
     return entries
+
+
+def _output_schemas(parameters: ModelRequestParameters) -> list[ToolSpec]:
+    """The schemas ``output_type=`` adds to a request; none for a plain text answer."""
+
+    wanted = parameters.output_object
+    if wanted is not None and not parameters.output_tools:
+        # ``NativeOutput`` and ``PromptedOutput``: one schema, sent as no tool.
+        return [ToolSpec(wanted.name or "", wanted.description or "", wanted.json_schema)]
+    return [
+        ToolSpec(tool.name, tool.description or "", tool.parameters_json_schema)
+        for tool in parameters.output_tools
+    ]
 
 
 def _digest(transcript: list[Message], tools: list[ToolSpec]) -> str:
