@@ -666,6 +666,61 @@ def test_after_a_rollback_a_custom_tool_call_is_replayed_as_openai_sent_it(
     assert found == [{"as sent": True, "calls": 1}, {"as sent": True, "calls": 0}]
 
 
+# Asks the questions it is given in one model step and prints the replies, or dies after them.
+_LIVE_CALLS = """
+import json, os, sys
+from keel import FakeLLM, Step, run, run_status
+from keel.llm.factory import live_complete
+from keel.llm.types import Completion
+
+store, schema, dies, *questions = sys.argv[1:]
+got = []
+
+class Client(FakeLLM):
+    sent = 0
+    async def complete(self, request):
+        self.sent += 1
+        text = "re " + request.messages[-1].content
+        return Completion(content=text, priced_usd=0.01, price_measured=True)
+
+client = Client([], call_cost=0.01)
+
+def model(step):
+    got.extend(live_complete(each, client=client) for each in questions)
+    if dies == "dies":
+        os._exit(9)
+    return "ok"
+
+given = dict(store=store, schema=schema or None)
+done = run(name="t", goal="g", steps=[Step("ask")], run_id="r", model=model, spend_cap=1.0,
+           lease_seconds=0.5, **given)
+charged = run_status(store, "r", schema=schema or None).charged_usd
+print(json.dumps([done.status, got, client.sent, round(charged, 6)]))
+"""
+
+
+@_needs_pypi
+@pytest.mark.parametrize("version", ["0.4.2"])
+@pytest.mark.parametrize("way", ["upgrade", "rollback"])
+def test_a_model_step_left_halfway_asks_again_on_the_other_version(
+    way: str, version: str, layout: tuple[str, str | None], released
+) -> None:
+    """That version kept a live reply under its number, with nothing that says what it answers.
+    Neither gives the other's replies to a call: each question is asked once more, and right."""
+
+    order = [released(version), CHECKOUT]
+    if way == "rollback":
+        order.reverse()
+    store, schema = layout
+    given = ("-c", _LIVE_CALLS, store, schema or "")
+    died = order[0].run(*given, "dies", "a", "b", "c")
+    assert died.returncode == 9, died.stderr
+    time.sleep(0.7)
+    ran = order[1].run(*given, "ends", "c", "a", "b")
+    assert ran.returncode == 0, ran.stderr
+    assert json.loads(ran.stdout) == ["done", ["re c", "re a", "re b"], 3, 0.06]
+
+
 @pytest.fixture
 def owned(tmp_path: Path, _postgres_session_database):
     """An empty database: the role and the store URL of its owner, a writer and a reader."""

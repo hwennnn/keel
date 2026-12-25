@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 from scripts.smoke_live import opted_in
 from tests.serve_support import _call, _start
-from tests.support import empty_store, expire_spend, request_of, store_case
+from tests.support import empty_store, expire_spend, request_of, store_case, without_hash
 
 from keel import (
     App,
@@ -1238,9 +1238,13 @@ def _ask_in_tool(store: str, run_id: str, ask: Callable[[], object], **more: Any
 
 
 def _charges(store: str, run_id: str) -> list[tuple[str, str, float]]:
+    """Each row's key in the run, a live call's without its hash, its status and its cost."""
+
     with SpendLedger(store) as ledger:
         rows = ledger.rows(run_id)
-    return [(str(r.step_key).removeprefix(f"{run_id}:"), r.status, r.cost_usd) for r in rows]
+    return [
+        (without_hash(r.step_key).removeprefix(f"{run_id}:"), r.status, r.cost_usd) for r in rows
+    ]
 
 
 def _on_new_thread(ask: Callable[[], str]) -> str:
@@ -1381,16 +1385,16 @@ def test_a_tool_that_is_the_first_to_import_live_complete_pays_for_its_threads(
     assert not elsewhere.exists()
 
 
+@pytest.mark.parametrize(("again", "name"), [("the same", "ask:live:2"), ("other", "ask:live:1")])
 def test_a_tool_that_runs_again_calls_the_model_again_and_pays_for_each_call(
-    tmp_path: Path, backend: str, elsewhere: Path
+    tmp_path: Path, backend: str, elsewhere: Path, again: str, name: str
 ) -> None:
-    # The function starts from its first line, so it may ask something else: a stored reply
-    # would be the answer to another question.
+    # Also for the same question: the function does all its work again, as with any other call.
     store, run_id = store_case(tmp_path, backend, "live-again")
     client = _Live()
 
     def ask() -> str:
-        said = live_complete(f"try {client.sent}", client=client)
+        said = live_complete("the same" if client.sent == 0 else again, client=client)
         if said == "reply 1":
             raise TimeoutError("not usable")
         return said
@@ -1401,7 +1405,7 @@ def test_a_tool_that_runs_again_calls_the_model_again_and_pays_for_each_call(
     paid = pytest.approx(0.3)
     assert _charges(store, run_id) == [
         ("ask:live:1", "settled", paid),
-        ("ask:live:2", "settled", paid),
+        (name, "settled", paid),
     ]
     assert not elsewhere.exists()
 

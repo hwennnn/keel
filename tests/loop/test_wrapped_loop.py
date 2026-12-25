@@ -2616,7 +2616,9 @@ def test_a_private_name_on_a_wrapped_client_is_a_plain_attribute_error(tmp_path:
                         getattr(client, name)
                     assert not isinstance(plain.value, keel.KeelError)
             # ``copy.copy`` probes dunder names; it must not trip over a refusal.
-            assert copy.copy(chat.chat.completions) is not None
+            views = (messages.with_options(timeout=3), chat.with_options(timeout=3))
+            for client in (chat, chat.chat, chat.chat.completions, chat.responses, *views):
+                assert type(copy.copy(client)) is type(client)
 
 
 class _Free:
@@ -3667,3 +3669,62 @@ def test_a_request_keeps_the_hash_that_stored_runs_have() -> None:
         fields["request_hash"] == "96b21737bb55065c00a52b4bef532398d698ac18db48127fa902c00b1d149298"
     )
     assert fields["earlier_hashes"] == ()
+
+
+def _as_objects(value: Any) -> Any:
+    """``value`` with each dict as an object, as the SDK's own types hold it."""
+
+    if isinstance(value, list):
+        return [_as_objects(item) for item in value]
+    if isinstance(value, dict):
+        return SimpleNamespace(**{name: _as_objects(item) for name, item in value.items()})
+    return value
+
+
+@pytest.mark.parametrize("shaped", [lambda value: value, _as_objects], ids=["dicts", "sdk objects"])
+def test_a_request_is_read_alike_as_dicts_and_as_sdk_objects(shaped: Any) -> None:
+    from keel.llm.types import Message, ToolSpec
+    from keel.wrappers import messages, openai_loop
+
+    asked = ToolCall("t1", "lookup", '{"q": "a"}')
+    function = {"name": "lookup", "arguments": '{"q": "a"}'}
+    called = {"role": "assistant", "content": None, "tool_calls": [{"id": "t1"}]}
+    called["tool_calls"][0]["function"] = function
+    answered = {"role": "tool", "tool_call_id": "t1", "content": [{"type": "text", "text": "7"}]}
+    chat = [openai_loop._chat_message(shaped(item)) for item in (called, answered)]
+    turn = [Message("assistant", "", tool_calls=[asked]), Message("tool", "7", tool_call_id="t1")]
+    assert chat == turn
+
+    call = {"type": "function_call", "id": "t1", **function}
+    output = {"type": "function_call_output", "call_id": "t1", "output": "7"}
+    assert openai_loop._responses_messages([shaped(call), shaped(output)]) == turn
+    named = {**call, "call_id": "t2"}
+    assert openai_loop._responses_messages([shaped(named)])[0].tool_calls[0].call_id == "t2"
+
+    use = {"type": "tool_use", "id": "t1", "name": "lookup", "input": {"q": "a"}}
+    result = {"type": "tool_result", "content": [{"type": "text", "text": "7"}]}
+    text = {"type": "text", "text": "it is "}
+    if shaped is _as_objects:
+        use = {**use, "input": None}
+        asked = ToolCall("t1", "lookup", "{}")
+    assert messages._message(shaped({"role": "assistant", "content": [text, use]})) == Message(
+        "assistant", "it is ", tool_calls=[asked]
+    )
+    assert messages._message(shaped({"role": "user", "content": [text, result]})) == Message(
+        "user", "it is 7"
+    )
+
+    about = {"name": "lookup", "description": "Look up"}
+    wanted = ToolSpec("lookup", "Look up", {})
+    assert openai_loop._openai_tool(shaped({**about, "parameters": None})) == wanted
+    assert openai_loop._openai_tool(shaped({"type": "function", "function": about})) == wanted
+    assert messages._tool(shaped(about)) == wanted
+
+
+def test_a_tool_schema_is_read_under_either_name() -> None:
+    from keel.wrappers import messages, openai_loop
+
+    schema = {"type": "object"}
+    assert openai_loop._openai_tool({"name": "a", "input_schema": schema}).parameters == schema
+    assert openai_loop._openai_tool({"name": "a", "parameters": schema}).parameters == schema
+    assert messages._tool({"name": "a", "input_schema": schema}).parameters == schema

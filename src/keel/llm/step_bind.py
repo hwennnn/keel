@@ -67,21 +67,23 @@ class LiveStep:
     tool: bool = False
     place: tuple[object, object] = (None, None)
     used: bool = False
-    calls: int = 0
+    asked: dict[str, int] = field(default_factory=dict)
     closed: bool = False
     paid: frozenset[str] | None = None
     pid: int = field(default_factory=os.getpid)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def next_call(self) -> str:
-        """The step name of the next model call: ``{step}:live:{n}``.
+    def name_call(self, digest: str) -> str:
+        """The step name of a model call that asks ``digest``: ``{step}:live:{hash}:{n}``, where
+        ``n`` counts the calls of this start that ask the same.
 
-        A model step that starts again gives its calls the same names and gets the stored
-        replies. A tool's function does all its work again, and may ask something else, so
-        each of its calls is made and charged: it takes the next name no charge has. A row a
-        dead try left reserved keeps no charge, and the call that takes its name takes it over.
+        A model step that starts again gets the stored replies under these names. A tool's
+        function does all its work again, so each of its calls is made and charged: it takes the
+        next ``n`` no charge has. A row a dead try left reserved keeps no charge, and a call that
+        asks the same takes it over.
         """
 
+        question = digest[:12]
         with self.lock:
             self.used = True
             if self.tool and self.paid is None and self.ledger is not None:
@@ -89,8 +91,8 @@ class LiveStep:
                 keys = [str(row.step_key) for row in rows if row.status == "settled"]
                 self.paid = frozenset(key.removeprefix(f"{self.run_id}:") for key in keys)
             while True:
-                self.calls += 1
-                name = f"{self.step_name}:live:{self.calls}"
+                count = self.asked[question] = self.asked.get(question, 0) + 1
+                name = f"{self.step_name}:live:{question}:{count}"
                 if name not in (self.paid or ()):
                     return name
 

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support import request_of, store_case
+from tests.support import request_of, store_case, without_hash
 
 import keel
 from keel import (
@@ -58,7 +58,9 @@ def elsewhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _charges(store: str, run_id: str) -> list[tuple[str, str, float]]:
     with SpendLedger(store) as ledger:
         rows = ledger.rows(run_id)
-    return [(str(r.step_key).removeprefix(f"{run_id}:"), r.status, r.cost_usd) for r in rows]
+    return [
+        (without_hash(r.step_key).removeprefix(f"{run_id}:"), r.status, r.cost_usd) for r in rows
+    ]
 
 
 def _steps(where: str, ask: Callable[[], str]) -> dict[str, Any]:
@@ -325,8 +327,8 @@ def test_a_model_step_pays_for_every_live_complete_inside_it(
 def test_a_loop_in_a_model_step_that_a_start_before_left_half_done_gets_the_right_replies(
     tmp_path: Path, backend: str, elsewhere: Path, way: Callable[..., str]
 ) -> None:
-    # The replies of a model step are stored by number, and 0.4.2 numbered the calls of a loop
-    # with the others. Its store looks as if the step had made the four calls itself.
+    # The step pays for the loop's calls and keeps their replies with its own, whether the start
+    # that made them had the loop or not.
     store, run_id = store_case(tmp_path, backend, "beside-numbers")
     loop = f"{run_id}-loop"
     asked: list[str] = []

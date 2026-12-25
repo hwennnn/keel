@@ -10,7 +10,8 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import cache
 from typing import Any
 from urllib.parse import parse_qs, unquote_to_bytes
@@ -282,6 +283,22 @@ class SqliteConnection:
     # Every other attribute is the raw connection's own, whatever its type.
     def __getattr__(self, name: str) -> Any:
         return getattr(self._raw, name)
+
+
+@contextmanager
+def write_transaction(conn: Conn) -> Iterator[None]:
+    """The block as one ``BEGIN IMMEDIATE`` transaction on ``conn``, stored when it ends or
+    returns and rolled back when it raises. The caller holds the connection's lock."""
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        # A SQLite COMMIT that fails, behind a reader past the busy timeout, leaves the
+        # transaction open with the file's write lock, so it is rolled back too.
+        conn.execute("COMMIT")
+    except BaseException:
+        rollback(conn)
+        raise
 
 
 def rollback(conn: Conn) -> None:

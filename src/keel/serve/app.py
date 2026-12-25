@@ -41,8 +41,8 @@ from keel.runtime.drain import Drained, clear_drain, drain_seconds, draining, re
 from keel.runtime.queue import (
     REFUSALS,
     STAMP_SECONDS,
+    Claims,
     Job,
-    job_view,
     never_opened,
     queued,
     stamp_served,
@@ -165,6 +165,7 @@ class Service:
         self._store_errors: dict[str, BaseException] = {}
         # Starts that ended here while the store could not take the end or drop the job.
         self._ended: dict[str, _Ended] = {}
+        self._claims = Claims(store, schema, self.lease_seconds)
         self._unread_logged: float | None = None
         # When this server last stamped the store as served (``stamp_served``), monotonic.
         self._stamped: float | None = None
@@ -215,6 +216,7 @@ class Service:
 
         checked = accept_store(self.store)
         self.store = checked
+        self._claims.store = checked
         if is_postgres(checked):
             probe_postgres(checked)
 
@@ -339,10 +341,10 @@ class Service:
     def _pump(self) -> bool:
         """Start queued jobs while slots are free. False when there was nothing to start.
 
-        A job whose run this process runs is skipped, and so, for a lease, is one whose run
-        another process held (``LeaseHeld``): the run's own lease and fence decide who
-        starts it, and a peer that holds it drops the job when it is done. A job the store
-        failed under is skipped until its pause ends (``_wait_for_store``).
+        A job this process runs is skipped, and so is one a peer has claimed: the peer drops
+        it when it is done, or its claim runs out. So is, for a while, one whose run another
+        process held at its last start here, and one the store failed under
+        (``_wait_for_store``).
         """
 
         if self._queue_stop.is_set() or not self._claims_allowed():
@@ -383,6 +385,8 @@ class Service:
                 return True
             if job.task in skipped or job.run_id in later or self._held(job.run_id):
                 continue
+            if job.claimed_by not in ("", self._claims.token):
+                continue
             if not self._acquire_slot():
                 return True
             if not self._try_lock(job.run_id):
@@ -396,9 +400,9 @@ class Service:
         return started
 
     def _run_job(self, job: Job) -> None:
-        """Start ``job``'s run, holding a slot and the run's lock, and drop the job once the
-        run stopped where a new start would not move it on. A job the store failed under
-        before the task started stays queued and waits (``_wait_for_store``)."""
+        """Claim ``job`` and start its run, holding a slot and the run's lock, and drop the job
+        once the run stopped where a new start would not move it on. A job the store failed
+        under before the task started stays queued and waits (``_wait_for_store``)."""
 
         # A child os.fork made inside the task unwinds through here with the parent's job:
         # the job and the run are the parent's, so the child writes neither and gets its error
@@ -406,6 +410,7 @@ class Service:
         # lock another thread of the parent held at the fork is held for good in the child.
         parent = os.getpid()
         done = False
+        claimed = False
         store_failed = False
         try:
             task = self.tasks.get(job.task)
@@ -417,13 +422,15 @@ class Service:
             if draining():
                 return
             try:
-                # A job cancelled (``cancel_run`` drops it) or done since the list was read.
-                if job_view(self.store, job.run_id, schema=self.schema) != job:
+                taken = self._claims.take(job)
+                if taken is None:
+                    # Cancelled (``cancel_run`` drops it) or done since the list was read.
                     return
+                claimed = taken
                 with self._skip_guard:
                     ended = self._ended.get(job.run_id)
                 if ended is not None and ended.job == job:
-                    if ended.error is not None and self._running(job.run_id):
+                    if ended.error is not None and (not claimed or self._running(job.run_id)):
                         # Another process started it, or the mark of the start that failed has
                         # not run out: its outcome is not known yet.
                         store_failed = True
@@ -432,6 +439,11 @@ class Service:
                     done = self._store_end(task, ended)
                     if done:
                         return
+                if not claimed:
+                    # A run whose worker died is still leased for a while: look again soon.
+                    with self._skip_guard:
+                        self._not_before[job.run_id] = time.monotonic() + 1.0
+                    return
                 # Every store read before the task is here: a store that fails now says
                 # nothing about the job, which was accepted and must not be dropped for it.
                 fence = self._fence(job.run_id)
@@ -484,7 +496,7 @@ class Service:
             if os.getpid() == parent:
                 if done:
                     try:
-                        drop_job(self.store, job, schema=self.schema)
+                        drop_job(self.store, job, schema=self.schema, token=self._claims.token)
                     except Exception as exc:
                         # The job stays, and its next turn here only drops it: the task may
                         # have acted before its ``run()``.
@@ -492,6 +504,10 @@ class Service:
                             self._ended[job.run_id] = _Ended(job, None, 0)
                         store_failed = True
                         self._wait_for_store(job, exc)
+                if claimed and (done or store_failed):
+                    self._claims.let_go(job)
+                elif claimed:
+                    self._claims.release(job)
                 if not store_failed:
                     with self._skip_guard:
                         self._forget(job.run_id)

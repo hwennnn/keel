@@ -2054,7 +2054,6 @@ def _parked(store: str, *, run_id: str, **where) -> None:
 
 def _operate(store: str, run_id: str, **where) -> None:
     from keel.errors import ApprovalRefused, RetryRefused
-    from keel.ops.actions import record_action
 
     _parked(store, run_id=run_id, **where)
     asked = request_of(store, run_id, "ok", **where)
@@ -2067,7 +2066,6 @@ def _operate(store: str, run_id: str, **where) -> None:
     assert recording(store, run_id, **where).signals["ok"]["by"] == "ann"
     label(store, run_id, "hit", by="ann", **where)
     assert [row["verdict"] for row in labels(store, run_id, **where)] == ["hit"]
-    record_action(store, run_id, "note", by="ann", **where)
     cancel_run(store, run_id, by="ops", note="stop", **where)
     assert run_report(store, run_id, **where)["status"] == "cancelled"
     with pytest.raises(RetryRefused, match="cancelled"):

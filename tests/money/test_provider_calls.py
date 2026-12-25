@@ -866,11 +866,14 @@ def test_live_calls_inside_reply_charge_the_step(
     assert status.over_cap is False
     with SpendLedger(path) as ledger:
         rows = ledger.rows("run")
-    settled = sorted(
-        (r.step_key, r.output_tokens, r.cost_usd) for r in rows if r.status == "settled"
-    )
-    keys = [f"run:draft:live:{n}" for n in range(1, calls + 1)]
-    assert settled == [(key, 30_000, pytest.approx(_LIVE_COST)) for key in keys]
+    settled = [r for r in rows if r.status == "settled"]
+    assert [(r.output_tokens, r.cost_usd) for r in settled] == [
+        (30_000, pytest.approx(_LIVE_COST))
+    ] * calls
+    # Each asks the same, so the names count up from 1 behind one hash.
+    names = sorted(str(r.step_key).rpartition(":") for r in settled)
+    assert {name[0].rpartition(":")[0] for name in names} == {"run:draft:live"}
+    assert [name[2] for name in names] == [str(n) for n in range(1, calls + 1)]
     assert [row.cost_usd for row in rows if row.status == "released"] == [0]
 
 

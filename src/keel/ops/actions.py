@@ -256,34 +256,6 @@ def _mark_retry(
     return mark
 
 
-def record_action(
-    store: str | os.PathLike[str],
-    run_id: str,
-    action: str,
-    *,
-    by: str,
-    note: str | None = None,
-    step: str | None = None,
-    schema: str | None = None,
-    conn: Conn | None = None,
-) -> None:
-    """Append one ``operator_action`` event for this run.
-
-    Pass ``conn`` to append inside the caller's transaction, so change and audit commit together.
-    """
-
-    with open_existing(store, schema) as db:
-        append_action(
-            db,
-            check_run_id(run_id),
-            action,
-            require_text(by, "by"),
-            note,
-            step,
-            conn=conn,
-        )
-
-
 @rerun
 def consume_retry(
     store: Store,
@@ -527,7 +499,7 @@ def _retire_charge(conn: Conn, run: str, name: str) -> None:
     key = f"{run}:{name}"
     live = f"{key}:live:"
     tools = f"{key}:tool:"
-    # A model client bills each call of the step under ``<key>:live:<n>``, and a priced
+    # A model client bills each call of the step under ``<key>:live:...``, and a priced
     # ``durable_tool`` the step's function called under ``<key>:tool:<name>:<n>``.
     conn.execute(
         "UPDATE spend SET step_key = step_key || '#retried-' || id "

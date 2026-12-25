@@ -549,7 +549,6 @@ def migrate_conn(
     mode: str,
     postgres: bool,
     schema: str = "keel",
-    clock: Callable[[], datetime] | None = None,
 ) -> Changes:
     """Apply or check the catalog on an open connection, and return what it changed.
 
@@ -559,8 +558,7 @@ def migrate_conn(
     does. ``create`` and ``init`` create the catalog in a store that has none, and add the
     spend totals (``totals_ddl``) to one without them, ``init`` only as the store's
     owner. ``existing`` is ``init`` for a call that has nothing to do in a new store: one with
-    no catalog raises ``NoCatalog`` and is left as it is. ``clock`` is accepted for callers
-    that pass the store clock; nothing reads it.
+    no catalog raises ``NoCatalog`` and is left as it is.
 
     Raises:
         SchemaMismatch: The store records a catalog version other than this one; in
@@ -568,7 +566,6 @@ def migrate_conn(
             index.
     """
 
-    del clock
     changes = Changes()
     if mode == "off":
         return changes
