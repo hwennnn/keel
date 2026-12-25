@@ -5,12 +5,13 @@ task, run id, input, enqueue time and, when the request named one, the tenant. N
 starts with ``keel|``, so no step checkpoint (``{run_id}:{step}``) shares the prefix, and a
 scan matches it with a key range rather than ``LIKE``, so ``_`` is never a wildcard.
 
-The inbox does not decide who runs a job. A worker on any server that shares the store lists
-the jobs oldest first and starts the run; the run's own lease and fence refuse a second
-start (``LeaseHeld``, ``Fenced``), so a job two servers both pick is started once and the
-other start changes nothing. The worker drops the job once its run stopped somewhere a new
-start would not move it on. A cancel goes through ``cancel_run``, which drops the job in the
-transaction that stores the cancel.
+A worker on any server that shares the store lists the jobs oldest first and claims one before
+it calls the job's task (``Claims``), so a task function's own code before its ``run()`` runs in
+one server. The claim is the job row's ``token`` and lease, renewed while the task runs: it ends
+by itself ``CLAIM_SECONDS`` after its server died. The run's own lease and fence still decide who
+runs its steps (``LeaseHeld``, ``Fenced``). The worker drops the job once its run stopped
+somewhere a new start would not move it on. A cancel goes through ``cancel_run``, which drops the
+job in the transaction that stores the cancel.
 
 A queue server stamps the store while it takes jobs (``stamp_served``). ``keel runs show`` and
 ``list`` read a job as a ``queued`` run, ``keel runs health`` reports jobs no server has
@@ -20,7 +21,10 @@ served for ``UNSERVED_SECONDS`` (``unserved``), and ``keel runs tick`` starts th
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -59,11 +63,17 @@ from keel.store.dialect import (
 )
 from keel.store.patience import rerun
 from keel.store.readonly import ReadStore, open_readonly
+from keel.store.renewal import lock_wait_until
 from keel.store.types import Conn
 
-# A job row's lease column holds nothing; the epoch keeps it from reading as a live lease.
+# The lease of a job nobody has claimed: long over.
 _NO_LEASE = "1970-01-01T00:00:00+00:00"
-_ROWS = f"SELECT key, result FROM idempotency WHERE {KEY_STARTS}"
+_JOB = "SELECT key, result, token, lease_expires_at FROM idempotency WHERE "
+_ROWS = _JOB + KEY_STARTS
+# How long a claim outlives its server, at most. Short, since no other server calls the task
+# meanwhile. A server that is only stalled for longer may lose it: then the task can be called
+# twice, and the run's own lease keeps its steps to one start.
+CLAIM_SECONDS = 5.0
 
 # One row in ``idempotency``, stamped by each queue server while it takes jobs. It has no
 # ``:`` and is not under ``QUEUED_HEAD``, so no view reads it as a run or as a job.
@@ -80,13 +90,15 @@ REFUSALS = (BudgetExceeded, PolicyError, PermissionDenied, InputMismatch, TaskCh
 @dataclass(frozen=True)
 class Job:
     """One queued ``POST /runs``: the task to start, the run, its input and its tenant
-    (``""`` when the request named none)."""
+    (``""`` when the request named none). ``claimed_by`` is the ``Claims.token`` whose claim
+    on it had not run out as it was read, or ``""``."""
 
     run_id: str
     task: str
     payload: dict[str, Any]
     enqueued_at: str = ""
     tenant: str = ""
+    claimed_by: str = field(default="", compare=False)
 
 
 def job_key(run_id: str) -> str:
@@ -125,7 +137,7 @@ def enqueue(
         admit_input(conn, run_id, data)
         row = _one(conn, job_key(run_id))
         if row is not None:
-            found = _job(job_key(run_id), row["result"])
+            found = _job(row)
             same = found is not None and (found.task, found.payload, found.tenant) == (
                 task,
                 data,
@@ -393,31 +405,147 @@ def job_view(store: str, run_id: str, *, schema: str | None = None) -> Job | Non
 
 
 @rerun
-def drop(store: str, job: Job, *, schema: str | None = None) -> None:
-    """Take ``job`` off the queue; a job queued again since, with another time, stays."""
+def drop(store: str, job: Job, *, schema: str | None = None, token: str = "") -> None:
+    """Take ``job`` off the queue; a job queued again since, with another time, stays, and the
+    claim of ``token`` on it ends."""
 
     with Store(store, migrate="verify", schema=schema, policy=None) as db, db.transaction() as conn:
-        row = _one(conn, job_key(job.run_id))
-        found = _job(job_key(job.run_id), row["result"]) if row is not None else None
+        found = _job(_one(conn, job_key(job.run_id)))
         if found is not None and found.enqueued_at == job.enqueued_at:
             conn.execute("DELETE FROM idempotency WHERE key = ?", (job_key(job.run_id),))
+        elif found is not None and token:
+            _unclaim(conn, job, token)
+
+
+def _unclaim(conn: Conn, job: Job, token: str) -> None:
+    conn.execute(
+        "UPDATE idempotency SET token = '', lease_expires_at = ? WHERE key = ? AND token = ?",
+        (_NO_LEASE, job_key(job.run_id), token),
+    )
+
+
+class Claims:
+    """The jobs one process has claimed on one store, and the thread that renews them.
+
+    A claim that cannot be renewed ends by itself. The process does not stop its task for that:
+    the run's own lease and fence refuse whichever start comes second.
+    """
+
+    def __init__(self, store: str, schema: str | None, lease_seconds: float) -> None:
+        self.token = uuid.uuid4().hex
+        self.store = store
+        self._schema = schema
+        self._seconds = min(CLAIM_SECONDS, lease_seconds) if lease_seconds > 0 else CLAIM_SECONDS
+        self._guard = threading.Lock()
+        self._keys: set[str] = set()
+        self._renewing = False
+
+    def take(self, job: Job) -> bool | None:
+        """Claim ``job``. None when it is off the queue, or was queued anew. False while another
+        process has it: its claim, or its lease on a step or a tool of the run, has not
+        run out."""
+
+        taken = self._take(job)
+        if taken:
+            with self._guard:
+                self._keys.add(job_key(job.run_id))
+                if self._renewing:
+                    return True
+                self._renewing = True
+            threading.Thread(target=self._renew, name="keel-queue-claims", daemon=True).start()
+        return taken
+
+    @rerun
+    def _take(self, job: Job) -> bool | None:
+        with self._open() as db, db.transaction() as conn:
+            found = _job(_one(conn, job_key(job.run_id)))
+            if found is None or found != job:
+                return None
+            if found.claimed_by not in ("", self.token):
+                return False
+            # A start that comes to the held step or tool would be refused (``LeaseHeld``), after
+            # the task's own code had run once more. Nothing here says whether this one would
+            # come to it, so a run that would not waits too.
+            if view_run("", job.run_id.strip(), conn=conn).held:
+                return False
+            conn.execute(
+                "UPDATE idempotency SET token = ?, lease_expires_at = ? WHERE key = ?",
+                (self.token, self._until(), job_key(job.run_id)),
+            )
+            return True
+
+    def let_go(self, job: Job) -> None:
+        """Renew the claim on ``job`` no more: it was dropped with the job, or it runs out."""
+
+        with self._guard:
+            self._keys.discard(job_key(job.run_id))
+
+    def release(self, job: Job) -> None:
+        """End the claim on a job that stays queued, so that any server can start it at once.
+        If the store fails, it runs out."""
+
+        self.let_go(job)
+        try:
+            with (
+                lock_wait_until(time.monotonic() + self._seconds),
+                self._open() as db,
+                db.transaction() as conn,
+            ):
+                _unclaim(conn, job, self.token)
+        except Exception:
+            return
+
+    def _open(self) -> Store:
+        return Store(self.store, migrate="verify", schema=self._schema, policy=None)
+
+    def _until(self) -> str:
+        return (utcnow() + timedelta(seconds=self._seconds)).isoformat()
+
+    def _renew(self) -> None:
+        """Renew every claim in one transaction three times a lease, while there is one."""
+
+        while True:
+            time.sleep(self._seconds / 3)
+            with self._guard:
+                keys = sorted(self._keys)
+                if not keys:
+                    self._renewing = False
+                    return
+            try:
+                with (
+                    lock_wait_until(time.monotonic() + self._seconds / 2),
+                    self._open() as db,
+                    db.transaction() as conn,
+                ):
+                    for key in keys:
+                        conn.execute(
+                            "UPDATE idempotency SET lease_expires_at = ? "
+                            "WHERE key = ? AND token = ?",
+                            (self._until(), key, self.token),
+                        )
+            except Exception:
+                # Tried again at the next beat.
+                continue
 
 
 def _one(conn: Conn, key: str) -> Any:
-    return conn.execute("SELECT key, result FROM idempotency WHERE key = ?", (key,)).fetchone()
+    return conn.execute(_JOB + "key = ?", (key,)).fetchone()
 
 
 def _jobs(rows: Any) -> list[Job]:
-    found = [job for row in rows if (job := _job(str(row["key"]), row["result"])) is not None]
+    found = [job for row in rows if (job := _job(row)) is not None]
     found.sort(key=lambda job: job.enqueued_at)
     return found
 
 
-def _job(key: str, raw: object) -> Job | None:
-    """The job a row under ``key`` holds, or None for a row that is not one."""
+def _job(row: Any) -> Job | None:
+    """The job ``row`` holds, or None for no row or one that is not a job."""
 
+    if row is None:
+        return None
+    key, until = str(row["key"]), as_utc(row["lease_expires_at"])
     try:
-        body = json.loads(str(raw or ""))
+        body = json.loads(str(row["result"] or ""))
     except ValueError:
         return None
     if not isinstance(body, dict) or not isinstance(body.get("input"), dict):
@@ -432,4 +560,5 @@ def _job(key: str, raw: object) -> Job | None:
         body["input"],
         str(body.get("enqueued_at") or ""),
         tenant if isinstance(tenant, str) else "",
+        str(row["token"] or "") if until is not None and until > utcnow() else "",
     )
