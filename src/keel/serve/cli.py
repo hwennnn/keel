@@ -13,8 +13,7 @@ import sys
 from http.server import ThreadingHTTPServer
 from typing import TYPE_CHECKING
 
-from keel._checks import as_dollars
-from keel._cli import add_store, need_store
+from keel._cli import add_store, cap_arg, need_store
 from keel.errors import PolicyError, install_hint
 from keel.policy import check_operator_policy
 from keel.runtime.drain import drain_seconds, draining, request_drain
@@ -70,16 +69,6 @@ def _install_signals() -> None:
     signal.signal(signal.SIGINT, _handler)
 
 
-def _cap_arg(text: str) -> float:
-    try:
-        value = float(text)
-    except ValueError as err:
-        raise argparse.ArgumentTypeError(f"cap must be a finite number >= 0, not {text!r}") from err
-    if as_dollars(value, zero_ok=True) is None:
-        raise argparse.ArgumentTypeError(f"cap must be a finite number >= 0, not {text!r}")
-    return value
-
-
 def _port_arg(text: str) -> int:
     try:
         value = int(text)
@@ -91,7 +80,7 @@ def _port_arg(text: str) -> int:
 
 
 def _account_cap_arg(text: str) -> float:
-    value = _cap_arg(text)
+    value = cap_arg(text)
     if value == 0:
         raise argparse.ArgumentTypeError("account cap must be greater than 0; omit it for no cap")
     return value
@@ -144,17 +133,10 @@ def main(argv: list[str] | None = None) -> int:
     print(_banner(service, httpd), flush=True)
     try:
         service.serve_forever()
-    except KeyboardInterrupt:
-        request_drain()
     finally:
-        if service.httpd is not None:
-            try:
-                service.httpd.shutdown()
-            except Exception:
-                pass
-            # Joins the request threads, so an in-flight response is written first. A client
-            # still sending its request when the drain grace ends is closed instead.
-            service.httpd.server_close()
+        # Joins the request threads, so an in-flight response is written first. A client
+        # still sending its request when the drain grace ends is closed instead.
+        httpd.server_close()
     return 0
 
 
@@ -201,7 +183,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--schema", default=None, help="Postgres schema the runs are stored in.")
     parser.add_argument(
         "--spend-cap",
-        type=_cap_arg,
+        type=cap_arg,
         default=1.0,
         metavar="USD",
         help="The spend cap each task gets as call.spend_cap. Default 1.",
