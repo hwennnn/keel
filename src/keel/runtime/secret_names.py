@@ -13,7 +13,7 @@ every way out. Each way out masks what it shows, with the masker its purpose nee
   person decides on what will run, so it masks only what is certainly a secret: an exact
   registered secret (a provider key ``remember_key`` holds, the value of an env var
   ``KEEL_SECRET_ENV`` names), in values and dict keys, and a whole token of a known credential
-  format (``known_tokens``: the formats the docs' Masking page lists). It parses no text and
+  format (``token_spans``: the formats the docs' Masking page lists). It parses no text and
   never hides anything by its name: ``{"password": "Welcome1"}`` is shown.
 - ``mask_secrets``, broad masking: logs, telemetry, the report, list pages, traces, Temporal
   payloads, ``keel runs start`` and ``tick``, every other CLI and HTTP output, a decided
@@ -168,7 +168,7 @@ def mask_for_approval(value: Any, mask: str = MASK, *, secrets: Sequence[str] | 
       ``secrets``, or with ``None`` the provider keys ``remember_key`` holds and the values of
       the env vars ``KEEL_SECRET_ENV`` names, which are masked whatever ``secrets`` is (a
       tenant's credentials are redacted before the store keeps the request);
-    - whole tokens of a known credential format (``known_tokens``): the vendor key formats in
+    - whole tokens of a known credential format (``token_spans``): the vendor key formats in
       ``KNOWN_FORMATS`` (``sk-ant-``, ``sk-proj-``, ``sk_live_``, ``whsec_``, ``ghp_``,
       ``xoxb-``, ``AKIA``, ``AIza`` ...), a Slack or Discord webhook URL, a JWT and a PEM
       private-key block. A token counts only as a whole, between the start or end of the
@@ -510,8 +510,7 @@ def _value(text: str, start: int, name: str, quoted: bool, mask: str) -> tuple[i
     for pattern in _QUOTED:
         found = pattern.match(text, at)
         if found is not None:
-            opener = found[0][:2] if found[0][0] == "\\" else found[0][0]
-            return _quoted_value(found[0], opener, found.end(), start, kept, mask)
+            return _quoted_value(found[0], found[0][0], found.end(), start, kept, mask)
     escaped = _ESCAPED_QUOTE.match(text, at)
     if escaped is not None:
         end = _escaped_end(text, escaped.end(), escaped[0])
@@ -635,7 +634,7 @@ def masked_spans(text: str, spans: list[tuple[int, int]], mask: str) -> str:
 # --- Known credential formats -----------------------------------------------------------------
 #
 # The one list of credential formats Keel knows by shape alone (``KNOWN_FORMATS``). The
-# approval view masks each as a whole token (``known_tokens``); broad masking masks each
+# approval view masks each as a whole token (``token_spans``); broad masking masks each
 # wherever it starts, glued to other text too (``known_formats``).
 #
 # A key starts where a word starts: after anything but a letter or a digit. Escapes that end in
@@ -668,7 +667,7 @@ CSI_LEAD = (
 )
 # Where a known format may start.
 _KEY_START = rf"(?:{CSI_LEAD}|(?<![A-Za-z0-9])|{ESCAPED_BEFORE})"
-# Where a whole token starts and ends in the approval view (``known_tokens``): the start or end
+# Where a whole token starts and ends in the approval view (``token_spans``): the start or end
 # of the text, whitespace, a quote, a bracket, ``,``, ``;``, ``=``, ``&``, ``:``, or a JSON
 # escape (``\n``, ``\"``, ``\\``, ``\/``, ``\u000a``).
 _TOKEN_EDGE = r"""\s"'`()\[\]{}<>,;=&:"""
@@ -1071,7 +1070,7 @@ _KNOWN_PATTERNS = tuple((known, known.pattern()) for known in KNOWN_FORMATS)
 
 
 def _token_pattern(known: KnownFormat) -> tuple[KnownFormat, re.Pattern[str], bool]:
-    """``known`` as the approval view reads it (``known_tokens``): the whole token, read once
+    """``known`` as the approval view reads it (``token_spans``): the whole token, read once
     (the body is atomic, so a shorter body is never tried), with a token edge on each side.
     A webhook's prefix is the host and path its secret follows: there the token is the whole
     URL, and the third item says to mask only the body."""
@@ -1102,24 +1101,14 @@ _PEM_SPAN = 64 * 1024
 _PEM_BODY = re.compile(r"[A-Za-z0-9+/=\s\\]*+")
 
 
-def known_tokens(text: str, mask: str = MASK) -> str:
-    """``text`` with each whole token of a known credential format replaced by ``mask``, where
-    it stands: the approval view's detector (``mask_for_approval``). It parses nothing.
-
-    A token is what a format of ``KNOWN_FORMATS`` matches (a Slack or Discord webhook as its
-    whole URL, of which only the secret path goes), a JWT, or a PEM private key block from its
-    BEGIN line to its END line. It counts only as a whole: the start of the text, whitespace,
-    a quote, a bracket, ``,``, ``;``, ``=``, ``&``, ``:`` or a JSON escape (``\\n``, ``\\"``,
-    ``\\u000a``) on each side. So no character outside a token changes, and a token glued to
-    other text (``/ghp_...``, ``%0Aghp_...``, ``ghp_....``) is shown. Each format is read in
-    one pass."""
-
-    return masked_spans(text, token_spans(text), mask) if text else text
-
-
 def token_spans(text: str) -> list[tuple[int, int]]:
     """Where each whole token of a known credential format is in ``text``, in order and apart:
-    what ``known_tokens`` masks, and what the approval view counts as masked.
+    what the approval view (``mask_for_approval``) masks, and counts as masked.
+
+    A token counts only as a whole: the start or end of the text, whitespace, a quote, a
+    bracket, ``,``, ``;``, ``=``, ``&``, ``:`` or a JSON escape (``\\n``, ``\\"``, ``\\u000a``)
+    on each side. So a token glued to other text (``/ghp_...``, ``%0Aghp_...``, ``ghp_....``)
+    is shown. Of a Slack or Discord webhook URL only the secret path is masked.
 
     A span is a token only when all of it is the token's own alphabet and shape, so no other
     text can ride inside one: a format of ``KNOWN_FORMATS`` matches letters, digits and the few
@@ -1258,7 +1247,7 @@ _WHOLE_CHECKS = {"pem-base64": _pem_base64_token}
 
 def known_formats(text: str, mask: str = MASK) -> str:
     """``text`` with every known credential format masked wherever it starts: broad masking's
-    detector. It reads the same ``KNOWN_FORMATS`` as the approval view's ``known_tokens``, a
+    detector. It reads the same ``KNOWN_FORMATS`` as the approval view's ``token_spans``, a
     JWT and a PEM private key block, and also a key glued to other text: after an escape that
     ends in a letter (``\\n``, ``\\u003c``, ``%0A``, ``%3D``) or a terminal colour code, which
     is kept, and with other text after it. A PEM BEGIN line with no END line within 64 KB

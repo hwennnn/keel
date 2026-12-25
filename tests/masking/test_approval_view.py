@@ -1276,7 +1276,7 @@ def test_the_approval_view_gives_back_every_payload_with_no_known_credential_ver
         assert mask_for_approval(json.dumps(value), mask=mask, secrets=()) == json.dumps(value)
 
 
-# What stands between two parts of a text: a token edge of the approval view (``known_tokens``).
+# What stands between two parts of a text: a token edge of the approval view (``token_spans``).
 # Not ``\\``: before a glued ``/`` it would read as JSON's ``\/``, which is an edge.
 TOKEN_EDGES = (" ", "  ", "\t", "\n", ", ", ";", "&", ":", '"', "'", "`", "(", ")", "[", "]")
 TOKEN_EDGES += ("{", "}", "<", ">", "\\n", "\\t", "\\r", '\\"', "\\u000a")
