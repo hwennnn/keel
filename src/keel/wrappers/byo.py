@@ -348,6 +348,7 @@ def _hash(body: object, default: Callable[[Any], Any] | None = None) -> str:
 
 # The types ``json`` writes just as ``canon`` leaves them.
 _JSON_TYPES = frozenset({str, int, float, bool, type(None)})
+_JSON_OWN = (Mapping, list, tuple, str, int, float)
 
 
 class _Reading:
@@ -369,7 +370,8 @@ class _Reading:
             return {self._key(key): self.read(item) for key, item in value.items()}
         if kind is list or kind is tuple:
             return [self.read(item) for item in value]
-        body = _NO_DUMP if isinstance(value, Mapping) else _dumped(value)
+        # ``json`` writes a subclass of its own types by itself and asks for no dump of it.
+        body = _NO_DUMP if isinstance(value, _JSON_OWN) else _dumped(value)
         if body is _NO_DUMP:
             self.odd = True
             return plain(value)
@@ -419,7 +421,11 @@ def request_fields(
         was = _hash(canon(plain(given, nulls=True)))
     else:
         now = _hash(read)
-        was = _hash(given, lambda each: reading.dumps[id(each)]) if reading.dumps else now
+        try:
+            was = _hash(given, lambda each: reading.dumps[id(each)]) if reading.dumps else now
+        except (KeyError, TypeError):
+            # The caller's list was changed since it was read, by another thread.
+            was = _hash(canon(plain(given, nulls=True)))
     return {
         "request_hash": now,
         "earlier_hashes": () if was == now else (was,),

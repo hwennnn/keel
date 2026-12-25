@@ -3444,6 +3444,71 @@ def test_the_blocks_lease_seconds_is_the_lease_of_the_tools_called_in_it(
         own()
 
 
+class _DumpingList(list[Any]):
+    """A history that can also dump itself, with less in the dump than it holds."""
+
+    def model_dump(self, **_: Any) -> dict[str, int]:
+        return {"turns": len(self)}
+
+
+class _DumpingTuple(tuple[Any, ...]):
+    def model_dump(self, **_: Any) -> dict[str, int]:
+        return {"turns": len(self)}
+
+
+class _DumpingText(str):
+    def model_dump(self, **_: Any) -> dict[str, Any]:
+        return {"text": str(self), "note": None}
+
+
+@pytest.mark.parametrize("kind", [_DumpingList, _DumpingTuple])
+def test_a_transcript_that_can_dump_itself_is_matched_by_its_messages(
+    tmp_path: Path, kind: Any
+) -> None:
+    def ask(text: str) -> tuple[str, int]:
+        fake = FakeMessages([ScriptedTurn(content=f"done: {text}")])
+        with wrap_messages(fake, store=tmp_path / "s.sqlite", spend_cap=1, run_id="r") as client:
+            reply = client.messages.create(
+                model="claude-haiku-5-5",
+                max_tokens=50,
+                messages=kind([{"role": "user", "content": text}]),
+            )
+        return reply.content[0].text, len(fake.calls)
+
+    assert ask("Refund Ann") == ("done: Refund Ann", 1)
+    assert ask("Refund Ann") == ("done: Refund Ann", 0)
+    with pytest.raises(StepMismatch):
+        ask("Refund Bob")
+
+
+def test_an_sdk_object_added_while_the_request_is_read_raises_nothing() -> None:
+    """Another thread can put a block into the caller's list between the two hashes. Here the
+    dump of the last block does it, once the list is read."""
+
+    from keel.wrappers.byo import hash_call, request_fields
+
+    class Block:
+        def __init__(self, then: Callable[[], None] = lambda: None) -> None:
+            self.then = then
+
+        def model_dump(self, **_: Any) -> dict[str, Any]:
+            self.then()
+            self.then = lambda: None
+            return {"type": "text", "text": "hi", "citations": None}
+
+    def request(*then: Callable[[], None]) -> dict[str, Any]:
+        return {"messages": [{"content": first}, {"content": [Block(*then)]}]}
+
+    first: list[Any] = [Block()]
+    before = hash_call(request(), "m", ignored=frozenset())
+    kwargs = request(lambda: first.append(Block()))
+    fields = request_fields(kwargs, kwargs, "m", ignored=frozenset())
+    assert len(first) == 2
+    assert fields["request_hash"] == before
+    after = hash_call(kwargs, "m", ignored=frozenset(), nulls=True)
+    assert fields["earlier_hashes"] == (after,)
+
+
 def test_reading_a_request_once_gives_the_hashes_and_the_estimate_of_reading_it_each_time() -> None:
     """``request_fields`` against ``hash_call`` and ``payload_tokens``, which read the request
     on their own, over requests with SDK objects and with values JSON has no word for."""
@@ -3474,6 +3539,9 @@ def test_reading_a_request_once_gives_the_hashes_and_the_estimate_of_reading_it_
         datetime(2026, 1, 2, tzinfo=UTC),
         Dumped({1: "a", "z": None}),
         Dumped([datetime(2026, 1, 2, tzinfo=UTC), Dumped({"a": 1})]),
+        _DumpingList(["a", 1]),
+        _DumpingTuple(["a", None]),
+        _DumpingText("a"),
     ]
     odd_keys = [1, 1.0, True, None, Word.ONE, (1, 2)]
 
