@@ -1063,9 +1063,7 @@ def test_a_pydantic_ai_agent_under_keel_is_one_trace_per_start(tmp_path: Path, s
 
     def start() -> BaseException | None:
         world = example.World(tmp_path)
-        model = example.tenant_model(
-            example.scripted_model(world), store=store, run_id="email-1", lease_seconds=0.2
-        )
+        model = example.tenant_model(example.scripted_model(world), store=store, run_id="email-1")
         try:
             with model:
                 asyncio.run(example.build_agent(model, world).run(example.PROMPT))

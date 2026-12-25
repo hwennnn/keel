@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 from scripts.gen_api_mdx import API_DIR, INTEGRATIONS, INTEGRATIONS_GUIDE, INTEGRATIONS_PAGE
+from tests.chaos_run import expire_leases
 from tests.support import request_of, store_case, wait_until
 
 from keel import (
@@ -317,8 +318,7 @@ class _PydanticAI:
 
     def process(self, *extra: str, crash: str = "") -> subprocess.CompletedProcess[str]:
         env = {**_env(self.ex.CRASH_ENV, crash), "PYDANTIC_AI_NO_BANNER": "1"}
-        argv = ["-m", self.module, "--dir", str(self.root), "--run-id", RUN, "--lease-seconds", "1"]
-        return _run([*argv, *extra], env)
+        return _run(["-m", self.module, "--dir", str(self.root), "--run-id", RUN, *extra], env)
 
 
 class _LangGraph:
@@ -372,8 +372,7 @@ class _LangGraph:
         argv = ["-W", "ignore", "-m", self.module, "--dir", str(self.root), "--run-id", RUN]
         if "--approve" not in extra:
             argv.append("--once")
-        argv += ["--lease-seconds", "0.5", *extra]
-        return _run(argv, _env(self.ex.CRASH_ENV, crash))
+        return _run([*argv, *extra], _env(self.ex.CRASH_ENV, crash))
 
 
 class _OpenAIAgents:
@@ -424,7 +423,7 @@ class _OpenAIAgents:
         return [row["tool"] for row in self.world.rows("calls") if "tool" in row]
 
     def process(self, *extra: str, crash: str = "") -> subprocess.CompletedProcess[str]:
-        env = {**_env(self.ex.KILL_AFTER_SEND, crash), "KEEL_EMAIL_LEASE": "0.5"}
+        env = _env(self.ex.KILL_AFTER_SEND, crash)
         return _run(["-m", self.module, "--dir", str(self.root), "--run-id", RUN, *extra], env)
 
 
@@ -796,13 +795,9 @@ def test_a_kill_after_the_send_then_a_restart_sends_one_email_and_repeats_nothin
     assert d.models() == d.models_once[: 3 if crash else 2]
     assert run_status(d.store, RUN).status == "running"
 
-    # The dead process's hold on its step runs out after the lease. Until then a start waits.
-    deadline = time.monotonic() + 30
-    while True:
-        again = d.process()
-        if "LeaseHeld" not in again.stdout + again.stderr or time.monotonic() > deadline:
-            break
-        time.sleep(0.2)
+    # The dead process's hold on its step lasts as long as its lease, which the test ends here.
+    expire_leases(d.store, RUN)
+    again = d.process()
     assert again.returncode == 0, again.stdout + again.stderr
     assert d.answer in again.stdout
     assert len(d.world.rows("outbox")) == 1
@@ -1033,7 +1028,7 @@ def test_a_crash_between_model_turns_replays_the_finished_ones(tmp_path: Path) -
     assert crashed.returncode == 70, crashed.stderr
     before = d.world.calls()
     assert sorted(before) == ["company_news", "model:0", "past_threads", "read_contact"]
-    time.sleep(0.7)
+    expire_leases(d.store, RUN)
     assert d.process().stdout.strip() == f"waiting {d.wait}"
     assert d.world.calls() == [*before, "model:1"]
 
@@ -1090,12 +1085,11 @@ def _two_lookups(d: Any, saver: Any, *, crash: bool, by_call_id: bool, async_too
         run_id="r",
         spend_cap=1.0,
         priced_as="claude-haiku-5-5",
-        lease_seconds=0.2,
     )
     tool = (
-        guarded_tool(lookup_async if async_tool else lookup, name="lookup", lease_seconds=0.2)
+        guarded_tool(lookup_async if async_tool else lookup, name="lookup")
         if by_call_id
-        else durable_tool(lookup, store=d.store, run_id="r", lease_seconds=0.2)
+        else durable_tool(lookup, store=d.store, run_id="r")
     )
     return create_agent(model, [tool], checkpointer=saver), model
 
@@ -1115,7 +1109,7 @@ def test_a_langgraph_checkpoint_resume_works_with_a_guarded_tool(
     agent, model = _two_lookups(d, saver, crash=True, by_call_id=by_call_id)
     with pytest.raises(_Crash), model:
         agent.invoke({"messages": [("user", "go")]}, _THREAD)
-    time.sleep(0.4)
+    expire_leases(d.store, "r")
     agent, model = _two_lookups(d, saver, crash=False, by_call_id=by_call_id)
     calls = ["model:0", "lookup:a", "model:1", "lookup:b"]
     if not by_call_id:
