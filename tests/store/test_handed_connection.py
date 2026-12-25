@@ -583,7 +583,7 @@ def test_steps_at_once_share_the_connection_beside_yours(pg_db: str, mine: Any) 
                 shared = store.beside()
             assert store.beside() is shared
             _write(shared)
-            assert _sessions(mine) == 2
+            assert _settles(mine, 2)
         assert _settles(mine, 1)
         # A renewal that comes after its step opens nothing, by the store or by what it held.
         with pytest.raises(RuntimeError, match="is over"):
