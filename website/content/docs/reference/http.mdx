@@ -165,7 +165,7 @@ In `waiting_on`:
 
 - `request` is on an approval only: the id an approve or deny must name.
 - `call` is on an approval that has something to show. For a tool call's approval it is the tool and its arguments as the approver sees them, with registered secrets and known credential formats masked. For an approval step given `shows=` it is `{"shows": {...}}`.
-- `call.masked` is there when the approval view masked anything: how many values, by argument, such as `{"statement": 1}`. `call.cut` names each value too long to show whole. See [Masking](/docs/reference/masking#what-is-masked-is-counted).
+- `call.masked` is there when the approval view masked anything: how many values, by argument, such as `{"statement": 1}`. `call.cut` names each value too long to show whole. `call.hidden` and `call.partly` name each value [its type hides](/docs/add-keel/approval#values-a-type-hides). See [Masking](/docs/reference/masking#what-is-masked-is-counted).
 
 In `steps`:
 

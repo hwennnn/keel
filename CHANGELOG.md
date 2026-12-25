@@ -8,10 +8,11 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
-- **An approval covers every field of a pydantic argument.** A field with `exclude=True`, a field that a subclass adds, a value that a serializer changes and the class of a value in a `Union` or `Any` field were neither shown to the approver nor covered by the decision. A call could run with another value there than the one that was approved. The approver now reads the name of each such field, not its value, and a changed one raises `ApprovedForOtherArguments`. This concerns you if a tool with an approval, or `wait_for_approval(shows=)`, takes such a model. Four things to know:
+- **An approval covers every field of a pydantic argument.** A field with `exclude=True`, a field that a subclass adds, a value that a serializer changes and the class of a value in a `Union` or `Any` field were neither shown to the approver nor covered by the decision. A call could run with another value there than the one that was approved. The approver now reads the name of each such field, not its value, and a changed one raises `ApprovedForOtherArguments`. A request lists them in `hidden` and `partly`, which `pending_approvals`, `keel runs show` and the run page show beside the arguments. This concerns you if a tool with an approval, or `wait_for_approval(shows=)`, takes such a model. Five things to know:
   - A hidden field that is new on each start, such as a `default_factory` id or a token rotated while the run waits, is now refused. Pass a fixed value, or leave the field out of the tool's arguments.
   - An approval of such a call that an earlier version asked, also one that was given but not used yet, is asked again once. One that was asked here is refused if you go back to 0.4.0.
   - An excluded field that holds a client object is refused with a `TypeError` that names it.
+  - A model with an extra field (`extra="allow"`) named like one of its own fields is refused in an approval: the approver could read one while the tool used the other.
   - All other calls keep the hash they have, and finished calls replay as before.
 
 ## 0.4.0 - 2026-12-25

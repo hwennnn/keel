@@ -247,6 +247,8 @@ Limits:
   (pydantic's `exclude=True`, a subclass's fields, a serializer) is covered too: the approver
   sees its name, not its value, and the store keeps only a hash
   (`tests/tools/test_hidden_fields.py::test_an_approval_holds_for_a_value_its_type_hides`).
+  The request lists each by place in `hidden`, apart from the arguments, so text in an
+  argument cannot pass for one (`::test_every_view_names_the_marks_that_are_real`).
   Not covered: an attribute that is not a field, such as a private one, and what a serializer
   leaves out of a class Keel cannot write, which the request says at that value. The arguments are stored as the call runs with them,
   less the secrets Keel knows.

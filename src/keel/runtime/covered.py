@@ -3,20 +3,26 @@
 A pydantic model writes itself with ``model_dump()``, which leaves out an ``exclude=True``
 field and the fields a subclass adds to the type its field declares, shows what a serializer
 makes of a value, and does not name the class. ``look`` walks a value next to that dump. It
-names each such value to the approver (``HIDDEN``) and never shows one: a type may leave a
-password out on purpose. The approval is then bound to ``whole``, which writes every value out
-and is only hashed (``seal``), never stored. A value with nothing hidden is left as
-``canonical`` writes it, with the hash it always had.
+names each such value to the approver (``HIDDEN``) by its place, and never shows one: a type may
+leave a password out on purpose, and the key of a dict can be one. The approval is then bound to
+``whole``, which reads every value and is only hashed (``seal``), never stored. A value with
+nothing hidden is left as ``canonical`` writes it, with the hash it always had.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import datetime as dt
+import enum
 import functools
 import hashlib
+import json
 import types
 import typing
+import uuid
 from collections.abc import Mapping
+from decimal import Decimal
+from pathlib import PurePath
 from types import SimpleNamespace
 from typing import Any
 
@@ -25,8 +31,8 @@ from keel.runtime.arguments import (
     _model_fields,
     _order,
     _type_name,
+    at_key,
     canonical,
-    digest,
 )
 
 HIDDEN = "[hidden: this value is not shown, and the approval covers it]"
@@ -37,57 +43,88 @@ PARTLY = "[only what is shown here is covered: Keel cannot write the value itsel
 _ROUNDS = 200_000
 # A hidden value nested deeper than this has no exact form. ``canonical`` stops the rest at 32.
 _DEEP = 64
+# What ``canonical`` writes with its type, and a dump may write as its text or value alone.
+_WRITTEN = (enum.Enum, dt.date, dt.time, Decimal, uuid.UUID, PurePath)
 _FRESH: Any = object()
 
 
 @dataclasses.dataclass
 class Look:
-    """What ``look`` found: the value as the approver sees it, the names of the hidden values,
-    whether the plain form misses something, and whether a value is marked ``PARTLY``."""
+    """What ``look`` found: the value as the approver sees it, the places of the hidden values
+    and of those marked ``PARTLY``, and ``whole``, set when the plain form misses something."""
 
     refuse: bool = True
     shown: Any = None
     hidden: list[str] = dataclasses.field(default_factory=list)
+    partly: list[str] = dataclasses.field(default_factory=list)
     found: bool = False
-    partly: bool = False
+    whole: Any = None
+    # The parts ``whole`` has read, by id, so none is read twice.
+    done: dict[int, tuple[object, Any]] = dataclasses.field(default_factory=dict)
 
 
 def look(value: object, where: str, *, refuse: bool = True) -> Look:
     """See the module. ``value`` has a plain form (``canonical(strict=True)``).
 
-    A left-out value with no exact form raises ``NotCanonical``, unless ``refuse`` is False.
+    A left-out value with no exact form raises ``NotCanonical``, unless ``refuse`` is False. A
+    model with an extra field named like one of its own raises ``TypeError``.
     """
 
     seen = Look(refuse)
     seen.shown = _shown(seen, value, value, _FRESH, where)
+    if seen.found:
+        seen.whole = whole(value, where, seen.done)
     return seen
 
 
 def seal(form: object) -> str:
     """The stored hash of a form that holds hidden values, with how it was made."""
 
-    made = hashlib.pbkdf2_hmac("sha256", digest(form).encode(), b"keel approval", _ROUNDS)
+    made = hashlib.pbkdf2_hmac("sha256", _hash(form).encode(), b"keel approval", _ROUNDS)
     return f"v1:pbkdf2-sha256:{_ROUNDS}:{made.hex()}"
 
 
-def whole(value: object, where: str, *, strict: bool = False, above: tuple[int, ...] = ()) -> Any:
-    """``value`` with nothing left out, for ``seal`` only. One with no exact form is written
-    as its type, or raises ``NotCanonical`` when ``strict``."""
+def _hash(form: object) -> str:
+    # ASCII, so a text with half a surrogate pair has a hash too.
+    text = json.dumps(form, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
 
-    if value is None or isinstance(value, bool | int | str):
-        return value
-    if id(value) in above or len(above) >= _DEEP:
-        raise NotCanonical(where, value)
 
-    def inner(item: object) -> Any:
-        return whole(item, where, strict=strict, above=(*above, id(value)))
+def whole(
+    value: object,
+    where: str,
+    done: dict[int, tuple[object, Any]] | None = None,
+    *,
+    strict: bool = False,
+) -> Any:
+    """``value`` with nothing left out, for ``seal`` only: each part that holds others is the
+    hash of them. One with no exact form is written as its type, or raises ``NotCanonical``
+    when ``strict``. ``done`` holds the parts read before."""
 
-    fields = _fields(value)
+    done = {} if done is None else done
+
+    def form(item: object, depth: int) -> Any:
+        if item is None or isinstance(item, bool | int | str):
+            return item
+        if id(item) in done:
+            return done[id(item)][1]
+        if depth >= _DEEP:
+            raise NotCanonical(where, item)
+        made = {"$whole": _hash(_parts(item, where, strict, lambda one: form(one, depth + 1)))}
+        if strict:
+            done[id(item)] = (item, made)
+        return made
+
+    return form(value, 0)
+
+
+def _parts(value: Any, where: str, strict: bool, inner: typing.Callable[[object], Any]) -> Any:
+    fields = _fields(value, where)
     if fields is not None:
-        held = {name: inner(item) for name, (_key, item, _declared) in fields.items()}
+        held = {name: inner(item) for name, (_key, item, _type, _at) in fields.items()}
         return {"$type": _type_name(value), "fields": held}
     if hasattr(type(value), "get_secret_value"):
-        return {"$type": _type_name(value), "secret": inner(value.get_secret_value())}  # type: ignore[attr-defined]
+        return {"$type": _type_name(value), "secret": inner(value.get_secret_value())}
     if isinstance(value, SimpleNamespace):
         value = vars(value)
     if isinstance(value, Mapping):
@@ -115,13 +152,17 @@ def _shown(look: Look, raw: Any, dumped: Any, declared: Any, where: str) -> Any:
     if dumped is raw and (raw is None or type(raw) in (bool, int, str)):
         return raw
     fresh = declared is _FRESH or dumped is raw
-    fields = _fields(raw)
+    fields = _fields(raw, where)
     if fields is not None:
         if fresh:
             dumped = _model_fields(raw)
-            if dumped is None:  # a dataclass, whose values are written one by one
-                dumped = {name: item for name, (key, item, _type) in fields.items() if key}
-                fields = {name: (name, item, _FRESH) for name, (_k, item, _t) in fields.items()}
+            if dumped is None and hasattr(type(raw), "__pydantic_serializer__"):
+                dumped = type(raw).__pydantic_serializer__.to_python(raw)
+            elif dumped is None:  # a plain dataclass, whose values are written one by one
+                dumped = {name: item for name, (_key, item, _type, _at) in fields.items()}
+                fields = {
+                    name: (name, item, _FRESH, at) for name, (_, item, _, at) in fields.items()
+                }
         root = getattr(type(raw), "__pydantic_root_model__", False)
         if root:
             dumped = {"root": dumped}
@@ -138,23 +179,20 @@ def _shown(look: Look, raw: Any, dumped: Any, declared: Any, where: str) -> Any:
         raw = dumped = vars(raw)
     if isinstance(raw, Mapping) and isinstance(dumped, Mapping):
         kind = _FRESH if fresh else _plain(declared)
-        types_of = _hints(kind) if typing.is_typeddict(kind) else {}
+        types_of = _hints(kind) if hasattr(kind, "__required_keys__") else {}
         each = _value_type(kind)
-        out = _held(
-            look,
-            {key: (key, item, types_of.get(key, each)) for key, item in raw.items()},
-            dumped,
-            where,
-        )
-        if not all(isinstance(key, str) for key in out):
-            pairs = [
-                [_shown(look, key, key, _FRESH, f"{where} key"), item] for key, item in out.items()
-            ]
-            return {"$map": sorted(pairs, key=_order)}
-        if isinstance(kind, type) and _is_object(kind):  # a dict where a model is meant
-            look.found = True
-            return {"$type": _type_name(raw), "fields": out}
-        return out
+        entries = {
+            key: (key, item, types_of.get(key, each), f".{key}" if key in types_of else at_key(n))
+            for n, (key, item) in enumerate(raw.items(), 1)
+        }
+        out = _held(look, entries, dumped, where)
+        if all(isinstance(key, str) for key in out):
+            return out
+        pairs = [
+            [_shown(look, key, key, _FRESH, f"{where}{at_key(n)} itself"), item]
+            for n, (key, item) in enumerate(out.items(), 1)
+        ]
+        return {"$map": sorted(pairs, key=_order)}
     if (
         isinstance(raw, list | tuple)
         and isinstance(dumped, list | tuple)
@@ -171,17 +209,23 @@ def _shown(look: Look, raw: Any, dumped: Any, declared: Any, where: str) -> Any:
     return _leaf(look, raw, dumped, where)
 
 
-def _held(
-    look: Look, fields: Mapping[Any, tuple[Any, Any, Any]], dumped: Mapping[Any, Any], where: str
-) -> dict[Any, Any]:
+# What a value holds, by name: the key its dump uses, the value, its declared type, and its
+# place after that of the value around it.
+_Held = Mapping[Any, tuple[Any, Any, Any, str]]
+
+
+def _held(look: Look, fields: _Held, dumped: Mapping[Any, Any], where: str) -> dict[Any, Any]:
     out: dict[Any, Any] = {}
-    for name, (key, item, declared) in fields.items():
-        at = f"{where}.{name}"
+    for name, (key, item, declared, at) in fields.items():
         key = key if key in dumped else name
         if key in dumped:
-            out[key] = _shown(look, item, dumped[key], declared, at)
-        else:
-            out[name] = _hide(look, item, at)
+            out[key] = _shown(look, item, dumped[key], declared, where + at)
+            continue
+        # Only a name from the code is shown. A key is data, and what left it out may mask it.
+        label = name if at == f".{name}" else f"[{at.lstrip(', ')}]"
+        while label in dumped or label in out:
+            label = f"[{label}]"
+        out[label] = _hide(look, item, where + at)
     # A computed field, or a value a serializer added.
     rest = {key: canonical(item, strict=True) for key, item in dumped.items() if key not in out}
     return out | rest
@@ -196,13 +240,10 @@ def _leaf(look: Look, raw: Any, dumped: Any, where: str) -> Any:
         exact = canonical(raw, strict=True, where=where)
     except NotCanonical:
         return _changed(look, raw, dumped, where)
-    # A date, a Decimal or an enum may be dumped as its own exact text or value.
-    kept = (
-        [exact[name] for name in ("text", "iso", "value") if name in exact]
-        if (isinstance(exact, dict) and "$type" in exact)
-        else []
-    )
-    if _order(written) in map(_order, (exact, *kept)):
+    same = [exact]
+    if isinstance(raw, _WRITTEN) and isinstance(exact, dict):
+        same += [exact[name] for name in ("text", "iso", "value") if name in exact]
+    if _order(written) in map(_order, same):
         return written
     return _changed(look, raw, dumped, where)
 
@@ -214,20 +255,19 @@ def _changed(look: Look, raw: Any, dumped: Any, where: str) -> dict[str, Any]:
     try:
         return {"$shown": written, "$note": _hide(look, raw, where, strict=True)}
     except NotCanonical:
-        look.partly = True
+        look.partly.append(where)
         return {"$shown": written, "$note": PARTLY}
 
 
 def _hide(look: Look, raw: Any, where: str, *, strict: bool | None = None) -> str:
-    whole(raw, where, strict=look.refuse if strict is None else strict)
+    whole(raw, where, look.done, strict=look.refuse if strict is None else strict)
     look.found = True
     look.hidden.append(where)
     return HIDDEN
 
 
-def _fields(value: Any) -> dict[str, tuple[Any, Any, Any]] | None:
-    """What a model or a dataclass holds, by field: the name its dump may use instead (None for
-    a pydantic dataclass's excluded field), the value, and the declared type."""
+def _fields(value: Any, where: str) -> dict[str, tuple[Any, Any, Any, str]] | None:
+    """What a model or a dataclass holds, by field, as ``_Held`` says. None for another value."""
 
     kind = type(value)
     if isinstance(value, type):
@@ -235,35 +275,45 @@ def _fields(value: Any) -> dict[str, tuple[Any, Any, Any]] | None:
     if dataclasses.is_dataclass(kind):
         own = getattr(kind, "__pydantic_fields__", {})
         hints = {name: field.annotation for name, field in own.items()} or _hints(kind)
-        found = {}
-        for field in dataclasses.fields(value):
-            item, info = getattr(value, field.name), own.get(field.name)
-            name = None if _excluded(info, item) else _alias(info) or field.name
-            found[field.name] = (name, item, hints.get(field.name))
-        return found
+        return {
+            name: (_alias(own.get(name)) or name, getattr(value, name), hints.get(name), f".{name}")
+            for name in (field.name for field in dataclasses.fields(value))
+        }
     held = getattr(value, "__dict__", {})
     if callable(getattr(value, "model_dump", None)) and hasattr(kind, "model_fields"):
+        own = kind.model_fields
         extra = getattr(value, "__pydantic_extra__", None) or {}
+        for name in {*own, *map(_alias, own.values())} & {*extra}:
+            raise TypeError(
+                f"an approval is asked for {where}, a {_type_name(value)} with an extra field "
+                f"{name!r} beside its own field of that name. The approver could read one of "
+                "them while the tool uses the other, so nothing was asked. Leave the extra "
+                "field out."
+            )
         return {
-            name: (_alias(info) or name, held[name], getattr(info, "annotation", None))
-            for name, info in kind.model_fields.items()
+            name: (_alias(info) or name, held[name], getattr(info, "annotation", None), f".{name}")
+            for name, info in own.items()
             if name in held
-        } | {name: (name, item, None) for name, item in extra.items()}
+        } | {
+            name: (name, item, None, f", extra {n}")
+            for n, (name, item) in enumerate(extra.items(), 1)
+        }
     if callable(getattr(value, "dict", None)) and hasattr(kind, "__fields__"):  # pydantic v1
+        own = kind.__fields__
         return {
-            name: (name, item, getattr(kind.__fields__.get(name), "outer_type_", None))
-            for name, item in held.items()
+            name: (
+                name,
+                item,
+                getattr(own.get(name), "outer_type_", None),
+                f".{name}" if name in own else f", extra {n}",
+            )
+            for n, (name, item) in enumerate(held.items(), 1)
         }
     return None
 
 
 def _alias(info: Any) -> str | None:
     return getattr(info, "serialization_alias", None)
-
-
-def _excluded(info: Any, item: object) -> bool:
-    when = getattr(info, "exclude_if", None)
-    return bool(getattr(info, "exclude", None)) or (when is not None and bool(when(item)))
 
 
 @functools.lru_cache(maxsize=1024)
@@ -305,10 +355,6 @@ def _item_types(kind: Any, size: int) -> list[Any]:
     if typing.get_origin(kind) is tuple and Ellipsis not in args and len(args) == size:
         return list(args)
     return [_value_type(kind)] * size
-
-
-def _is_object(kind: type) -> bool:
-    return dataclasses.is_dataclass(kind) or hasattr(kind, "model_fields")
 
 
 def bytes_text(value: object) -> str | None:

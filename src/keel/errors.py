@@ -774,8 +774,9 @@ class ApprovedForOtherArguments(StepMismatch):
         if hidden:
             why = (
                 f"What the approver was shown is the same, so a hidden value changed: "
-                f"{', '.join(hidden)}. If it is new on each start (a default_factory, a rotated "
-                "token), pass a fixed value or leave it out of the tool's arguments."
+                f"{'; '.join(hidden)}. If it is new on each start (a default_factory, a rotated "
+                "token), pass a fixed value or leave it out of the tool's arguments, or start a "
+                "new run."
             )
         KeelError.__init__(
             self,

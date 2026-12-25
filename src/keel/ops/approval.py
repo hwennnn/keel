@@ -21,7 +21,7 @@ import hashlib
 import json
 import os
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Literal, TypedDict, TypeGuard
 
 from keel._checks import require_text
@@ -49,7 +49,7 @@ from keel.runtime.arguments import (
     no_exact_form,
 )
 from keel.runtime.control import fence_done_run
-from keel.runtime.covered import Look, bytes_text, look, seal, whole
+from keel.runtime.covered import Look, bytes_text, look, seal
 from keel.runtime.credentials import exact_secrets, scope_secrets, scrub, scrub_result, store_text
 from keel.runtime.keys import (
     RESERVED_STEP_NAMES,
@@ -186,6 +186,28 @@ def cut_note(call: Mapping[str, Any]) -> str | None:
     )
 
 
+def hidden_note(call: Mapping[str, Any]) -> str | None:
+    """What a view of the approval request ``call`` (or a ``PendingApproval``) says of the values
+    their own types keep back (``keel.runtime.covered``): how many, and where. None when there is
+    none, so a mark in the arguments is then only text the call holds."""
+
+    said = []
+    for places, words in (
+        ("hidden", "Hidden by its type: {}. A decision covers it."),
+        ("partly", "Shown only in part: {}. A decision does not cover the rest of it."),
+    ):
+        names = call.get(places)
+        if isinstance(names, list) and names:
+            count = f"{len(names)} value{'' if len(names) == 1 else 's'}"
+            more = f"; and {len(names) - _NAMED} more" if len(names) > _NAMED else ""
+            said.append(words.format(f"{count} ({'; '.join(map(str, names[:_NAMED]))}{more})"))
+    return " ".join(said) or None
+
+
+# How many places ``hidden_note`` names before it only counts.
+_NAMED = 20
+
+
 def shown_arguments(
     bound: Bound | None,
     args: ToolArgs,
@@ -287,8 +309,9 @@ def tool_call_asked(
     whole (``shown_value``), and is absent when there is none.
 
     When a value's type hides something (``look``), both hashes cover all of it (``seal``).
-    ``hidden`` then names those values, and ``given_hash_before`` is the ``given_hash`` of 0.4.0
-    and earlier: ``ask_approval`` compares them and stores neither.
+    ``hidden`` names the places of those values, and ``partly`` of those only shown in part.
+    ``given_hash_before`` is the ``given_hash`` of 0.4.0 and earlier, which ``ask_approval``
+    compares and does not store.
     """
 
     bound = bound_arguments(fn, args, kwargs, injected=injected)
@@ -296,7 +319,7 @@ def tool_call_asked(
     named = {"args": list(args), **kwargs} if bound is None else bound.named
     filled_in = frozenset() if bound is None else bound.filled
     looks = {name: _looked(named[name], name, tool, name not in filled_in) for name in form}
-    found = {name: whole(named[name], name) for name, seen in looks.items() if seen.found}
+    found = {name: seen.whole for name, seen in looks.items() if seen.found}
     call: dict[str, Any] = {"approval": form}
     asked: dict[str, Any] = {"tool": tool}
     if step:
@@ -310,14 +333,27 @@ def tool_call_asked(
         asked["reads"] = scrub_result(shown_value(call["reads"], secrets, "reads", cut), secrets)
     if cut:
         asked["cut"] = cut
+    asked |= _places(
+        seen for name, seen in looks.items() if asked["arguments"][name] != "[default]"
+    )
     asked["args_hash"] = seal({**call, "whole": found}) if found else digest(call)
     asked["given_hash"] = given = arguments_digest(bound, args, kwargs)
     given_found = {name: value for name, value in found.items() if name not in filled_in}
     if given_found:
         asked["given_hash"] = seal({"given": given, "whole": given_found})
         asked["given_hash_before"] = given
-        asked["hidden"] = [name for seen in looks.values() for name in seen.hidden]
     return asked
+
+
+def _places(looks: Iterable[Look]) -> dict[str, list[str]]:
+    """``hidden`` and ``partly``, the places a request marks, each absent when there is none."""
+
+    every = list(looks)
+    found = {
+        "hidden": [where for seen in every for where in seen.hidden],
+        "partly": [where for seen in every for where in seen.partly],
+    }
+    return {name: places for name, places in found.items() if places}
 
 
 def _looked(value: object, name: str, tool: str, given: bool) -> Look:
@@ -346,7 +382,7 @@ def ask_approval(
 
     if asked is not None:
         asked = dict(asked)
-        before, hidden = asked.pop("given_hash_before", None), asked.pop("hidden", ())
+        before = asked.pop("given_hash_before", None)
         check_asked_arguments(
             db,
             run_id,
@@ -354,7 +390,7 @@ def ask_approval(
             asked["args_hash"],
             given=asked.get("given_hash"),
             given_before=before,
-            hidden=(asked.get("arguments"), hidden),
+            hidden=(asked.get("arguments"), asked.get("hidden", ())),
         )
     _outcome, payload, _replayed = step_wait(
         db, run_id, label, timeout=timeout, on_timeout="stop", approval=True, call=asked
@@ -530,12 +566,13 @@ def shows_call(shows: object, tenant: str, where: str) -> dict[str, Any]:
             shown_value(seen.shown if seen.found or seen.partly else form, secrets, "shows", cut),
             secrets,
         ),
-        "args_hash": seal({"shows": form, "whole": whole(dict(shows), "shows")})
+        "args_hash": seal({"shows": form, "whole": seen.whole})
         if seen.found
         else digest({"shows": form}),
     }
     if cut:
         call["cut"] = cut
+    call |= _places([seen])
     return call
 
 
@@ -616,8 +653,9 @@ def wait_for_approval(
                     "shows": shown["shows"],
                     "args_hash": digest([asked["args_hash"], shown["args_hash"]]),
                 }
-                if asked.get("cut") or shown.get("cut"):
-                    asked["cut"] = [*asked.get("cut", ()), *shown.get("cut", ())]
+                for places in ("cut", "hidden", "partly"):
+                    if asked.get(places) or shown.get(places):
+                        asked[places] = [*asked.get(places, ()), *shown.get(places, ())]
         stored = ask_approval(db, state.run_id, label, asked, timeout=timeout)
     decision = stored.get("decision")
     assert decision == "approve"
@@ -940,6 +978,12 @@ class PendingApproval(TypedDict):
     ``masked`` says how many values the approval view hid, by where: ``{"statement": 1}`` when
     one registered secret or known credential token in ``statement`` reads ``***``. Empty when
     nothing was hidden, so a ``***`` in the arguments is then the text itself.
+
+    ``hidden`` names the place of each value that its own type keeps back, such as a pydantic
+    field with ``exclude=True`` (``order.pin``): it is not shown, and a decision covers it.
+    ``partly`` names each value that only a serializer can write: a decision covers what is
+    shown of it and no more. A mark in the arguments that is not listed here is text the call
+    holds.
     """
 
     run_id: str
@@ -952,6 +996,8 @@ class PendingApproval(TypedDict):
     deadline: str | None
     cut: list[str]
     masked: dict[str, int]
+    hidden: list[str]
+    partly: list[str]
 
 
 def pending_approvals(
@@ -1036,7 +1082,6 @@ def _waiting_requests(
         )
         hidden = shown.get("masked")
         deadline = wait.get("deadline")
-        cut = call.get("cut")
         listed.append(
             {
                 "run_id": run,
@@ -1047,11 +1092,18 @@ def _waiting_requests(
                 "reads": shown.get("reads"),
                 "shows": shown.get("shows"),
                 "deadline": deadline if isinstance(deadline, str) else None,
-                "cut": [str(where) for where in cut] if isinstance(cut, list) else [],
+                "cut": _named(call, "cut"),
                 "masked": dict(hidden) if isinstance(hidden, dict) else {},
+                "hidden": _named(call, "hidden"),
+                "partly": _named(call, "partly"),
             }
         )
     return listed
+
+
+def _named(call: Mapping[str, Any], places: str) -> list[str]:
+    found = call.get(places)
+    return [str(where) for where in found] if isinstance(found, list) else []
 
 
 def decision_stored(db: Store | ReadStore, key: str) -> bool:

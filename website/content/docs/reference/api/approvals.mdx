@@ -164,6 +164,8 @@ class PendingApproval(TypedDict):
     deadline: str | None
     cut: list[str]
     masked: dict[str, int]
+    hidden: list[str]
+    partly: list[str]
 ```
 
 One approval request a run waits on, as `pending_approvals` lists it.
@@ -185,6 +187,12 @@ everything is shown whole. A decision applies to the whole value either way.
 `masked` says how many values the approval view hid, by where: `{"statement": 1}` when
 one registered secret or known credential token in `statement` reads `***`. Empty when
 nothing was hidden, so a `***` in the arguments is then the text itself.
+
+`hidden` names the place of each value that its own type keeps back, such as a pydantic
+field with `exclude=True` (`order.pin`): it is not shown, and a decision covers it.
+`partly` names each value that only a serializer can write: a decision covers what is
+shown of it and no more. A mark in the arguments that is not listed here is text the call
+holds.
 
 ### `StaleApproval`
 

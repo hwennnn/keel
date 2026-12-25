@@ -131,8 +131,8 @@ def canonical(
         if all(isinstance(key, str) for key in value):
             return {key: inner(item, f"{where}.{key}", key) for key, item in value.items()}
         pairs = [
-            [inner(key, f"{where} key"), inner(item, f"{where}[{key!r}]", key)]
-            for key, item in value.items()
+            [inner(key, f"{where} key"), inner(item, where + at_key(n), key)]
+            for n, (key, item) in enumerate(value.items(), 1)
         ]
         return {"$map": sorted(pairs, key=_order)}
     if isinstance(value, list | tuple):
@@ -162,6 +162,13 @@ def canonical(
     if isinstance(value, bytes | bytearray | memoryview):
         return {"$type": "bytes", "base64": base64.b64encode(bytes(value)).decode("ascii")}
     return _loose(value, strict, where)
+
+
+def at_key(number: int) -> str:
+    """The place of a dict's entry, for a message: its number, since a key can be a secret, or
+    an object whose text prints one."""
+
+    return f", key {number}"
 
 
 def approval_form(
