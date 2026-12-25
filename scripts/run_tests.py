@@ -11,9 +11,9 @@ then on a test that took under ``QUICK_SECONDS`` always runs, and a slower one r
 of its area changed since the branch left ``origin/main``. A test nobody has timed runs.
 
 Each run that passed is remembered with a hash of every file it could read, the Python version,
-the installed packages and the ``KEEL_TEST_*`` switches. The same run on the same files ends at
-once and says so; ``--again`` runs it anyway. Times and hashes are kept in the clone's ``.git``,
-which all its worktrees share. CI does not use this script: it runs every test.
+the installed packages and the ``KEEL_`` and ``PYTEST_`` variables. The same run on the same
+files ends at once and says so; ``--again`` runs it anyway. Times and hashes are kept in the
+clone's ``.git``, which all its worktrees share. CI does not use this script: it runs every test.
 """
 
 from __future__ import annotations
@@ -36,15 +36,15 @@ ROOT = Path(__file__).resolve().parents[1]
 QUICK_SECONDS = 0.2
 _SKIP_FILE = "KEEL_RUN_TESTS_SKIP"
 # The test folders whose slow tests a change under src/keel/<folder> needs. The quick tests of
-# every folder run anyway. A module that lies directly in src/keel is used everywhere: all.
+# every folder run anyway. What is not listed is used everywhere and needs every test: the
+# modules that lie directly in src/keel, and the two folders in EVERYWHERE.
+EVERYWHERE = {"runtime", "store"}
 AREAS = {
     "integrations": ("loop", "money"),
     "llm": ("loop", "money"),
-    "ops": ("ops", "guarantees"),
-    "runtime": ("run", "tools", "crash", "guarantees"),
-    "serve": ("serve", "crash"),
+    "ops": ("ops", "guarantees", "masking"),
+    "serve": ("serve", "crash", "masking"),
     "spend": ("money", "soak"),
-    "store": ("store", "crash", "soak"),
     "telemetry": ("ops",),
     "temporal": ("temporal",),
     "wrappers": ("loop", "money", "tools"),
@@ -118,10 +118,14 @@ def _git(root: Path, *arguments: str) -> str:
     ).stdout
 
 
-def _changed(root: Path) -> list[str]:
-    """The files that differ from where this branch left ``origin/main``, untracked ones too."""
+def _changed(root: Path) -> list[str] | None:
+    """The files that differ from where this branch left ``origin/main``, untracked ones too.
+    ``None`` when this clone cannot tell: it is shallow, or has no ``origin/main``."""
 
-    base = _git(root, "merge-base", "HEAD", "origin/main").strip()
+    try:
+        base = _git(root, "merge-base", "HEAD", "origin/main").strip()
+    except subprocess.CalledProcessError:
+        return None
     changed = _git(root, "diff", "--name-only", "--no-renames", "-z", base)
     new = _git(root, "ls-files", "-z", "--others", "--exclude-standard")
     return sorted(set((changed + new).split("\0")) - {""})
@@ -132,7 +136,9 @@ def _surroundings() -> list[str]:
 
     packages = sorted(f"{one.name}=={one.version}" for one in metadata.distributions())
     switches = sorted(
-        f"{name}={value}" for name, value in os.environ.items() if name.startswith("KEEL_")
+        f"{name}={value}"
+        for name, value in os.environ.items()
+        if name.startswith(("KEEL_", "PYTEST_"))
     )
     return [sys.version, *packages, *switches]
 
@@ -188,13 +194,17 @@ def main(argv: list[str] | None = None) -> int:
     kept = Path(_git(ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
     times_file, passes_file = kept / "keel-tests/times.json", kept / "keel-tests/passes.json"
     times: dict[str, float] = _load(times_file)
-    skip = [] if options.all or not times else left_out(times, slow_tests_for(_changed(ROOT)))
+    changed = None if options.all or not times else _changed(ROOT)
+    skip = [] if changed is None else left_out(times, slow_tests_for(changed))
 
     key = fingerprint(ROOT, [*_surroundings(), *passed_on, *sorted(skip)])
-    before = _load(passes_file).get(key)
-    if before and not options.again:
-        print(f"These tests passed on these files on {before}. Run them again with --again.")
+    passes = _load(passes_file)
+    # KEEL_TEST_DIST names built packages, which are not in the hash.
+    if key in passes and not options.again and "KEEL_TEST_DIST" not in os.environ:
+        print(f"These tests passed on these files on {passes[key]}. Run them again with --again.")
         return 0
+    if passes.pop(key, None):
+        _save(passes_file, passes)  # Only the newest run of these tests counts.
 
     import pytest
 
@@ -204,6 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory() as folder:
         listed = Path(folder) / "skip.json"
         listed.write_text(json.dumps(skip), encoding="utf-8")
+        outer = os.environ.get(_SKIP_FILE)  # Set when a test of this script calls it.
         os.environ[_SKIP_FILE] = str(listed)
         try:
             code = pytest.main(
@@ -212,6 +223,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         finally:
             del os.environ[_SKIP_FILE]
+            if outer is not None:
+                os.environ[_SKIP_FILE] = outer
     _save(times_file, {**_load(times_file), **recorder.seconds})
     if code == 0:
         passes = _load(passes_file)
