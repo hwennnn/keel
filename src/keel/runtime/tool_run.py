@@ -286,6 +286,43 @@ class ToolRun:
                 self._pending[name] = index
 
 
+# The ``durable_tool`` call whose function runs here: the block it was made in, and its run, None
+# when its ``cost=`` pays for what it calls.
+_calling: contextvars.ContextVar[tuple[ToolRun | None, ToolRun | None] | None] = (
+    contextvars.ContextVar("keel_paying_call", default=None)
+)
+
+
+@contextmanager
+def paying(state: ToolRun, *, priced: bool) -> Iterator[None]:
+    """While a ``durable_tool`` runs, ``paying_run`` is its run, or None for a priced one."""
+
+    block, outer = tool_run.get(), _calling.get()
+    # A tool that a priced one calls is part of what that price covers.
+    covered = outer is not None and outer[0] is block and outer[1] is None
+    token = _calling.set((block, None if priced or covered else state))
+    try:
+        yield
+    finally:
+        _calling.reset(token)
+
+
+def paying_run() -> tuple[ToolRun, float] | None:
+    """The run of the open ``with`` block or the ``durable_tool`` around this call, and its cap.
+
+    None inside a priced tool, once the block has ended, for a run with no cap, and in a
+    ``run()`` step, which charges its calls itself (``LiveStep``).
+    """
+
+    block, call = tool_run.get(), _calling.get()
+    run = call[1] if call is not None and call[0] is block else block
+    if run is None or run.parent or run.ended:
+        return None
+    held = open_block_of(run.store, run.run_id)
+    cap = held.cap if held is not None else stored_cap(run.store, run.run_id)
+    return None if cap is None else (run, float(cap))
+
+
 def open_block_of(store: str, run_id: str) -> ToolRun | None:
     """The open ``with`` block that drives ``run_id`` in ``store`` on this context, or None."""
 

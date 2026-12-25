@@ -141,7 +141,10 @@ The three SDK adapters do the same for the inner model's client. Pydantic AI's p
 
 - **A function that runs again calls the model again,** after a retry or a crash, and each call is charged. In a model step the stored reply comes back instead.
 - **Inside a `durable_tool` with `cost=`** the run is charged that tool's price, or what it notes with `note_tool_cost`. The model call itself goes to `KEEL_LEDGER_PATH`, so the run does not pay for it twice.
-- **Outside a step nothing changes.** In a wrapped loop, a `durable_tool` of your own loop, or the `when=`, `until=`, `shows=` and `approval_when=` functions, `live_complete` is charged to `KEEL_LEDGER_PATH` and held to `KEEL_SPEND_CAP`, not to the run's cap.
+- **In `when=`, `until=`, `shows=` and `approval_when=`** the call is charged to the run too, under the step. `when=` and `until=` are asked until their answer is stored. `shows=` and `approval_when=` are asked at every start while the run waits, and each start pays again.
+- **In a wrapped loop,** inside its `with` block or a `durable_tool` without `cost=`, the call is charged to that run and held to the block's cap. It is not a turn, so `max_turns` does not count it and a restart makes it again.
+- **In a `durable_tool` with `store=` and `run_id=` and no block around it,** the call is charged to that run if the run has a cap.
+- **Everywhere else** it is charged to `KEEL_LEDGER_PATH` and held to `KEEL_SPEND_CAP`: outside a run, in a lone tool of a run with no cap, and on a thread started in a loop without a copy of its context (`asyncio.to_thread` copies it).
 
 ## What a failed tool call costs
 

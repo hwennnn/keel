@@ -30,6 +30,10 @@ All notable changes to this project are recorded here. The format follows
   - A run whose tools call the model this way reaches its cap sooner. Check that `spend_cap` has room for those calls; `KEEL_SPEND_CAP` and `KEEL_OPENAI_CAP` no longer hold them.
   - Inside a `durable_tool` with `cost=` nothing changes: the run is charged the tool's price or its note, and not the call a second time.
   - A process forked inside a tool, and a thread that outlives its tool step, get a `RuntimeError` from `live_complete`, as in a model step. The call is not made.
+- **`live_complete` counts toward the run around it, also outside a step's own function.** In `Step(when=)`, `until=`, `shows=` and `approval_when=`, in the `with` block of a wrapped loop, and in a `durable_tool` without `cost=` of such a loop, the call was charged to `KEEL_LEDGER_PATH`, so the run could pass its cap. It is now charged to that run and held to its cap.
+  - Such a run reaches its cap sooner. Check that its cap has room for these calls; `KEEL_SPEND_CAP` and `KEEL_OPENAI_CAP` no longer hold them.
+  - A refused call stops the block, as a refused turn does. It is not a turn: `max_turns` does not count it, and a restart makes it again.
+  - A lone `durable_tool` with `store=` and `run_id=` charges its run only if the run has a cap. With none, `KEEL_SPEND_CAP` still holds the call.
 
 ### Changed
 

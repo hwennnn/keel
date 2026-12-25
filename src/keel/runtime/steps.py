@@ -18,8 +18,9 @@ import os
 import sys
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextvars import ContextVar
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
@@ -227,7 +228,7 @@ def run_steps(app: RunConfig, store: Store, ledger: SpendLedger, start: Start) -
             break
         try:
             if step.when is not None and not _wanted(
-                app, store, traces, tries, run_id, step, step.when, outputs, start.input
+                app, store, traces, tries, run_id, step, step.when, outputs, start.input, ledger
             ):
                 skipped.append(step.name)
                 continue
@@ -468,14 +469,21 @@ def _wait_step(
     given: Mapping[str, Any],
     tenant: str = "",
     behind: Sequence[str] = (),
+    *,
+    charging: _Charging,
 ) -> tuple[Stored, bool]:
     until = step.until
+
+    def asked(fn: ToolFn) -> Any:
+        with charging():
+            return _invoke(fn, {}, prior, given)
+
     call = None
     if step.approval and step.shows is not None:
         from keel.ops.approval import check_asked_arguments, shows_call
 
         shows = step.shows
-        value = shows if isinstance(shows, Mapping) else _invoke(shows, {}, prior, given)
+        value = shows if isinstance(shows, Mapping) else asked(shows)
         call = shows_call(value, tenant, f"step {step.name} shows")
         # What the approver is shown is part of the request: when it changed, ask again.
         # Not once it is approved and all the work behind it is finished: a no could stop
@@ -491,7 +499,7 @@ def _wait_step(
         approval=step.approval,
         call=call,
         # Asked only by the start that opens the wait: the deadline is then on its row.
-        until=None if until is None else lambda: _invoke(until, {}, prior, given),
+        until=None if until is None else lambda: asked(until),
     )
     if outcome == "elapsed":
         return {"timed_out": True}, replayed
@@ -694,6 +702,7 @@ def _wanted(
     when: WhenFn,
     prior: Mapping[str, Stored],
     given: Mapping[str, Any],
+    ledger: SpendLedger,
 ) -> bool:
     """Whether ``step`` runs: what its ``when`` answered the first time the run reached it.
 
@@ -707,7 +716,9 @@ def _wanted(
         if _reached(store, run_id, step):
             return True
         try:
-            said = _invoke(when, {}, json.loads(json.dumps(dict(prior), default=str)), given)
+            before = json.loads(json.dumps(dict(prior), default=str))
+            with _charging(app, store, ledger, run_id, step):
+                said = _invoke(when, {}, before, given)
             if not isinstance(said, bool):
                 raise TypeError(
                     f"step {step.name} when must return True or False, not {type(said).__name__}"
@@ -782,9 +793,11 @@ def _step(
 ) -> tuple[Stored, bool]:
     """Run or replay one step; ``keep=False`` leaves a check's pass out of the store."""
 
+    charging = functools.partial(_charging, app, store, ledger, run_id, step)
     if step.wait or step.approval:
+        behind = _work_behind(app, step)
         return _wait_step(
-            store, run_id, step, prior, given, app.task.tenant_id, _work_behind(app, step)
+            store, run_id, step, prior, given, app.task.tenant_id, behind, charging=charging
         )
     key = f"{run_id}:{step.name}"
     # A recorded denial stays denied even if a later allow list would permit the step.
@@ -805,7 +818,9 @@ def _step(
 
     if step.tool is not None and not step.check:
         # Asked before the first try, outside the retries: a person decides once.
-        _tool_approval(store, run_id, step, tools[step.tool], prior, given, app.task.tenant_id)
+        _tool_approval(
+            store, run_id, step, tools[step.tool], prior, given, app.task.tenant_id, charging
+        )
 
     def attempt(
         span_id: str, number: int, found: list[bool], warned: list[str]
@@ -936,6 +951,7 @@ def _tool_approval(
     prior: Mapping[str, Stored],
     given: Mapping[str, Any],
     tenant: str,
+    charging: _Charging,
 ) -> None:
     """Return once a person approved this tool step; else leave the run waiting, or denied.
 
@@ -952,7 +968,8 @@ def _tool_approval(
     if not name:
         return
     if tool.approval_when is not None:
-        needed = _invoke(tool.approval_when, step.args, prior, given)
+        with charging():
+            needed = _invoke(tool.approval_when, step.args, prior, given)
         if not isinstance(needed, bool):
             raise TypeError(
                 f"Tool {tool.name!r} approval_when returned {type(needed).__name__}, not a "
@@ -971,6 +988,57 @@ def _tool_approval(
         reads=_as_stored(_reads(tool.fn, prior, given)),
     )
     ask_approval(store, run_id, step_approval_label(name, tool.name, step.name), asked)
+
+
+def _bind_live(
+    app: RunConfig, store: Store, ledger: SpendLedger, run_id: str, name: str
+) -> Token[LiveStep | None]:
+    """Charge a ``live_complete`` in the function that runs next to this run, under ``name``.
+
+    Give the token to ``reset_live``.
+    """
+
+    step = LiveStep(
+        store=app.store,
+        run_id=run_id,
+        step_name=name,
+        spend_cap=math.inf if app.run_cap is None else app.run_cap,
+        lease_seconds=app.lease_seconds,
+        account_cap=app.operator_cap,
+        schema=app.schema,
+        policy=app.policy,
+        tenant_cap=bound_tenant_cap(),
+        db=store,
+        ledger=ledger,
+        inherit=app.thread_hook,
+        fence=fence_for(run_id),
+        late_try=current_late_try(),
+        tool=True,
+    )
+    # A process that has not loaded ``live_complete`` keeps its own ``threading``.
+    return bind_live(step, install="keel.llm.factory" in sys.modules)
+
+
+_Charging = Callable[[], AbstractContextManager[None]]
+
+
+@contextmanager
+def _charging(
+    app: RunConfig, store: Store, ledger: SpendLedger, run_id: str, step: Step
+) -> Iterator[None]:
+    """While the step's ``when``, ``until``, ``shows`` or ``approval_when`` runs, a
+    ``live_complete`` in it is charged to this run.
+
+    Its name is not one of the model step's own calls, ``{step}:live:{n}``: those replay, and
+    the model step would get the answer to another question.
+    """
+
+    name = when_key(run_id, step.name).removeprefix(f"{run_id}:")
+    live = _bind_live(app, store, ledger, run_id, name)
+    try:
+        yield
+    finally:
+        reset_live(live)
 
 
 def _tool_step(
@@ -1020,27 +1088,7 @@ def _tool_step(
     replaced: BaseException | None = None
     scope = tool_credential.set((app.credentials, app.task.tenant_id, system_id(step.system), seen))
     inner = tool_run.set(_inner_run(app, run_id, key))
-    live = bind_live(
-        LiveStep(
-            store=app.store,
-            run_id=run_id,
-            step_name=step.name,
-            spend_cap=math.inf if app.run_cap is None else app.run_cap,
-            lease_seconds=app.lease_seconds,
-            account_cap=app.operator_cap,
-            schema=app.schema,
-            policy=app.policy,
-            tenant_cap=bound_tenant_cap(),
-            db=idem.store,
-            ledger=ledger,
-            inherit=app.thread_hook,
-            fence=fence_for(run_id),
-            late_try=current_late_try(),
-            tool=True,
-        ),
-        # A process that has not loaded ``live_complete`` keeps its own ``threading``.
-        install="keel.llm.factory" in sys.modules,
-    )
+    live = _bind_live(app, idem.store, ledger, run_id, step.name)
     try:
         with (
             renewing(
