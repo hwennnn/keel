@@ -1,15 +1,15 @@
-"""An approval and a replay cover what an argument's type keeps out of its own output."""
+"""An approval covers what an argument's type keeps out of its own output."""
 
 from __future__ import annotations
 
 import datetime as dt
 import json
 import sqlite3
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Annotated, Any
 
 import pytest
@@ -24,21 +24,28 @@ from pydantic import (
     field_serializer,
     model_serializer,
 )
+from pydantic.dataclasses import dataclass as checked_dataclass
 from pydantic.v1 import BaseModel as OldModel
 from pydantic.v1 import Field as OldField
-from tests.support import asked_request
+from typing_extensions import TypeAliasType, TypedDict
 
-from keel import FakeMessages, RunSuspended, approve, durable_tool, pending_approvals, wrap_messages
-from keel.errors import StepMismatch
-from keel.ops.approval import ApprovedForOtherArguments
-from keel.runtime.arguments import (
-    HIDDEN,
-    approval_form,
-    arguments_digest,
-    bound_arguments,
-    digests,
-    repeat_digest,
+from keel import (
+    FakeMessages,
+    RunSuspended,
+    Step,
+    Tool,
+    approve,
+    durable_tool,
+    pending_approvals,
+    run,
+    wait_for_approval,
+    wrap_messages,
 )
+from keel.ops.approval import ApprovedForOtherArguments, tool_call_asked
+from keel.runtime.arguments import arguments_digest, bound_arguments, digest
+from keel.runtime.covered import HIDDEN, PARTLY, look, seal, whole
+from keel.runtime.keys import wait_key
+from keel.store.db import Store
 
 
 class To(BaseModel):
@@ -120,56 +127,99 @@ class Box:
     note: str = field(default="", repr=False, compare=False)
 
 
-class Attrs:
-    """What ``attrs.define`` makes of a class with ``amount: int = field(repr=False)``."""
-
-    __attrs_attrs__ = (
-        SimpleNamespace(name="to", repr=True),
-        SimpleNamespace(name="amount", repr=False),
-    )
-
-    def __init__(self, to: str, amount: int) -> None:
-        self.to, self.amount = to, amount
-
-    def __repr__(self) -> str:
-        return f"Attrs(to={self.to!r})"
+@checked_dataclass
+class Paid:
+    to: str
+    cvv: int = Field(exclude=True)
 
 
-# Each makes the same visible call twice with one hidden value changed. The third says what of
-# the value the approver may see: its text, or None when it must be named and not printed.
+class Row(TypedDict):
+    to: To
+    cvv: Annotated[int, Field(exclude=True)]
+
+
+class Rows(BaseModel):
+    paid: Paid | None = None
+    row: Row | None = None
+
+
+Named = TypeAliasType("Named", Annotated[To, PlainSerializer(lambda pay: {"to": pay.to})])
+
+
+class Aliased(BaseModel):
+    one: Named
+    two: Named
+
+
+class Charge(BaseModel):
+    amount: int = 5
+
+
+class Refund(BaseModel):
+    amount: int = 5
+
+
+class Same(Charge):
+    pass
+
+
+class Act(BaseModel):
+    one: Charge | Refund | None = None
+    any: Any = None
+    many: list[Charge] = []
+
+
+class Frozen(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    to: str
+    cvv: int = Field(exclude=True)
+
+
+class Empty(BaseModel):
+    to: str = "bob"
+    pin: Any = Field(default=None, exclude=True)
+
+
+# Each makes the same visible call twice with one hidden value changed, and names it.
 HIDDEN_CASES = [
-    pytest.param(lambda n: Card(to="bob", cvv=str(n)), "cvv", None, id="exclude"),
-    pytest.param(lambda n: Order(pay=Pay(to="bob", amount=n)), "amount", "{}", id="subclass"),
+    pytest.param(lambda n: Card(to="bob", cvv=str(n)), "p.cvv", id="exclude"),
+    pytest.param(lambda n: Order(pay=Pay(to="bob", amount=n)), "p.pay.amount", id="subclass"),
     pytest.param(
         lambda n: Order(pay=To(to="a"), more=[Pay(to="bob", amount=n)]),
-        "amount",
-        "{}",
+        "p.more[0].amount",
         id="subclass-in-list",
     ),
     pytest.param(
         lambda n: Order(pay=To(to="a"), by_name={"x": Pay(to="bob", amount=n)}),
-        "amount",
-        "{}",
+        "p.by_name.x.amount",
         id="subclass-in-dict",
     ),
-    pytest.param(lambda n: Many([Pay(to="bob", amount=n)]), "amount", "{}", id="root-model"),
+    pytest.param(lambda n: Many([Pay(to="bob", amount=n)]), "p.root[0].amount", id="root-model"),
     pytest.param(
-        lambda n: Box(Order(pay=Pay(to="bob", amount=n))), "amount", "{}", id="in-a-dataclass"
+        lambda n: Box(Order(pay=Pay(to="bob", amount=n))), "p.pay.pay.amount", id="in-a-dataclass"
     ),
     pytest.param(
-        lambda n: {"list": [Card(to="bob", cvv=str(n))]}, "cvv", None, id="exclude-in-json"
+        lambda n: {"list": [Card(to="bob", cvv=str(n))]}, "p.list[0].cvv", id="exclude-in-json"
     ),
     pytest.param(
-        lambda n: Open(to="bob", card=Card(to="x", cvv=str(n))), "cvv", None, id="in-an-extra"
+        lambda n: Open(to="bob", card=Card(to="x", cvv=str(n))), "p.card.cvv", id="in-an-extra"
     ),
-    pytest.param(lambda n: Masked(card=str(n)), "card", None, id="field-serializer"),
+    pytest.param(lambda n: Masked(card=str(n)), "p.card", id="field-serializer"),
     pytest.param(
-        lambda n: Narrowed(pay=Pay(to="bob", amount=n)), "pay", None, id="annotated-serializer"
+        lambda n: Narrowed(pay=Pay(to="bob", amount=n)), "p.pay.amount", id="annotated-serializer"
     ),
-    pytest.param(lambda n: Whole(to="bob", amount=n), "amount", None, id="model-serializer"),
-    pytest.param(lambda n: Popped(pay=Pay(to="bob", amount=n)), "pay", None, id="own-model-dump"),
-    pytest.param(lambda n: Key(to="bob", key=str(n)), "key", None, id="excluded-secret"),
-    pytest.param(lambda n: OldCard(to="bob", cvv=str(n)), "cvv", None, id="pydantic-v1"),
+    pytest.param(lambda n: Whole(to="bob", amount=n), "p", id="model-serializer"),
+    pytest.param(lambda n: Popped(pay=Pay(to="bob", amount=n)), "p.pay.amount", id="own-dump"),
+    pytest.param(lambda n: Key(to="bob", key=str(n)), "p.key", id="excluded-secret"),
+    pytest.param(lambda n: OldCard(to="bob", cvv=str(n)), "p.cvv", id="pydantic-v1"),
+    pytest.param(lambda n: Paid("bob", n), "p.cvv", id="pydantic-dataclass"),
+    pytest.param(lambda n: Rows(paid=Paid("bob", n)), "p.paid.cvv", id="dataclass-in-a-model"),
+    pytest.param(lambda n: Rows(row={"to": To(to="bob"), "cvv": n}), "p.row.cvv", id="typed-dict"),
+    pytest.param(
+        lambda n: Aliased(one=Pay(to="a", amount=n), two=To(to="b")), "p.one.amount", id="alias"
+    ),
+    pytest.param(lambda n: {Frozen(to="bob", cvv=n)}, "p item.cvv", id="in-a-set"),
+    pytest.param(lambda n: {Frozen(to="bob", cvv=n): 1}, "p key.cvv", id="in-a-dict-key"),
 ]
 
 
@@ -178,9 +228,14 @@ def _run(store: str, call: Callable[[], object]) -> object:
         return call()
 
 
-@pytest.mark.parametrize(("make", "name", "shown"), HIDDEN_CASES)
+def _approve(store: str) -> None:
+    (asked,) = pending_approvals(store, "r")
+    approve(store, "r", asked["step"], by="sam", request=asked["request"])
+
+
+@pytest.mark.parametrize(("make", "name"), HIDDEN_CASES)
 def test_an_approval_holds_for_a_value_its_type_hides(
-    tmp_path: Path, make: Callable[[int], Any], name: str, shown: str | None
+    tmp_path: Path, make: Callable[[int], Any], name: str
 ) -> None:
     store, paid = str(tmp_path / "s.sqlite"), []
     tool = durable_tool(lambda p: paid.append(p) or "ok", name="pay", approval="review")
@@ -188,44 +243,101 @@ def test_an_approval_holds_for_a_value_its_type_hides(
     with pytest.raises(RunSuspended):
         _run(store, lambda: tool(make(1234501)))
     (asked,) = pending_approvals(store, "r")
-    text = json.dumps(asked["arguments"])
-    assert f'"{name}"' in text
-    if shown is None:
-        assert HIDDEN in text and "1234501" not in text
-        assert "1234501" not in "\n".join(sqlite3.connect(store).iterdump())
-    else:
-        assert HIDDEN not in text and "1234501" in text
+    assert HIDDEN in json.dumps(asked["arguments"])
+    assert "1234501" not in "\n".join(sqlite3.connect(store).iterdump())
 
-    approve(store, "r", "review", by="sam", request=asked_request(store, "r"))
-    with pytest.raises(ApprovedForOtherArguments):
+    _approve(store)
+    with pytest.raises(ApprovedForOtherArguments) as other:
         _run(store, lambda: tool(make(9999)))
+    assert other.value.hidden == (name,) and f"a hidden value changed: {name}." in str(other.value)
     assert paid == []
     _run(store, lambda: tool(make(1234501)))
     assert paid == [make(1234501)]
 
 
+def test_a_changed_value_the_approver_saw_is_not_blamed_on_a_hidden_one(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    tool = durable_tool(lambda p: "ok", name="pay", approval="review")
+    with pytest.raises(RunSuspended):
+        _run(store, lambda: tool(Card(to="bob", cvv="1")))
+    (kept,) = sqlite3.connect(store).execute(
+        "SELECT result FROM idempotency WHERE key = ?", (wait_key("r", "review.pay.0", 0),)
+    )
+    # Only what 0.4.0 also stored: the names and the older hash are for this check alone.
+    assert set(json.loads(kept[0])["call"]) == {"tool", "arguments"}
+    with pytest.raises(ApprovedForOtherArguments) as other:
+        _run(store, lambda: tool(Card(to="eve", cvv="2")))
+    assert other.value.hidden == ()
+
+
+@pytest.mark.parametrize("first", [None, 0, "", False, []])
+def test_an_empty_hidden_value_is_named_and_covered_too(tmp_path: Path, first: object) -> None:
+    store = str(tmp_path / "s.sqlite")
+    tool = durable_tool(lambda p: "ok", name="pay", approval="review")
+    with pytest.raises(RunSuspended):
+        _run(store, lambda: tool(Empty(pin=first)))
+    (asked,) = pending_approvals(store, "r")
+    assert asked["arguments"]["p"]["fields"] == {"to": "bob", "pin": HIDDEN}
+    _approve(store)
+    with pytest.raises(ApprovedForOtherArguments):
+        _run(store, lambda: tool(Empty(pin=1)))
+
+
 @pytest.mark.parametrize(
-    "make",
+    ("first", "then", "shown"),
     [
-        *(case.values[0] for case in HIDDEN_CASES),
-        lambda n: Shown(to="bob", key=str(n)),
-        lambda n: SecretStr(str(n)),
-        lambda n: Attrs(to="bob", amount=n),
-        lambda n: Box(Order(pay=To(to="a")), note=str(n)),
-        lambda n: Open(to="bob", amount=n),
+        (Act(one=Charge()), Act(one=Refund()), "Charge"),
+        (Act(any=Charge()), Act(any=Refund()), "Charge"),
+        (Act(any=Charge()), Act(any={"amount": 5}), "Charge"),
+        (Act(many=[Same()]), Act(many=[Charge()]), "Same"),
+        (
+            Act.model_construct(one=None, many=[{"amount": 5}]),
+            Act(many=[Charge()]),
+            "builtins.dict",
+        ),
     ],
+    ids=["union", "any", "model-or-dict", "subclass", "dict-for-a-model"],
 )
-def test_a_replay_with_another_hidden_value_is_a_mismatch(
-    tmp_path: Path, make: Callable[[int], Any]
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings")
+def test_a_class_the_field_does_not_name_is_shown_and_covered(
+    tmp_path: Path, first: Act, then: Act, shown: str
 ) -> None:
-    store, paid = str(tmp_path / "s.sqlite"), []
-    tool = durable_tool(lambda p: paid.append(p) or "ok", name="pay")
-    _run(store, lambda: tool(make(1)))
-    _run(store, lambda: tool(make(1)))
-    assert len(paid) == 1
-    with pytest.raises(StepMismatch):
-        _run(store, lambda: tool(make(9999)))
-    assert len(paid) == 1
+    store, ran = str(tmp_path / "s.sqlite"), []
+    tool = durable_tool(lambda p: ran.append(p) or "ok", name="act", approval="review")
+    with pytest.raises(RunSuspended):
+        _run(store, lambda: tool(first))
+    (asked,) = pending_approvals(store, "r")
+    assert shown in json.dumps(asked["arguments"]["p"]["fields"])
+    _approve(store)
+    with pytest.raises(ApprovedForOtherArguments):
+        _run(store, lambda: tool(then))
+    assert ran == []
+
+
+def test_each_hidden_value_is_covered_at_its_own_place_in_any_order() -> None:
+    def form(*items: tuple[str, int]) -> object:
+        return whole({Frozen(to=to, cvv=cvv) for to, cvv in items}, "p")
+
+    many = [(f"to-{n}", n) for n in range(20)]
+    assert form(*many) == form(*reversed(many))
+    assert form(("a", 1), ("b", 2)) != form(("a", 2), ("b", 1))
+    one, two = Card(to="a", cvv="1"), Card(to="b", cvv="2")
+    assert digest(whole({"x": one, "y": two}, "p")) == digest(whole({"y": two, "x": one}, "p"))
+
+
+def test_a_changed_hidden_value_does_not_stop_a_call_that_needs_no_approval_or_has_finished(
+    tmp_path: Path,
+) -> None:
+    store, ran = str(tmp_path / "s.sqlite"), []
+    plain = durable_tool(lambda p: ran.append(p) or "ok", name="plain")
+    asks = durable_tool(lambda p: ran.append(p) or "ok", name="asks", approval="review")
+    with pytest.raises(RunSuspended):
+        _run(store, lambda: (plain(Key(to="a", key="1")), asks(Key(to="a", key="1"))))
+    _approve(store)
+    _run(store, lambda: (plain(Key(to="a", key="2")), asks(Key(to="a", key="1"))))
+    # Both are finished: a rotated token replays them.
+    _run(store, lambda: (plain(Key(to="a", key="3")), asks(Key(to="a", key="3"))))
+    assert len(ran) == 2
 
 
 class Client:
@@ -238,35 +350,158 @@ class Send(BaseModel):
     client: Any = Field(exclude=True)
 
 
-def test_a_hidden_field_with_no_exact_form_refuses_an_approval_and_replays_without_one(
-    tmp_path: Path,
-) -> None:
-    store, sent = str(tmp_path / "s.sqlite"), []
-    asks = durable_tool(lambda p: sent.append(p.to), name="asks", approval="review")
-    with pytest.raises(TypeError, match=r"argument p\.client is a .*Client"):
-        _run(store, lambda: asks(Send(to="a", client=Client())))
-    plain = durable_tool(lambda p: sent.append(p.to), name="plain")
-    for _ in range(2):  # a new client at another address each start
-        _run(store, lambda: plain(Send(to="a", client=Client())))
-    assert sent == ["a"]
+def test_a_hidden_value_with_no_exact_form_is_refused_by_its_name_only(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    asks = durable_tool(lambda p: "ok", name="asks", approval="review")
+    with pytest.raises(TypeError, match=r"argument p\.client is a .*Client") as refused:
+        _run(store, lambda: asks(Send(to="a", client={"pin-1234": Client()})))
+    assert "1234" not in str(refused.value)
 
 
-class Array(BaseModel):
+class Money:
+    def __init__(self, currency: str, amount: int) -> None:
+        self.currency, self.amount = currency, amount
+
+    def __eq__(self, other: object) -> Any:
+        raise ValueError("compares as an array does")
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class Price(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
-    rows: Any
+    money: Any
 
-    @field_serializer("rows")
-    def _rows(self, rows: Any) -> list[int]:
-        return [1, 2]
+    @field_serializer("money")
+    def _money(self, money: Any) -> object:
+        return [one.currency for one in money] if isinstance(money, list) else money.currency
 
 
-def test_a_value_only_its_serializer_can_write_is_approved_as_written(tmp_path: Path) -> None:
+def test_a_class_only_a_serializer_can_write_says_how_far_the_approval_goes(tmp_path: Path) -> None:
     store = str(tmp_path / "s.sqlite")
     asks = durable_tool(lambda p: "ok", name="asks", approval="review")
     with pytest.raises(RunSuspended):
-        _run(store, lambda: asks(Array(rows=Client())))
+        _run(store, lambda: asks([Price(money=Money("USD", 5)), Price(money=[Money("USD", 5)])]))
     (asked,) = pending_approvals(store, "r")
-    assert asked["arguments"]["p"]["fields"] == {"rows": [1, 2]}
+    marked = {"$shown": "USD", "$note": PARTLY}
+    assert [one["fields"]["money"] for one in asked["arguments"]["p"]] == [marked, [marked]]
+
+
+class Tree(BaseModel):
+    inside: list[Tree] = []
+
+
+class Chain(BaseModel):
+    inside: Chain | None = None
+    pin: int = Field(default=1, exclude=True)
+
+
+def test_nested_models_are_as_deep_as_before_and_cost_no_more_with_each_level(
+    tmp_path: Path,
+) -> None:
+    tree, chain = Tree(), Chain()
+    for _ in range(14):
+        tree = Tree(inside=[tree])
+    for _ in range(29):
+        chain = Chain(inside=chain)
+    began = time.monotonic()
+    asked = tool_call_asked(lambda p, q: None, (tree, chain), {}, "t", injected=(), secrets=[])
+    assert time.monotonic() - began < 5
+    assert len(asked["hidden"]) == 30 and len(json.dumps(asked)) < 20_000
+
+
+def test_a_hidden_cycle_is_refused(tmp_path: Path) -> None:
+    loop: list[Any] = []
+    loop += [loop, loop]
+    with pytest.raises(TypeError, match=r"p\.client"):
+        tool_call_asked(
+            lambda p: None, (Send(to="a", client=loop),), {}, "t", injected=(), secrets=[]
+        )
+
+
+def test_the_stored_hash_says_how_it_was_made() -> None:
+    # Kept as it is by every release: a change makes each waiting approval ask again.
+    made = "79a99b95cbecc39c85141b0fc5734f15687efbb36e57be840b00379e905bdd0a"
+    assert seal({"a": 1}) == f"v1:pbkdf2-sha256:200000:{made}"
+
+
+def test_a_hidden_value_in_a_default_in_shows_and_beside_reads_is_covered(tmp_path: Path) -> None:
+    store, ran = str(tmp_path / "s.sqlite"), []
+
+    def default(cvv: str) -> Any:
+        def pay(to: str, card: Card = Card(to="x", cvv=cvv)) -> str:  # noqa: B008
+            ran.append(cvv)
+            return "ok"
+
+        return durable_tool(pay, name="pay", approval="review")
+
+    for cvv in ("1", "2"):  # another default is asked again, as any default is
+        with pytest.raises(RunSuspended):
+            _run(store, lambda cvv=cvv: default(cvv)("bob"))
+        _approve(store)
+    with pytest.raises(RunSuspended):
+        _run(store, lambda: default("3")("bob"))
+    assert ran == []
+
+    shown = str(tmp_path / "shows.sqlite")
+    for cvv in ("1", "2"):
+        with pytest.raises(RunSuspended):
+            _run(shown, lambda cvv=cvv: wait_for_approval("ok", shows={"c": Card(to="x", cvv=cvv)}))
+        (asked,) = pending_approvals(shown, "r")
+        assert asked["shows"] == {
+            "c": {"$type": "test_hidden_fields.Card", "fields": {"to": "x", "cvv": HIDDEN}}
+        }
+        _approve(shown)
+
+    def steps(cvv: str) -> Any:
+        return run(
+            name="t",
+            goal="g",
+            steps=[
+                Step("plan"),
+                Step("pay", tool="pay", system="bank", args={"card": Card(to="x", cvv=cvv)}),
+            ],
+            tools=[Tool("pay", lambda card, prior: ran.append(cvv), approval="review")],
+            model=lambda step: "text",
+            store=str(tmp_path / "steps.sqlite"),
+            run_id="r",
+            tool_allow={"bank"},
+        )
+
+    assert steps("1").status == "waiting"
+    _approve(str(tmp_path / "steps.sqlite"))
+    with pytest.raises(ApprovedForOtherArguments, match="card.cvv"):
+        steps("2")
+    assert ran == []
+
+
+def test_a_request_an_earlier_version_asked_is_asked_again_with_the_hidden_value_named(
+    tmp_path: Path,
+) -> None:
+    """What 0.4.0 stored for the call, approved: the hashes of what the model writes out."""
+
+    store, ran = str(tmp_path / "s.sqlite"), []
+    tool = durable_tool(lambda p: ran.append(p) or "ok", name="pay", approval="review")
+    card = Card(to="bob", cvv="1")
+    with pytest.raises(RunSuspended):
+        _run(store, lambda: tool(card))
+    bound = bound_arguments(lambda p: None, (card,), {})
+    plain = {"$type": "test_hidden_fields.Card", "fields": {"to": "bob"}}
+    key = wait_key("r", "review.pay.0", 0)
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
+        body = json.loads(row["result"])
+        body["call"]["arguments"] = {"p": plain}
+        body["call_hash"] = digest({"approval": {"p": plain}})
+        body["given_hash"] = arguments_digest(bound, (card,), {})
+        conn.execute("UPDATE idempotency SET result = ? WHERE key = ?", (json.dumps(body), key))
+    _approve(store)
+    with pytest.raises(RunSuspended):
+        _run(store, lambda: tool(card))
+    assert ran == [] and HIDDEN in json.dumps(pending_approvals(store, "r")[0]["arguments"])
+    _approve(store)
+    _run(store, lambda: tool(card))
+    assert ran == [card]
 
 
 class Priced(BaseModel):
@@ -274,7 +509,6 @@ class Priced(BaseModel):
     to: str = Field(serialization_alias="recipient")
     price: Decimal
     when: dt.date
-    note: str | None = Field(default=None, exclude=True)
 
     @field_serializer("price")
     def _price(self, price: Decimal) -> str:
@@ -292,14 +526,13 @@ class Plain:
     b: str = field(default="z", repr=False)
 
 
-# What 0.4.0 stored for each call. A call that hides nothing keeps its hash.
+# The approval's hash and the hash of the passed arguments, as 0.4.0 stored them.
 UNCHANGED = [
     (
         {"to": "sam", "n": [1, 2.5, None, True]},
         (
             "c0a7881b260442778035214ed6f4fcea841312fdedc15805d1e65b0799759f81",
             "350c8a5c76228006d71475d1daf5915826801c2617dcf6deb045a8cc1fa05ee3",
-            "d4296cbdd57a9d09cab0173f4c29d990d7efc291f7e5b7c55c832e4d6fe0228b",
         ),
     ),
     (
@@ -307,7 +540,6 @@ UNCHANGED = [
         (
             "ef181cdbad43ae53f39b3608c7b5aded0710b19ff3947e8d87e600c5c18388e3",
             "4588b828c29c6e5af31de3bee95acedfa78980be4e89327f8629ba6d93941594",
-            "015b6ea17fb0102bbf02d5460f39ba830ac07f2adff85827a5d92c43045a8e3b",
         ),
     ),
     (
@@ -315,7 +547,6 @@ UNCHANGED = [
         (
             "c7fa29370b0b23af2c14e6a02d3f1594c4fd0b28ab389ac61beda6c21b5255b7",
             "acbb2c569f24b5cc160a8caf533f0699bf931d19a68834e9c76e20432b382809",
-            "d6eedfe8b0f90b0031e6ce4e4069867e704932a3c82ee8248e544b23925cdebc",
         ),
     ),
     (
@@ -323,7 +554,6 @@ UNCHANGED = [
         (
             "a3a675ec4112f66989fddefdc94b6a9f6cba1b06634f6bc600f8ade907a7ea03",
             "13a1551427f53fb07d9a66b1e6e26c996a5d1859467fd6aff7c81a8a0bb276d6",
-            "3db034444b06d0222cafa38ebcea94443b58e10cb6897719c70e6c415f3a5f89",
         ),
     ),
     (
@@ -331,7 +561,6 @@ UNCHANGED = [
         (
             "51444985b42ceab953a6fe46ebd0a9daca22be3559602c38c98a92ddcfaef704",
             "d54d80f54875398dd6dcd4b3d91ec3aaaa404b1a987172bc6c27f9740892673f",
-            "2301a0156bd87025b715a463015256874e666a5fc6dd74e35fed2a16ad98d521",
         ),
     ),
     (
@@ -339,7 +568,6 @@ UNCHANGED = [
         (
             "2658d8d072484eed0b6402a8866b8d704df431cff881495685b33db4c26a77ae",
             "80cc47ec470a1e02bd12c9880208a20314af670f1ceb0793f93639d20dcf4cdb",
-            "ad008242a1fbe2d6dae162b14efe7c2b3b2db2e2b82cedeb261ae8beb02433b0",
         ),
     ),
     (
@@ -347,25 +575,15 @@ UNCHANGED = [
         (
             "59e9557e72c3ca588a73c6fd6b9308e5e0cf3952cdb6d161483ee52ed697ac44",
             "a9fdd31a9256ac7b9a309f218bed6b70f9ec2d8cf5bcfe8fbe233f5723fd9d82",
-            "8d8ac9c7ea4c1448741e05f7953c6566de4dcca78b79a965778a952592d38995",
         ),
     ),
 ]
 
 
-def _hashes(value: object) -> tuple[Any, Any, str]:
-    def tool(p: object, amount: int = 5) -> None: ...
-
-    bound = bound_arguments(tool, (value,), {})
-    return (
-        digests(approval_form(bound, (value,), {}, "tool"), lambda form: {"approval": form}),
-        arguments_digest(bound, (value,), {}),
-        repeat_digest(bound, (value,), {}),
-    )
-
-
 @pytest.mark.parametrize(("value", "stored"), UNCHANGED)
 def test_a_call_that_hides_nothing_keeps_the_hash_0_4_0_stored(value: object, stored: Any) -> None:
-    asked, given, repeat = _hashes(value)
-    assert (asked.now, given.now, repeat) == stored
-    assert asked.before is None and given.before is None
+    def tool(p: object, amount: int = 5) -> None: ...
+
+    asked = tool_call_asked(tool, (value,), {}, "tool", injected=(), secrets=[])
+    seen = look(value, "p")
+    assert (asked["args_hash"], asked["given_hash"]) == stored and not seen.hidden

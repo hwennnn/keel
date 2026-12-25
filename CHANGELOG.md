@@ -8,7 +8,11 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
-- **An approval covers every field of a pydantic argument.** A field with `exclude=True`, a field that a subclass adds to the type an argument declares, and a value that a serializer changes were neither shown to the approver nor part of what the decision was bound to, so a call could run with another value there than the one that was approved. The approver now sees a subclass's fields, and is told by name of each value that is hidden. A changed one raises `ApprovedForOtherArguments`, and on a replay `StepMismatch`, as for any other argument. This concerns you if a tool with `approval=`, or a `durable_tool` that is replayed, takes such a model. All other calls keep the hash they have. A call that finished on an earlier version replays as before. An approval of such a call that was asked by an earlier version, also one already given for a call that has not finished, is asked again once. An excluded field with no exact form, such as a client object, is now refused in an approval with a `TypeError` that names it.
+- **An approval covers every field of a pydantic argument.** A field with `exclude=True`, a field that a subclass adds, a value that a serializer changes and the class of a value in a `Union` or `Any` field were neither shown to the approver nor covered by the decision. A call could run with another value there than the one that was approved. The approver now reads the name of each such field, not its value, and a changed one raises `ApprovedForOtherArguments`. This concerns you if a tool with an approval, or `wait_for_approval(shows=)`, takes such a model. Four things to know:
+  - A hidden field that is new on each start, such as a `default_factory` id or a token rotated while the run waits, is now refused. Pass a fixed value, or leave the field out of the tool's arguments.
+  - An approval of such a call that an earlier version asked, also one that was given but not used yet, is asked again once. One that was asked here is refused if you go back to 0.4.0.
+  - An excluded field that holds a client object is refused with a `TypeError` that names it.
+  - All other calls keep the hash they have, and finished calls replay as before.
 
 ## 0.4.0 - 2026-12-25
 

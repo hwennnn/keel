@@ -39,16 +39,17 @@ from keel.errors import ApprovedForOtherArguments as ApprovedForOtherArguments
 from keel.ops.actions import append_action
 from keel.runtime.arguments import (
     Bound,
+    NotCanonical,
     approval_form,
     arguments_digest,
     bound_arguments,
     canonical,
-    cover,
     digest,
-    digests,
     filled,
+    no_exact_form,
 )
 from keel.runtime.control import fence_done_run
+from keel.runtime.covered import Look, bytes_text, look, seal, whole
 from keel.runtime.credentials import exact_secrets, scope_secrets, scrub, scrub_result, store_text
 from keel.runtime.keys import (
     RESERVED_STEP_NAMES,
@@ -190,6 +191,7 @@ def shown_arguments(
     args: ToolArgs,
     kwargs: Mapping[str, Any],
     form: Mapping[str, Any],
+    looks: Mapping[str, Look],
     *,
     secrets: list[str],
     cut: list[str],
@@ -206,8 +208,8 @@ def shown_arguments(
       empty. Any other default (a text, a list, an object) can hold a credential the code
       was written with, so it is kept as ``[default]``, with no digest that could confirm a
       guessed value. The approval's hash still covers it;
-    - a value its own type hides (a pydantic field with ``exclude=True``) is kept as
-      ``HIDDEN`` under its name (``cover``). The approval's hash covers it too;
+    - a value its own type leaves out or changes is named and not kept (``looks``, see
+      ``keel.runtime.covered``). The approval's hash still covers it;
     - bytes are kept as their text when they are UTF-8, and as ``[N bytes]`` otherwise;
     - every text loses exact known secrets only (``store_text``);
     - a text longer than the store keeps is kept as a marked object and named in ``cut``
@@ -227,7 +229,10 @@ def shown_arguments(
         if name in filled_in and not _shown_default(form[name]):
             shown[name] = "[default]"
         else:
-            exact = cover(_bytes_as_text(value), strict=False, where=name).form
+            seen = looks[name]
+            exact = canonical(_bytes_as_text(value), strict=False, where=name)
+            if seen.found or seen.partly:
+                exact = seen.shown
             shown[name] = shown_value(exact, secrets, name, cut)
     return shown
 
@@ -240,12 +245,8 @@ def _bytes_as_text(value: Any, depth: int = 0) -> Any:
 
     if depth > 64:
         return value
-    if isinstance(value, bytes | bytearray | memoryview):
-        raw = bytes(value)
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return f"[{len(raw)} bytes]"
+    if (text := bytes_text(value)) is not None:
+        return text
     if isinstance(value, Mapping):
         return {key: _bytes_as_text(item, depth + 1) for key, item in value.items()}
     if isinstance(value, list):
@@ -283,33 +284,49 @@ def tool_call_asked(
     caller passed (``check_asked_arguments``). ``reads`` is what a tool step reads besides its
     arguments (``prior``, ``input``): it is part of what the tool runs with, so the hash covers
     it and the request shows it under ``reads``. ``cut`` names each value too long to show
-    whole (``shown_value``), and is absent when there is none. ``given_hash_before``
-    is the ``given_hash`` 0.4.0 and earlier stored for this call, when it is another one. It is
-    only compared, never stored (``ask_approval``).
+    whole (``shown_value``), and is absent when there is none.
+
+    When a value's type hides something (``look``), both hashes cover all of it (``seal``).
+    ``hidden`` then names those values, and ``given_hash_before`` is the ``given_hash`` of 0.4.0
+    and earlier: ``ask_approval`` compares them and stores neither.
     """
 
     bound = bound_arguments(fn, args, kwargs, injected=injected)
-    found = approval_form(bound, args, kwargs, tool)
-    form = found.form
-    hashed = digests(found, lambda form: {"approval": form})
+    form = approval_form(bound, args, kwargs, tool)
+    named = {"args": list(args), **kwargs} if bound is None else bound.named
+    filled_in = frozenset() if bound is None else bound.filled
+    looks = {name: _looked(named[name], name, tool, name not in filled_in) for name in form}
+    found = {name: whole(named[name], name) for name, seen in looks.items() if seen.found}
+    call: dict[str, Any] = {"approval": form}
     asked: dict[str, Any] = {"tool": tool}
     if step:
         asked["step"] = step
     cut: list[str] = []
     asked["arguments"] = scrub_result(
-        shown_arguments(bound, args, kwargs, form, secrets=secrets, cut=cut), secrets
+        shown_arguments(bound, args, kwargs, form, looks, secrets=secrets, cut=cut), secrets
     )
     if reads:
-        read = canonical(reads, strict=False)
-        hashed = digests(found, lambda form: {"approval": form, "reads": read})
-        asked["reads"] = scrub_result(shown_value(read, secrets, "reads", cut), secrets)
+        call["reads"] = canonical(reads, strict=False)
+        asked["reads"] = scrub_result(shown_value(call["reads"], secrets, "reads", cut), secrets)
     if cut:
         asked["cut"] = cut
-    given = arguments_digest(bound, args, kwargs)
-    asked["args_hash"], asked["given_hash"] = hashed.now, given.now
-    if given.before is not None:
-        asked["given_hash_before"] = given.before
+    asked["args_hash"] = seal({**call, "whole": found}) if found else digest(call)
+    asked["given_hash"] = given = arguments_digest(bound, args, kwargs)
+    given_found = {name: value for name, value in found.items() if name not in filled_in}
+    if given_found:
+        asked["given_hash"] = seal({"given": given, "whole": given_found})
+        asked["given_hash_before"] = given
+        asked["hidden"] = [name for seen in looks.values() for name in seen.hidden]
     return asked
+
+
+def _looked(value: object, name: str, tool: str, given: bool) -> Look:
+    try:
+        return look(value, name, refuse=given)
+    except NotCanonical as exc:
+        if given:
+            raise no_exact_form(exc, tool) from None
+        return Look()  # a default nested too deep: covered as far as its plain form goes
 
 
 def ask_approval(
@@ -329,10 +346,15 @@ def ask_approval(
 
     if asked is not None:
         asked = dict(asked)
-        before = asked.pop("given_hash_before", None)
-        given = asked.get("given_hash")
+        before, hidden = asked.pop("given_hash_before", None), asked.pop("hidden", ())
         check_asked_arguments(
-            db, run_id, label, asked["args_hash"], given=given, given_before=before
+            db,
+            run_id,
+            label,
+            asked["args_hash"],
+            given=asked.get("given_hash"),
+            given_before=before,
+            hidden=(asked.get("arguments"), hidden),
         )
     _outcome, payload, _replayed = step_wait(
         db, run_id, label, timeout=timeout, on_timeout="stop", approval=True, call=asked
@@ -348,14 +370,15 @@ def check_asked_arguments(
     *,
     given: str | None = None,
     given_before: str | None = None,
+    hidden: tuple[object, Sequence[str]] = (None, ()),
 ) -> None:
     """Check that approval ``name``, if it was asked already, was asked for this call.
 
     ``digest`` covers everything the call runs with: the arguments with their defaults, and
     for a tool step the earlier steps' outputs it reads. ``given`` covers only the arguments
-    the caller passed, and ``given_before`` is the hash 0.4.0 and earlier stored for them, when
-    the arguments hide something that hash left out (``cover``). An approval not asked yet is
-    not checked.
+    the caller passed, and ``given_before`` is the hash 0.4.0 and earlier stored for them when
+    they hide something. ``hidden`` is what the request shows of them and the names of what it
+    hides. An approval not asked yet is not checked.
 
     When the stored hash is another one:
 
@@ -375,7 +398,9 @@ def check_asked_arguments(
     asked_given = saved.get("given_hash") if saved is not None else None
     known = (given, given_before)
     if isinstance(asked_given, str) and given is not None and asked_given not in known:
-        raise ApprovedForOtherArguments(run_id, name)
+        shown, names = hidden
+        same = (saved or {}).get("call", {}).get("arguments") == shown
+        raise ApprovedForOtherArguments(run_id, name, names if same else ())
     ask_again(db, run_id, name, stored, "the call changed since it was asked")
 
 
@@ -483,7 +508,6 @@ def shows_call(shows: object, tenant: str, where: str) -> dict[str, Any]:
     before anything is stored.
     """
 
-    from keel.runtime.arguments import NotCanonical
     from keel.runtime.credentials import known_secrets
 
     if not isinstance(shows, Mapping) or not all(isinstance(key, str) for key in shows):
@@ -492,7 +516,8 @@ def shows_call(shows: object, tenant: str, where: str) -> dict[str, Any]:
             f"{{'amount': 900, 'to': 'sam@example.com'}}, not {type(shows).__name__}"
         )
     try:
-        found = cover(dict(shows), strict=True, where="shows")
+        form = canonical(dict(shows), strict=True, where="shows")
+        seen = look(dict(shows), "shows")
     except NotCanonical as exc:
         raise TypeError(
             f"{where} must hold JSON values (text, numbers, true, false, null, lists and "
@@ -501,8 +526,13 @@ def shows_call(shows: object, tenant: str, where: str) -> dict[str, Any]:
     secrets = list(known_secrets(tenant)) if tenant.strip() else []
     cut: list[str] = []
     call = {
-        "shows": scrub_result(shown_value(found.form, secrets, "shows", cut), secrets),
-        "args_hash": digests(found, lambda form: {"shows": form}).now,
+        "shows": scrub_result(
+            shown_value(seen.shown if seen.found or seen.partly else form, secrets, "shows", cut),
+            secrets,
+        ),
+        "args_hash": seal({"shows": form, "whole": whole(dict(shows), "shows")})
+        if seen.found
+        else digest({"shows": form}),
     }
     if cut:
         call["cut"] = cut

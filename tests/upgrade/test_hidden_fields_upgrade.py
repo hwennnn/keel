@@ -8,7 +8,7 @@ import pytest
 from tests.upgrade.test_store_upgrade import CHECKOUT, Keel, _needs_pypi
 from tests.upgrade.test_store_upgrade import released as released
 
-from keel.runtime.arguments import HIDDEN
+from keel.runtime.covered import HIDDEN
 
 _SCRIPT = Path(__file__).with_name("hidden_fields.py")
 _SHOWN_BEFORE = {"pay": {"to": "bob"}}
@@ -39,7 +39,8 @@ def test_what_an_older_version_finished_replays_and_what_it_only_asked_is_asked_
             assert _does(old, "approve", store)["order"]["fields"] == _SHOWN_BEFORE
         assert _does(CHECKOUT, "ask", store) == "RunSuspended"
         fields = _does(CHECKOUT, "approve", store)["order"]["fields"]
-        assert fields["pay"]["fields"] == {"to": "bob", "amount": 1} and fields["pin"] == HIDDEN
+        assert fields["pay"]["fields"] == {"to": "bob", "amount": HIDDEN}
+        assert fields["pin"] == HIDDEN
         assert _does(CHECKOUT, "ask", store, 9999) == "ApprovedForOtherArguments"
         assert _does(CHECKOUT, "ask", store) == [1]
 

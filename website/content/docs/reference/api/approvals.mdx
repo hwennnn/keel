@@ -78,7 +78,7 @@ has passed, or a different decision is already stored.
 
 ```python
 from keel import ApprovedForOtherArguments
-class ApprovedForOtherArguments(run_id: str, name: str)
+class ApprovedForOtherArguments(run_id: str, name: str, hidden: Sequence[str] = ())
 ```
 
 A tool call reached an approval that was asked for the same call with other arguments.
@@ -88,7 +88,8 @@ so this call was not run and nothing was reserved. The arguments the caller pass
 between starts: they were read fresh (the time, a database, a list fetched again) instead
 of from a stored step, or new code was deployed while the run waited. A call that differs
 only in a default, or in the earlier steps' outputs a tool step reads, is asked again
-instead (`check_asked_arguments`).
+instead (`check_asked_arguments`). `hidden` names the values the approver was told of
+and not shown, when only one of those can have changed.
 
 ### `DecisionRecord`
 
