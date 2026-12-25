@@ -520,7 +520,7 @@ def test_a_postgres_write_waits_out_a_server_that_is_restarting(
     del log[:]
     conn.execute("BEGIN IMMEDIATE")
     assert conn._open is True and len(sessions) == 2
-    assert "BEGIN;" in log
+    assert "BEGIN" in log
 
 
 def test_a_postgres_server_gone_past_the_wait_raises_one_keel_error(
