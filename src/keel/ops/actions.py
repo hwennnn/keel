@@ -499,7 +499,7 @@ def _retire_charge(conn: Conn, run: str, name: str) -> None:
     key = f"{run}:{name}"
     live = f"{key}:live:"
     tools = f"{key}:tool:"
-    # A model client bills each call of the step under ``<key>:live:<n>``, and a priced
+    # A model client bills each call of the step under ``<key>:live:...``, and a priced
     # ``durable_tool`` the step's function called under ``<key>:tool:<name>:<n>``.
     conn.execute(
         "UPDATE spend SET step_key = step_key || '#retried-' || id "

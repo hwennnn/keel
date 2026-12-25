@@ -32,7 +32,14 @@ from tests.left_by_0_1 import outcome_alone, store_reply
 from tests.race import Worker
 from tests.run_cases import _REFUSED, _expire_lease, _fence_owner, _priced, _process_spend
 from tests.serve_support import _call, _get, _post, _start
-from tests.support import empty_store, expire_spend, request_of, store_case, wait_until
+from tests.support import (
+    empty_store,
+    expire_spend,
+    request_of,
+    store_case,
+    wait_until,
+    without_hash,
+)
 
 import keel
 import keel.testing
@@ -742,13 +749,15 @@ def _count_rows(store: str, run_id: str = "run-a") -> tuple[float, int]:
 
 
 def _settled_keys(store: str, run_id: str = "run-a") -> list[str]:
-    return [row.step_key for row in _spend(store, run_id)[0] if row.status == "settled"]
+    return [
+        without_hash(row.step_key) for row in _spend(store, run_id)[0] if row.status == "settled"
+    ]
 
 
 def _assert_one_charge(store: str, step_key: str, *, late: bool) -> None:
     rows, total = _spend(store)
     counted = [row for row in rows if row.status in {"reserved", "settled"}]
-    assert [(row.status, row.step_key, row.late_billed) for row in counted] == [
+    assert [(row.status, without_hash(row.step_key), row.late_billed) for row in counted] == [
         ("settled", step_key, late)
     ]
     assert counted[0].cost_usd == pytest.approx(0.40)
@@ -1107,7 +1116,7 @@ def test_a_worker_beaten_to_a_step_reserves_nothing(
     real = SpendLedger.reserve_within
 
     def beaten(self: SpendLedger, **charge: Any) -> int:
-        if charge["step_key"] != key:
+        if without_hash(charge["step_key"]) != key:
             return real(self, **charge)
         monkeypatch.setattr(SpendLedger, "reserve_within", real)
         if live:
@@ -1127,9 +1136,9 @@ def test_a_worker_beaten_to_a_step_reserves_nothing(
     assert script.n + calls["n"] == 1
     rows, _total = _spend(fresh_store)
     # A live call's step holds nothing of its own, so only the call's row has a cost.
-    assert [(row.step_key, row.status, row.cost_usd) for row in rows if row.cost_usd] == [
-        (key, "settled", 0.40)
-    ]
+    assert [
+        (without_hash(row.step_key), row.status, row.cost_usd) for row in rows if row.cost_usd
+    ] == [(key, "settled", 0.40)]
 
 
 def test_two_resumes_after_expiry_run_once(fresh_store: str) -> None:

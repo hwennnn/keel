@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -221,3 +222,10 @@ def reserve_hold(
         owner_token=owner_token,
         lease_seconds=lease_seconds,
     )
+
+
+def without_hash(key: object) -> str:
+    """A live call's key ``{step}:live:{hash}:{n}`` as ``{step}:live:{n}``: the hash is of what
+    the call asked. Any other key as it is."""
+
+    return re.sub(r":live:[0-9a-f]{12}:", ":live:", str(key))
