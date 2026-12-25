@@ -266,7 +266,7 @@ def _contexts(name: str, value: str) -> dict[str, Any]:
 
 
 # The contexts where the key is glued to other text: no token edge stands before it, so the
-# approval view (``known_tokens``) shows it, and broad masking hides it.
+# approval view (``token_spans``) shows it, and broad masking hides it.
 GLUED = {"a percent-escape", "a percent-escaped =", "a colour code"}
 
 

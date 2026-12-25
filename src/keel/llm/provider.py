@@ -49,16 +49,6 @@ def network_allowed(env: Mapping[str, str] | None = None) -> bool:
     return source.get(_ALLOW) == "1"
 
 
-def ensure_network_allowed(env: Mapping[str, str] | None = None) -> None:
-    """Raise ``NetworkDisabled`` unless the process opted in to real model calls."""
-
-    if not network_allowed(env):
-        raise NetworkDisabled(
-            f"Refusing to call a model provider. Set {_ALLOW}=1 to allow it. "
-            "Tests and the default worker leave this unset."
-        )
-
-
 # Each call closes its connection. A model step runs in an event loop of its own, and a
 # connection an earlier loop opened fails in the next one, or has the request sent again.
 _ONE_CALL = {"Connection": "close"}

@@ -43,8 +43,6 @@ def system_id(value: object) -> str:
 
 
 def _allow_names(value: object) -> frozenset[tuple[str, str]]:
-    if value is None:
-        return frozenset()
     if isinstance(value, str):
         names = [part.strip() for part in value.split(",") if part.strip()]
     elif isinstance(value, (set, frozenset, list, tuple)):

@@ -495,10 +495,6 @@ def _spend_cap(state: ToolRun, own: float | None = None) -> float:
     return cap
 
 
-def settled(ledger: SpendLedger, run_id: str, key: str) -> bool:
-    return ledger.step_charged(run_id, key)
-
-
 def _paid_on_time(ledger: SpendLedger, run_id: str, key: str) -> bool:
     return any(
         row.step_key == key
@@ -511,18 +507,6 @@ def _paid_on_time(ledger: SpendLedger, run_id: str, key: str) -> bool:
 
 def release_tool(bill: Bill | None) -> None:
     if bill is None or bill.row_id is None or bill.closed or bill.forked():
-        return
-    if bill.hold:
-        release_hold(bill)
-        return
-    try:
-        bill.ledger.release(bill.row_id, owner_token=bill.token)
-    except HoldLost:
-        return
-
-
-def release_hold(bill: Bill | None) -> None:
-    if bill is None or bill.row_id is None or bill.forked():
         return
     try:
         bill.ledger.release(bill.row_id, owner_token=bill.token)
@@ -702,7 +686,7 @@ def bill_outrun(bill: Bill, saved: Stored, actual: float) -> None:
     """
 
     if bill.hold:
-        release_hold(bill)
+        release_tool(bill)
         return
     if bill.row_id is None or bill.forked():
         return

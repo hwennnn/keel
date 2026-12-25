@@ -60,7 +60,6 @@ from keel.runtime.permissions import (
     resolve_tenant_cap,
     system_id,
 )
-from keel.runtime.status import run_status
 from keel.runtime.steps import Replay, Start, abandoned_run, run_span, run_steps
 from keel.runtime.tool_step import Retry
 from keel.runtime.waits import check_wait_step
@@ -454,15 +453,10 @@ def _capped_client(model: ModelClient, inp: StepInput) -> str:
 
 
 def _charged(step: LiveStep) -> float:
-    """The run's reserved plus settled spend, read on the step's ledger when it has one.
+    """The run's reserved plus settled spend, read on the step's ledger."""
 
-    ``run_status`` reads the same figure (it matches ``SpendLedger.total``) but opens a store.
-    """
-
-    if step.ledger is not None:
-        return step.ledger.total(step.run_id)
-    status = run_status(step.store, step.run_id, schema=step.schema)
-    return status.charged_usd
+    assert step.ledger is not None  # A ``run()`` model step always passes one.
+    return step.ledger.total(step.run_id)
 
 
 def _smaller(cap: float | None, other: float | None) -> float | None:
