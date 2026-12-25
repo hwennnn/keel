@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from functools import wraps
 from typing import ParamSpec, TypeVar
 
-from keel.errors import StoreUnavailable
+from keel.errors import KeelError, StoreUnavailable
 from keel.store.renewal import lock_busy, lock_deadline, lock_wait_until
 
 _T = TypeVar("_T")
@@ -58,7 +58,7 @@ def busy_wait_ms(longest: int) -> int:
     return min(longest, max(1000, int(store_wait() * 1000)))
 
 
-class CallersTransaction(RuntimeError):
+class CallersTransaction(KeelError, RuntimeError):
     """A write was refused: the connection the caller gave Keel is inside a transaction of
     theirs, which Keel's own ``COMMIT`` would end."""
 
