@@ -16,8 +16,7 @@ from typing import Any, NamedTuple, Required, TypedDict, cast
 from keel._checks import as_utc, json_or_raw
 from keel._money import usd
 from keel._printed import one_line, one_line_each
-from keel.api import OperatorState, Stored
-from keel.errors import UnknownRun
+from keel.api import OperatorState, SpendMeasure, Stored
 from keel.ops.actions import APPROVAL_KEPT, RETRY_STARTED
 from keel.ops.approval import ASKED_AGAIN, is_decision
 from keel.ops.readmodel import (
@@ -35,12 +34,11 @@ from keel.runtime.control import (
     RUN_REOPENED,
     START_REFUSED,
     WRAPPED_CAP,
+    TaskView,
     stopped_by_cap,
     stopped_by_limit,
-    stored_task,
     task_view,
     unknown_run,
-    view_run,
 )
 from keel.runtime.keys import charged_name, check_run_id, is_tool_call, wait_name
 from keel.runtime.loop_tries import (
@@ -50,9 +48,9 @@ from keel.runtime.loop_tries import (
     outside_call,
     own_charge,
 )
-from keel.runtime.queue import queued_in
+from keel.runtime.queue import Job, queued_in
 from keel.runtime.secret_names import mask_secrets
-from keel.runtime.status import RunTotals, child_runs_words, read_run, run_totals
+from keel.runtime.status import RunTotals, child_runs_words, run_spend
 from keel.runtime.task_steps import spend_owner
 from keel.runtime.waits import request_id
 from keel.spend.ledger import ESTIMATE_TAIL, HOLD_PROVIDER
@@ -256,13 +254,21 @@ def run_report(
     # One moment: a retry that drops a step, or a try recorded meanwhile, would otherwise
     # leave the spans, the stored rows, the tries and the spend from different moments.
     with open_readonly(store, schema=schema) as reader:
-        spans, rows, events, held, paid, outcome, money, totals, refusal = reader.at_one_moment(
-            lambda: _read(reader, run)
-        )
-        paused = view_run(reader, run).paused
-        status, failed, _ready = outcome
-        if status is None:
+        read = reader.at_one_moment(lambda: _read(reader, run))
+        if read.outcome.status is None:
             raise unknown_run(reader, run)
+    # Every secret is masked before anything shows it, by name whatever its shape and by
+    # pattern in every text (``mask_secrets``), the whole report at once: a tool's output is
+    # stored as it returned it, and a pause reason or a refusal is free text.
+    shown: RunReport = mask_secrets(_report(run, read, read.outcome.status))
+    return shown
+
+
+def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
+    """The report of a run that started, from the rows ``read``. Nothing in it is masked."""
+
+    spans, rows, events, held, paid, outcome, money, _spent, totals, refusal = read
+    _status, failed, _ready, paused = outcome
     reserved, _settled, cap = money
     prefix = run + ":"
     # From the rows the tries are charged from, so the tries add up to the total.
@@ -271,7 +277,7 @@ def run_report(
     stored = {str(row["key"])[len(prefix) :]: row for row in rows}
     # Task order, from the step list the run stored. A step the list does not name (a
     # wrapped loop's, or one a later start removed) follows, by when it was reached.
-    task = task_view(json_or_raw(stored["task"]["result"]) if "task" in stored else None)
+    task = _task(run, read)
     order = task["steps"]
     steps: dict[str, ReportStep] = {}
     for span in spans:
@@ -408,7 +414,7 @@ def run_report(
         # Every step has a status: one with no outcome yet has started, and no more is known.
         step.setdefault("status", "started")
     ordered = _in_order(steps.values(), place)
-    report: RunReport = {
+    return {
         "run_id": run,
         "status": status,
         "input": task["input"],
@@ -439,11 +445,6 @@ def run_report(
         "stopped_by_provider_cap": stopped_by_provider_cap(failed),
         "stopped_by_limit": stopped_by_limit(failed),
     }
-    # Every secret is masked before anything shows it, by name whatever its shape and by
-    # pattern in every text (``mask_secrets``), the whole report at once: a tool's output is
-    # stored as it returned it, and a pause reason or a refusal is free text.
-    shown: RunReport = mask_secrets(report)
-    return shown
 
 
 class RunView(TypedDict):
@@ -504,45 +505,45 @@ def run_view(
     ``run_report`` does.
     """
 
-    try:
-        report = run_report(store, run_id, schema=schema)
-    except UnknownRun:
-        with open_readonly(store, schema=schema) as reader:
-            jobs = [job for job in queued_in(reader) if job.run_id == run_id.strip()]
-        if jobs:
-            job = jobs[0]
-            # Masked as every other view is: the input is the caller's, as it was posted.
-            accepted: RunView = mask_secrets(
-                _queued_view(job.run_id, job.task, job.tenant, job.payload, held)
-            )
-            return accepted
-        # No job now: a worker may have started the run between the two reads. It drops the
-        # job only once the run is on record, so a second read finds it. A run nobody holds
-        # raises ``UnknownRun`` again.
-        report = run_report(store, run_id, schema=schema)
-    run = report["run_id"]
-    status, _marks = read_run(store, run, schema=schema)
-    waiting = report["status"] == "waiting"
+    run = check_run_id(run_id)
+
+    def look() -> tuple[_Read, list[Job], tuple[Stored | None, Stored | None]]:
+        read = _read(reader, run)
+        waits: tuple[Stored | None, Stored | None] = (None, None)
+        if read.outcome.status == "waiting":
+            waits = waiting_on(reader, run, "waiting"), pending_wait(reader, run)
+        return read, [job for job in queued_in(reader) if job.run_id == run], waits
+
+    # One moment, as in ``run_report``. A worker drops a run's job only once the run is on
+    # record, so a run it starts now is in the one or the other.
     with open_readonly(store, schema=schema) as reader:
-        on = waiting_on(reader, run) if waiting else None
-        wait = pending_wait(reader, run) if waiting else None
-        queued = any(job.run_id == run for job in queued_in(reader))
-        tenant = stored_task(reader, run)["tenant"]
-    word: str = report["status"]
-    if queued and not held and word not in ("running", "cancelled", "denied"):
+        read, jobs, (on, wait) = reader.at_one_moment(look)
+        status = read.outcome.status
+        if status is None and not jobs:
+            raise unknown_run(reader, run)
+    if status is None:
+        job = jobs[0]
+        # Masked as every other view is: the input is the caller's, as it was posted.
+        accepted: RunView = mask_secrets(
+            _queued_view(job.run_id, job.task, job.tenant, job.payload, held)
+        )
+        return accepted
+    report = _report(run, read, status)
+    word: str = status
+    if jobs and not held and word not in ("running", "cancelled", "denied"):
         word = "queued"
     spend = report["spend"]
     view: RunView = {
         "run_id": run,
         "task": report["task"],
-        "tenant": tenant,
+        "tenant": _task(run, read)["tenant"],
         "status": word,
-        "ready": status.ready,
+        "ready": read.outcome.ready,
         "paused": report["paused"],
         "stopped_by_cap": report["stopped_by_cap"],
         "stopped_by_limit": report["stopped_by_limit"],
-        "settled": status.settled,
-        "charged_usd": status.charged_usd,
+        "settled": read.spent.settled,
+        "charged_usd": read.spent.charged_usd,
         "reserved_usd": spend["reserved_usd"],
         "settled_usd": spend["settled_usd"],
         "spend_cap": spend["spend_cap"],
@@ -561,8 +562,8 @@ def run_view(
         ],
         "steps": report["steps"],
     }
-    # The report is masked already. What waits for a decision is the approver's view, which
-    # ``mask_secrets`` leaves as it is; the stored wait row's name and key are masked here.
+    # Masked at once, as ``run_report`` is. What waits for a decision is the approver's view,
+    # which ``mask_secrets`` leaves as it is.
     shown: RunView = mask_secrets(view)
     return shown
 
@@ -1292,14 +1293,22 @@ class _Read(NamedTuple):
     paid: list[Row]
     outcome: Outcome
     money: RunMoney
+    # What ``run_status`` counts, and the totals from the same rows.
+    spent: SpendMeasure
     totals: RunTotals
     refusal: dict[str, str] | None
+
+
+def _task(run: str, read: _Read) -> TaskView:
+    key = f"{run}:task"
+    return task_view(json_or_raw(next((r["result"] for r in read.rows if r["key"] == key), None)))
 
 
 def _read(reader: ReadStore, run: str) -> _Read:
     """Every row the report is built from; nothing here but the reads."""
 
     prefix = run + ":"
+    spent, totals = run_spend(reader, run)
     return _Read(
         spans=_rows(
             reader,
@@ -1338,6 +1347,7 @@ def _read(reader: ReadStore, run: str) -> _Read:
         ),
         outcome=run_outcome(reader, run),
         money=run_money(reader, run),
-        totals=run_totals(reader, run),
+        spent=spent,
+        totals=totals,
         refusal=last_refusal(reader, run),
     )

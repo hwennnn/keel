@@ -18,7 +18,7 @@ from keel.ops.pause import pause_run
 from keel.ops.readmodel import all_run_ids, run_money, run_outcome, waiting_on_listed
 from keel.ops.tick import ready_runs
 from keel.runtime.control import stored_task, view_run
-from keel.runtime.status import run_totals
+from keel.runtime.status import run_spend
 from keel.store.db import Store
 from keel.store.readonly import open_readonly
 from keel.store.types import Conn
@@ -184,7 +184,7 @@ def test_a_line_read_with_others_is_the_line_read_alone(
                 task["input"],
             )
             assert (line.reserved_usd, line.settled_usd, line.spend_cap) == money
-            assert line.totals == run_totals(reader, run_id)
+            assert line.totals == run_spend(reader, run_id)[1]
             assert line.waiting_on == waiting_on_listed(reader, run_id)
             assert line.paused == view_run(reader, run_id).paused
         found = {line.run_id: line for line in lines}

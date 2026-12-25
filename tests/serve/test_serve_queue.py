@@ -1780,32 +1780,35 @@ def test_tick_leaves_a_queued_run_it_has_no_task_for_and_stores_why_one_was_refu
     assert view["failed"]["error"] == "PolicyError"
 
 
-def test_a_run_a_worker_starts_between_the_two_reads_of_a_view_is_still_found(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_run_a_worker_starts_while_it_is_viewed_is_still_found(
+    layout: tuple[str, str | None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import keel.ops.report as report
 
-    store = str(tmp_path / "queue.sqlite")
-    assert enqueue(store, task="note", run_id="q1", data={}, limit=8) == "accepted"
-    read, reads = report.run_report, []
+    store, schema = layout
+    said = enqueue(store, task="note", run_id="q1", data={}, schema=schema, limit=8)
+    assert said == "accepted"
+    look, looks = report.queued_in, []
 
-    def worker_starts_after_the_first_read(*args: Any, **kwargs: Any) -> Any:
-        reads.append(args)
-        if len(reads) == 1:
+    def worker_starts_before_the_queue_is_read(reader: Any) -> Any:
+        looks.append(reader)
+        if len(looks) == 1:
             # The view found no run; before it looks for the job, a worker runs it and
             # drops the job.
             with fake_clock() as clock:
                 clock.advance(minutes=2)
-                (ticked,) = tick(all_tasks(), store)
-            assert ticked.outcome == "done" and job_view(store, "q1") is None
-            raise UnknownRun("q1")
-        return read(*args, **kwargs)
+                (ticked,) = tick(all_tasks(), store, schema=schema)
+            assert ticked.outcome == "done" and job_view(store, "q1", schema=schema) is None
+        return look(reader)
 
-    monkeypatch.setattr(report, "run_report", worker_starts_after_the_first_read)
-    assert run_view(store, "q1")["status"] == "done"
+    monkeypatch.setattr(report, "queued_in", worker_starts_before_the_queue_is_read)
+    # Postgres shows the moment the view began, SQLite reads it all again.
+    first = run_view(store, "q1", schema=schema)["status"]
+    assert first == ("queued" if store.startswith("postgresql") else "done")
+    assert run_view(store, "q1", schema=schema)["status"] == "done"
     # A run with no job and no record is still unknown.
     with pytest.raises(UnknownRun):
-        run_view(store, "nobody")
+        run_view(store, "nobody", schema=schema)
 
 
 def test_a_server_without_the_queue_reads_a_queued_run_as_queued(tmp_path: Path) -> None:

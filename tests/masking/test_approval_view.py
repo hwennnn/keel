@@ -145,6 +145,7 @@ REACH = {
     "ops/cli.py:_show": "keel runs show RUN",
     # One body for both: run_view masks broadly and keeps the approver's view of the request.
     "ops/report.py:run_view": "keel runs show RUN --json",
+    "ops/report.py:run_view.look": "keel runs show RUN --json",
     "ops/cli.py:_parser": "dispatch",
     "ops/cli.py:main": "dispatch",
     "serve/handler.py:Handler._status": "GET /runs/<id>",
