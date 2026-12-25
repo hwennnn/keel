@@ -34,7 +34,7 @@ from keel.errors import ReplayMissing, UnknownRun, UnknownStep
 from keel.llm.fake import FakeLLM
 from keel.llm.types import Completion, CompletionRequest
 from keel.ops.actions import open_existing
-from keel.ops.overview import run_lines
+from keel.ops.overview import brief_lines
 from keel.ops.report import run_report
 from keel.policy import Policy
 from keel.runtime.control import (
@@ -204,7 +204,7 @@ def list_runs(
     name = either(name, task, "name", "task")
     with open_readonly(store, schema=schema) as reader:
         marked = latest_labels(reader)
-        lines = run_lines(reader)
+        lines = brief_lines(reader)
     rows: list[RunRow] = []
     for line in lines:
         given = [_shown_label(item) for item in marked.get(line.run_id, {}).values()]

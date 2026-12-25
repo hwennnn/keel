@@ -46,7 +46,7 @@ from keel.ops.approval_view import masked_note
 from keel.ops.health import check_health
 from keel.ops.holds import release_stuck_hold, void_billed_charge
 from keel.ops.learning import label, latest_labels
-from keel.ops.overview import RunLine, run_lines
+from keel.ops.overview import RunLine, brief_lines, detail, run_lines
 from keel.ops.pause import pause_run, resume_run
 from keel.ops.prune import PRUNABLE, parse_duration, prune_runs
 from keel.ops.report import RunView, render_report, run_report, run_view
@@ -553,31 +553,32 @@ def _list(args: argparse.Namespace) -> Reply:
         raise _Fail("limit must be zero or more", 2)
     with open_readonly(args.store, schema=args.schema) as reader:
         marked = latest_labels(reader) if args.label is not None else {}
-        lines = run_lines(reader)
-    matched = []
-    for line in lines:
-        if not line.status:
-            continue
-        if args.status == "paused":
-            if not line.paused:
-                continue
-        elif args.status and line.status != args.status:
-            continue
-        if args.tenant is not None and line.tenant != args.tenant:
-            continue
-        if args.task is not None and line.task != args.task:
-            continue
-        given = marked.get(line.run_id, {}).values()
-        if args.label is not None and all(item["verdict"] != args.label for item in given):
-            continue
-        if args.stopped_by_cap and not line.stopped_by_cap:
-            continue
-        matched.append(_listed(line))
-    total = len(matched)
-    omitted = 0
-    if args.limit is not None and total > args.limit:
-        omitted = total - args.limit
-        matched = matched[: args.limit]
+
+        def asked_for(line: RunLine) -> bool:
+            if not line.status:
+                return False
+            if args.status == "paused":
+                if not line.paused:
+                    return False
+            elif args.status and line.status != args.status:
+                return False
+            if args.tenant is not None and line.tenant != args.tenant:
+                return False
+            if args.task is not None and line.task != args.task:
+                return False
+            given = marked.get(line.run_id, {}).values()
+            if args.label is not None and all(item["verdict"] != args.label for item in given):
+                return False
+            return line.stopped_by_cap or not args.stopped_by_cap
+
+        # Every run is read in a few statements, and in full only the ones to print. A run that
+        # moved on in between is asked again. With nothing to leave out, all are read in full.
+        picks = (args.status, args.tenant, args.task, args.label, args.limit)
+        some = args.stopped_by_cap or any(pick is not None for pick in picks)
+        lines = [line for line in (brief_lines if some else run_lines)(reader) if asked_for(line)]
+        shown = lines if args.limit is None else lines[: args.limit]
+        matched = [_listed(line) for line in detail(reader, shown) if asked_for(line)]
+    total, omitted = len(lines), len(lines) - len(shown)
     # Masked broadly (``mask_secrets``): a pause reason is free text.
     matched = mask_secrets(matched)
     out = []

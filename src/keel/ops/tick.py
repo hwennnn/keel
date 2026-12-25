@@ -14,9 +14,9 @@ from typing import Any
 
 from keel.api import RunResult
 from keel.errors import BudgetExceeded, Fenced, HoldLost, LeaseHeld
+from keel.ops.all_views import all_views
 from keel.ops.health import record_tick
 from keel.ops.pause import is_paused
-from keel.ops.readmodel import all_run_ids
 from keel.runtime.cap_gate import probing
 from keel.runtime.control import (
     HOST_TEMPORAL,
@@ -26,8 +26,6 @@ from keel.runtime.control import (
     recorded_task,
     recorded_tenant,
     stopped_by_cap,
-    stored_task,
-    view_run,
 )
 from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained
@@ -79,9 +77,9 @@ def ready_runs(
 
     found: list[tuple[str, str]] = []
     with open_readonly(store, schema=schema) as reader:
-        for run_id in all_run_ids(reader):
-            if view_run(reader, run_id).ready:
-                found.append((run_id, stored_task(reader, run_id)["name"]))
+        for run_id, (view, task, _waits) in all_views(reader).items():
+            if view.ready:
+                found.append((run_id, task["name"]))
     return found
 
 
@@ -108,15 +106,13 @@ def _startable(
 
     found: list[tuple[str, str, bool, str]] = []
     with open_readonly(store, schema=schema) as reader:
-        for run_id in all_run_ids(reader):
-            view = view_run(reader, run_id)
+        for run_id, (view, task, _waits) in all_views(reader).items():
             if view.held_by_pause:
                 # Listed so tick says why it did not start the run (``keel.ops.pause``).
-                found.append((run_id, stored_task(reader, run_id)["name"], False, view.paused))
+                found.append((run_id, task["name"], False, view.paused))
                 continue
             capped = view.status == "failed" and stopped_by_cap(view.failed) and not view.paused
             if view.ready or capped:
-                task = stored_task(reader, run_id)
                 owned = _TEMPORAL_OWNS.format(run=run_id) if _temporal(task) else ""
                 found.append((run_id, task["name"], not view.ready, owned))
     return found

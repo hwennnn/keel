@@ -6,6 +6,10 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- **`list_runs`, `keel runs tick`, `keel runs health` and a filtered `keel runs list` no longer send statements for each run in the store.** They read all runs in a few statements, however many there are, and give the same answer. `list_runs` sent about 8 statements a run: on Postgres 1 ms away, a store of 300 runs took 4.6 seconds and now takes 0.05. In exchange it holds the status rows of every run in memory at once, about 20 MB for 5,000 runs. `keel runs list` without a filter or `--limit` still reads each run in full.
+
 ### Fixed
 
 - **An error raised in a process pool's worker reaches you as it was raised.** Of the 49 public error classes, 20 came back from `ProcessPoolExecutor` as a `TypeError` about a constructor, which also broke the pool for every other job, or with another text: `PauseRefused`, `CheckFailed`, `PermissionDenied`, `RunSuspended`, `RunCancelled` and 15 more. The `StoreUnavailable` that a locked or unreachable store raises could not be sent at all. Every one now keeps its type, text and attributes through `pickle` and `copy`. An attribute that cannot be sent, such as a client or a lock, is `None` on the other side.

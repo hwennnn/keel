@@ -16,6 +16,7 @@ from typing import Any
 
 from keel._clock import utcnow
 from keel.api import SpendTotal
+from keel.ops.all_views import all_views
 from keel.ops.health import last_tick
 from keel.ops.holds import StuckHold, stuck_holds
 from keel.ops.readmodel import (
@@ -30,17 +31,11 @@ from keel.runtime.control import (
     OPERATOR_STATUSES,
     TENANT_CAP_HEAD,
     FailedView,
-    RunView,
-    TaskView,
-    _view,
     stopped_by_cap,
     stopped_by_limit,
     stored_task,
-    task_view,
     view_run,
 )
-from keel.runtime.keys import RESERVED_RUN_HEAD
-from keel.runtime.pause_marks import TENANT_PAUSE_HEAD, tenant_pause_key
 from keel.runtime.queue import queued_in
 from keel.runtime.secret_names import MASK, mask_secrets
 from keel.runtime.status import RunTotals, expired_reservation, run_totals
@@ -532,129 +527,6 @@ def _problem(
     return kind, problem, problem_at
 
 
-# The marks whose body a status reads (``control._status_rows``); a step's stored result can
-# be large and no rule reads it. ``LIKE`` may match more, and ``_all_views`` drops those.
-_ALL_MARKS = (
-    "SELECT key, status, CASE WHEN key LIKE ? OR key LIKE ? OR key LIKE ? OR key LIKE ? "
-    "OR key LIKE ? OR key LIKE ? OR key LIKE ? THEN result END AS result, "
-    "lease_expires_at AS at "
-    "FROM idempotency"
-)
-_MARK_LIKE = (
-    "%:wait:%",
-    "%:signal:%",
-    "%:failed",
-    "%:task",
-    "%:open",
-    "%:paused",
-    TENANT_PAUSE_HEAD + "%",
-)
-_BODY_MARKS = ("failed", "task", "open", "paused")
-
-
-def _all_views(
-    reader: ReadStore, now: datetime
-) -> dict[str, tuple[RunView, TaskView, dict[str, dict[str, Any]]]]:
-    """Every run's ``view_run``, its task mark and its wait rows, from one read of each table.
-
-    The rows each run gets are the rows ``view_run`` reads for it, so the status is the same.
-    A run with no mark (only a span or a spend row) is here too, with a view of no status.
-    """
-
-    rows: dict[str, list[Any]] = {}
-    pauses: dict[str, Any] = {}
-    for row in _rows(reader, _ALL_MARKS, _MARK_LIKE):
-        key = str(row["key"])
-        if key.startswith(TENANT_PAUSE_HEAD):
-            pauses[key] = row
-            continue
-        run, sep, tail = key.partition(":")
-        if not sep or run.startswith(RESERVED_RUN_HEAD):
-            continue
-        read = tail.startswith(("wait:", "signal:")) or tail in _BODY_MARKS
-        rows.setdefault(run, []).append(
-            {
-                "source": "mark",
-                "key": key,
-                "status": row["status"],
-                "result": row["result"] if read else None,
-                "at": row["at"],
-            }
-        )
-    listed = {run for run, marks in rows.items() if _has_run_mark(run, marks)}
-    for row in _rows(reader, "SELECT DISTINCT trace_id AS id FROM spans"):
-        listed.add(str(row["id"]))
-    for row in _rows(
-        reader, "SELECT DISTINCT run_id AS id FROM spend WHERE provider <> ?", (HOLD_PROVIDER,)
-    ):
-        listed.add(str(row["id"]))
-    for row in _rows(
-        reader,
-        "SELECT span_id, status, CAST(ended_ns AS TEXT) AS at FROM spans WHERE span_id LIKE ?",
-        ("%:run",),
-    ):
-        run = str(row["span_id"])[: -len(":run")]
-        rows.setdefault(run, []).append(
-            {
-                "source": "span",
-                "key": row["span_id"],
-                "status": row["status"],
-                "result": None,
-                "at": row["at"],
-            }
-        )
-    for row in _rows(
-        reader,
-        "SELECT run_id, status, lease_expires_at AS at FROM spend "
-        "WHERE status = 'reserved' AND lease_expires_at IS NOT NULL",
-    ):
-        rows.setdefault(str(row["run_id"]), []).append(
-            {
-                "source": "hold",
-                "key": None,
-                "status": row["status"],
-                "result": None,
-                "at": row["at"],
-            }
-        )
-    found = {}
-    for run in listed:
-        if run.startswith(RESERVED_RUN_HEAD):
-            continue
-        marks = rows.get(run, [])
-        task_row = next(
-            (row for row in marks if row["source"] == "mark" and row["key"] == f"{run}:task"),
-            None,
-        )
-        task = task_view(_json(task_row["result"]) if task_row is not None else None)
-        pause = pauses.get(tenant_pause_key(task["tenant"])) if task["tenant"] else None
-        if pause is not None:
-            marks = [
-                *marks,
-                {
-                    "source": "tenant_pause",
-                    "key": pause["key"],
-                    "status": pause["status"],
-                    "result": pause["result"],
-                    "at": pause["at"],
-                },
-            ]
-        waits = {
-            str(row["key"]): _json(row["result"])
-            for row in marks
-            if row["source"] == "mark" and str(row["key"]).startswith(f"{run}:wait:")
-        }
-        found[run] = (_view(run, marks, now), task, waits)
-    return found
-
-
-def _has_run_mark(run: str, marks: list[Any]) -> bool:
-    """True when a mark makes ``run`` a run: any but a signal stored ahead of it."""
-
-    head = f"{run}:signal:"
-    return any(not str(row["key"]).startswith(head) for row in marks)
-
-
 def _all_money(reader: ReadStore) -> dict[str, tuple[float, float]]:
     """Each run's ``(reserved, settled)`` spend, as ``run_money`` sums one run's."""
 
@@ -676,6 +548,12 @@ def _all_money(reader: ReadStore) -> dict[str, tuple[float, float]]:
     return found
 
 
+def brief_lines(reader: ReadStore, *, now: datetime | None = None) -> list[RunLine]:
+    """``run_lines`` of every run, in the same order, as brief lines (``RunLine.brief``)."""
+
+    return _brief_lines(reader, now or utcnow(), {})
+
+
 def _brief_lines(reader: ReadStore, now: datetime, texts: dict[str, str]) -> list[RunLine]:
     """A brief ``RunLine`` for every run, and into ``texts`` what ``search`` reads of each."""
 
@@ -685,7 +563,7 @@ def _brief_lines(reader: ReadStore, now: datetime, texts: dict[str, str]) -> lis
     money = _all_money(reader)
     jobs = {job.run_id: job for job in queued_in(reader)}
     lines = []
-    for run_id, (view, task, waits) in _all_views(reader, now).items():
+    for run_id, (view, task, waits) in all_views(reader, now).items():
         status, failed, ready = view.status, view.failed, view.ready
         if status not in OPERATOR_STATUSES:
             status, failed, ready = run_outcome(reader, run_id)
