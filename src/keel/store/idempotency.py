@@ -80,7 +80,6 @@ class Claim:
     token: str
     result: Any = None
     took_over: bool = False
-    fence: int = 0
 
 
 class Idempotency:
@@ -186,7 +185,7 @@ class Idempotency:
             if row is None:
                 token = _token(1)
                 self._insert(conn, (key, token, "in_progress", None, (now + lease).isoformat()))
-                return Claim(owner=True, completed=False, token=token, fence=1)
+                return Claim(owner=True, completed=False, token=token)
             if row["status"] == "completed":
                 return Claim(
                     owner=False,
@@ -208,7 +207,7 @@ class Idempotency:
             if cursor.rowcount != 1:
                 self._refuse_if_guarded(conn)
                 return Claim(owner=False, completed=False, token="")
-            return Claim(owner=True, completed=False, token=token, took_over=True, fence=fence)
+            return Claim(owner=True, completed=False, token=token, took_over=True)
 
     @rerun
     def renew(self, key: str, token: str, lease: timedelta) -> bool:
@@ -354,14 +353,12 @@ def renew_until(
             wait = next_renewal(held_until, interval)
 
 
-def _token(fence: int = 0) -> str:
+def _token(fence: int) -> str:
     # Minted where the step runs, never in Temporal workflow code, where replay would mint a
     # different token than history. The fence is the integer prefix, and ``finish`` matches
     # the whole token, so owner and fence are one predicate; a bare-hex token without a fence
     # still matches exactly.
-    if fence:
-        return f"{int(fence)}:{uuid.uuid4().hex}"
-    return uuid.uuid4().hex
+    return f"{int(fence)}:{uuid.uuid4().hex}"
 
 
 def _fence_of(token: str | None) -> int:

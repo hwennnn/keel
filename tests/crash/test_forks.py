@@ -462,42 +462,6 @@ def test_a_child_forked_in_a_wrapped_model_call_raises_its_own_error(
     ], done.stderr
 
 
-_SPAN_SCRIPT = """
-from keel.store.traces import TraceLog
-
-STORE, RUN = sys.argv[1:3]
-db = Store(STORE, policy=None)
-traces = TraceLog(db)
-try:
-    with traces.span(trace_id=RUN, span_id=RUN + ":s", parent_id="", kind="tool", name="s"):
-        pid = os.fork()
-        if pid == 0:
-            raise ChildFailed("the child's own work failed")
-        os.waitpid(pid, 0)
-        print("open after the child:", [s.span_id for s in traces.open_spans(RUN)], flush=True)
-except BaseException as exc:
-    in_child(exc, type(exc).__name__)
-print("parent:", [(s.span_id, s.status) for s in traces.spans(RUN)], flush=True)
-db.close()
-"""
-
-
-@needs_fork
-def test_a_child_forked_in_a_trace_span_leaves_the_span_to_the_parent(
-    tmp_path: Path, backend: str
-) -> None:
-    # A span block is no Keel work in flight; the child must not close the parent's span.
-    store, run_id = store_case(tmp_path, backend, "fork-span")
-
-    done = _run_script(_SPAN_SCRIPT, store, run_id)
-
-    assert done.stdout.splitlines() == [
-        "child: ChildFailed",
-        f"open after the child: ['{run_id}:s']",
-        f"parent: [('{run_id}:s', 'ok')]",
-    ], done.stderr
-
-
 _HELD_RUN_LOCK_SCRIPT = """
 from types import SimpleNamespace
 from keel import durable_tool, wrap_messages

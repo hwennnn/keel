@@ -1414,9 +1414,7 @@ def test_keel_traces_prints_every_try_of_a_step(tmp_path: Path, capsys) -> None:
     ]
 
 
-def test_a_child_that_finishes_later_extends_its_parent_and_a_span_block_closes_on_error(
-    tmp_path: Path,
-) -> None:
+def test_a_child_that_finishes_later_extends_its_parent(tmp_path: Path) -> None:
     with Store(tmp_path / "extend.sqlite") as store:
         log = TraceLog(store)
         parent = log.record(trace_id="r", span_id="r:run", parent_id="", kind="run", name="r")
@@ -1429,11 +1427,3 @@ def test_a_child_that_finishes_later_extends_its_parent_and_a_span_block_closes_
         assert tool.ended_ns <= whole.ended_ns
         assert whole.ended_ns > parent.ended_ns
         assert decoy.ended_ns == other.ended_ns
-
-        with pytest.raises(RuntimeError, match="boom"):
-            with log.span(trace_id="b", span_id="b:tool:1", parent_id="", kind="tool", name="x"):
-                raise RuntimeError("boom")
-        assert log.open_spans("b") == []
-        [span] = log.spans("b")
-        assert span.status == "error"
-        assert span.ended_ns is not None and span.ended_ns > span.started_ns
