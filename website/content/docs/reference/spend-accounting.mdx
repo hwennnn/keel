@@ -114,7 +114,7 @@ This section is about a hold with no lease: `SpendGuard`'s, and that of a wrappe
 
 `SpendGuard`, in `keel.spend.guard`, is the lower-level class for reserving and settling a call yourself:
 
-- A `model` with no price raises `UnknownPrice` and reserves nothing, as in every other way to call a model. Set `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK` for it.
+- A `model` with no price raises `UnknownPrice` and reserves nothing, as in every other way to call a model. Set `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK` for it: it is reserved and charged at those prices, read from `env=` or else from the process environment.
 - `guard.authorize(...)` does not renew its hold. The hold counts until it is settled, released or stuck past its hour. It is never dropped.
 - `with guard.authorized(...) as row_id:` renews the hold while the block runs. It releases the hold only when the call never reached the provider: the block raised `keel.NotSent` (`NetworkDisabled` is one) or called `guard.release(row_id)`.
 - In every other case, a hold still reserved when the block ends is settled at its full estimate. That covers a timeout, an error after the answer came, a cancel, and a block that never called `settle`. A hold the provider may have billed is never dropped.

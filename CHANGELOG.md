@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **A `SpendGuard` built by hand charges the prices you set in the environment.** With `KEEL_PRICE_IN_PER_MTOK` and `KEEL_PRICE_OUT_PER_MTOK` set and no `env=`, it let a model with no listed price pass because of them, and then reserved and charged $15 and $75 per million tokens. A listed model was charged its listed price. So the total and the caps counted the wrong sum. This concerns you if you call `SpendGuard(...)`, or `cost_usd` and `rates_for` in `keel.spend.pricing`, without `env=`. `SpendGuard.from_env`, `run()` and the wrappers were right.
+
 ## 0.4.0 - 2026-12-25
 
 Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.
