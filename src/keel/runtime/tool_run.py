@@ -334,9 +334,9 @@ def paying_since(
 ) -> tuple[ToolRun, float] | None:
     """``paying_run`` when its block or tool was opened after ``place`` was taken, else None.
 
-    A ``run()`` step takes its place as it starts. A loop opened inside the step pays for its
-    own calls; one opened around the step does not pay for the step's. Nor does a lone tool
-    given ``store`` and ``run_id``, the step's own run: the step pays, and replays its replies.
+    A ``run()`` tool step takes its place as it starts. A loop opened inside the step pays for
+    its own calls; one opened around the step does not pay for the step's. Nor does a lone tool
+    given ``store`` and ``run_id``, the step's own run: the step pays.
     """
 
     now = paying_place()

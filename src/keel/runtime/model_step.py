@@ -29,7 +29,6 @@ from keel.runtime import control
 from keel.runtime.control import control_kwargs, done_guard, fence_for, renew_open_in
 from keel.runtime.credentials import known_secrets, scrub_result
 from keel.runtime.drain import Drained, draining, exit_requested, grace_expired
-from keel.runtime.tool_run import paying_place
 from keel.spend.caps import bound_tenant_cap
 from keel.spend.ledger import HoldLost, LateBill, SpendLedger, StepHeld, bill_late
 from keel.store.db import Store
@@ -249,7 +248,6 @@ def _reply_held(
         inherit=app.thread_hook,
         fence=fence_for(run_id),
         late_try=current_late_try(),
-        place=paying_place(),
     )
     # Only a function the caller wrote can start a thread inside the step; Keel calls a
     # client itself, so a step whose model is a client leaves ``threading`` alone.

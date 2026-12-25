@@ -237,9 +237,9 @@ def _in_when(work: Callable[[], str]) -> dict[str, Any]:
     return {**given, "steps": [replace(given["steps"][0], when=lambda: bool(work()))]}
 
 
-@pytest.mark.parametrize("outer", [_in_a_tool_step, _in_a_model_step, _in_when])
+@pytest.mark.parametrize("outer", [_in_a_tool_step, _in_when])
 @pytest.mark.parametrize("way", [_direct, _tool, _async_tool, _pinned, _in_a_pool])
-def test_a_loop_opened_inside_a_step_pays_for_its_own_live_complete(
+def test_a_loop_opened_inside_a_tool_or_a_when_pays_for_its_own_live_complete(
     tmp_path: Path,
     backend: str,
     elsewhere: Path,
@@ -269,6 +269,122 @@ def test_a_loop_opened_inside_a_step_pays_for_its_own_live_complete(
     assert run_status(store, loop).charged_usd == PAID
     assert run_status(store, run_id).charged_usd == PAID
     assert not elsewhere.exists()
+
+
+@pytest.mark.parametrize("held", ["run", "tenant"])
+@pytest.mark.parametrize(
+    ("looped", "way"),
+    [(True, way) for way in (_direct, _tool, _async_tool, _pinned, _in_a_pool)]
+    + [(False, way) for way in (_direct, _pinned, _in_a_pool)],
+)
+def test_a_model_step_pays_for_every_live_complete_inside_it(
+    tmp_path: Path, backend: str, elsewhere: Path, way: Callable[..., str], looped: bool, held: str
+) -> None:
+    # 0.4.2 charged them to the step too, so its run and its tenant keep the caps they had.
+    store, run_id = store_case(tmp_path, backend, "beside-model-pays")
+    SpendLedger(store).close()  # with a policy, a run does not create its store
+    loop = f"{run_id}-loop"
+    client = _Live()
+
+    def work() -> str:
+        def ask() -> None:
+            for _ in range(3):
+                way(lambda: live_complete("hi", client=client), store, loop)
+
+        if looped:
+            with keel.wrap(_Live(), spend_cap=5.0, store=store, run_id=loop).as_run():
+                ask()
+        else:
+            ask()
+        return "written"
+
+    def start(cap: float) -> Any:
+        low = held == "tenant"
+        tenants = {"acme": cap if low else 9.0}
+        policy = keel.Policy(tenant_caps=tenants, spend_cap=9.0, account_cap=9.0)
+        return run(
+            name="t",
+            goal="g",
+            store=store,
+            run_id=run_id,
+            spend_cap=5.0 if low else cap,
+            tenant_id="acme",
+            policy=policy,
+            **_in_a_model_step(work),
+        )
+
+    with pytest.raises(BudgetExceeded):
+        start(0.5)
+    assert client.sent == 1
+    assert run_status(store, run_id).charged_usd == PAID
+    assert run_status(store, loop).charged_usd == 0
+    assert not elsewhere.exists()
+
+
+@pytest.mark.parametrize("way", [_direct, _in_a_pool])
+def test_a_loop_in_a_model_step_that_a_start_before_left_half_done_gets_the_right_replies(
+    tmp_path: Path, backend: str, elsewhere: Path, way: Callable[..., str]
+) -> None:
+    # The replies of a model step are stored by number, and 0.4.2 numbered the calls of a loop
+    # with the others. Its store looks as if the step had made the four calls itself.
+    store, run_id = store_case(tmp_path, backend, "beside-numbers")
+    loop = f"{run_id}-loop"
+    asked: list[str] = []
+    got: dict[str, str] = {}
+
+    class Echo(FakeLLM):
+        async def complete(self, request: Any) -> Completion:
+            asked.append(str(request.messages[-1].content))
+            return Completion(content=f"to {asked[-1]}", priced_usd=0.3, price_measured=True)
+
+    client = Echo([], call_cost=0.3)
+
+    def ask(question: str) -> str:
+        got[question] = live_complete(question, client=client)
+        return got[question]
+
+    def start(looped: bool, dies: bool) -> Any:
+        def work() -> str:
+            ask("one")
+            if looped:
+                with keel.wrap(_Live(), spend_cap=5.0, store=store, run_id=loop).as_run():
+                    way(lambda: ask("two"), store, loop)
+            else:
+                ask("two")
+            ask("three")
+            if dies:
+                raise KeyboardInterrupt
+            return ask("four")
+
+        given = _in_a_model_step(work)
+        return run(name="t", goal="g", store=store, run_id=run_id, spend_cap=5.0, **given)
+
+    for first in (False, True):
+        with pytest.raises(KeyboardInterrupt):
+            start(first, True)
+    got.clear()
+    assert start(True, False).status == "done"
+    assert got == {name: f"to {name}" for name in ("one", "two", "three", "four")}
+    assert asked == ["one", "two", "three", "four"]
+    assert run_status(store, run_id).charged_usd == pytest.approx(1.2)
+    assert run_status(store, loop).charged_usd == 0
+
+
+@pytest.mark.parametrize("way", [_direct, _tool, _pinned])
+def test_a_loop_in_a_model_step_with_a_flat_price_is_charged_once(
+    tmp_path: Path, backend: str, elsewhere: Path, way: Callable[..., str]
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "beside-flat")
+    loop = f"{run_id}-loop"
+
+    def work() -> str:
+        with keel.wrap(_Live(), spend_cap=5.0, store=store, run_id=loop).as_run():
+            return way(lambda: live_complete("hi", client=_Live()), store, loop)
+
+    given = _in_a_model_step(work)
+    run(name="t", goal="g", store=store, run_id=run_id, spend_cap=5.0, call_cost=0.3, **given)
+    assert run_status(store, run_id).charged_usd == PAID
+    assert run_status(store, loop).charged_usd == 0
 
 
 @pytest.mark.parametrize("inner", [_in_a_tool_step, _in_a_model_step, _in_when])

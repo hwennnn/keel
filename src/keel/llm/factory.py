@@ -69,8 +69,9 @@ def live_complete(
     step's store against ``Task.spend_cap`` and settled at the provider's usage, not the flat
     ``call_cost``. A tool's function that runs again makes its calls again, and each is charged.
     So is each call in a step's ``when=``, ``until=`` or ``shows=``, in ``approval_when=``, and in
-    the ``with`` block of a wrapped loop and its tools, which holds it to the block's cap. The
-    innermost of them pays: a loop opened inside a step pays for its own calls.
+    the ``with`` block of a wrapped loop and its tools, which holds it to the block's cap. A
+    loop opened inside a tool, or one of those functions, pays for its own calls. A model step
+    pays for every call made inside it, also in a loop or a tool.
     Outside a run it is reserved on ``KEEL_LEDGER_PATH`` (default ``keel_spend.sqlite`` in the
     working directory) under ``KEEL_RUN_ID`` or ``live``. So is a call inside a ``durable_tool``
     with ``cost=``: the run is charged that tool's price, or what it notes with
@@ -102,8 +103,12 @@ def live_complete(
     model = client if client is not None else _gated_client(source)
     if step is None:
         paying = paying_run()
-    else:
+    elif step.tool:
         paying = paying_since(step.place, step.store, step.run_id)
+    else:
+        # A model step numbers its calls and replays them by number: it pays for each one, also
+        # in a loop or a tool inside it, or a later start would give a reply to another question.
+        paying = None
     if paying is not None:
         return _in_loop(model, prompt, *paying)
     if step is None:
