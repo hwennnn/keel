@@ -88,7 +88,7 @@ A decision holds for what its approver was shown, and nothing else:
 
 | Before the call runs | What happens |
 | --- | --- |
-| An argument the caller passed changed | `ApprovedForOtherArguments`, a `StepMismatch`. Nothing runs. |
+| An argument the caller passed changed | `ApprovedForOtherArguments`, a `StepMismatch`. The approved call does not run. The refusal is not stored: a later start with the arguments the approver saw goes on. |
 | A default changed, or an earlier output or the run input the tool reads | Asked again: the old decision is void, an `approval_asked_again` event is stored, and the run waits. |
 | A rerun (`retry_from`) runs a step after an approval step, or the tool step that has the approval | Asked again, even if the output came out the same. |
 | A rerun (`retry_from` with `only=`) keeps every step after an approval step | Not asked again when it was approved, also when what it shows has changed: a decision could stop nothing. An `approval_kept` event names the earlier steps that ran again after the decision was made. |

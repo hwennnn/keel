@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import io
@@ -15,6 +16,7 @@ from typing import Any
 
 import pytest
 from examples.production_quickstart import tasks
+from pydantic import BaseModel, Field
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
@@ -28,6 +30,7 @@ from keel import (
     App,
     ApprovalDenied,
     FakeMessages,
+    Retry,
     RunSuspended,
     StaleApproval,
     Step,
@@ -103,6 +106,11 @@ def _shown(store: str) -> dict:
 def _waiting(store: str, run_id: str = "r") -> dict[str, Any] | None:
     with open_readonly(store) as reader:
         return waiting_on(reader, run_id)
+
+
+class Card(BaseModel):
+    to: str = "bob"
+    pin: str = Field(exclude=True)
 
 
 @dataclass
@@ -230,6 +238,63 @@ def test_a_changed_call_is_asked_again_or_refused_and_never_runs_on_the_old_appr
         approve(store, "r", name, by="sam", request=asked_request(store, "r"))
         _in_run(store, changed)
         assert len(ran) == 1
+
+
+@pytest.mark.parametrize("asks", ["itself", "in-a-tool-it-calls"])
+@pytest.mark.parametrize(
+    "retry", [None, True, Retry(max_attempts=3, backoff=0)], ids=["once", "retry-true", "retry"]
+)
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize("block", [True, False], ids=["block", "alone"])
+def test_a_start_with_other_arguments_does_not_end_a_tool_that_asks_inside(
+    tmp_path: Path, backend: str, block: bool, kind: str, retry: Any, asks: str
+) -> None:
+    # ``pin`` is hidden: the approver is told of it, and the next start must send the same.
+    store, run_id = store_case(tmp_path, backend, "asks-inside")
+    where = {} if block else {"store": store, "run_id": run_id}
+    more = {} if retry is None else {"retry": retry}
+    began: list[str] = []
+    asking: list[Any] = []
+
+    def send(card: Card) -> str:
+        began.append(card.pin)
+        if asks == "itself":
+            wait_for_approval("review", **where)
+        else:
+            asking[-1](card)
+        return f"sent {card.pin}"
+
+    async def asend(card: Card) -> str:
+        return send(card)
+
+    def start(*pins: str) -> list[str]:
+        tool = durable_tool(send if kind == "sync" else asend, name="send", **where, **more)
+        asking.append(durable_tool(lambda c: "asked", name="ask", approval="review", **where))
+        said: list[str] = []
+
+        def calls() -> None:
+            for pin in pins:
+                try:
+                    value = tool(Card(pin=pin))
+                    said.append(asyncio.run(value) if kind == "async" else value)
+                except (RunSuspended, ApprovedForOtherArguments) as exc:
+                    said.append(type(exc).__name__)
+
+        if block:
+            _in_run(store, calls, run_id)
+        else:
+            calls()
+        return said
+
+    assert start("1") == ["RunSuspended"]
+    # The refused call was made once, and keeps its place: the next call is the second one.
+    assert start("2", "3") == ["ApprovedForOtherArguments", "RunSuspended"]
+    assert began == ["1", "2", "3"]
+    first = "review.send.0" if asks == "itself" else "review.ask.0"
+    _approve(store, first, run_id)
+    assert start("1") == ["sent 1"]
+    assert start("1") == ["sent 1"]
+    assert began == ["1", "2", "3", "1"]
 
 
 def test_two_tools_with_one_approval_name_and_one_call_id_ask_separately(tmp_path: Path) -> None:
