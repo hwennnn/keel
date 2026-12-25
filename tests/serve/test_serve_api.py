@@ -417,7 +417,7 @@ def test_a_raised_task_is_logged_and_the_body_names_the_run_not_the_error(tmp_pa
         }
         assert "RuntimeError" not in json.dumps(body) and "Traceback" not in json.dumps(body)
         _out, err = _stop_proc(child.proc)
-    assert "keel serve: InternalError RuntimeError: test task failed" in err.decode()
+    assert "keel serve: run boom-1: InternalError RuntimeError: test task failed" in err.decode()
     assert "Traceback (most recent call last):" in err.decode()
     with _child(store, app="examples.serve_tasks:TASKS") as plain:
         missing, payload = _post(plain.base, {"task": "boom", "run_id": "boom-2"})

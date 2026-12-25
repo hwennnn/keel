@@ -66,6 +66,7 @@ browser shows no tooltip for some disabled controls. #}
 </aside><main class='wrap run-page' id='run-main'>
 {% if missing %}
   {% if pruned is not none %}<p class='empty'>This run was pruned on {{ pruned.strftime('%Y-%m-%d at %H:%M') }} UTC. Its steps and results are gone from this store.</p>
+  {% elif queued %}<p class='empty'>{{ queued }}</p>
   {% else %}<p class='empty'>No such run.</p>{% endif %}
 {% elif graph is none %}
   <p class='empty'>No runs in this store.</p>
@@ -88,6 +89,7 @@ browser shows no tooltip for some disabled controls. #}
   {% else %}
     {# The waiting call and the buttons that decide it, together at the top of the page. #}
     <div id='run-banners'>
+    {% if queued %}<p class='banner s-queued'>{{ queued }}</p>{% endif %}
     {% if paused_why %}<p class='banner s-paused'><b>{{ paused_head }}</b> {{ paused_why }} The run goes on after a resume.</p>{% endif %}
     {# Decided, and the run has not started since: who decided, and no button to decide again. #}
     {% for d in decided %}

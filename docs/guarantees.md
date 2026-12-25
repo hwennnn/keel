@@ -417,6 +417,19 @@ Limits:
 - `keel serve --queue` never drops an accepted job without a word: a job refused before its run
   opened reads `failed`, with the reason, secrets removed
   (`tests/serve/test_serve_queue.py::test_a_job_refused_before_its_run_opened_reads_failed_with_why`).
+  A store that fails before the task starts does not end the job: it stays queued, the log and
+  `GET /runs/<id>` say why, and it is tried again after a pause that grows to 30 seconds
+  (`tests/serve/test_serve_store_errors.py::test_a_queued_job_outlives_a_store_error_before_its_task_starts`).
+  A server does not repeat a task function it already called, because Keel has no record of
+  its code before `run()`: the run says that the store failed and how to start it again
+  (`tests/serve/test_serve_store_errors.py::test_a_task_function_that_met_the_lock_is_not_called_again`).
+  With more than one `--queue` server, a task function's own code before `run()` can run once in
+  each server, also when nothing fails: two servers can take the same job, and only one of them
+  gets the run. `keel runs tick` or a restart can call it again before the end of the first start
+  is stored. Put effects in a step of `run()`, a `durable_tool` or an `App`: those are not
+  repeated so.
+  Any other job is dropped only once the run says why it ended
+  (`tests/serve/test_serve_store_errors.py::test_a_job_stays_until_why_it_ended_is_stored`).
   Under Temporal, a delivery that cannot apply never blocks the ones behind it.
 - `/healthz` answers without a token or an allowed `Host`, also over the connection cap.
   Clients that have not sent a whole request hold at most half the connection cap: one over
