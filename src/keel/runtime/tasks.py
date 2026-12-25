@@ -22,6 +22,7 @@ import os
 import sys
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from keel._checks import dollars
@@ -29,10 +30,10 @@ from keel.api import RunResult, RunState, Waiting
 from keel.errors import ApprovalDenied, RunCancelled, RunSuspended
 from keel.runtime.control import (
     TaskView,
-    recorded_task,
     recorded_tenant,
     starting_input,
     starting_schema,
+    stored_task,
     task_view,
     view_run,
 )
@@ -41,7 +42,9 @@ from keel.runtime.drain import Drained
 from keel.runtime.run import App
 from keel.runtime.secret_names import mask_secrets
 from keel.spend.caps import FROM_SERVER, holding_account_cap
-from keel.store.dialect import is_postgres
+from keel.store.catalog import NoCatalog
+from keel.store.db import Store
+from keel.store.dialect import is_postgres, missing_relation
 from keel.store.names import resolve_schema
 from keel.store.readonly import open_readonly
 
@@ -82,6 +85,8 @@ class Call:
         self.schema = schema
         self.lease_seconds = lease_seconds
         self.tenant = tenant
+        # True once ``fill_call`` has read what the run was started with.
+        self._filled = False
 
 
 # A function that drives a wrapped loop or an SDK agent returns nothing or the loop's own
@@ -197,6 +202,22 @@ def _named_schema(call: Call) -> str | None:
     return None if named == resolve_schema(None) else named
 
 
+def fill_call(task: Task, call: Call) -> None:
+    """Give ``call`` the run's stored input and tenant where the request has none.
+
+    ``call_task`` does this before it calls a function. A queue worker does it first, so a
+    store that cannot be read is told from a task that failed. An ``App`` reads its own.
+    """
+
+    if call._filled or isinstance(task, App):
+        return
+    stored = _stored(call)
+    if not call.input:
+        call.input = dict(stored["input"])
+    call.tenant = call.tenant or stored["tenant"]
+    call._filled = True
+
+
 def call_task(task: Task, call: Call) -> RunResult:
     """Start or continue ``call.run_id`` with ``task``.
 
@@ -225,10 +246,7 @@ def call_task(task: Task, call: Call) -> RunResult:
 def _call_task(task: Task, call: Call) -> RunResult:
     if isinstance(task, App):
         return task.run(call.run_id, input=call.input)
-    stored = _stored(call)
-    if not call.input:
-        call.input = dict(stored["input"])
-    call.tenant = call.tenant or stored["tenant"]
+    fill_call(task, call)
     token = starting_input.set((call.run_id, dict(call.input)))
     named = _named_schema(call)
     schema_token = starting_schema.set(named)
@@ -360,9 +378,20 @@ def _as_json(answer: object) -> Any:
 
 
 def _stored(call: Call) -> TaskView:
-    # A store that cannot be read gives nothing here; the task's own run() reports it.
-    view = recorded_task(call.store, call.run_id, schema=call.schema)
-    return task_view(None) if view is None else view
+    # A store that is not there yet gives nothing. One that cannot be read is waited for, as
+    # ``run()`` waits, and then raises: the function must not start with an empty input.
+    store = os.fspath(call.store)
+    if not is_postgres(store) and not Path(store).is_file():
+        return task_view(None)
+    try:
+        with Store(store, migrate="verify", schema=call.schema, policy=None) as db:
+            return stored_task(db, call.run_id)
+    except NoCatalog:
+        return task_view(None)
+    except Exception as err:
+        if missing_relation(err):
+            return task_view(None)
+        raise
 
 
 def result_body(result: RunResult) -> dict[str, object]:

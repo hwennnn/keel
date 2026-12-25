@@ -605,7 +605,7 @@ service = Service(STORE, tasks={"notify": notify}, queue=True)
 if LOCK != "none":
     threading.Thread(target=holder, daemon=True).start()
 enqueue(STORE, task="notify", run_id=RUN, data={}, limit=10)
-(job,) = queued(STORE)
+(job,) = [each for each in queued(STORE) if each.run_id == RUN]
 assert service._acquire_slot() and service._try_lock(RUN)
 try:
     service._run_job(job)
