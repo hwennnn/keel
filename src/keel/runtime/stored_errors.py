@@ -52,8 +52,8 @@ _GROUP_KEPT = 64
 
 
 def stored_text(text: str) -> str:
-    """Text as stored: exact known secrets redacted, with the tenant's inside a ``run()`` tool
-    step, and no pattern (``store_text``), so a replay raises what the live call raised."""
+    """Text as stored: exact known secrets redacted, with those of the call's tenant if it has
+    one, and no pattern (``store_text``), so a replay raises what the live call raised."""
 
     return store_text(text, scope_secrets(), STORED_TEXT_LIMIT)
 

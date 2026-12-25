@@ -114,7 +114,7 @@ def canonical(
     hash covers and what the store keeps, and every way out masks it for display.
     """
 
-    def inner(item: object, at: str, name: object = None) -> Any:
+    def inner(item: object, at: str) -> Any:
         return canonical(item, strict=strict, where=at, depth=depth + 1)
 
     if value is None or isinstance(value, bool | int | str):
@@ -129,9 +129,9 @@ def canonical(
         value = vars(value)
     if isinstance(value, Mapping):
         if all(isinstance(key, str) for key in value):
-            return {key: inner(item, f"{where}.{key}", key) for key, item in value.items()}
+            return {key: inner(item, f"{where}.{key}") for key, item in value.items()}
         pairs = [
-            [inner(key, f"{where} key"), inner(item, where + at_key(n), key)]
+            [inner(key, f"{where} key"), inner(item, where + at_key(n))]
             for n, (key, item) in enumerate(value.items(), 1)
         ]
         return {"$map": sorted(pairs, key=_order)}
@@ -142,7 +142,7 @@ def canonical(
         return {"$set": sorted(items, key=_order)}
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         fields = {
-            field.name: inner(getattr(value, field.name), f"{where}.{field.name}", field.name)
+            field.name: inner(getattr(value, field.name), f"{where}.{field.name}")
             for field in dataclasses.fields(value)
         }
         return {"$type": _type_name(value), "fields": fields}

@@ -33,6 +33,7 @@ from keel.errors import (
 )
 from keel.runtime.control import (
     ConnReader,
+    expired,
     fence_done_run,
     refuse_new_dots,
     refuse_other_schema,
@@ -678,15 +679,6 @@ def until_deadline(step: str, moment: object) -> str:
             "datetime(2027, 3, 1, 9, tzinfo=timezone.utc) or one with a ZoneInfo."
         )
     return moment.astimezone(UTC).isoformat()
-
-
-def expired(deadline: object, now: datetime) -> bool:
-    if not isinstance(deadline, str) or not deadline:
-        return False
-    due = datetime.fromisoformat(deadline)
-    if due.tzinfo is None and now.tzinfo is not None:
-        due = due.replace(tzinfo=now.tzinfo)
-    return now >= due
 
 
 def _body(

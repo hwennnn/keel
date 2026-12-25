@@ -149,8 +149,8 @@ def _install_signal_mode() -> None:
     install_term_stop()
     real = model_step._dying
 
-    def wrapped(step, point, reused) -> bool:
-        if not real(step, point, reused):
+    def wrapped(step, point) -> bool:
+        if not real(step, point):
             return False
         if _park(point):
             return False

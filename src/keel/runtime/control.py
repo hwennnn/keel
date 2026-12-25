@@ -292,7 +292,10 @@ def wait_due(
     )
     if arrived:
         return True
-    deadline = wait.get("deadline")
+    return expired(wait.get("deadline"), now)
+
+
+def expired(deadline: object, now: datetime) -> bool:
     if not isinstance(deadline, str) or not deadline:
         return False
     due = datetime.fromisoformat(deadline)
@@ -979,8 +982,7 @@ def open_attempt(
                 {"kind": "spend_cap"},
                 db.clock().isoformat(),
             )
-        owner, fence = _bump_fence(conn, run, db.clock().isoformat())
-        owner = owner or uuid.uuid4().hex
+        owner, fence = _bump_fence(conn, run)
         if task is not None:
             _reopen_if_listed_step_left(db, conn, run)
         _write_lease(
@@ -988,7 +990,7 @@ def open_attempt(
             f"{run}:open",
             owner,
             {"kind": "open", "owner": owner, "fence": fence},
-            _expires(db, lease_seconds),
+            _expires(lease_seconds),
         )
         return owner, fence
 
@@ -1055,12 +1057,9 @@ def _admit_task(conn: Conn, run: str, task: TaskView, now: datetime) -> None:
 def _refuse_pruned(conn: Conn, run: str) -> None:
     """Raise ``RunPruned`` when ``keel runs prune`` removed ``run``: its tombstone is kept."""
 
-    row = conn.execute(_TOMBSTONE, (pruned_key(run),)).fetchone()
+    row = conn.execute(_RESULT, (pruned_key(run),)).fetchone()
     if row is not None:
         raise RunPruned(f"run {run} was pruned{_pruned_on(_buried(row))}; use a new run id")
-
-
-_TOMBSTONE = "SELECT result FROM idempotency WHERE key = ?"
 
 
 def _buried(row: Row) -> datetime | None:
@@ -1081,7 +1080,7 @@ def _pruned_on(at: datetime | None) -> str:
 def pruned_at(reader: Reader, run: str) -> datetime | None:
     """When ``keel runs prune`` removed ``run``, in UTC; None for a run that was not pruned."""
 
-    row = _one(reader, _TOMBSTONE, (pruned_key(run),))
+    row = _one(reader, _RESULT, (pruned_key(run),))
     return _buried(row) if row is not None else None
 
 
@@ -1089,7 +1088,7 @@ def unknown_run(reader: Reader, run: str, but: str = "") -> UnknownRun:
     """The error for a run the store does not hold: that it was pruned and when, or that the
     store never held it. ``but`` is what was not done (``"no label was stored"``)."""
 
-    row = _one(reader, _TOMBSTONE, (pruned_key(run),))
+    row = _one(reader, _RESULT, (pruned_key(run),))
     also = f"; {but}" if but else ""
     if row is None:
         return UnknownRun(f"run {run} is not in this store{also}")
@@ -1406,12 +1405,13 @@ def mark_failed(
 
 
 def write_cap_stop(conn: Conn, run: str, over: BudgetExceeded, now: str, message: str) -> None:
-    """Store a cap's refusal of a call outside a block, if the run stands at a wait.
+    """Store a cap's refusal of a call outside a block, if the run waited, as for an approval.
 
-    Nothing else says why such a run stopped, and the start that takes the answer drops the mark.
+    Nothing else says why such a run stopped. The start that takes the answer drops the mark, and
+    so does the first paid call that fits the cap (``OldStop``).
     """
 
-    if _pending_wait(conn, run):
+    if _wait_rows(ConnReader(conn), run):
         write_failed(conn, run, type(over).__name__, now, message=message, cap=over._stop())
 
 
@@ -1871,8 +1871,7 @@ def clear_queued(store: str, run_id: str) -> tuple[str, int]:
     with Store(store, policy=None) as db, db.transaction() as conn:
         conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run}:drain",))
         conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run}:draining",))
-        owner, fence = _bump_fence(conn, run, db.clock().isoformat())
-        return owner or uuid.uuid4().hex, fence
+        return _bump_fence(conn, run)
 
 
 @rerun
@@ -1893,7 +1892,7 @@ def mark_draining(
     mark.
     """
 
-    store = _require_path(store, who="mark_draining")
+    store = store_path(store, "mark_draining")
     run = check_run_id(run_id)
     with (
         open_store(store, policy=policy, schema=schema) as db,
@@ -1913,38 +1912,17 @@ def mark_draining(
             f"{run}:draining",
             owner,
             {"kind": "draining", "owner": owner, "fence": fence},
-            _expires(db, lease_seconds),
+            _expires(lease_seconds),
         )
-
-
-def renew_open(
-    store: str,
-    run_id: str,
-    *,
-    owner: str,
-    fence: int,
-    lease_seconds: float,
-    schema: str | None = None,
-    policy: Policy | None = None,
-) -> None:
-    """Extend this fence holder's existing open and draining marks when their leases are short.
-
-    A fresh lease is left alone so a poll does not rewrite the row.
-    """
-
-    store = _require_path(store, who="renew_open")
-    if float(lease_seconds) <= 0:
-        return
-    with open_store(store, policy=policy, schema=schema) as db:
-        renew_open_in(db, run_id, owner=owner, fence=fence, lease_seconds=lease_seconds)
 
 
 @rerun
 def renew_open_in(db: Store, run_id: str, *, owner: str, fence: int, lease_seconds: float) -> None:
-    """``renew_open`` on a store the caller has open, such as the run's own.
+    """Extend this fence holder's existing open and draining marks when their leases are short.
 
-    Opening a store checks its catalog, which waits for the catalog lock; a heartbeat that
-    renews a lease must not wait behind that.
+    A fresh lease is left alone so a poll does not rewrite the row. ``db`` is a store the caller
+    has open, such as the run's own: opening one checks its catalog, which waits for the catalog
+    lock, and a heartbeat that renews a lease must not wait behind that.
     """
 
     run = check_run_id(run_id)
@@ -1970,7 +1948,7 @@ def renew_open_in(db: Store, run_id: str, *, owner: str, fence: int, lease_secon
                 key,
                 owner,
                 {"kind": kind, "owner": owner, "fence": fence},
-                _expires(db, lease_seconds),
+                _expires(lease_seconds),
             )
 
 
@@ -1994,7 +1972,7 @@ def clear_open(
     runs out, as it would have with no second start, and ``tick`` continues it.
     """
 
-    store = _require_path(store, who="clear_open")
+    store = store_path(store, "clear_open")
     run = check_run_id(run_id)
     with (
         open_store(store, policy=policy, schema=schema) as db,
@@ -2054,7 +2032,7 @@ def open_block(
             key,
             owner,
             {"kind": "open", "owner": owner, "block": True},
-            _expires(db, lease_seconds),
+            _expires(lease_seconds),
         )
     return owner, stop
 
@@ -2119,7 +2097,7 @@ def renew_block(store: str, run_id: str, owner: str, lease_seconds: float) -> No
     with Store(store, policy=None) as db, db.transaction() as conn:
         conn.execute(
             "UPDATE idempotency SET lease_expires_at = ? WHERE key = ? AND token = ?",
-            (_expires(db, lease_seconds), f"{run}:open", owner),
+            (_expires(lease_seconds), f"{run}:open", owner),
         )
 
 
@@ -2160,7 +2138,7 @@ def mark_queued(
     the insert share one transaction, so a stale drainer writes nothing.
     """
 
-    store = _require_path(store, who="mark_queued")
+    store = store_path(store, "mark_queued")
     hook = _before_mark_queued
     if hook is not None:
         hook()
@@ -2204,8 +2182,7 @@ def _read_fence(conn: Conn, run: str) -> tuple[str | None, int]:
     return (str(owner) if owner else None), int(row["fence"] or 0)
 
 
-def _bump_fence(conn: Conn, run: str, clock_iso: str) -> tuple[str | None, int]:
-    del clock_iso
+def _bump_fence(conn: Conn, run: str) -> tuple[str, int]:
     _owner, fence = _read_fence(conn, run)
     owner = uuid.uuid4().hex
     fence = int(fence) + 1
@@ -2245,9 +2222,7 @@ def mark_done(store: str, run_id: str) -> None:
 
 
 def _pending_wait(conn: Conn, run: str) -> bool:
-    return any(
-        payload.get("status") == "pending" for payload, _at in _wait_rows(ConnReader(conn), run)
-    )
+    return any(payload.get("status") == "pending" for payload in _wait_rows(ConnReader(conn), run))
 
 
 def _unanswered(conn: Conn, run: str, now: str) -> bool:
@@ -2313,20 +2288,20 @@ def refusal_stands(reader: Reader, run: str, seq: int, refusal: Mapping[str, Any
     return expires is None or expires <= _now()
 
 
-def _wait_rows(store: Reader, run: str) -> list[tuple[dict[str, Any], object]]:
-    """This run's ``(body, lease_expires_at)`` wait rows, by key."""
+def _wait_rows(store: Reader, run: str) -> list[dict[str, Any]]:
+    """The bodies of this run's wait rows, by key."""
 
     head = run + ":wait:"
     rows = _many(
         store,
-        f"SELECT key, result, lease_expires_at FROM idempotency WHERE {KEY_STARTS} ORDER BY key",
+        f"SELECT key, result FROM idempotency WHERE {KEY_STARTS} ORDER BY key",
         prefix_range(head),
     )
     found = []
     for row in rows:
         payload = _row_body(row["result"])
         if payload is not None and wait_name(run, str(row["key"])) is not None:
-            found.append((payload, row["lease_expires_at"]))
+            found.append(payload)
     return found
 
 
@@ -2358,11 +2333,10 @@ def _write_lease(conn: Conn, key: str, owner: str, payload: dict[str, Any], expi
     )
 
 
-def _expires(db: Store, lease_seconds: float) -> str:
+def _expires(lease_seconds: float) -> str:
     seconds = float(lease_seconds)
     if seconds < 0:
         seconds = 0.0
-    del db
     return (_now() + timedelta(seconds=seconds)).isoformat()
 
 
@@ -2387,12 +2361,6 @@ def _lease_is_short(raw: object, now: datetime, threshold: float) -> bool:
 def _holds_fence(conn: Conn, run: str, owner: str, fence: int) -> bool:
     current_owner, current_fence = _read_fence(conn, run)
     return current_owner == owner and current_fence == int(fence)
-
-
-def _require_path(store: object, *, who: str) -> str:
-    """Writers open their own connection, so a ``Store`` is refused."""
-
-    return store_path(store, who)
 
 
 class ConnReader:
@@ -2451,6 +2419,6 @@ def reads_done(
 
 
 def control_kwargs(app: _Settings) -> ControlKwargs:
-    """The store arguments every mark below takes, read off a run's settings."""
+    """The store arguments every mark in this module takes, read off a run's settings."""
 
     return {"schema": app.schema, "policy": app.policy}

@@ -26,6 +26,7 @@ from keel.runtime.control import (
 )
 from keel.runtime.keys import check_run_id
 from keel.spend.ledger import HOLD_PROVIDER, subtree_sql
+from keel.store.db import Store
 from keel.store.dialect import existing_store, is_postgres
 from keel.store.readonly import ReadStore, open_readonly
 from keel.store.types import Params, Query, Row, Rows
@@ -266,7 +267,7 @@ def _dollars(rows: list[tuple[str, float, bool]]) -> float:
     return float(sum(row[1] for row in rows))
 
 
-def _columns(reader: ReadStore, table: str) -> set[str]:
+def _columns(reader: ReadStore | Store, table: str) -> set[str]:
     """The stored table's column names; empty when the table is missing."""
 
     if is_postgres(reader.path):

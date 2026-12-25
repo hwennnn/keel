@@ -13,6 +13,7 @@ import pytest
 from tests.serve_support import _exchange
 
 from keel import Step, Tool, current_credential, run
+from keel.ops.cli import _parser as runs_parser
 from keel.ops.cli import main as runs_main
 from keel.runtime import credentials
 from keel.runtime.credentials import known_secrets, tool_credential
@@ -21,6 +22,12 @@ from keel.serve.app import Service
 
 # Assembled at run time so secret scanners do not read the cases below as keys.
 SK = "s" + "k-"
+
+
+def runs_commands() -> set[str]:
+    """Every ``keel runs`` subcommand, from its parser."""
+
+    return {name for one in runs_parser()._actions for name in one.choices or ()}
 
 
 # Text that starts like a provider key or fills a key header and is not one.

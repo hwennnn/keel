@@ -50,15 +50,14 @@ from keel.store.db import Store
 from keel.wrappers.byo import (
     DurableStep,
     SdkValue,
-    call_hashes,
     call_kwargs_var,
     cost_fields,
     hash_call,
     is_unset,
     named_model,
     open_wrapped,
-    payload_tokens,
     refuse_stream,
+    request_fields,
     sdk_raw,
     sent_request,
     without_sdk_retries,
@@ -465,16 +464,17 @@ def _request_from_kwargs(kwargs: Mapping[str, SdkValue], model: str) -> Completi
     messages = _messages(sent)
     raw_tools = sent.get("tools")
     tools = [] if is_unset(raw_tools) else [_tool(spec) for spec in raw_tools or ()]
-    step = str(sum(1 for message in _messages(kwargs) if message.role == "assistant"))
+    given = messages if sent.get("messages") is kwargs.get("messages") else _messages(kwargs)
+    step = str(sum(1 for message in given if message.role == "assistant"))
     return CompletionRequest(
         messages=messages,
         tools=tools,
         model=named_model(sent, model),
         step=step,
         **cost_fields(sent, "max_tokens"),
-        **call_hashes(kwargs, model, ignored=_HASH_IGNORED),
-        # ``system=``, tool schemas, documents and pictures are not in ``messages``.
-        input_estimate=payload_tokens(kwargs, ignored=_HASH_IGNORED),
+        # Its estimate counts ``system=``, tool schemas, documents and pictures, which are not
+        # in ``messages``.
+        **request_fields(kwargs, sent, model, ignored=_HASH_IGNORED),
     )
 
 

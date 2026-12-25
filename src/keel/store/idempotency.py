@@ -95,6 +95,25 @@ class Idempotency:
         self.store = store
         self._guard = guard
 
+    def beside(self) -> "Idempotency":
+        """The same claims for a thread of Keel's own (``Store.beside``)."""
+
+        beside = self.store.beside()
+        return self if beside is self.store else Idempotency(beside, self._guard)
+
+    def renew_beside(self, key: str, token: str, lease: timedelta) -> bool:
+        """``renew`` while the caller's code runs (``Store.beside``). A store there that has no
+        such key raises: it says nothing of who holds the lease."""
+
+        beside = self.beside()
+        if beside.renew(key, token, lease):
+            return True
+        if beside is not self:
+            found = "SELECT 1 FROM idempotency WHERE key = ?"
+            if beside.store.fetchone(found, (key,)) is None:
+                raise self.store.no_such_lease(f"step {key}")
+        return False
+
     def _where(self) -> tuple[str, tuple[object, ...]]:
         if self._guard is None:
             return "", ()

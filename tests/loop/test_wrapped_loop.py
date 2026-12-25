@@ -2109,13 +2109,13 @@ def test_a_run_keel_0_1_stored_with_sdk_objects_in_its_transcript_still_replays(
     import keel.wrappers.byo as byo
     import keel.wrappers.messages as messages_module
 
-    def as_0_1(kwargs: Any, model: str, *, ignored: Any) -> dict[str, Any]:
+    def as_0_1(kwargs: Any, sent: Any, model: str, *, ignored: Any) -> dict[str, Any]:
         # Keel 0.1 hashed each SDK object's JSON with its None fields in it.
         return {"request_hash": byo.hash_call(kwargs, model, ignored=ignored, nulls=True)}
 
     store, seen = tmp_path / "s.sqlite", []
     with monkeypatch.context() as patched:
-        patched.setattr(messages_module, "call_hashes", as_0_1)
+        patched.setattr(messages_module, "request_fields", as_0_1)
         with wrap_messages(_anthropic_client(seen), store=store, spend_cap=1, run_id="r1") as c:
             live = _anthropic_loop(c)
     assert len(seen) == 2
@@ -3442,3 +3442,160 @@ def test_the_blocks_lease_seconds_is_the_lease_of_the_tools_called_in_it(
     clock.advance(3)
     with pytest.raises(LeaseHeld), _opened(kind, store, "own", lease_seconds=2):
         own()
+
+
+class _DumpingList(list[Any]):
+    """A history that can also dump itself, with less in the dump than it holds."""
+
+    def model_dump(self, **_: Any) -> dict[str, int]:
+        return {"turns": len(self)}
+
+
+class _DumpingTuple(tuple[Any, ...]):
+    def model_dump(self, **_: Any) -> dict[str, int]:
+        return {"turns": len(self)}
+
+
+class _DumpingText(str):
+    def model_dump(self, **_: Any) -> dict[str, Any]:
+        return {"text": str(self), "note": None}
+
+
+@pytest.mark.parametrize("kind", [_DumpingList, _DumpingTuple])
+def test_a_transcript_that_can_dump_itself_is_matched_by_its_messages(
+    tmp_path: Path, kind: Any
+) -> None:
+    def ask(text: str) -> tuple[str, int]:
+        fake = FakeMessages([ScriptedTurn(content=f"done: {text}")])
+        with wrap_messages(fake, store=tmp_path / "s.sqlite", spend_cap=1, run_id="r") as client:
+            reply = client.messages.create(
+                model="claude-haiku-5-5",
+                max_tokens=50,
+                messages=kind([{"role": "user", "content": text}]),
+            )
+        return reply.content[0].text, len(fake.calls)
+
+    assert ask("Refund Ann") == ("done: Refund Ann", 1)
+    assert ask("Refund Ann") == ("done: Refund Ann", 0)
+    with pytest.raises(StepMismatch):
+        ask("Refund Bob")
+
+
+def test_an_sdk_object_added_while_the_request_is_read_raises_nothing() -> None:
+    """Another thread can put a block into the caller's list between the two hashes. Here the
+    dump of the last block does it, once the list is read."""
+
+    from keel.wrappers.byo import hash_call, request_fields
+
+    class Block:
+        def __init__(self, then: Callable[[], None] = lambda: None) -> None:
+            self.then = then
+
+        def model_dump(self, **_: Any) -> dict[str, Any]:
+            self.then()
+            self.then = lambda: None
+            return {"type": "text", "text": "hi", "citations": None}
+
+    def request(*then: Callable[[], None]) -> dict[str, Any]:
+        return {"messages": [{"content": first}, {"content": [Block(*then)]}]}
+
+    first: list[Any] = [Block()]
+    before = hash_call(request(), "m", ignored=frozenset())
+    kwargs = request(lambda: first.append(Block()))
+    fields = request_fields(kwargs, kwargs, "m", ignored=frozenset())
+    assert len(first) == 2
+    assert fields["request_hash"] == before
+    after = hash_call(kwargs, "m", ignored=frozenset(), nulls=True)
+    assert fields["earlier_hashes"] == (after,)
+
+
+def test_reading_a_request_once_gives_the_hashes_and_the_estimate_of_reading_it_each_time() -> None:
+    """``request_fields`` against ``hash_call`` and ``payload_tokens``, which read the request
+    on their own, over requests with SDK objects and with values JSON has no word for."""
+
+    import random
+    from collections import OrderedDict
+    from enum import StrEnum
+
+    from keel.wrappers.byo import hash_call, payload_tokens, request_fields, sent_request
+
+    class Word(StrEnum):
+        ONE = "one"
+
+    class Dumped:
+        def __init__(self, body: Any) -> None:
+            self.body = body
+
+        def model_dump(self, **_: Any) -> Any:
+            return self.body
+
+    rng = random.Random(7)
+    leaves = ["", 'é "\u2028', "type", 3, 2.5, float("nan"), True, False, None]
+    odd = [
+        Word.ONE,
+        SimpleNamespace(type="text", text="a"),
+        OrderedDict(b=1, a=2),
+        {1, 2},
+        datetime(2026, 1, 2, tzinfo=UTC),
+        Dumped({1: "a", "z": None}),
+        Dumped([datetime(2026, 1, 2, tzinfo=UTC), Dumped({"a": 1})]),
+        _DumpingList(["a", 1]),
+        _DumpingTuple(["a", None]),
+        _DumpingText("a"),
+    ]
+    odd_keys = [1, 1.0, True, None, Word.ONE, (1, 2)]
+
+    def value(depth: int, strange: bool) -> Any:
+        kind = rng.random()
+        if depth == 0 or kind < 0.3:
+            return rng.choice(odd if strange and rng.random() < 0.2 else leaves)
+        if kind < 0.6:
+            keys = ["type", "text", "a", "b", *(odd_keys if strange else [])]
+            return {rng.choice(keys): value(depth - 1, strange) for _ in range(3)}
+        if kind < 0.8:
+            return rng.choice([list, tuple])(value(depth - 1, strange) for _ in range(3))
+        return Dumped({"type": "text", "citations": None, "input": value(0, False)})
+
+    seen = set()
+    for turn in range(2000):
+        strange = turn % 2 == 0
+        kwargs = {"model": "m", "max_tokens": 5, "timeout": 3, "messages": value(4, strange)}
+        if turn % 3 == 0:
+            kwargs["extra_body"] = {"system": "more", "messages": value(2, strange)}
+        ignored = frozenset({"timeout", "extra_body"} if turn % 5 else {"timeout"})
+        try:
+            now = hash_call(kwargs, "m", ignored=ignored)
+        except TypeError:  # keys JSON cannot sort
+            with pytest.raises(TypeError):
+                request_fields(kwargs, sent_request(kwargs), "m", ignored=ignored)
+            continue
+        was = hash_call(kwargs, "m", ignored=ignored, nulls=True)
+        seen.add((strange, was == now))
+        assert request_fields(kwargs, sent_request(kwargs), "m", ignored=ignored) == {
+            "request_hash": now,
+            "earlier_hashes": () if was == now else (was,),
+            "input_estimate": payload_tokens(kwargs, ignored=ignored),
+        }
+    assert len(seen) == 4
+
+
+def test_a_request_keeps_the_hash_that_stored_runs_have() -> None:
+    from keel.wrappers.byo import request_fields
+
+    kwargs = {
+        "model": "claude-haiku-5-5",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": "é\u2028 1"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "input": {"q": 0.5, "a": None}}],
+            },
+        ],
+    }
+    fields = request_fields(kwargs, kwargs, "m", ignored=frozenset())
+    # As Keel 0.4.2 hashed it.
+    assert (
+        fields["request_hash"] == "96b21737bb55065c00a52b4bef532398d698ac18db48127fa902c00b1d149298"
+    )
+    assert fields["earlier_hashes"] == ()

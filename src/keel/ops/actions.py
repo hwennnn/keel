@@ -701,7 +701,10 @@ def append_action(
     conn: Conn | None = None,
     was: dict[str, Any] | None = None,
     only: list[str] | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> None:
+    """Append the ``operator_action`` event; ``extra`` keys follow the ones each action has."""
+
     now = db.clock()
     body: dict[str, Any] = {
         "action": action,
@@ -716,6 +719,7 @@ def append_action(
     if only is not None:
         # The steps it names besides ``step``: they run again, and their results are dropped.
         body["only"] = only
+    body.update(extra or {})
     EventLog(db).append(
         Event(
             event_id=f"{run}:operator:{action}:{now.isoformat()}:{uuid.uuid4().hex[:8]}",

@@ -14,17 +14,20 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
+from keel._checks import as_utc
 from keel._clock import utcnow
 from keel.api import SpendTotal
 from keel.ops.all_views import all_views, views_of
 from keel.ops.health import last_tick
 from keel.ops.holds import StuckHold, stuck_holds
+from keel.ops.prune import ROLLUP_RUN
 from keel.ops.readmodel import (
     all_run_ids,
     first_listed,
     redact_shown,
     run_outcome,
 )
+from keel.ops.readmodel import stored_rows as _rows
 from keel.runtime.cap_gate import _tenant_spend
 from keel.runtime.control import (
     OPERATOR_STATUSES,
@@ -34,21 +37,19 @@ from keel.runtime.control import (
     stopped_by_limit,
     stored_caps,
 )
+from keel.runtime.keys import body as stored_body
 from keel.runtime.queue import queued_in
 from keel.runtime.secret_names import MASK, mask_secrets
 from keel.runtime.status import RunTotals, expired_reservation, totals_of
 from keel.spend.caps import Cap, window_since
 from keel.spend.ledger import HOLD_PROVIDER
-from keel.store.dialect import KEY_STARTS, missing_relation, prefix_range
+from keel.store.dialect import KEY_STARTS, prefix_range
 from keel.store.readonly import ReadStore
-from keel.store.types import Row
 
 # The cap a scan had before 0.2.0, kept for code that imports it. ``scan`` reads every run:
 # a count, an approval or a tenant's spend read from part of the store is wrong.
 SCAN_CAP = 2000
 
-# The run id head of the spend rows a prune keeps.
-PRUNED_SPEND = "keel|pruned"
 _EVENT_FIELDS = ("permission_denied", "approval")
 # How many runs one statement of ``run_lines`` names.
 _TOGETHER = 100
@@ -201,7 +202,7 @@ def scan(
     kept = {
         _pruned_tenant(run_id): spent
         for run_id, spent in today.items()
-        if run_id == PRUNED_SPEND or run_id.startswith(PRUNED_SPEND + "|")
+        if run_id == ROLLUP_RUN or run_id.startswith(ROLLUP_RUN + "|")
     }
     if limit is not None:
         lines = lines[: max(0, limit)]
@@ -304,7 +305,7 @@ def run_lines(
         for job in jobs.values():
             if job.run_id in known:
                 continue
-            queued_at = _when(job.enqueued_at)
+            queued_at = as_utc(job.enqueued_at)
             lines.append(
                 RunLine(
                     run_id=job.run_id,
@@ -326,7 +327,7 @@ def _midnight(moment: datetime) -> datetime:
 def _pruned_tenant(run_id: str) -> str:
     """The tenant a kept row ``keel|pruned|TENANT`` counts for; ``""`` for ``keel|pruned``."""
 
-    return run_id[len(PRUNED_SPEND) + 1 :]
+    return run_id[len(ROLLUP_RUN) + 1 :]
 
 
 def tenant_rows(
@@ -443,7 +444,7 @@ def opened_at(reader: ReadStore, run_id: str) -> datetime | None:
         "SELECT lease_expires_at FROM idempotency WHERE key = ?",
         (f"{run_id}:task",),
     )
-    return _when(rows[0]["lease_expires_at"]) if rows else None
+    return as_utc(rows[0]["lease_expires_at"]) if rows else None
 
 
 def _full_lines(reader: ReadStore, runs: Sequence[str], midnight: datetime) -> dict[str, RunLine]:
@@ -517,14 +518,14 @@ def _problem(
     ]
     if status in ("denied", "queued") and refused:
         _field, body, at = refused[-1]
-        kind, problem_at = "refused", _when(at)
+        kind, problem_at = "refused", as_utc(at)
         problem = "; ".join(
             f"{item[1].get('step')}: {item[1].get('reason')}" for item in refused[-4:]
         )
     elif status == "denied" and denied:
         _field, body, at = denied[-1]
         note = f": {body['note']}" if body.get("note") else ""
-        kind, problem_at = "denied", _when(at)
+        kind, problem_at = "denied", as_utc(at)
         problem = f"{body.get('step')}: denied by {body.get('by')}{note}"
     return kind, problem, problem_at
 
@@ -606,7 +607,7 @@ def _brief_lines(reader: ReadStore, now: datetime, texts: dict[str, str]) -> lis
     for job in jobs.values():
         if job.run_id in known:
             continue
-        queued_at = _when(job.enqueued_at)
+        queued_at = as_utc(job.enqueued_at)
         texts[job.run_id] = " ".join(
             (job.run_id, "", job.task, job.tenant, json.dumps(job.payload, ensure_ascii=False))
         ).casefold()
@@ -675,7 +676,7 @@ def _events(
         (*_EVENT_FIELDS, *given),
     ):
         found.setdefault(str(row["entity"]), []).append(
-            (str(row["field"]), _json(row["value"]), str(row["recorded_at"]))
+            (str(row["field"]), stored_body(row["value"]) or {}, str(row["recorded_at"]))
         )
     return found
 
@@ -696,7 +697,7 @@ def _today(
         "SELECT run_id, cost_usd, at FROM spend WHERE status = 'settled' AND provider <> ?" + where,
         (HOLD_PROVIDER, *given),
     ):
-        at = _when(row["at"])
+        at = as_utc(row["at"])
         if at is None or at < midnight:
             continue
         try:
@@ -710,7 +711,7 @@ def _today(
 def _pruned_tenants(reader: ReadStore) -> set[str]:
     """The tenants ``keel runs prune`` keeps a total for: rows under ``keel|pruned|TENANT``."""
 
-    head = PRUNED_SPEND + "|"
+    head = ROLLUP_RUN + "|"
     return {
         str(row["run_id"])[len(head) :]
         for row in _rows(reader, "SELECT DISTINCT run_id FROM spend")
@@ -732,7 +733,7 @@ def recorded_tenant_caps(reader: ReadStore) -> dict[str, float]:
         f"SELECT key, result FROM idempotency WHERE {KEY_STARTS}",
         prefix_range(TENANT_CAP_HEAD),
     ):
-        body = _json(row["result"])
+        body = stored_body(row["result"]) or {}
         cap = body.get("cap")
         if isinstance(cap, int | float) and not isinstance(cap, bool) and cap > 0:
             per = body.get("per")
@@ -742,34 +743,9 @@ def recorded_tenant_caps(reader: ReadStore) -> dict[str, float]:
     return found
 
 
-def _rows(reader: ReadStore, sql: str, params: tuple[object, ...] = ()) -> list[Row]:
-    try:
-        return reader.fetchall(sql, params)
-    except Exception as err:
-        if missing_relation(err):
-            return []
-        raise
-
-
-def _json(raw: object) -> dict[str, Any]:
-    try:
-        loaded = json.loads(str(raw or ""))
-    except ValueError:
-        return {}
-    return loaded if isinstance(loaded, dict) else {}
-
-
 def _int(value: object) -> int | None:
     return int(value) if isinstance(value, int | float) else None
 
 
 def _ns(value: int | None) -> datetime | None:
     return None if value is None else datetime.fromtimestamp(value / 1e9, UTC)
-
-
-def _when(value: object) -> datetime | None:
-    try:
-        moment = datetime.fromisoformat(str(value))
-    except ValueError:
-        return None
-    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
