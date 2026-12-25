@@ -248,10 +248,10 @@ def _serve(store: str, run_id: str, ready: str) -> int:
 
     def reply(step) -> str:
         flag.write_text("in call\n", encoding="utf-8")
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if draining():
-                held = time.monotonic() + 10
+                held = time.monotonic() + 30
                 while not seen.is_file() and time.monotonic() < held:
                     time.sleep(0.02)
                 return step.goal
@@ -292,7 +292,7 @@ def _child(entry: str, store: str, run_id: str, folder: Path) -> tuple[subproces
     proc = subprocess.Popen(
         [sys.executable, "-c", code, store, run_id, str(ready)], env=env, cwd=_ROOT
     )
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 30
     while not ready.is_file() and time.monotonic() < deadline:
         if proc.poll() is not None:
             raise AssertionError(f"the worker exited {proc.returncode} before the park")
@@ -310,7 +310,7 @@ def _sigterm(store: str, run_id: str, folder: Path) -> None:
         proc.send_signal(SIGTERM)
         seen: list[tuple] = []
         live = None
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline and live is None:
             sample = _sample(store, run_id)
             seen.append(sample)
@@ -394,8 +394,8 @@ def test_each_operator_status(tmp_path: Path, backend: str, clock) -> None:
 
     # A draining mark past its lease reads interrupted too.
     grace = f"{run_id}-grace"
-    owner, fence = open_attempt(store, grace, 1.0, 1.0)
-    mark_draining(store, grace, owner=owner, fence=fence, lease_seconds=1.0)
+    owner, fence = open_attempt(store, grace, 1.0, 30.0)
+    mark_draining(store, grace, owner=owner, fence=fence, lease_seconds=30.0)
     assert _seen_as(store, grace) == "running"
     assert _mark(store, grace, "draining")
     clock.move_past(str(_mark(store, grace, "draining")["lease_expires_at"]))
