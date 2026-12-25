@@ -19,8 +19,7 @@ from typing import Any, TypeAlias, TypeVar, cast
 
 from keel._aio import run_sync
 from keel._checks import canon, check_lease
-from keel.errors import StepMismatch, WrapError
-from keel.errors import StreamRefused as StreamRefused
+from keel.errors import StepMismatch, StreamRefused, WrapError
 from keel.llm.adapters import refuse_cut_empty
 from keel.llm.retry_policy import RetryPolicy
 from keel.llm.types import Completion, CompletionRequest, Model, same_request
@@ -515,13 +514,6 @@ def note_replay(client: object) -> None:
         seen(**(call_kwargs_var.get() or {}))
 
 
-def invocations(client: object) -> int:
-    calls = getattr(client, "calls", None)
-    if isinstance(calls, list):
-        return len(calls)
-    return 0
-
-
 class DurableStep:
     """One ``create`` that checkpoints, checks the request hash, and caps spend."""
 
@@ -647,15 +639,10 @@ class DurableStep:
                 premium=request.premium,
             )
         ensure_running(self._store, self._run_id)
-        before = invocations(self._client)
         completion = await self._wrapped.complete(request)
-        real = invocations(self._client) > before or not replayed.get()
-        # A replay returns before the client is called. ``replayed`` covers
-        # a client that does not expose a call list.
         if replayed.get():
-            real = False
             note_replay(self._client)
-        if real:
+        else:
             self._real_calls += 1
             if self._after_turn is not None:
                 self._after_turn(self._real_calls)

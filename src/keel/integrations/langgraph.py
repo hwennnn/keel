@@ -31,6 +31,7 @@ from collections.abc import Callable, Mapping
 from types import TracebackType
 from typing import Any, Literal
 
+from keel._aio import run_sync
 from keel.integrations._guard import (
     as_sent,
     asks_cache,
@@ -39,7 +40,6 @@ from keel.integrations._guard import (
     missing,
     sdk_call,
     unnamed,
-    wait,
 )
 
 try:
@@ -222,7 +222,7 @@ class KeelModel(BaseChatModel):
             (lambda: self.inner.invoke(messages, stop=stop, **kwargs), self._sent(messages, kwargs))
         )
         try:
-            completion = wait(self.wrapped.complete(self._request(messages, stop, kwargs)))
+            completion = run_sync(self.wrapped.complete(self._request(messages, stop, kwargs)))
         finally:
             _live.reset(token)
         return ChatResult(generations=[ChatGeneration(message=_ai_message(completion))])

@@ -14,7 +14,7 @@
 </form>
 {% if lines %}
   {% include "run_table.html" %}
-  <p class='small'>showing {{ first }}–{{ last }} of {{ found }}{% if found != scan.runs|length %} matching{% endif %} runs{{ counted }}</p>
+  <p class='small'>showing {{ first }}–{{ last }} of {{ found }}{% if found != scan.runs|length %} matching{% endif %} runs</p>
 {% else %}
   <p class='empty'>No run matches.{% if query %} The search reads each run's id, tenant, task name and input. It does not read what a tool was called with, such as a customer's name in a refund.{% endif %}</p>
 {% endif %}

@@ -18,7 +18,7 @@ from keel._money import usd
 from keel.serve.ui.layout import render
 from keel.serve.ui.parts import _cls, _parse, _stamp, tokens, took
 
-__all__ = ["Axis", "render_trace", "took"]
+__all__ = ["Axis", "render_trace"]
 
 # Width of a squeezed idle stretch, in percent of the axis.
 _GAP = 3.0
@@ -36,15 +36,7 @@ _ICON = {
     "step": "S",
     "earlier": "!",
 }
-_KIND_WORD = {
-    "run": "run",
-    "model": "model",
-    "tool": "tool",
-    "approval": "approval",
-    "wait": "wait",
-    "try": "try",
-    "earlier": "a failure from before a retry",
-}
+_KIND_WORD = {"earlier": "a failure from before a retry"}
 _TICKS = (
     0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800,
     21600, 43200, 86400, 172800, 604800,
@@ -140,11 +132,10 @@ def _ticks(axis: Axis) -> list[float]:
     return [step * n for n in range(count + 1)]
 
 
-def render_trace(trace: Mapping[str, Any], *, squeeze: bool | None = None) -> Markup:
+def render_trace(trace: Mapping[str, Any]) -> Markup:
     """The tree and the waterfall of ``trace`` (``build_trace``), as HTML.
 
-    ``squeeze`` picks the axis shown first; by default the squeezed one when idle time is
-    more than half the run.
+    The axis shown first is the squeezed one when idle time is more than half the run.
     """
 
     nodes: list[Mapping[str, Any]] = list(trace["nodes"])
@@ -153,11 +144,9 @@ def render_trace(trace: Mapping[str, Any], *, squeeze: bool | None = None) -> Ma
         return render("trace.html", rows=[])
     axis = Axis(start, end, _busy(nodes, start))
     idle = sum(b - a for a, b, _xa, _xb in axis.gaps())
-    if squeeze is None:
-        squeeze = idle > 0.5 * axis.total
     children = {node["parent"] for node in nodes if node["parent"]}
     closed = _closed(nodes, children)
-    hidden = _hidden(nodes, closed)
+    hidden = {node["id"] for node in nodes if node["parent"] in closed}
     markers = [
         (marker.get("kind", ""), seconds, marker.get("label", "") + " · " + _stamp(at))
         for marker in trace.get("markers") or []
@@ -201,7 +190,7 @@ def render_trace(trace: Mapping[str, Any], *, squeeze: bool | None = None) -> Ma
         "trace.html",
         rows=rows,
         modes=modes,
-        squeeze=squeeze,
+        squeeze=idle > 0.5 * axis.total,
         gaps=bool(axis.gaps()),
         idle=idle,
         measured=measured,
@@ -249,19 +238,6 @@ def _closed(nodes: Sequence[Mapping[str, Any]], children: set[str]) -> set[str]:
         kids = [item for item in nodes if item["parent"] == node["id"]]
         if all(item["tone"] in ("done", "skipped") for item in kids):
             found.add(node["id"])
-    return found
-
-
-def _hidden(nodes: Sequence[Mapping[str, Any]], closed: set[str]) -> set[str]:
-    parent = {node["id"]: node["parent"] for node in nodes}
-    found = set()
-    for node in nodes:
-        up = node["parent"]
-        while up:
-            if up in closed:
-                found.add(node["id"])
-                break
-            up = parent.get(up)
     return found
 
 

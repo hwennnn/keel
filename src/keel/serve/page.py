@@ -79,7 +79,6 @@ def render_overview(
         now=moment,
         store_notice=store_notice,
         unread=unread,
-        counted=_scan_notice(scan),
         tick=_tick(scan.last_tick, moment, stale_after),
         stale_after=stale_after,
         holds=scan.stuck_holds,
@@ -157,7 +156,6 @@ def render_runs(
         first=offset + 1 if shown else 0,
         last=offset + len(shown),
         found=len(found),
-        counted=_scan_notice(scan),
         links=links,
         NO_TENANT=_NO_TENANT_VALUE,
     )
@@ -371,11 +369,3 @@ def _tick(ticked: datetime | None, now: datetime, stale_after: float) -> dict[st
     minutes = max((now - ticked).total_seconds() / 60.0, 0.0)
     said = f"Last tick {int(minutes)} min ago" if minutes >= 1 else "Last tick under a minute ago"
     return {"said": said, "stale": minutes > stale_after, "at": ticked}
-
-
-def _scan_notice(scan: Scan) -> str:
-    """Words for a scan that ``scan(limit=)`` cut; the dashboard reads every run."""
-
-    if scan.total <= len(scan.runs):
-        return ""
-    return f" · reading the newest {len(scan.runs)}"

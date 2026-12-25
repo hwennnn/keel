@@ -152,10 +152,8 @@ def _not_back(err: BaseException) -> bool:
     """True when a write that is run again could not open its connection: the server it
     lost is not back yet. Only a Postgres store has a server to lose."""
 
-    try:
-        from keel.store.pgconn import connection_lost
-    except ImportError:
-        return False
+    from keel.store.pgconn import connection_lost
+
     return connection_lost(err)
 
 

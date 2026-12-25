@@ -85,7 +85,7 @@ from keel.runtime.run import App
 from keel.runtime.status import child_runs_words, fenced_count, spend_rows
 from keel.serve.app import Service
 from keel.serve.page import render_overview
-from keel.serve.ui.run import step_rows
+from keel.serve.ui.trace import step_rows
 from keel.spend.ledger import SpendLedger
 from keel.spend.pricing import HAIKU
 from keel.store.db import Store
