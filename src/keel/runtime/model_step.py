@@ -424,11 +424,11 @@ def _heartbeat_wait(stop: threading.Event, seconds: float) -> bool:
 
 
 def _renew_open_mark(db: Store, run_id: str, owner: str, fence: int, lease_seconds: float) -> None:
-    """Extend the open mark on the run's open store, swallowing errors so only the spend renew
-    decides lease loss."""
+    """Extend the open mark on the run's open store (``Store.beside``), swallowing errors so
+    only the spend renew decides lease loss."""
 
     try:
-        renew_open_in(db, run_id, owner=owner, fence=fence, lease_seconds=lease_seconds)
+        renew_open_in(db.beside(), run_id, owner=owner, fence=fence, lease_seconds=lease_seconds)
     except Exception:
         return
 
@@ -507,6 +507,8 @@ def _call(
     The hold is renewed with every other hold of ``ledger`` in one statement a beat
     (``SpendLedger.holding``), on a thread of its own: the hold decides whether the call is
     lost, so neither the open mark nor a parallel call's hold may hold it up past its lease.
+    On a connection the caller gave, both go over one of Keel's own (``Store.beside``), and the
+    hold may wait there for the open mark, which is one beat.
     The heartbeat waits for the lock at most one beat. A zero lease, the reclaim seam, is
     renewed by the heartbeat.
     """
@@ -547,7 +549,7 @@ def _call(
             if _heartbeat_wait(stop, min(0.05, interval)):
                 return
 
-    with ledger.holding(row_id, token, app.lease_seconds) as lost:
+    with db.lending(), ledger.holding(row_id, token, app.lease_seconds) as lost:
         thread = threading.Thread(target=beat, args=(lost,), daemon=True)
         thread.start()
         try:

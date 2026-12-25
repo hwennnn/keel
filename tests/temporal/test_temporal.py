@@ -1942,6 +1942,7 @@ def test_only_the_errors_another_worker_or_attempt_can_clear_are_retried() -> No
         "PgLockBusy",
         "WriteLost",
         "PgWriteLost",
+        "PgNotCommitted",
         "PgOutcomeUnknown",
     }
 
