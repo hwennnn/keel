@@ -1430,6 +1430,17 @@ def test_a_child_that_finishes_later_extends_its_parent(tmp_path: Path) -> None:
         assert decoy.ended_ns == other.ended_ns
 
 
+def test_cancelling_a_late_span_leaves_its_ended_parent(tmp_path: Path) -> None:
+    with Store(tmp_path / "cancel.sqlite") as store:
+        log = TraceLog(store)
+        parent = log.record(trace_id="r", span_id="r:run", parent_id="", kind="run", name="r")
+        log.open(trace_id="r", span_id="r:tool:1", parent_id="r:run", kind="tool", name="lookup")
+        log.cancel_run("r")
+        whole, tool = log.spans("r")
+        assert (tool.status, whole.ended_ns) == ("cancelled", parent.ended_ns)
+        assert tool.ended_ns is not None and tool.ended_ns > parent.ended_ns
+
+
 def test_ending_a_span_whose_run_was_pruned_adds_no_row(tmp_path: Path) -> None:
     with Store(tmp_path / "pruned.sqlite") as store:
         log = TraceLog(store)

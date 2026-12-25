@@ -495,7 +495,7 @@ def test_a_borrowed_postgres_session_is_never_closed_or_replaced(pg_db) -> None:
     made = []
 
     def factory():
-        made.append(_spy_close(session()))
+        made.append(_spy_close(session(autocommit=False)))
         return made[-1]
 
     store = Store(pg_db, connection=factory)
@@ -504,6 +504,8 @@ def test_a_borrowed_postgres_session_is_never_closed_or_replaced(pg_db) -> None:
     admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
     store.fetchone("SELECT 1")
     assert len(made) == 2
+    # A read leaves no transaction open on the replacement, as on the first one.
+    assert made[1].info.transaction_status == psycopg.pq.TransactionStatus.IDLE
     replacement = made[1].execute("SELECT pg_backend_pid()").fetchone()[0]
     store.close()
     assert (made[0].spy_closes["n"], made[1].spy_closes["n"]) == (0, 1)

@@ -536,7 +536,11 @@ def test_the_first_write_of_a_store_after_autocommit_was_turned_off(pg_db: str, 
         assert mine.info.transaction_status.name == "IDLE" and not mine.autocommit
 
 
-SESSIONS = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+# The server's own workers, such as autovacuum, are listed with the database too.
+SESSIONS = (
+    "SELECT count(*) FROM pg_stat_activity "
+    "WHERE datname = current_database() AND backend_type = 'client backend'"
+)
 
 
 def _sessions(conn: Any) -> int:
