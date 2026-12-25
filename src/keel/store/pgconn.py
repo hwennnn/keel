@@ -1089,7 +1089,6 @@ class PgConnection:
         # Its COMMIT would end a transaction that another thread has open on a handed connection.
         self._take_turn(self._conn, wait)
         try:
-            self._autocommit_on()
             found = self._conn.execute(
                 "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; "
                 f"SET LOCAL lock_timeout = '{_ms(wait)}'; "

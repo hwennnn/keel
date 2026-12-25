@@ -523,6 +523,14 @@ def test_a_tool_that_turns_autocommit_off_and_ends_its_own_work(
     assert _stored(pg_db) == kept + ([16] if work is _puts_back else [])
 
 
+def test_the_first_write_of_a_store_after_autocommit_was_turned_off(pg_db: str, mine: Any) -> None:
+    # It asks the server which one it is before it begins, and that opens no transaction.
+    with Store(pg_db, connection=mine) as store:
+        mine.autocommit = False
+        _write(store)
+        assert mine.info.transaction_status.name == "IDLE" and not mine.autocommit
+
+
 SESSIONS = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
 
 
