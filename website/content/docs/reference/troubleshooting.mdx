@@ -249,6 +249,18 @@ See [Permissions](/docs/add-keel/permissions).
 
 **Fix.** Wait until the run stops.
 
+### `RetryRefused: run <run> still has a call in flight, which would store its result after the retry`
+
+**Cause.** The run reads `failed` or `done`, but a call that another thread or process of it made has not ended.
+
+**Fix.** Retry once the call ends. If its process died, that is when its lease runs out.
+
+### `RetryRefused: run <run>: the charge of <step> is not in this store`
+
+**Cause.** Spend is in a second database (`Policy.ledger`). A retry frees a model call by renaming its charge, and it cannot reach that database. The run is unchanged.
+
+**Fix.** Start the work under a new run id. To retry an earlier step or a tool call and keep this one, use `only=`.
+
 ### `UnknownRun: run <run> is not in this store`
 
 `retry_from` and `keel runs retry` say the same as `RetryRefused: run <run> is not in this store; it is not retried`.

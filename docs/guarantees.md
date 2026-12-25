@@ -404,6 +404,9 @@ Limits:
   (`tests/ops/test_status_and_report.py::test_a_write_during_a_status_read_is_seen_whole_or_not_at_all`).
 - `retry_from(only=)` is refused when it leaves out the step whose denial or timeout stopped
   the run.
+- A retry of a wrapped client's model turn sends it, and every turn after it, as new calls. What
+  the earlier calls cost stays in the run's cap, the account cap and the reports
+  (`tests/loop/test_retry_wrapped_turn.py::test_a_retried_turn_is_sent_again_and_both_calls_count`).
 - A pause stops a run at a step boundary without ending it. Signals and decisions sent while
   paused are taken on resume, and a tenant pause stops its runs and new starts.
 - `keel serve --queue` never drops an accepted job without a word: a job refused before its run

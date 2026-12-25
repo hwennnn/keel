@@ -382,8 +382,9 @@ _RETRY_ASK = (
     "calls included. What happened so far, with the error, stays on record under Events."
 )
 _RETRY_ASK_LOOP = (
-    "Run this run again from {step}? That call is made again the next time the run's "
-    "program starts it. What happened so far, with the error, stays on record under Events."
+    "Run this run again from {step}? That call and every model turn after it are made again "
+    "the next time the run's program starts it. Later tool calls keep their results. What "
+    "happened so far, with the error, stays on record under Events."
 )
 
 

@@ -184,6 +184,8 @@ Marks a stopped run to run again from `STEP`. The run reads `queued` until the n
 
 - Without `--only`, the step you name and every step after it run again. Earlier steps replay, and later approvals are asked again.
 - With `--only`, that step, the steps you name after it and the checks after them run again. Other steps keep their results. An approval step is asked again when a step after it runs again or never finished. When it was approved and every step after it is kept, it keeps its decision, and naming it is refused with `RetryRefused`. One that was denied, timed out or never decided is asked when you name it.
+- In a wrapped loop, `STEP` is a model turn such as `chat:0` or a tool call such as `tool:send:0`. Without `--only`, it and every model turn after it are sent again, and later tool calls keep their results. If a new reply asks for a kept tool call with other arguments, the run stops with `StepMismatch`: retry that call to make it.
+- A model call that is sent again is a new charge. The first one still counts toward every cap and in every report.
 
 ### `runs cancel`
 

@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **A retry of a model turn in a wrapped client sends that turn again.** `keel runs retry` and `retry_from` dropped the paid reply and kept its charge in the way, so every later start stopped with `WrapError: ... already charged and has no stored completion`. This hit runs made with `wrap_openai`, `wrap_messages`, `wrap` or an agent SDK adapter. The turn and every model turn after it are now sent as new calls, and the first calls still count toward every cap. So does the first charge of a priced `durable_tool` call you retry in a loop, which was missing from the spend. A run that is stuck this way goes on after one more retry of the same step. With spend in a second database (`Policy.ledger`) the retry is refused and the run stays as it was, also under `run()`.
+
 ## 0.4.0 - 2026-12-25
 
 Keel is beta. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) says what later releases may change.
