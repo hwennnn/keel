@@ -18,6 +18,7 @@ All notable changes to this project are recorded here. The format follows
   - An excluded field that holds a client object is refused with a `TypeError` that names it.
   - A model with an extra field (`extra="allow"`) named like one of its own fields, or like a property, method, class variable or private attribute its class defines, is refused in an approval: the approver could read one while the tool used the other.
   - All other calls keep the hash they have, and finished calls replay as before.
+- **A loop wrapped with `schema=` on Postgres goes on after a restart.** Starting it again raised `WrapError` `already charged and has no stored completion` at its first paid step, though the reply was stored, so the run could not finish. The wrapper looked for the reply in the default schema, created Keel's tables there, and kept the notes of failed tries there. This affected `wrap` and `wrap_model` with a `schema=` other than `keel`, in every release up to 0.4.0; `run()` and SQLite were not affected. A run that stopped this way goes on with the same `run_id` and `schema=`, and no finished step is paid again. A run you started, or worked round the error with, without `schema=` keeps its replies in the schema `keel`: finish it without `schema=`, or its paid steps are paid again. Earlier notes of failed tries stay in `keel` too. Drop that schema only when no run or app of yours uses it.
 
 ## 0.4.0 - 2026-12-25
 
