@@ -47,14 +47,15 @@ from tests.support import reserve_hold, store_case
 import keel.serve.app as serve
 from keel import App, FakeLLM, ScriptedTurn, Step, UnknownStore, run
 from keel.api import RunResult
-from keel.errors import PolicyError, UnknownRun
+from keel.errors import HoldLost, PolicyError, UnknownRun
+from keel.ops.actions import cancel_run
 from keel.ops.cli import main as runs_main
 from keel.ops.health import check_health
 from keel.ops.report import run_view
 from keel.ops.tick import tick
 from keel.runtime.control import bind_fence, fence_for, operator_status, reset_fence
 from keel.runtime.drain import request_drain
-from keel.runtime.queue import Job, enqueue, job_key, job_view, queued, stamp_served
+from keel.runtime.queue import Claims, Job, enqueue, job_key, job_view, queued, stamp_served
 from keel.runtime.status import run_status
 from keel.runtime.steps import _hand_off
 from keel.serve.app import Call
@@ -226,6 +227,154 @@ def test_an_idle_server_still_claims_a_job_another_server_queued(tmp_path: Path)
         assert enqueue(str(path), task="unknown", run_id="peer", data={}, limit=10) == "accepted"
         # A task this server does not have is claimed, then left for a peer.
         assert _until(lambda: bool(service._skipped_tasks), 30)
+
+
+class _Held:
+    """A task whose runs wait until the test lets them go, one ``go.release()`` for each."""
+
+    def __init__(self) -> None:
+        self.started: list[str] = []
+        self.go = threading.Semaphore(0)
+
+    def __call__(self, call: Call) -> RunResult:
+        self.started.append(call.run_id)
+        assert self.go.acquire(timeout=60)
+        return run(
+            name="held",
+            goal="g",
+            steps=(Step("a"),),
+            model=lambda step: "ok",
+            store=call.store,
+            schema=call.schema,
+            run_id=call.run_id,
+        )
+
+
+def _put(layout: tuple[str, str | None], run_id: str) -> Job:
+    """Queue a job as another server would: nothing wakes the dispatcher of this one."""
+
+    store, schema = layout
+    said = enqueue(store, task="held", run_id=run_id, data={}, schema=schema, limit=99)
+    assert said == "accepted"
+    job = job_view(store, run_id, schema=schema)
+    assert job is not None
+    return job
+
+
+def _one_worker(layout: tuple[str, str | None], task: Any, **more: Any) -> Any:
+    return _served(layout[0], schema=layout[1], queue=True, workers=1, tasks={"held": task}, **more)
+
+
+def test_a_server_with_no_free_worker_does_not_read_the_queue(
+    layout: tuple[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    looks: list[str] = []
+    monkeypatch.setattr(
+        serve, "queued", lambda *args, **more: looks.append("look") or queued(*args, **more)
+    )
+    for run_id in ("a", "b", "c"):
+        _put(layout, run_id)
+    held = _Held()
+    with _one_worker(layout, held) as (service, _base):
+        assert _until(lambda: held.started == ["a"], 20)
+        time.sleep(0.2)
+        looks.clear()
+        # A new job does not make it look either.
+        service._queue_wake.set()
+        time.sleep(1.0)
+        assert looks == []
+        held.go.release(3)
+        assert _until(lambda: not queued(layout[0], schema=layout[1]), 20)
+    assert held.started == ["a", "b", "c"]
+
+
+def test_a_job_starts_when_a_worker_is_free_and_not_at_the_next_look(
+    layout: tuple[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, schema = layout
+    # The dispatcher looks by itself every minute only: what wakes it here is the free worker.
+    monkeypatch.setattr(serve, "_BUSY_POLL_SECONDS", 60.0)
+    monkeypatch.setattr(serve, "_IDLE_POLL_SECONDS", 60.0)
+    held = _Held()
+    _put(layout, "a")
+    with _one_worker(layout, held) as (service, _base):
+        service._queue_wake.set()
+        assert _until(lambda: held.started == ["a"], 20)
+        # What happens to the queue while the server is full is seen at the next start.
+        jobs = [_put(layout, run_id) for run_id in ("cancelled", "a-peers", "b")]
+        assert cancel_run(store, "cancelled", by="ops", schema=schema, allow_unknown=True)
+        assert Claims(store, schema, 30.0).take(jobs[1]) is True
+        held.go.release(2)
+        assert _until(lambda: held.started == ["a", "b"], 20)
+        left = ["a-peers"]
+        assert _until(lambda: [job.run_id for job in queued(store, schema=schema)] == left, 20)
+    assert held.started == ["a", "b"]
+
+
+def test_a_server_with_no_free_worker_still_stamps_the_store(
+    layout: tuple[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ``keel runs tick`` takes the jobs of a store that no queue server has stamped for a minute.
+    stamps: list[bool] = []
+
+    def stamp(*args: Any, **more: Any) -> bool:
+        stamps.append(stamp_served(*args, **more))
+        return stamps[-1]
+
+    monkeypatch.setattr(serve, "stamp_served", stamp)
+    monkeypatch.setattr(serve, "STAMP_SECONDS", 0.1)
+    monkeypatch.setattr(serve, "_IDLE_POLL_SECONDS", 0.05)
+    held = _Held()
+    _put(layout, "a")
+    with _one_worker(layout, held):
+        assert _until(lambda: held.started == ["a"], 20)
+        before = len(stamps)
+        assert _until(lambda: len(stamps) >= before + 3, 20)
+        held.go.release()
+
+
+def test_a_server_with_no_free_worker_forgets_why_a_cancelled_run_waited(
+    layout: tuple[str, str | None],
+) -> None:
+    store, schema = layout
+    held = _Held()
+    waits = _put(layout, "waits")
+    with _one_worker(layout, held) as (service, _base):
+        service._wait_for_store(waits, OSError("away"))
+        service._not_before["waits"] = time.monotonic() + 60
+        _put(layout, "a")
+        assert _until(lambda: held.started == ["a"], 20)
+        assert service.store_wait("waits") is not None
+        assert cancel_run(store, "waits", by="ops", schema=schema, allow_unknown=True)
+        assert _until(lambda: service.store_wait("waits") is None, 20)
+        held.go.release()
+
+
+def test_a_start_that_gives_up_at_once_is_not_made_again_without_a_pause(
+    layout: tuple[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: list[str] = []
+
+    def gives_up(call: Call) -> RunResult:
+        called.append(call.run_id)
+        raise HoldLost("another worker took the call over")
+
+    monkeypatch.setattr(serve, "_BUSY_POLL_SECONDS", 60.0)
+    _put(layout, "a")
+    service = Service(layout[0], schema=layout[1], queue=True, tasks={"held": gives_up})
+
+    def turn() -> None:
+        service._pump()
+        for worker in list(service._workers):
+            worker.join(20)
+
+    turn()
+    turn()
+    assert called == ["a"]
+    # The job stays, and its next turn comes after the pause.
+    service._not_before.clear()
+    turn()
+    assert called == ["a", "a"]
 
 
 def test_the_pool_and_the_queue_have_defaults(tmp_path: Path) -> None:
