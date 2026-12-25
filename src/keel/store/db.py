@@ -192,12 +192,17 @@ class Store(OwnsConnection):
             if self._closed or not self._beside_users:
                 raise RuntimeError("the store is closed, or the step that asks is over")
             if self._beside is None:
+                own = open_beside(handed, self.path)
+                if self._closed or not self._beside_users:
+                    # The server was away until after the step.
+                    own.close()
+                    raise RuntimeError("the step that asks is over")
                 self._beside = Store(
                     self.path,
                     self.clock,
                     migrate="off",
                     schema=self.schema,
-                    connection=open_beside(handed, self.path),
+                    connection=own,
                     policy=self.policy,
                 )
             return self._beside
@@ -268,11 +273,13 @@ class Store(OwnsConnection):
                 self._conn.require_free()
 
     def _close_connection(self) -> None:
-        with self._beside_lock:
-            self._closed = True
+        # An open still waiting for its server sees this, and keeps nothing.
+        self._closed = True
+        if self._beside_lock.acquire(timeout=_LAST_RENEWAL):
             beside, self._beside = self._beside, None
-        if beside is not None:
-            beside.close()
+            self._beside_lock.release()
+            if beside is not None:
+                beside.close()
         with self._lock:
             self._owns_open = False
             self._conn.close()

@@ -60,7 +60,15 @@ except ModuleNotFoundError as missing:
 from keel.store.catalog import WRITE_LOCK_NS, Changes, migrate_conn, schema_lock_key
 from keel.store.dialect import adapt_sql, redact_dsn
 from keel.store.names import quote_ident
-from keel.store.patience import STORE_WAIT_ENV, CallersTransaction, Patience, WriteLost, rerun
+from keel.store.patience import (
+    STORE_WAIT_ENV,
+    CallersTransaction,
+    Patience,
+    WriteLost,
+    opening_waits,
+    opens_wait,
+    rerun,
+)
 from keel.store.renewal import lock_busy, lock_deadline
 from keel.store.types import Params, Row
 
@@ -90,6 +98,8 @@ _SCHEMA_LOCK_WAIT_ENV = "KEEL_PG_SCHEMA_LOCK_WAIT_SECONDS"
 _DEAD_PEER_ENV = "KEEL_PG_DEAD_PEER_SECONDS"
 # The session's own end: Postgres closes it after the message, as a dropped connection.
 _SESSION_ENDED = {"25P03", "57P05"}
+# The store URLs this process has opened a session with (``keel.store.patience.opens_wait``).
+_REACHED: set[str] = set()
 
 
 def write_lock_args(schema: str) -> tuple[int, int]:
@@ -347,6 +357,12 @@ def connection_lost(err: BaseException) -> bool:
         return True
     text = str(sqlstate)
     return text.startswith("08") or text in {"57P01", "57P02", "57P03"}
+
+
+def _refused(err: BaseException) -> bool:
+    """True when no session could be opened, for a reason that may pass."""
+
+    return connection_lost(err) and not _auth_failed(err)
 
 
 def _away(err: BaseException) -> bool:
@@ -630,7 +646,11 @@ class PgConnection:
         # What the catalog step of ``open_postgres`` changed, for ``keel migrate`` to print.
         self.catalog_changes = Changes()
         if raw is None:
-            self._conn = self._open_conn()
+            if opening_waits() and dsn in _REACHED:
+                self._conn = self._patience.retry(self._open_conn, _refused, self._gone)
+            else:
+                self._conn = self._open_conn()
+            _REACHED.add(dsn)
         else:
             self._adopt(raw)
         self._open = False
@@ -1221,10 +1241,14 @@ def open_beside(handed: PgConnection, dsn: str) -> PgConnection:
     at the session is quick enough to tell. There is no way back to the caller's connection:
     when this one cannot be opened, or reaches another database, it raises, and a warning says
     once what that means. A server that does not say which database it is gets a warning too.
+
+    A server that is away is waited for (``opens_wait``), in a renewal no longer than the lease
+    it writes leaves it.
     """
 
     try:
-        own = open_postgres(dsn, migrate="off", schema=handed.schema)
+        with opens_wait():
+            own = open_postgres(dsn, migrate="off", schema=handed.schema)
         try:
             home = _answer(own._conn, _HOME)
             if not (handed._home and home):

@@ -18,6 +18,7 @@ from keel.spend.ledger import SpendLedger
 from keel.store.db import Store
 from keel.store.idempotency import Idempotency
 from keel.store.readonly import open_readonly
+from keel.store.renewal import lock_wait_until
 
 THEIRS = "in a transaction of yours"
 
@@ -606,6 +607,79 @@ def test_a_step_does_not_wait_long_for_a_renewal_that_hangs(pg_db: str, mine: An
         with store.lending():
             assert store.beside() is beside
         assert _settles(mine, 1)
+
+
+class _Away:
+    """A server that takes no new connection until ``back``."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import psycopg
+
+        self.back, self.refused = 0.0, 0
+        real = psycopg.connect
+
+        def connect(dsn: str, **options: Any) -> Any:
+            if time.monotonic() < self.back:
+                self.refused += 1
+                raise psycopg.OperationalError("connection refused")
+            return real(dsn, **options)
+
+        monkeypatch.setattr(psycopg, "connect", connect)
+
+
+def test_a_renewal_waits_for_a_server_that_is_away_within_its_lease(
+    pg_db: str, mine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    server = _Away(monkeypatch)
+    held: list[int] = []
+
+    def long() -> str:
+        # Back 0.5 seconds after the first renewal is due, and 0.5 before the lease runs out.
+        server.back = time.monotonic() + 1.0
+        time.sleep(1.7)
+        held.extend(row[0] for row in mine.execute(HELD))
+        return "ok"
+
+    assert _job(pg_db, mine, long, lease_seconds=1.5).status == "done"
+    # The first renewal asked again until it was let in: the lease was live at 1.7 seconds.
+    assert held == [1] and server.refused > 1 and caplog.records == []
+
+
+def test_a_renewal_does_not_wait_past_its_lease_nor_keep_a_step_or_a_store(
+    pg_db: str, mine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    Store(pg_db).close()
+    server = _Away(monkeypatch)
+    raised: list[tuple[BaseException, float]] = []
+
+    def renew(seconds: float) -> None:
+        began = time.monotonic()
+        try:
+            with lock_wait_until(began + seconds):
+                store.beside()
+        except Exception as err:
+            raised.append((err, time.monotonic() - began))
+
+    store = Store(pg_db, connection=mine)
+    server.back = time.monotonic() + 60
+    with store.lending():
+        renew(0.5)
+        ((err, waited),) = raised
+        assert isinstance(err, StoreUnavailable) and waited < 2
+        assert "could not open a connection of its own" in caplog.text
+        raised.clear()
+        thread = threading.Thread(target=renew, args=(30,))
+        thread.start()
+        time.sleep(0.1)
+        ended = time.monotonic()
+    store.close()
+    assert time.monotonic() - ended < 5
+    # The server comes back once nobody asks any more: nothing is left open.
+    server.back = 0.0
+    thread.join(10)
+    ((err, _),) = raised
+    assert "is over" in str(err)
+    assert _settles(mine, 1)
 
 
 def test_a_server_that_does_not_say_which_database_it_is_gets_one_warning(
