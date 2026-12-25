@@ -1007,3 +1007,48 @@ def test_a_guard_refuses_a_model_with_no_price_and_reserves_nothing(tmp_path: Pa
     priced.authorize(model="gpt-9-new", **call)  # type: ignore[arg-type]
     assert priced.ledger.total() == 2.0
     priced.ledger.close()
+
+
+@pytest.mark.parametrize("model", ["gpt-9-new", "claude-haiku-5-5"])
+def test_a_guard_built_by_hand_charges_the_prices_the_environment_sets(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setenv("KEEL_PRICE_IN_PER_MTOK", "1")
+    monkeypatch.setenv("KEEL_PRICE_OUT_PER_MTOK", "2")
+    guard = SpendGuard(
+        SpendLedger(":memory:"), account_cap=100, spend_cap=100, max_output_tokens=1000
+    )
+    row = guard.authorize(run_id="r", provider="other", model=model, input_tokens=1_000_000)
+    assert guard.ledger.total() == pytest.approx(1.002)
+    paid = guard.settle(row, model=model, input_tokens=1_000_000, output_tokens=500)
+    assert paid == guard.ledger.total() == pytest.approx(1.001)
+    guard.ledger.close()
+
+
+def test_an_empty_env_given_in_code_does_not_read_the_process_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listed = rates_for("claude-haiku-5-5", 1000, {})
+    monkeypatch.setenv("KEEL_PRICE_IN_PER_MTOK", "1000")
+    monkeypatch.setenv("KEEL_PRICE_OUT_PER_MTOK", "2000")
+    assert rates_for("claude-haiku-5-5", 1000, {}) == listed
+    assert rates_for("claude-haiku-5-5", 1000) == (1000, 2000)
+
+
+def test_a_price_given_in_code_wins_over_the_environments(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("KEEL_PRICE_IN_PER_MTOK", "1000")
+    monkeypatch.setenv("KEEL_PRICE_OUT_PER_MTOK", "2000")
+    store = empty_store(tmp_path / "s.sqlite")
+    with wrap_messages(
+        FakeMessages([ScriptedTurn(content="hi")]),
+        store=store,
+        run_id="r",
+        spend_cap=5,
+        rates=(1, 2),
+    ) as ai:
+        ai.messages.create(
+            model="gpt-9-new", max_tokens=10, messages=[{"role": "user", "content": "x"}]
+        )
+    assert 0 < run_status(store, "r").charged_usd < 0.001
