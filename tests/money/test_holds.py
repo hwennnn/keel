@@ -56,7 +56,7 @@ from keel.ops.health import check_health
 from keel.ops.holds import release_stuck_hold, stuck_holds
 from keel.ops.overview import scan
 from keel.runtime import tool_hold
-from keel.runtime.control import record_cap
+from keel.runtime.control import WRAPPED_CAP, record_cap
 from keel.serve.page import render_overview
 from keel.spend import hold_beat
 from keel.spend import ledger as ledger_mod
@@ -1931,6 +1931,111 @@ def test_a_run_a_cap_stops_after_its_wait_was_answered_reads_failed(
     assert (run_status(store, run_id).status, run_status(store, run_id).ready) == ("waiting", True)
     start(5.0)
     assert (run_status(store, run_id).status, _spent(store, run_id)) == ("done", 1.8)
+
+
+def _lone(store: str, run_id: str, name: str, cap: float | None, fn: Callable[[], Any]) -> Any:
+    """A ``durable_tool`` outside a block that costs $0.30 a call."""
+    return durable_tool(fn, name=name, store=store, run_id=run_id, cost=0.3, spend_cap=cap)
+
+
+def _pays_and_waits(store: str, run_id: str) -> Callable[[], Any]:
+    def pay() -> object:
+        note_tool_cost(0.3)
+        wait_for("go", store=store, run_id=run_id)
+        return "paid"
+
+    return pay
+
+
+def _paid_and_answered(tmp_path: Path, backend: str, name: str) -> tuple[str, str]:
+    """A run whose tool ``pay`` paid $0.30 of its cap of $0.50 and waits, with the answer in."""
+    store, run_id = store_case(tmp_path, backend, name)
+    with pytest.raises(RunSuspended):
+        _lone(store, run_id, "pay", 0.5, _pays_and_waits(store, run_id))()
+    signal(store, run_id, "go", {})
+    return store, run_id
+
+
+def test_a_tool_outside_a_block_goes_on_at_a_higher_cap_after_its_cap_stopped_it(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = _paid_and_answered(tmp_path, backend, "lone-raised")
+    pay = _pays_and_waits(store, run_id)
+    for _ in range(2):
+        with pytest.raises(BudgetExceeded, match=r"exceeds the spend cap \$0.50$"):
+            _lone(store, run_id, "pay", 0.5, pay)()
+        now = run_status(store, run_id)
+        assert (now.status, now.stopped_by_cap, now.ready) == ("failed", True, False)
+    assert _lone(store, run_id, "pay", 5.0, pay)() == "paid"
+    now = run_status(store, run_id)
+    assert (now.stopped_by_cap, now.spend_cap, _spent(store, run_id)) == (False, 5.0, 0.6)
+
+
+def _other_cap(store: str, run_id: str, who: str) -> None:
+    """Someone else gives the run a cap of $0.50."""
+    if who == "wrap":
+        record_cap(store, run_id, 0.5, kind=WRAPPED_CAP)
+    elif who in ("other tool", "same name"):
+
+        def other() -> object:
+            raise AssertionError("never called")
+
+        with pytest.raises(BudgetExceeded):
+            _lone(store, run_id, "pay" if who == "same name" else "look", 0.5, other)()
+    else:  # Keel 0.4.0 or earlier wrote a lower cap, or the only one, and names nobody.
+        with Store(store, policy=None) as db, db.transaction() as conn:
+            conn.execute(
+                "UPDATE idempotency SET result = ? WHERE key = ?",
+                (json.dumps({"kind": WRAPPED_CAP, "cap": 0.5}), f"{run_id}:wrapped_cap"),
+            )
+
+
+@pytest.mark.parametrize("who", ["wrap", "other tool", "same name", "0.4.0"])
+def test_a_higher_cap_does_not_lift_the_lower_cap_another_caller_gave(
+    tmp_path: Path, backend: str, who: str
+) -> None:
+    store, run_id = _paid_and_answered(tmp_path, backend, f"lone-{who.replace(' ', '-')}")
+    _other_cap(store, run_id, who)
+    pay = _pays_and_waits(store, run_id)
+    for cap in (5.0, None, 9.0):
+        with pytest.raises(BudgetExceeded, match=r"\$0.50\. Another call .* wrap_messages"):
+            _lone(store, run_id, "pay", cap, pay)()
+        assert run_status(store, run_id).stopped_by_cap
+    # The way out the refusal names.
+    with wrap_messages(FakeMessages([]), store=store, run_id=run_id, spend_cap=5.0):
+        assert _lone(store, run_id, "pay", 5.0, pay)() == "paid"
+
+
+def test_a_start_without_a_cap_keeps_the_one_the_tool_gave(tmp_path: Path, backend: str) -> None:
+    store, run_id = _paid_and_answered(tmp_path, backend, "lone-no-cap")
+    pay = _pays_and_waits(store, run_id)
+    with pytest.raises(BudgetExceeded, match=r"exceeds the spend cap \$0.50"):
+        _lone(store, run_id, "pay", None, pay)()
+    assert run_status(store, run_id).spend_cap == 0.5
+
+
+def test_caps_given_at_the_same_moment_are_all_kept(tmp_path: Path, backend: str) -> None:
+    store, run_id = store_case(tmp_path, backend, "caps-at-once")
+    caps = [5.0, 0.5, 3.0, 2.0, 4.0, 1.0]
+
+    def give(cap: float) -> None:
+        record_cap(store, run_id, cap, kind=WRAPPED_CAP, by=f"tool-{cap}")
+
+    with ThreadPoolExecutor(len(caps)) as pool:
+        list(pool.map(give, caps))
+    assert run_status(store, run_id).spend_cap == 0.5
+    record_cap(store, run_id, 9.0, kind=WRAPPED_CAP, by="tool-0.5")
+    assert run_status(store, run_id).spend_cap == 1.0
+
+
+def test_a_cap_refusal_outside_a_block_leaves_no_stop_on_a_run_that_does_not_wait(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "lone-no-wait")
+    with pytest.raises(BudgetExceeded):
+        _lone(store, run_id, "pay", 0.1, lambda: "never")()
+    assert not run_status(store, run_id).stopped_by_cap
+    assert _lone(store, run_id, "pay", 1.0, lambda: "paid")() == "paid"
 
 
 def _put_cap_stop(store: str, run_id: str, at: datetime) -> None:

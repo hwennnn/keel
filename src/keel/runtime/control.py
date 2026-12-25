@@ -24,6 +24,7 @@ from keel._clock import utcnow
 from keel._scope import local_table
 from keel.api import OperatorState, Stored
 from keel.errors import (
+    BudgetExceeded,
     Fenced,
     InputMismatch,
     RunCancelled,
@@ -652,9 +653,10 @@ def cap_mark(reader: Reader, key: str) -> float | None:
 
 # The cap marks, each ``{"kind": kind, "cap": amount}``: ``{run}:wrap_cap``, the cap a wrapped
 # block last opened with; ``{run}:spend_cap``, the cap a ``run()`` start passed (stored without a
-# ``cap`` when it passed none); ``{run}:wrapped_cap``, the smallest cap a plain ``wrap``
-# charging the run was checked against, so it only goes down; and ``{head}{tenant}``, the cap a
-# tenant's latest wrapped run was held to, which also keeps ``tenant`` and a window's ``per``.
+# ``cap`` when it passed none); ``{run}:wrapped_cap``, the smallest cap a plain ``wrap`` or a
+# ``durable_tool`` outside a block gave the run, with ``by``, the cap each of them gave; and
+# ``{head}{tenant}``, the cap a tenant's latest wrapped run was held to, which also keeps
+# ``tenant`` and a window's ``per``.
 WRAP_CAP = "wrap_cap"
 TENANT_CAP = "tenant_cap"
 TENANT_CAP_HEAD = "keel|cap|tenant|"
@@ -669,6 +671,7 @@ def record_cap(
     kind: str = WRAP_CAP,
     schema: str | None = None,
     policy: Policy | None = None,
+    by: str = "",
 ) -> None:
     """Store ``cap`` on the ``kind`` cap mark of ``owner``: a run id, or a tenant for
     ``TENANT_CAP``.
@@ -677,8 +680,10 @@ def record_cap(
     restart with a higher or lower ``spend_cap`` holds the run to that cap, as a ``run()``
     start does: model calls use the wrapper's cap, and priced tools read this row.
 
-    ``WRAPPED_CAP``: the cap a plain ``wrap`` reserves against, if smaller than the stored one.
-    Two wrappers with different caps store the same one whichever charges first.
+    ``WRAPPED_CAP``: the smallest cap given to the run (``_smallest_cap``). ``by`` names the
+    tool call that gives this one, and a later start of that call replaces its own cap only.
+    A plain ``wrap`` names nothing: two wrappers with different caps store the same one
+    whichever charges first.
 
     ``TENANT_CAP``: the cap a wrapped run of the tenant is held to, for the dashboard to show.
     The cap is set in the run's code (a ``Policy``) or the policy file, and a server started
@@ -699,16 +704,22 @@ def record_cap(
         db.transaction() as conn,
     ):
         # The transaction holds every other writer off, so the read and the write cannot race.
-        _put_cap(conn, key, kind, cap, db.clock().isoformat(), tenant=owner)
+        _put_cap(conn, key, kind, cap, db.clock().isoformat(), tenant=owner, by=by)
 
 
 def _put_cap(
-    conn: Conn, key: str, kind: str, cap: float | None, clock_iso: str, *, tenant: str = ""
+    conn: Conn,
+    key: str,
+    kind: str,
+    cap: float | None,
+    clock_iso: str,
+    *,
+    tenant: str = "",
+    by: str = "",
 ) -> None:
     """Write the cap mark at ``key`` in the caller's transaction, as ``record_cap`` says.
 
-    No row is made for a None cap; a stored one is replaced only when the new one differs,
-    and a ``WRAPPED_CAP`` only when it is lower.
+    No row is made for a None cap, and a stored one is replaced only when the new one differs.
     """
 
     amount = None if cap is None else float(cap)
@@ -718,18 +729,35 @@ def _put_cap(
         if cap is not None and cap_window(cap) != "lifetime":
             body["per"] = cap_window(cap)
     row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
+    stored = {} if row is None else _row_body(row["result"]) or {}
+    if kind == WRAPPED_CAP and amount is not None:
+        body.update(_smallest_cap(stored, amount, by))
     if row is None:
         if cap is not None:
             _insert(conn, key, body, clock_iso)
         return
-    stored = _row_body(row["result"]) or {}
     held = _cap_amount(stored)
     if kind == WRAPPED_CAP:
-        replace = held is None or (amount is not None and amount < held)
+        replace = amount is not None and stored != body
     else:
         replace = (held, stored.get("per")) != (amount, body.get("per"))
     if replace:
         conn.execute("UPDATE idempotency SET result = ? WHERE key = ?", (json.dumps(body), key))
+
+
+def _smallest_cap(stored: Mapping[str, Any], amount: float, by: str) -> dict[str, object]:
+    """The ``cap`` and ``by`` of a ``WRAPPED_CAP`` mark once ``by`` has given ``amount``.
+
+    The caps nobody is named for share the entry ``""``, which only goes down: a plain
+    ``wrap``'s, and the number of a mark without ``by``, which Keel 0.4.0 and earlier wrote.
+    """
+
+    held, given = _cap_amount(stored), stored.get("by")
+    caps: dict[str, float] = given if isinstance(given, dict) else {}
+    if not caps and held is not None:
+        caps = {"": held}
+    caps = {**caps, by: amount if by else min(amount, caps.get("", amount))}
+    return {"cap": min(caps.values()), "by": caps}
 
 
 def _cap_amount(body: Mapping[str, Any]) -> float | None:
@@ -1351,6 +1379,16 @@ def mark_failed(
             keep_done=keep_done,
             cap=cap,
         )
+
+
+def write_cap_stop(conn: Conn, run: str, over: BudgetExceeded, now: str, message: str) -> None:
+    """Store a cap's refusal of a call outside a block, if the run stands at a wait.
+
+    Nothing else says why such a run stopped, and the start that takes the answer drops the mark.
+    """
+
+    if _pending_wait(conn, run):
+        write_failed(conn, run, type(over).__name__, now, message=message, cap=over.refusal())
 
 
 def write_failed(
