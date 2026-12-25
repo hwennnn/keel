@@ -1,24 +1,27 @@
 """Spend caps refuse a call before it is sent, per run, tenant and window."""
 
 import asyncio
+import contextvars
 import copy
 import json
 import math
 import pickle
 import random
 import re
+import threading
 import uuid
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 from scripts.smoke_live import opted_in
 from tests.serve_support import _call, _start
-from tests.support import empty_store, request_of, store_case
+from tests.support import empty_store, expire_spend, request_of, store_case
 
 from keel import (
     App,
@@ -28,6 +31,7 @@ from keel import (
     FakeMessages,
     FakeOpenAI,
     Policy,
+    Retry,
     ScriptedTurn,
     Step,
     StepInput,
@@ -38,6 +42,7 @@ from keel import (
     approve,
     durable_tool,
     list_runs,
+    note_tool_cost,
     pause_run,
     render_report,
     run,
@@ -1189,6 +1194,200 @@ def test_live_complete_inside_a_step_of_a_run_with_no_cap(tmp_path: Path) -> Non
     )
     assert result.status == "done"
     assert result.outputs["draft"] == {"text": "drafted"}
+
+
+class _Live(FakeLLM):
+    """Each reply costs $0.30 and is numbered; ``dies`` are the calls that end in that error."""
+
+    def __init__(self, dies: dict[int, BaseException] | None = None) -> None:
+        super().__init__([], call_cost=0.3)
+        self.sent = 0
+        self.dies = dies or {}
+
+    async def complete(self, request: Any) -> Completion:
+        self.sent += 1
+        if self.sent in self.dies:
+            raise self.dies[self.sent]
+        return Completion(content=f"reply {self.sent}", priced_usd=0.3, price_measured=True)
+
+
+@pytest.fixture
+def elsewhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The store a ``live_complete`` outside a ``run()`` step is charged to."""
+
+    path = tmp_path / "elsewhere.sqlite"
+    monkeypatch.setenv("KEEL_LEDGER_PATH", str(path))
+    return path
+
+
+def _ask_in_tool(store: str, run_id: str, ask: Callable[[], object], **more: Any) -> Any:
+    tool = Tool("ask", more.pop("fn", lambda: {"said": ask()}), reconcile=more.pop("found", None))
+    step = Step("ask", tool="ask", system="web", access="write", retry=more.pop("retry", None))
+    return run(
+        name="ask",
+        goal="g",
+        steps=[step],
+        tools=[tool],
+        tool_allow="web",
+        store=store,
+        run_id=run_id,
+        **more,
+    )
+
+
+def _charges(store: str, run_id: str) -> list[tuple[str, str, float]]:
+    with SpendLedger(store) as ledger:
+        rows = ledger.rows(run_id)
+    return [(str(r.step_key).removeprefix(f"{run_id}:"), r.status, r.cost_usd) for r in rows]
+
+
+def _on_new_thread(ask: Callable[[], str]) -> str:
+    """``ask`` on a thread that copies no context; its error is raised here."""
+
+    told: Future[str] = Future()
+
+    def work() -> None:
+        try:
+            told.set_result(ask())
+        except BaseException as exc:
+            told.set_exception(exc)
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join()
+    return told.result()
+
+
+def _in_pool(ask: Callable[[], str]) -> str:
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(ask).result()
+
+
+@pytest.mark.parametrize(
+    "way",
+    [
+        pytest.param(lambda ask: ask(), id="function"),
+        pytest.param(_on_new_thread, id="thread"),
+        pytest.param(_in_pool, id="pool"),
+        pytest.param(lambda ask: asyncio.run(asyncio.to_thread(ask)), id="to-thread"),
+        pytest.param(lambda ask: durable_tool(ask, name="inner")(), id="durable-tool"),
+    ],
+)
+@pytest.mark.parametrize("found", [False, True], ids=["fn", "reconcile"])
+def test_a_live_complete_in_a_tool_is_charged_to_the_run_and_held_to_its_cap(
+    tmp_path: Path, backend: str, elsewhere: Path, way: Callable[..., str], found: bool
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "live-tool")
+    client = _Live()
+
+    def ask() -> dict[str, str]:
+        return {"said": way(lambda: live_complete("hi", client=client))}
+
+    def start(cap: float) -> Any:
+        more = {"found": ask, "fn": lambda: {"said": "not here"}} if found else {"fn": ask}
+        return _ask_in_tool(store, run_id, ask, spend_cap=cap, **more)
+
+    with pytest.raises(BudgetExceeded):
+        start(0.2)
+    assert client.sent == 0
+    done = start(0.5)
+    assert (done.status, done.outputs["ask"]) == ("done", {"said": "reply 1"})
+    assert run_status(store, run_id).charged_usd == pytest.approx(0.3)
+    assert [r for r in _charges(store, run_id) if r[1] == "settled"] == [
+        ("ask:live:1", "settled", pytest.approx(0.3))
+    ]
+    assert not elsewhere.exists()
+
+
+def test_a_tool_that_runs_again_calls_the_model_again_and_pays_for_each_call(
+    tmp_path: Path, backend: str, elsewhere: Path
+) -> None:
+    # The function starts from its first line, so it may ask something else: a stored reply
+    # would be the answer to another question.
+    store, run_id = store_case(tmp_path, backend, "live-again")
+    client = _Live()
+
+    def ask() -> str:
+        said = live_complete(f"try {client.sent}", client=client)
+        if said == "reply 1":
+            raise TimeoutError("not usable")
+        return said
+
+    more = {"retry": Retry(max_attempts=2, backoff=0), "found": lambda: None}
+    done = _ask_in_tool(store, run_id, ask, spend_cap=1.0, **more)
+    assert done.outputs["ask"] == {"said": "reply 2"}
+    paid = pytest.approx(0.3)
+    assert _charges(store, run_id) == [
+        ("ask:live:1", "settled", paid),
+        ("ask:live:2", "settled", paid),
+    ]
+    assert not elsewhere.exists()
+
+
+def test_a_live_complete_a_dead_worker_left_in_a_tool_is_taken_over(
+    tmp_path: Path, backend: str, elsewhere: Path
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "live-dead")
+    client = _Live(dies={2: KeyboardInterrupt()})
+
+    def ask() -> str:
+        return live_complete("one", client=client) + live_complete("two", client=client)
+
+    with pytest.raises(KeyboardInterrupt):
+        _ask_in_tool(store, run_id, ask, spend_cap=1.0)
+    expire_spend(store, run_id)
+    assert _ask_in_tool(store, run_id, ask, spend_cap=1.0).status == "done"
+    # Two calls in each start, of which one had no answer: three charges, nothing reserved.
+    assert client.sent == 4
+    assert run_status(store, run_id).reserved == 0
+    assert run_status(store, run_id).settled_usd == pytest.approx(0.9)
+    assert not elsewhere.exists()
+
+
+@pytest.mark.parametrize("way", [lambda ask: ask(), _on_new_thread], ids=["function", "thread"])
+@pytest.mark.parametrize("threaded", [False, True], ids=["in-step", "in-thread"])
+@pytest.mark.parametrize("notes", [False, True], ids=["estimate", "noted"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_priced_tool_in_a_tool_step_pays_for_its_live_complete_once(
+    tmp_path: Path,
+    backend: str,
+    elsewhere: Path,
+    is_async: bool,
+    notes: bool,
+    threaded: bool,
+    way: Any,
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "live-priced")
+    client = _Live()
+
+    def paid() -> str:
+        said = way(lambda: live_complete("hi", client=client))
+        if notes:
+            note_tool_cost(0.3)
+        return said
+
+    async def apaid() -> str:
+        return paid()
+
+    def ask() -> str:
+        if is_async:
+            said = asyncio.run(durable_tool(apaid, name="paid", cost=0.3)())
+        else:
+            said = durable_tool(paid, name="paid", cost=0.3)()
+        # Out of the priced tool, the run pays again.
+        return said + live_complete("hi", client=client)
+
+    def ask_on_a_thread() -> str:
+        # The thread is the step's own, and it knows the step from its context as well.
+        return _on_new_thread(partial(contextvars.copy_context().run, ask))
+
+    ask_there = ask_on_a_thread if threaded else ask
+    assert _ask_in_tool(store, run_id, ask_there, spend_cap=1.0).status == "done"
+    assert _charges(store, run_id) == [
+        ("ask:tool:paid:0", "settled", pytest.approx(0.3)),
+        ("ask:live:1", "settled", pytest.approx(0.3)),
+    ]
+    assert [cost for _, _, cost in _charges(str(elsewhere), "live")] == [pytest.approx(0.3)]
 
 
 _FOUR = tuple(Step(f"s{i}", prompt="Write.") for i in range(4))

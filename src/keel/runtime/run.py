@@ -404,10 +404,7 @@ def _capped_client(model: ModelClient, inp: StepInput) -> str:
             "a model client passed to run() is capped only inside a model step. "
             "The call was not made."
         )
-    with step.lock:
-        step.calls += 1
-        call_number = step.calls
-        step.used = True
+    name = step.next_call()
     # A wrapper for this one call, on the step's open store and ledger: a client passed to many
     # runs keeps no connection between them, and a call opens none of its own.
     ledger = step.ledger
@@ -427,7 +424,7 @@ def _capped_client(model: ModelClient, inp: StepInput) -> str:
         completion = await wrapped.complete(
             CompletionRequest(
                 messages=[Message(role=m["role"], content=m["content"]) for m in inp.messages()],
-                step=f"{step.step_name}:live:{call_number}",
+                step=name,
             )
         )
         return str(completion.content)
@@ -709,8 +706,8 @@ def run(
     without it ``policy.tools`` is the list, and with neither ``tool_allow`` is the whole list,
     so omitting it denies every declared system.
 
-    ``thread_hook=False`` stops a thread that a model function starts from
-    inheriting the model step, as ``KEEL_THREAD_HOOK=0`` does for the whole process.
+    ``thread_hook=False`` stops a thread that a model function or a tool starts from
+    inheriting the step, as ``KEEL_THREAD_HOOK=0`` does for the whole process.
     """
 
     app = App(

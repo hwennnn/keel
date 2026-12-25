@@ -135,6 +135,14 @@ An `anthropic` or `openai` client retries a failed request itself (`max_retries`
 
 The three SDK adapters do the same for the inner model's client. Pydantic AI's per-run `max_retries` sets Keel's tries. Under LangGraph, `guarded_model` calls a copy of your chat model with `max_retries` 0 and its `anthropic` or `openai` client's retries off, and makes the `max_retries + 1` tries itself; your own model object is not changed. A model Keel cannot quiet is called as it is, with Keel's three tries: one with no `max_retries` and no `anthropic` or `openai` client under LangGraph, or a provider other than Anthropic, OpenAI and Groq under Pydantic AI. Turn its own retries off, or one of Keel's tries can send several requests and is charged once.
 
+## A model call inside a tool
+
+`live_complete` in the function of a `Tool` of `run()` is charged to that run and held to its `spend_cap`, as in a model step. So is one in the tool's `reconcile`, in a `durable_tool` without `cost=` that the function calls, and on a thread the function starts.
+
+- **A function that runs again calls the model again,** after a retry or a crash, and each call is charged. In a model step the stored reply comes back instead.
+- **Inside a `durable_tool` with `cost=`** the run is charged that tool's price, or what it notes with `note_tool_cost`. The model call itself goes to `KEEL_LEDGER_PATH`, so the run does not pay for it twice.
+- **Outside a step nothing changes.** In a wrapped loop, a `durable_tool` of your own loop, or the `when=`, `until=`, `shows=` and `approval_when=` functions, `live_complete` is charged to `KEEL_LEDGER_PATH` and held to `KEEL_SPEND_CAP`, not to the run's cap.
+
 ## What a failed tool call costs
 
 A paid tool (`durable_tool(..., cost=)`) is treated the other way round from a model call:

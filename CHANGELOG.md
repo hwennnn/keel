@@ -26,6 +26,10 @@ All notable changes to this project are recorded here. The format follows
 - **An `approve`, `deny` or `signal` signal with no payload no longer stops a Temporal workflow.** Every later task of that workflow failed, so nothing could move the run. An `approve` or `deny` is now refused and listed in `refused_decisions`. A `signal` is logged and dropped.
 - **A `durable_tool` call waits for a Postgres server that is away as it opens the store.** Outside a `with` block nothing holds the store between two calls, so each call opens it again. If the server was restarting at that moment, the call raised the driver's `OperationalError` at once, and an agent loop could hand that to the model as the tool's answer. The call now waits up to `KEEL_STORE_WAIT_SECONDS`, as every other write of a run does, and then raises `StoreUnavailable`. `wait_for` and approvals do the same. A server this process has not reached yet still fails at once, since the URL may be wrong.
 - **`Decision` refuses an empty `step` or `by`** with a `ValueError` where you build it. The run refused such a decision before, and the sender did not learn of it.
+- **A `live_complete` call inside a tool of `run()` counts toward the run's `spend_cap`.** It was charged to `keel_spend.sqlite` in the working directory, or `KEEL_LEDGER_PATH`, under the run id `live`, so the run could pass its cap and its report did not show the cost. It is now charged to the run, on its step, also from a thread the tool starts.
+  - A run whose tools call the model this way reaches its cap sooner. Check that `spend_cap` has room for those calls; `KEEL_SPEND_CAP` and `KEEL_OPENAI_CAP` no longer hold them.
+  - Inside a `durable_tool` with `cost=` nothing changes: the run is charged the tool's price or its note, and not the call a second time.
+  - A process forked inside a tool, and a thread that outlives its tool step, get a `RuntimeError` from `live_complete`, as in a model step. The call is not made.
 
 ### Changed
 

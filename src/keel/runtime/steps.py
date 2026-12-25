@@ -13,7 +13,9 @@ import functools
 import inspect
 import json
 import logging
+import math
 import os
+import sys
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -54,7 +56,9 @@ from keel.errors import (
     WaitTimedOut,
     not_undone,
 )
-from keel.llm.step_bind import LateTry, bind_late_try, reset_late_try
+from keel.llm.step_bind import LateTry, LiveStep, bind_late_try, current_late_try, reset_late_try
+from keel.llm.step_bind import bind as bind_live
+from keel.llm.step_bind import reset as reset_live
 from keel.ops.actions import RETRY_STARTED, decision_stands
 from keel.ops.approval import ask_approval, record_decision, tool_call_asked
 from keel.ops.pause import paused_reason
@@ -100,7 +104,7 @@ from keel.runtime.tool_hold import retry_clock
 from keel.runtime.tool_run import RunScope, ToolRun, tool_run
 from keel.runtime.tool_step import Retry, calling, current_step_key, in_tool_step
 from keel.runtime.waits import request_id, step_wait
-from keel.spend.caps import inner_cap
+from keel.spend.caps import bound_tenant_cap, inner_cap
 from keel.spend.ledger import (
     HOLD_PROVIDER,
     HoldLost,
@@ -818,6 +822,7 @@ def _step(
 
             result = _tool_step(
                 app,
+                ledger,
                 idem,
                 tools[step.tool],
                 step,
@@ -970,6 +975,7 @@ def _tool_approval(
 
 def _tool_step(
     app: RunConfig,
+    ledger: SpendLedger,
     idem: Idempotency,
     tool: Tool,
     step: Step,
@@ -997,7 +1003,8 @@ def _tool_step(
     ``warned`` gets what the stored form lost, in words (``json_form``), once it is stored.
 
     With ``run_id``, a ``durable_tool`` the function calls takes this step's store, run,
-    tenant, policy and credentials, and is keyed under the step's key (``_inner_run``).
+    tenant, policy and credentials, and is keyed under the step's key (``_inner_run``). A
+    ``live_complete`` it calls is charged to this run too (``LiveStep``).
     """
 
     claim = idem.claim(key, timedelta(seconds=app.lease_seconds))
@@ -1013,6 +1020,27 @@ def _tool_step(
     replaced: BaseException | None = None
     scope = tool_credential.set((app.credentials, app.task.tenant_id, system_id(step.system), seen))
     inner = tool_run.set(_inner_run(app, run_id, key))
+    live = bind_live(
+        LiveStep(
+            store=app.store,
+            run_id=run_id,
+            step_name=step.name,
+            spend_cap=math.inf if app.run_cap is None else app.run_cap,
+            lease_seconds=app.lease_seconds,
+            account_cap=app.operator_cap,
+            schema=app.schema,
+            policy=app.policy,
+            tenant_cap=bound_tenant_cap(),
+            db=idem.store,
+            ledger=ledger,
+            inherit=app.thread_hook,
+            fence=fence_for(run_id),
+            late_try=current_late_try(),
+            tool=True,
+        ),
+        # A process that has not loaded ``live_complete`` keeps its own ``threading``.
+        install="keel.llm.factory" in sys.modules,
+    )
     try:
         with (
             renewing(
@@ -1049,6 +1077,7 @@ def _tool_step(
         if replaced is exc:
             raise
     finally:
+        reset_live(live)
         tool_run.reset(inner)
         tool_credential.reset(scope)
     if replaced is not None:

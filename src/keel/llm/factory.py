@@ -62,11 +62,14 @@ def live_complete(
 ) -> str:
     """Call the provider through the spend cap.
 
-    Inside a ``run()`` step the call is reserved on that step's store against ``Task.spend_cap``
-    and settled at the provider's usage, not the flat ``call_cost``. Outside a step it is
-    reserved on ``KEEL_LEDGER_PATH`` (default ``keel_spend.sqlite`` in the
-    working directory) under ``KEEL_RUN_ID`` or ``live``. ``keel.llm.step_bind`` says which
-    step a call on another thread charges.
+    Inside a ``run()`` step, a model step or a tool's function, the call is reserved on that
+    step's store against ``Task.spend_cap`` and settled at the provider's usage, not the flat
+    ``call_cost``. A tool's function that runs again makes its calls again, and each is charged.
+    Outside a step it is reserved on ``KEEL_LEDGER_PATH`` (default ``keel_spend.sqlite`` in the
+    working directory) under ``KEEL_RUN_ID`` or ``live``. So is a call inside a ``durable_tool``
+    with ``cost=`` that a tool's function calls: the run is charged that tool's price, or what it
+    notes with ``note_tool_cost``. ``keel.llm.step_bind`` says which step a call on another
+    thread charges.
 
     Raises:
         BudgetExceeded: Recorded usage is over ``KEEL_SPEND_CAP``.
@@ -103,10 +106,7 @@ def live_complete(
             text = run_sync(_complete_text(wrapped, prompt, None))
         _stop_if_over(path, run_id, env_spend_cap(source))
         return text
-    with step.lock:
-        step.calls += 1
-        call_number = step.calls
-        step.used = True
+    name = step.next_call()
     # A run with spend_cap=None has no cap of its own, which the step holds as inf. The call
     # uses the step's open store and ledger rather than opening connections of its own.
     wrapped = wrap_step(
@@ -127,7 +127,7 @@ def live_complete(
     tenant_token = bind_tenant_cap(tenant_id, tenant_cap)
     try:
         with wrapped, naming_caps(APP_CAP_NAMES):
-            text = run_sync(_complete_text(wrapped, prompt, f"{step.step_name}:live:{call_number}"))
+            text = run_sync(_complete_text(wrapped, prompt, name))
     finally:
         reset_tenant_cap(tenant_token)
     _stop_if_over(step.store, step.run_id, step.spend_cap, step.ledger)
