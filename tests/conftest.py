@@ -198,9 +198,12 @@ def pytest_report_header(config) -> str:
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Keep the tests of ``KEEL_TEST_SHARD`` only, when it is set: ci.yml splits the suite."""
+    """Keep the tests of ``KEEL_TEST_SHARD`` only, when it is set: ci.yml splits the suite.
 
-    shard = os.environ.get("KEEL_TEST_SHARD", "").strip()
+    The variable is taken away: a test that runs pytest on one test must get that test.
+    """
+
+    shard = os.environ.pop("KEEL_TEST_SHARD", "").strip()
     if not shard:
         return
     from tests.support import in_shard

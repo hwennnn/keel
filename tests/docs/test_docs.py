@@ -373,6 +373,12 @@ def test_a_shard_that_is_not_there_is_an_error_not_an_empty_run(shard: str) -> N
         in_shard(["a"], shard)
 
 
+def test_a_pytest_that_a_test_starts_is_not_split() -> None:
+    """A sharded run gave a child pytest its shard too, which then ran nothing."""
+
+    assert "KEEL_TEST_SHARD" not in os.environ
+
+
 def test_workflows_cancel_a_superseded_pull_request_run_only_and_tests_only_read() -> None:
     for workflow in (_CI, _DOCS_CI, _UPGRADE, _LOWEST, _PAGES):
         assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in _head(workflow)
