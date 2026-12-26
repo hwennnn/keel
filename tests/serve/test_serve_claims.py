@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from tests.serve_cases import _job_row
-from tests.serve_support import _served, _until
+from tests.serve_support import _post, _served, _until
 
 import keel.runtime.queue as queue
 from keel import Step, Tool, durable_tool, run, run_status
 from keel._clock import override_clock
 from keel.errors import BudgetExceeded
+from keel.ops.actions import cancel_run
 from keel.ops.tick import tick
 from keel.runtime.control import open_attempt
 from keel.runtime.queue import CLAIM_SECONDS, Claims, drop, enqueue, queued
@@ -263,6 +266,149 @@ def test_a_run_posted_again_while_it_runs_is_free_once_it_ends(layout: Layout) -
         _accept(layout)
         turn()
     assert called == ["r"] and _claimed_by(layout) == ""
+
+
+@pytest.mark.parametrize("to", ["the server that runs it", "another server"])
+def test_a_run_posted_again_while_a_server_runs_it_is_started_once_more(
+    layout: Layout, to: str
+) -> None:
+    """The first start fails after the second POST, whose caller had put the cause right."""
+
+    store, schema = layout
+    starts: list[bool] = []
+    right, posted = threading.Event(), threading.Event()
+
+    def task(call: Any) -> Any:
+        works = right.is_set()
+        starts.append(works)
+
+        def model(step: str) -> str:
+            assert posted.wait(20)
+            if not works:
+                raise RuntimeError("wrong address")
+            return "ok"
+
+        steps = (Step("answer"),)
+        where = {"store": store, "schema": schema, "run_id": call.run_id}
+        return run(name="t", goal="g", steps=steps, model=model, **where)
+
+    body = {"task": "t", "run_id": "r", "input": {}}
+    options: dict[str, Any] = {"queue": True, "schema": schema, "workers": 1, "tasks": {"t": task}}
+    with _served(store, **options) as (_first, one):
+        assert _post(one, body) == (202, {"run_id": "r", "status": "queued"})
+        assert _until(lambda: starts, 20)
+        with _served(store, **options) as (_second, two):
+            right.set()
+            again = _post(two if to == "another server" else one, body)
+            posted.set()
+            assert again == (202, {"run_id": "r", "status": "running"})
+            assert _until(lambda: not queued(store, schema=schema), 20)
+    assert starts == [False, True]
+    assert run_status(store, "r", schema=schema).status == "done"
+
+
+def _again(layout: Layout, token: str = "") -> str:
+    store, schema = layout
+    return enqueue(store, task="t", run_id="r", data={}, schema=schema, limit=9, token=token)
+
+
+def test_two_posts_at_once_to_two_servers_make_one_more_start(
+    layout: Layout, claims: _Make
+) -> None:
+    called: list[str] = []
+    job, first = _accept(layout), claims()
+    assert first.take(job) is True
+    with ThreadPoolExecutor(2) as pool:
+        said = list(pool.map(lambda token: _again(layout, token), ("two", "three")))
+    assert said == ["claimed", "claimed"] and _claimed_by(layout) == first.token
+    drop(layout[0], job, schema=layout[1], token=first.token)
+    first.let_go(job)
+    with _turns(layout, {"t": _task(called)}) as turn:
+        turn()
+        turn()
+    assert called == ["r"] and _claimed_by(layout) is None
+
+
+def test_posts_after_a_claim_ran_out_keep_the_place_in_the_queue(
+    layout: Layout, claims: _Make
+) -> None:
+    """Else a client that posts every second keeps its run behind all the others."""
+
+    called: list[str] = []
+    with _clock() as clock, _turns(layout, {"t": _task(called)}) as turn:
+        job, dead = _accept(layout), claims()
+        assert dead.take(job) is True
+        dead.let_go(job)
+        clock.advance(CLAIM_SECONDS + 1)
+        assert _again(layout, "two") == "accepted"
+        first = _queued(layout)
+        assert first != job
+        for token in ("two", "three"):
+            clock.advance(1)
+            assert _again(layout, token) == "accepted"
+            assert _queued(layout) == first
+        turn()
+        turn()
+    assert called == ["r"] and _claimed_by(layout) is None
+
+
+def test_a_stalled_server_that_comes_back_leaves_the_job_posted_since(
+    layout: Layout, claims: _Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It cannot renew its claim, end the next server's, or drop the job."""
+
+    store, schema = layout
+    with _clock() as clock:
+        job, stalled, next_one = _accept(layout), claims(0.3), claims()
+        assert stalled.take(job) is True
+        stalled.let_go(job)
+        assert _until(lambda: not stalled._renewing, 20)
+        clock.advance(1)
+        assert _again(layout, "two") == "accepted"
+        posted = _queued(layout)
+
+        beats: list[int] = []
+        until = stalled._until
+
+        def beat() -> str:
+            beats.append(1)
+            return until()
+
+        monkeypatch.setattr(stalled, "_until", beat)
+        stalled._keys.add(queue.job_key("r"))
+        renewing = threading.Thread(target=stalled._renew)
+        renewing.start()
+        assert _until(lambda: len(beats) > 1, 20)
+        assert _claimed_by(layout) == ""
+        assert next_one.take(posted) is True
+        stalled.release(job)
+        renewing.join(20)
+        drop(store, job, schema=schema, token=stalled.token)
+        assert _claimed_by(layout) == next_one.token and _queued(layout) == posted
+
+
+def test_a_cancel_after_a_post_to_another_server_leaves_no_job(
+    layout: Layout, claims: _Make
+) -> None:
+    store, schema = layout
+    job, first = _accept(layout), claims()
+    assert first.take(job) is True
+    _open(layout, "r", "t")
+    assert _again(layout, "two") == "claimed"
+    cancel_run(store, "r", by="ops", schema=schema)
+    drop(store, job, schema=schema, token=first.token)
+    assert _again(layout, "two") == "conflict"
+    assert queued(store, schema=schema) == []
+
+
+def test_a_servers_own_claim_does_not_make_a_new_job(layout: Layout, claims: _Make) -> None:
+    """The server knows by itself whether it runs the job. It keeps the claim for a while on
+    one that waits for the store."""
+
+    job, mine = _accept(layout), claims()
+    assert mine.take(job) is True
+    assert _again(layout, mine.token) == "accepted"
+    assert _queued(layout) == job
 
 
 def test_tick_and_a_server_do_not_both_call_a_task(layout: Layout, claims: _Make) -> None:

@@ -116,14 +116,20 @@ def enqueue(
     limit: int,
     tenant: str = "",
     again: bool = False,
+    token: str = "",
 ) -> str:
-    """Store one job, or find it stored; returns ``accepted``, ``conflict`` or ``busy``.
+    """Store one job, or find it stored; returns ``accepted``, ``claimed``, ``conflict`` or
+    ``busy``.
 
     The same job again is ``accepted`` and stored once. ``again`` is for a job whose run a
     worker holds now: the stored job gets a new enqueue time, so the worker's ``drop`` leaves
     it and the run is started once more after this start, which may be past the point the
     caller posted for (a decision stored since). A job whose start has ended, but which could
-    not be taken off the queue yet, is treated so too (``_ended_since``). ``conflict`` is a
+    not be taken off the queue yet, is treated so too (``_ended_since``). So is a job another
+    process has claimed, also when that claim has run out: the process may only be stalled, and
+    drop the job later. Such a claim is ended here, so the same job posted once more keeps its
+    place in the queue. ``token`` is the caller's own ``Claims.token``. ``claimed`` is accepted
+    too, while such a claim holds: another process runs the job now. ``conflict`` is a
     cancelled run, or a different job queued for the run. ``busy`` is a queue that holds
     ``limit`` jobs. Raises ``InputMismatch`` for an input the run was not first started with
     (``admit_input``), so the caller is not told ``accepted`` for a job that could only be
@@ -143,12 +149,17 @@ def enqueue(
                 data,
                 tenant,
             )
-            if found is not None and same and (again or _ended_since(conn, found)):
+            elsewhere = str(row["token"] or "") not in ("", token)
+            if found is not None and same and (again or elsewhere or _ended_since(conn, found)):
                 body = {**json.loads(str(row["result"])), "enqueued_at": utcnow().isoformat()}
                 conn.execute(
                     "UPDATE idempotency SET result = ? WHERE key = ?",
                     (json.dumps(body, sort_keys=True), job_key(run_id)),
                 )
+                if elsewhere and found.claimed_by:
+                    return "claimed"
+                if elsewhere:
+                    _unclaim(conn, found, str(row["token"]))
             return "accepted" if same else "conflict"
         if len(_jobs(conn.execute(_ROWS, prefix_range(QUEUED_HEAD)).fetchall())) >= limit:
             return "busy"

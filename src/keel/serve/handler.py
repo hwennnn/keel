@@ -422,7 +422,8 @@ class Handler(BaseHTTPRequestHandler):
         # A worker here may run it now. The same body again is accepted then too, so a client
         # that posts its request once more, after a timeout, is not answered with an error:
         # the job is kept (``again``) and the run is started once more after this start. So it
-        # is for a start that ended here while its job could not be dropped.
+        # is for a start that ended here while its job could not be dropped, and for a job that
+        # another server has claimed.
         held = service._held(call.run_id)
         try:
             outcome = enqueue(
@@ -434,12 +435,13 @@ class Handler(BaseHTTPRequestHandler):
                 limit=service.queue_size,
                 tenant=call.tenant,
                 again=held or service.ended(call.run_id),
+                token=service._claims.token,
             )
         except InputMismatch as exc:
             raise _run_error(exc, task, service, call.run_id) from exc
-        if outcome == "accepted":
+        if outcome in ("accepted", "claimed"):
             service._queue_wake.set()
-            status = "running" if held else "queued"
+            status = "running" if held or outcome == "claimed" else "queued"
             self._json(202, {"run_id": call.run_id, "status": status})
         elif outcome == "conflict":
             cancelled = _cancelled(service, call.run_id)
