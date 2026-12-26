@@ -1024,44 +1024,40 @@ def test_an_async_tool_waiting_for_the_write_lock_does_not_stall_the_loop(
     tmp_path: Path,
 ) -> None:
     path = str(tmp_path / "tools.sqlite")
-    gaps: list[float] = []
+    let_go: list[bool] = []
 
     async def main() -> str:
         # The store exists first, so the timeline has no migration in it.
         await _tool(_work, path, "warm", run_id="warm")("warm")
-        taken = threading.Event()
+        taken, turned = threading.Event(), threading.Event()
 
         def hold() -> None:
             conn = sqlite3.connect(path, isolation_level=None)
             conn.execute("BEGIN IMMEDIATE")
             taken.set()
-            time.sleep(1.0)
+            # A loop that the tool's wait stalls never turns: then this limit ends the wait.
+            let_go.append(turned.wait(10))
             conn.execute("COMMIT")
             conn.close()
 
-        threading.Thread(target=hold, daemon=True).start()
-        taken.wait(5)
-        stop = asyncio.Event()
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        assert taken.wait(30)
 
-        async def tick() -> None:
-            last = time.monotonic()
-            while not stop.is_set():
+        async def turn() -> None:
+            for _ in range(20):
                 await asyncio.sleep(0.01)
-                now = time.monotonic()
-                gaps.append(now - last)
-                last = now
+            turned.set()
 
-        ticker = asyncio.create_task(tick())
-        await asyncio.sleep(0.02)
+        turning = asyncio.create_task(turn())
         out = await _tool(_work, path, "work", run_id="r1")("x")
-        stop.set()
-        await ticker
+        await turning
+        holder.join(30)
         return str(out)
 
     assert asyncio.run(main()) == "x"
-    # The tool waited for the lock, about a second, while the loop kept turning.
-    assert len(gaps) > 20
-    assert max(gaps) < 0.1
+    # The lock was held until the loop had turned 20 times, and the tool waited for it.
+    assert let_go == [True]
 
 
 def test_a_priced_tool_settles_once_and_shows_up(tmp_path, capsys) -> None:
