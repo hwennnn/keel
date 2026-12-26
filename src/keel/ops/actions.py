@@ -182,9 +182,10 @@ def retry_from(
     new reply replaces what every later call was made from. So a model turn that has later calls
     is refused until ``only`` names them all: their turns are then sent and paid again, and their
     tools run again and ask for their approval again. A tool call counts as made when it left any
-    trace, also when its process was killed, and when the stored reply asked for it: it may have
-    acted. One call cannot be named, as nothing says it was made: a ``retry=True`` tool that
-    raised, in a loop whose model replies hold no tool calls.
+    trace, also when its process was killed, and when a stored reply asked for it: it may have
+    acted. One call cannot be named, as nothing says it was made: one that stored nothing and
+    that no stored reply asks for, such as a ``retry=True`` tool the loop chose itself and that
+    raised.
 
     The ``operator_action`` event this appends keeps why the run had stopped, as ``was``:
     ``{status, step, error, message, at}``. The rows that said so are dropped here, so the event
@@ -739,10 +740,6 @@ def _refuse_charged_elsewhere(
             )
 
 
-# With more calls than this after a turn, the refusal names the first ones and counts the rest.
-_NAMED_CALLS = 12
-
-
 def _refuse_kept_after_a_turn(
     run: str, name: str, who: str, redone: set[str], calls: LoopCalls, where: str
 ) -> None:
@@ -751,36 +748,27 @@ def _refuse_kept_after_a_turn(
     kept = calls_after(calls, redone)
     if not kept:
         return
+    unsure = sum(one in calls.asked and one not in calls.tools for one in kept)
     counted = (
-        (calls.turns, "model turn"),
-        (calls.tools, "tool call"),
-        (calls.approvals, "approval"),
+        (sum(one in calls.turns for one in kept), "model turn", ""),
+        (sum(one in calls.tools for one in kept), "tool call", ""),
+        (unsure, "tool call", " with no stored result"),
+        (sum(one in calls.approvals for one in kept), "approval", ""),
     )
-    many = [(sum(one in kind for one in kept), what) for kind, what in counted]
-    said = [f"{n} {what}{'s' if n > 1 else ''}" for n, what in many if n]
-    head = f"run {run}: "
-    if said:
-        listed = " and ".join(filter(None, (", ".join(said[:-1]), said[-1])))
-        head += f"{listed} came after the reply this retry replaces. "
-    if unsure := sum(one in calls.asked for one in kept):
+    said = [f"{n} {what}{'s' if n > 1 else ''}{how}" for n, what, how in counted if n]
+    listed = " and ".join(filter(None, (", ".join(said[:-1]), said[-1])))
+    head = f"run {run}: {listed} came after the reply this retry replaces. Nothing was changed. "
+    if unsure:
         head += (
-            f"The model asked for {unsure} tool call{'s' if unsure > 1 else ''} that stored "
-            "nothing: not started, or it acted and raised. "
+            "A tool call with no stored result is one the model asked for. It never started, it "
+            "acted and raised, it is a function that is no durable_tool, or it is one of the "
+            "stored calls, keyed by its place or under another name. "
         )
-    head += "Nothing was changed. "
     only = (*sorted(redone - {name}), *kept)
-    if len(kept) > _NAMED_CALLS:
-        shown = f"{', '.join(kept[:_NAMED_CALLS])} and {len(kept) - _NAMED_CALLS} more"
-        advice = (
-            "Start the work under a new run id, or retry a later turn. A retry with all of them "
-            f"in only= pays every model turn and runs every tool again: {shown}."
-        )
-    else:
-        advice = (
-            "Start the work under a new run id, or name them all. Every model turn is then paid "
-            f"again, and every tool runs again:\n  {retry_command(run, name, who, only, where)}"
-        )
-    refused = RetryRefused(head + advice)
+    refused = RetryRefused(
+        f"{head}Start the work under a new run id, or name them all. Every model turn is then paid "
+        f"again, and every tool runs again:\n  {retry_command(run, name, who, only, where)}"
+    )
     refused.only = only
     raise refused
 

@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from keel.integrations._guard import key_safe
+from keel.ops.asked_calls import asked_calls
 from keel.runtime.keys import approval_label, body, charged_name, is_tool_call, wait_name
 from keel.store.dialect import KEY_STARTS, prefix_range
 from keel.store.types import Conn
@@ -28,27 +28,37 @@ class LoopCalls:
 
     ``tools`` are the ``durable_tool`` calls with any trace at all, since each may have acted: a
     result, a counted try, a denial, an approval that was asked, and a spend row in any state (the
-    hold a killed call leaves, one given back after a failure, a charge). ``asked`` are the tool
-    calls a stored reply asks for that have none, as when a ``retry=True`` tool raised. Those are
-    named by the id the reply gives them.
+    hold a killed call leaves, one given back after a failure, a charge). ``finished`` are those
+    with a result, which replay it.
 
-    ``approvals`` are the approvals the loop asked for outside a tool.
+    ``asked`` are the tool calls the stored replies ask for, each with the turns that did. They
+    are named by the id the reply gives them, also when a call of that tool is in ``tools`` by
+    its place: nothing says that the two are one call, and a ``retry=True`` tool that acted and
+    raised leaves nothing.
+
+    ``approvals`` are the approvals the loop asked for outside a tool. ``rows`` holds the number
+    of the last spend row of a turn or a tool: the database gives them out in order, so they say
+    which came first when two machines' clocks do not agree.
     """
 
     turns: dict[str, str] = field(default_factory=dict)
     tools: dict[str, str] = field(default_factory=dict)
-    asked: dict[str, str] = field(default_factory=dict)
+    finished: set[str] = field(default_factory=set)
+    asked: defaultdict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     approvals: dict[str, str] = field(default_factory=dict)
+    rows: dict[str, int] = field(default_factory=dict)
 
     def all(self) -> dict[str, str]:
-        return {**self.approvals, **self.asked, **self.tools, **self.turns}
+        """Each call with its time. One that only a reply asks for has that of the last reply."""
+
+        asked = {one: max(self.turns[turn] for turn in turns) for one, turns in self.asked.items()}
+        return {**self.approvals, **asked, **self.tools, **self.turns}
 
 
 def loop_calls(conn: Conn, run: str) -> LoopCalls:
     """Every call ``run`` has a trace of. The one place that says what a trace is."""
 
     found = LoopCalls()
-    replies: list[tuple[str, dict[str, Any]]] = []
 
     def tool(name: str, at: str) -> None:
         found.tools[name] = max(at, found.tools.get(name, ""))
@@ -65,6 +75,8 @@ def loop_calls(conn: Conn, run: str) -> LoopCalls:
             name = tail if is_tool_call(tail) else tail.rpartition(":")[0]
             if is_tool_call(name):
                 tool(name, at)
+                if name == tail and row["status"] == "completed":
+                    found.finished.add(name)
         elif (label := wait_name(run, key)) is not None:
             if (call := _asking_tool(label, kept)) is not None:
                 tool(call, at)
@@ -74,9 +86,10 @@ def loop_calls(conn: Conn, run: str) -> LoopCalls:
             # A run() that Keel 0.2.0 began stored no step list: the calls inside its steps
             # (``:live:``) go with them.
             found.turns[tail] = at
-            replies.append((at, kept))
+            for call in asked_calls(tail, kept):
+                found.asked[call].add(tail)
     for row in conn.execute(
-        "SELECT step_key, status, at FROM spend WHERE run_id = ?",
+        "SELECT id, step_key, status, at FROM spend WHERE run_id = ? ORDER BY id",
         (run,),
     ).fetchall():
         key = str(row["step_key"] or "")
@@ -87,31 +100,12 @@ def loop_calls(conn: Conn, run: str) -> LoopCalls:
         name = charged_name(tail)
         if name.startswith("tool:") and is_tool_call(name):
             tool(name, str(row["at"]))
+            found.rows[name] = int(row["id"])
         elif name == tail and row["status"] == "settled" and not is_tool_call(name):
             if ":live:" not in name:
                 found.turns.setdefault(name, str(row["at"]))
-    found.asked = _untraced(replies, found.tools)
+                found.rows[name] = int(row["id"])
     return found
-
-
-def _untraced(replies: list[tuple[str, dict[str, Any]]], tools: dict[str, str]) -> dict[str, str]:
-    """The tool calls the stored replies ask for that left no trace.
-
-    A call keyed by its id is found by it. One keyed by its place cannot be matched to an id, so
-    the first replies' calls count as the ones that did leave a trace.
-    """
-
-    asked: defaultdict[str, list[tuple[str, str]]] = defaultdict(list)
-    for at, reply in sorted(replies, key=lambda one: one[0]):
-        for call in reply.get("tool_calls") or ():
-            safe = key_safe(call.get("call_id")) if isinstance(call, dict) else None
-            if safe is not None and f"tool:{call.get('name')}:id-{safe}" not in tools:
-                asked[str(call.get("name"))].append((f"tool:{call.get('name')}:id-{safe}", at))
-    placed: defaultdict[str, int] = defaultdict(int)
-    for name in tools:
-        head, _, last = name.removeprefix("tool:").rpartition(":")
-        placed[head] += last.isdigit()
-    return {name: at for tool, calls in asked.items() for name, at in calls[placed[tool] :]}
 
 
 def _asking_tool(label: str, wait: dict[str, Any]) -> str | None:
@@ -157,10 +151,29 @@ def calls_after(calls: LoopCalls, redone: set[str]) -> list[str]:
     They came from that reply. After another one a kept turn stops the run with
     ``StepMismatch``, and a tool acts a second time when its call gets a new id, as each agent
     SDK gives it. A wait for a signal or a timer is not one: its answer came from outside.
+
+    A call is later when its time or its spend row says so, and when such a reply asked for it. A
+    call that only may be later is named: the person who retries can then look.
     """
 
-    since = [calls.turns[one] for one in redone if one in calls.turns]
-    if not since:
+    replaced = [one for one in redone if one in calls.turns]
+    if not replaced:
         return []
-    listed = sorted((at, one) for one, at in calls.all().items())
-    return [one for at, one in listed if at >= min(since) and one not in redone]
+    since = min(calls.turns[one] for one in replaced)
+    first = min((calls.rows[one] for one in replaced if one in calls.rows), default=None)
+    everything = calls.all()
+
+    def later(one: str) -> bool:
+        if one in calls.asked and one not in calls.tools:
+            return False
+        row = calls.rows.get(one)
+        return everything[one] >= since or (first is not None and row is not None and row > first)
+
+    after = {one for one in everything if later(one)}
+    gone = after | redone
+    for one, turns in calls.asked.items():
+        # One id in two replies, as some providers give: the finished call of a kept reply
+        # stands, and the later one read its result.
+        if turns & gone and not (one in calls.finished and turns - gone):
+            after.add(one)
+    return sorted(after - redone, key=lambda one: (everything[one], one))

@@ -347,14 +347,15 @@ def test_the_refusal_prints_no_password(
     assert runs_main(_command(said)) == 0
 
 
-def test_after_a_long_loop_the_refusal_counts_and_advises_a_new_run(tmp_path: Path) -> None:
+def test_after_a_long_loop_the_command_still_names_every_call(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     loop = _Loop("chat", str(tmp_path / "s.sqlite"), "r", turns=20)
     loop.start()
-    refused = _refused(loop, "chat:0")
-    said = str(refused)
-    assert "19 model turns came after" in said and "chat:12 and 7 more" in said
-    assert "keel runs retry" not in said and "Start the work under a new run id" in said
-    retry_from(loop.store, "r", "chat:0", by="sam", only=refused.only)
+    assert runs_main(["retry", "r", "chat:0", "--by", "sam", "--store", loop.store]) == 1
+    said = capsys.readouterr().err
+    assert "19 model turns came after" in said and "Start the work under a new run id" in said
+    assert runs_main(_command(said)) == 0
     assert loop.start()[-1] == "a40"
 
 

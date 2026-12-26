@@ -49,6 +49,7 @@ class _Agent:
         self.fails: BaseException | None = None
         self.tool: dict[str, Any] = {}
         self.argument: Callable[[int], str] = lambda _n: "the same"
+        self.before: Callable[[], Any] = lambda: None
         self.after: Callable[[], Any] = lambda: None
 
     def _create(self, **_kwargs: Any) -> SimpleNamespace:
@@ -79,6 +80,7 @@ class _Agent:
         with keel.wrap_openai(
             SimpleNamespace(chat=create), store=self.store, run_id=self.run_id, spend_cap=1.0
         ) as client:
+            self.before()
             reply = client.chat.completions.create(
                 model=MODEL, max_tokens=64, messages=[{"role": "user", "content": "hi"}]
             )
@@ -150,7 +152,7 @@ def test_a_tool_that_may_have_acted_is_named(
     assert len(agent.acted) == 1
     call = "tool:send:0" if not by_id and traced else "tool:send:id-call_1"
     refused = _refused(agent)
-    known = "1 tool call came after" if traced else "asked for 1 tool call that stored nothing"
+    known = "1 tool call came after" if traced else "1 tool call with no stored result came after"
     assert refused.only == (call,) and known in str(refused)
     assert len(agent.acted) == 1
 
@@ -224,10 +226,212 @@ def test_a_lost_call_can_be_retried_by_itself(tmp_path: Path, backend: str) -> N
     assert agent.start() == "a1" and len(agent.acted) == 2
 
 
+RAISED = RuntimeError("after the mail went out")
+
+
+def test_a_call_of_an_earlier_try_does_not_stand_for_the_next_one(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "second")
+    agent = _Agent(store, run_id, by_id=False)
+    agent.tool = {"retry": True}
+    agent.stop(KILLED)
+    retry_from(store, run_id, "chat:0", by="sam", only=_refused(agent).only)
+    agent.stop(RAISED)
+    # The closed hold of the killed call is still in the store, and it is not this call.
+    assert _refused(agent).only == ("tool:send:id-call_2",)
+    assert len(agent.acted) == 2
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_call_the_loop_made_itself_does_not_stand_for_one_the_model_asked_for(
+    tmp_path: Path, backend: str, when: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, f"own-{when}")
+    agent = _Agent(store, run_id, by_id=False)
+    agent.tool = {"retry": True}
+
+    def own() -> None:
+        durable_tool(lambda text: "sent", name="send")("by the loop itself")
+
+    if when == "before":
+        agent.before = own
+        agent.stop(RAISED)
+    else:
+        # The loop goes on after the call that raised, and makes one of its own.
+        send = agent._send
+        raised: list[str] = []
+
+        def once(text: str) -> str:
+            if text != "the same" or raised:
+                return "sent"
+            raised.append(text)
+            agent.fails = RAISED
+            return send(text)
+
+        with keel.wrap_openai(
+            SimpleNamespace(
+                chat=SimpleNamespace(completions=SimpleNamespace(create=agent._create))
+            ),
+            store=store,
+            run_id=run_id,
+            spend_cap=1.0,
+        ) as client:
+            client.chat.completions.create(
+                model=MODEL, max_tokens=64, messages=[{"role": "user", "content": "hi"}]
+            )
+            with pytest.raises(RuntimeError):
+                durable_tool(once, name="send", retry=True)("the same")
+            own()
+    assert len(agent.acted) == 1
+    only = _refused(agent).only
+    assert "tool:send:id-call_1" in only
+    assert ("tool:send:0" in only) is (when == "after")
+
+
+def _set_back(store: str, run_id: str, table: str, at: str, key: str) -> None:
+    """The tool's row as a machine whose clock is years behind writes it."""
+
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        done = conn.execute(
+            f"UPDATE {table} SET {at} = '2020-01-01T00:00:00+00:00' WHERE {key} LIKE ?",
+            (f"{run_id}:tool:send:%",),
+        )
+        assert done.rowcount == 1
+
+
+@pytest.mark.parametrize("asked", [True, False], ids=["asked", "own"])
+def test_a_slow_clock_does_not_hide_a_call_that_was_killed(
+    tmp_path: Path, backend: str, asked: bool
+) -> None:
+    store, run_id = store_case(tmp_path, backend, f"clock-{asked}")
+    agent = _Agent(store, run_id, by_id=asked, says_so=asked)
+    agent.stop(KILLED)
+    _set_back(store, run_id, "spend", "at", "step_key")
+    assert _refused(agent).only == ("tool:send:id-call_1" if asked else "tool:send:0",)
+
+
+def test_a_slow_clock_does_not_hide_a_finished_call_the_reply_asked_for(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "clock-done")
+    agent = _Agent(store, run_id)
+    agent.start()
+    _set_back(store, run_id, "idempotency", "lease_expires_at", "key")
+    assert _refused(agent).only == ("tool:send:id-call_1",)
+
+
+class _TwoTurns:
+    """Two turns that each ask for ``send`` under ``ids``, and call it. ``raises`` says which of
+    the calls act and raise."""
+
+    def __init__(self, store: str, run_id: str, ids: tuple[str | None, str | None], *, by_id: bool):
+        self.store, self.run_id, self.ids, self.by_id = store, run_id, ids, by_id
+        self.acted: list[int] = []
+
+    def start(self, raises: tuple[int, ...] = ()) -> None:
+        sent: list[int] = []
+
+        def create(**kwargs: Any) -> SimpleNamespace:
+            turn = len(kwargs["messages"]) - 1
+            sent.append(turn)
+            call = SimpleNamespace(
+                id=self.ids[turn],
+                type="function",
+                function=SimpleNamespace(name="send", arguments="{}"),
+            )
+            said = SimpleNamespace(role="assistant", content=f"a{turn}", tool_calls=[call])
+            return SimpleNamespace(
+                id="c",
+                choices=[SimpleNamespace(message=said, finish_reason="tool_calls")],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+                model=MODEL,
+            )
+
+        fake = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        with keel.wrap_openai(fake, store=self.store, run_id=self.run_id, spend_cap=1.0) as client:
+            said = [{"role": "user", "content": "hi"}]
+            for turn in (0, 1):
+
+                def send(turn: int = turn) -> str:
+                    self.acted.append(turn)
+                    if turn in raises:
+                        raise RAISED
+                    return "sent"
+
+                reply = client.chat.completions.create(model=MODEL, max_tokens=64, messages=said)
+                said.append({"role": "assistant", "content": reply.choices[0].message.content})
+                named: dict[str, Any] = {"call_id": lambda: "call_0"} if self.by_id else {}
+                with suppress(RuntimeError):
+                    durable_tool(send, name="send", retry=True, **named)()
+
+
+def test_a_later_call_does_not_stand_for_an_earlier_one_that_raised(
+    tmp_path: Path, backend: str
+) -> None:
+    # The first call gives its place back, so the second is ``tool:send:0``.
+    store, run_id = store_case(tmp_path, backend, "place")
+    loop = _TwoTurns(store, run_id, ("x", "y"), by_id=False)
+    loop.start(raises=(0,))
+    with pytest.raises(RetryRefused) as refused:
+        retry_from(store, run_id, "chat:0", by="sam")
+    named = {"chat:1", "tool:send:0", "tool:send:id-x", "tool:send:id-y"}
+    assert set(refused.value.only) == named
+    with pytest.raises(RetryRefused) as refused:
+        retry_from(store, run_id, "chat:0", by="sam", only=named - {"tool:send:id-x"})
+    assert refused.value.only[-1] == "tool:send:id-x"
+
+
+@pytest.mark.parametrize("ids", [("", ""), (None, None)], ids=["empty", "missing"])
+def test_a_call_without_an_id_is_named_by_its_turn(
+    tmp_path: Path, backend: str, ids: tuple[str | None, str | None]
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "no-id")
+    loop = _TwoTurns(store, run_id, ids, by_id=False)
+    loop.start(raises=(0, 1))
+    with pytest.raises(RetryRefused) as refused:
+        retry_from(store, run_id, "chat:0", by="sam")
+    assert refused.value.only == (
+        "tool:send:id-chat.0.0",
+        "chat:1",
+        "tool:send:id-chat.1.0",
+    )
+    retry_from(store, run_id, "chat:0", by="sam", only=refused.value.only)
+    loop.start()
+    assert loop.acted == [0, 1, 0, 1]
+
+
+@pytest.mark.parametrize("how", ["finished", "raised", "tried"])
+def test_one_id_in_two_replies(tmp_path: Path, backend: str, how: str) -> None:
+    # Some providers number the calls of each reply from the start.
+    store, run_id = store_case(tmp_path, backend, f"same-{how}")
+    raises = how != "finished"
+    loop = _TwoTurns(store, run_id, ("call_0", "call_0"), by_id=True)
+    loop.start(raises=(0, 1) if raises else ())
+    assert loop.acted == ([0, 1] if raises else [0])
+    if raises:
+        if how == "tried":
+            # A counted try of the first call, before the second reply: a trace, and no result.
+            with Store(store, policy=None) as db, db.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
+                    "VALUES (?, '', 'completed', '{}', '2020-01-01T00:00:00+00:00')",
+                    (f"{run_id}:tool:send:id-call_0:attempts",),
+                )
+        with pytest.raises(RetryRefused) as refused:
+            retry_from(store, run_id, "chat:1", by="sam")
+        assert refused.value.only == ("tool:send:id-call_0",)
+        return
+    # The second call read the result of the first, which the kept turn asked for.
+    retry_from(store, run_id, "chat:1", by="sam")
+    loop.start()
+    assert loop.acted == [0]
+
+
 def test_a_tool_the_reply_does_not_ask_for_and_that_left_nothing_is_not_seen(
     tmp_path: Path,
 ) -> None:
-    # The page says so: a loop that picks its tools itself has to look before such a retry.
+    # The page says so: who retries a loop that picks its tools itself has to look first.
     agent = _Agent(str(tmp_path / "s.sqlite"), "r", says_so=False)
     agent.tool = {"retry": True}
     agent.stop(RuntimeError("after the mail went out"))
@@ -259,7 +463,7 @@ def test_a_tool_that_runs_again_asks_for_its_approval_again(
     call = "tool:send:id-call_1" if by_id else "tool:send:0"
     if step == "chat:0":
         refused = _refused(agent)
-        assert refused.only == (call,)
+        assert set(refused.only) == {call, "tool:send:id-call_1"}
         retry_from(store, run_id, "chat:0", by="sam", only=refused.only)
     else:
         retry_from(store, run_id, call, by="sam")
@@ -291,7 +495,7 @@ def test_a_call_that_waits_or_was_denied_is_named_and_asked_again(
     with pytest.raises(keel.ApprovalDenied):
         agent.start()
     refused = _refused(agent)
-    assert refused.only == ("tool:send:0",)
+    assert set(refused.only) == {"tool:send:0", "tool:send:id-call_1"}
     retry_from(store, run_id, "chat:0", by="sam", only=refused.only)
     with pytest.raises(RunSuspended):
         agent.start()
@@ -324,8 +528,8 @@ def test_an_approval_of_the_loop_itself_is_named_and_asked_again(
     _approve(agent)
     assert agent.start() == "a1"
     refused = _refused(agent)
-    assert refused.only == ("tool:send:0", "review")
-    assert "1 tool call and 1 approval came after" in str(refused)
+    assert refused.only == ("tool:send:id-call_1", "tool:send:0", "review")
+    assert "1 tool call, 1 tool call with no stored result and 1 approval came" in str(refused)
     retry_from(store, run_id, "chat:0", by="sam", only=refused.only)
     with pytest.raises(RunSuspended):
         agent.start()

@@ -1592,7 +1592,7 @@ def test_retry_from_asks_first_and_the_failure_stays_on_record(
     assert code == 409 and "came after the reply this retry replaces" in str(refused)
     # Its last reply asked for a tool, and nothing says whether that one began.
     code, refused = _act(base, "email-quin", "retry", by="Dana (ops)", step="3")
-    assert code == 409 and "asked for 1 tool call that stored nothing" in str(refused)
+    assert code == 409 and "1 tool call with no stored result came after" in str(refused)
     named = ["tool:read_contact:id-t1"]
     assert _act(base, "email-quin", "retry", by="Dana (ops)", step="3", only=named)[0] == 200
     limited = _banners(_fetch(base, "/ui/runs/email-quin")[1])

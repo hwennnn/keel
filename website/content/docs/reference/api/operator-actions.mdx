@@ -146,9 +146,10 @@ the first one cost still counts toward every cap. The other calls keep their res
 new reply replaces what every later call was made from. So a model turn that has later calls
 is refused until `only` names them all: their turns are then sent and paid again, and their
 tools run again and ask for their approval again. A tool call counts as made when it left any
-trace, also when its process was killed, and when the stored reply asked for it: it may have
-acted. One call cannot be named, as nothing says it was made: a `retry=True` tool that
-raised, in a loop whose model replies hold no tool calls.
+trace, also when its process was killed, and when a stored reply asked for it: it may have
+acted. One call cannot be named, as nothing says it was made: one that stored nothing and
+that no stored reply asks for, such as a `retry=True` tool the loop chose itself and that
+raised.
 
 The `operator_action` event this appends keeps why the run had stopped, as `was`:
 `{status, step, error, message, at}`. The rows that said so are dropped here, so the event
