@@ -38,7 +38,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 _SCENARIO = Path(__file__).with_name("scenario.py")
 
 # Every version on PyPI. The release checklist adds each one here once it is released.
-RELEASED = ("0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2", "0.5.0")
+RELEASED = ("0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2", "0.5.0", "0.5.1")
 
 
 def _from_0_1(version: str) -> bool:
@@ -735,7 +735,7 @@ def create(**_kwargs):
     message = NS(role="assistant", content=f"{tag}{len(sent)}", tool_calls=None)
     usage = NS(prompt_tokens=1000, completion_tokens=1000)
     choice = NS(message=message, finish_reason="stop")
-    return NS(id="c", choices=[choice], usage=usage, model="gpt-6-luna")
+    return NS(id="c", choices=[choice], usage=usage, model="gpt-5-mini")
 
 def start():
     said, got = [{"role": "user", "content": "hi"}], []
@@ -743,7 +743,7 @@ def start():
     with wrap_openai(client, store=store, run_id=run_id, spend_cap=1.0) as wrapped:
         for number in range(turns):
             reply = wrapped.chat.completions.create(
-                model="gpt-6-luna", max_tokens=2000, messages=said)
+                model="gpt-5-mini", max_tokens=2000, messages=said)
             got.append(reply.choices[0].message.content)
             result = "go on"
             if number == 0:
@@ -777,8 +777,12 @@ def _retried_loop(store: str, run_id: str):
     return ran
 
 
+# The versions whose own retry of a wrapped turn leaves the run stuck.
+_STICKS = RELEASED[: RELEASED.index("0.5.1")]
+
+
 @_needs_pypi
-@pytest.mark.parametrize("version", ["0.4.2", "0.5.0"])
+@pytest.mark.parametrize("version", _STICKS)
 def test_a_wrapped_run_that_version_left_stuck_with_a_retry_goes_on(
     version: str, tmp_path: Path, backend: str, released
 ) -> None:
@@ -801,7 +805,7 @@ def test_a_wrapped_run_that_version_left_stuck_with_a_retry_goes_on(
 
 
 @_needs_pypi
-@pytest.mark.parametrize("version", ["0.4.2", "0.5.0"])
+@pytest.mark.parametrize("version", RELEASED)
 def test_after_a_rollback_that_version_goes_on_with_a_wrapped_run_this_one_retried(
     version: str, tmp_path: Path, backend: str, released
 ) -> None:
@@ -810,15 +814,19 @@ def test_after_a_rollback_that_version_goes_on_with_a_wrapped_run_this_one_retri
     first = ran(CHECKOUT, "new", "start", "chat:2")
     assert first["found"] == [["new1", "new2", "new3"], "queued"]
     # The retry freed the turn, so that version sends it, and counts both calls.
-    then = ran(old, "old", "start", "start", "chat:2", "start")
+    then = ran(old, "old", "start", "start")
     again = ["new1", "new2", "old1"]
-    assert then["found"] == [again, again, "queued", ["WrapError"]]
-    assert (then["sent"], then["ran"]) == (1, 0)
+    assert (then["found"], then["sent"], then["ran"]) == ([again, again], 1, 0)
     assert then["charged"] == pytest.approx(first["charged"] * 4 / 3)
-    # Its own retry sticks the run, and one more by this version frees it.
+    if _from_0_1(version):
+        return  # It leaves the run ``queued`` after that start, so it refuses another retry.
+    # Its own retry sticks the run up to 0.5.0. One more by this version is sent in both cases.
+    sent, end = (0, ["WrapError"]) if version in _STICKS else (1, ["new1", "new2", "old1"])
+    own = ran(old, "old", "chat:2", "start")
+    assert (own["found"], own["sent"]) == (["queued", end], sent)
     last = ran(CHECKOUT, "new", "chat:2", "start")
     assert last["found"] == ["queued", ["new1", "new2", "new1"]]
-    assert last["charged"] == pytest.approx(first["charged"] * 5 / 3)
+    assert last["charged"] == pytest.approx(first["charged"] * (5 + sent) / 3)
 
 
 @pytest.fixture
