@@ -36,7 +36,7 @@ A run's cap now holds the `live_complete` calls in its tools, conditions, wrappe
 
 In a wrapped loop, the calls inside the tool that finished replay. In `run()`, the whole step runs again, and the calls inside its tool are made and paid again. If that is not safe, start a new run id for the work that is left.
 
-Retry only a tool call in this way. On a turn of a wrapped client, `keel runs retry` still ends the run.
+Retry only a tool call in this way. On a turn of a wrapped client, `keel runs retry` of 0.5.0 still ends the run.
 
 To go back, install 0.4.2 again: it continues the same store, and has the faults of 0.4.2 again. A model step left halfway asks its questions again then too. On Temporal, read [what an older worker cannot continue](/docs/guides/temporal#upgrade-with-runs-parked) first.
 

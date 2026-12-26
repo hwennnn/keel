@@ -265,6 +265,51 @@ A warning in Keel's log, under Pydantic AI, LangGraph and the OpenAI Agents SDK.
 
 **Fix.** Wait until the run stops.
 
+### `RetryRefused: run <run>: <calls> came after the reply this retry replaces`
+
+**Cause.** You retried a model turn of a wrapped loop that is not its last call. `<calls>` counts what came after it: model turns, tool calls, tool calls with no stored result, and approvals. The later calls were made from the old reply. With a new one, a kept turn would stop the run, and a tool could act a second time.
+
+**Fix.** Retry the last turn, or start the work under a new run id. To go on in this run, copy the command in the message: it names every later call in `--only`. Each turn is paid again and each tool runs again, so check first that they can.
+
+The list holds every tool call that may have acted: one that finished, one whose process was killed, one that waits for an approval, and each one a stored reply asked for. A **tool call with no stored result** is one of these, and Keel cannot tell which:
+
+- It never started.
+- It is a `retry=True` tool that acted and then raised.
+- It is a function that is no `durable_tool`. It may have finished.
+- It is one of the stored calls in the list, keyed another way. A `durable_tool` without `call_id=`, or with another name than the model uses, is listed twice. Name both.
+
+Under Pydantic AI with an `output_type`, the last reply can be a call of `final_result`. Then the last turn is refused too, until you name that call. It is an answer and no tool, so naming it is safe.
+
+One kind of call is in no list: it stored nothing, and no stored reply asks for it. An example is a `retry=True` tool that your loop chose itself and that raised. If your loop picks tools itself, look in the other system before you retry the turn.
+
+If a run moved between machines whose clocks differ, look there too. A finished call that your loop chose itself, without `cost=`, and an approval outside a tool are placed by their time alone.
+
+You can also retry one tool call alone. If its new result differs, the next turn stops with `StepMismatch`. A retry of that turn has to name the tool too, so the tool runs once more. To avoid that, retry the turn that asked for the tool, with every name the message prints.
+
+### `RetryRefused: run <run>: <turn> was made by a wrapped loop that shares its run id with run()`
+
+**Cause.** The loop was opened inside a step of `run()`, or beside it, with the same run id. A retry of its turn could not free it.
+
+**Fix.** Start the work under a new run id, and give the loop one of its own.
+
+### `RetryRefused: run <run> still has a call in flight`
+
+**Cause.** The run reads `failed` or `done`, but another thread or process is still in a call of it.
+
+**Fix.** Retry once the call ends. If its process died, that is when its lease runs out.
+
+### `RetryRefused: run <run>: the charge of <step> is not in this store`
+
+**Cause.** Spend is in a second database (`Policy.ledger`). A retry renames the charge of the call, and it cannot reach that database. The run is unchanged.
+
+**Fix.** Start the work under a new run id.
+
+### `WrapError: step <run>:<step> is already charged and has no stored completion`
+
+**Cause.** `retry_from` or `keel runs retry` of Keel 0.5.0 or earlier dropped the reply of a model turn and left its charge in the way.
+
+**Fix.** Upgrade, start the run once if it reads `queued`, and retry the same step again. Both calls count. The old reply is gone, so Keel cannot name a tool that acted for it and stored nothing, such as a `retry=True` tool that raised. If the loop has one, look in the other system first.
+
 ### `UnknownRun: run <run> is not in this store`
 
 `retry_from` and `keel runs retry` say the same as `RetryRefused: run <run> is not in this store; it is not retried`.

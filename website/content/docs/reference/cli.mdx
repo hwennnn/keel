@@ -186,6 +186,9 @@ Marks a stopped run to run again from `STEP`. The run reads `queued` until the n
 
 - Without `--only`, the step you name and every step after it run again. Earlier steps replay, and later approvals are asked again.
 - With `--only`, that step, the steps you name after it and the checks after them run again. Other steps keep their results. An approval step is asked again when a step after it runs again or never finished. When it was approved and every step after it is kept, it keeps its decision, and naming it is refused with `RetryRefused`. One that was denied, timed out or never decided is asked when you name it.
+- In a wrapped loop, `STEP` is one call: a model turn such as `chat:2`, or a tool call such as `tool:send:0`. It is made again as a new call. What the first one cost still counts toward every cap, and the new call counts toward `max_turns` too.
+- A model turn that has later calls is refused with `RetryRefused`, because they were made from the reply you replace. The message prints the command with every one of them in `--only`, also when there are many. Their turns are then paid again, and their tools run again and ask for their approval again. Often a new run id is the better way. [Troubleshooting](/docs/reference/troubleshooting) says which calls are listed, and the one kind that cannot be.
+- A tool call that was killed or raised counts as a later call, because it may have acted. If it has a `cost=` and its process died, that price stays charged to the run; `keel runs void-charge` takes it back out.
 
 ### `runs cancel`
 

@@ -141,7 +141,7 @@ def key_safe(call_id: object) -> str | None:
         return None
     if _KEY_SAFE.match(call_id):
         return call_id
-    return "h" + hashlib.sha256(call_id.encode("utf-8")).hexdigest()[:40]
+    return "h" + hashlib.sha256(call_id.encode("utf-8", "surrogatepass")).hexdigest()[:40]
 
 
 @contextmanager

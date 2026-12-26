@@ -30,8 +30,15 @@ from keel._clock import utcnow
 from keel._money import usd
 from keel._printed import one_line, printable
 from keel.api import RunStatus
-from keel.errors import KeelError, MissingExtra, StoreUnavailable, UnknownRun, UnknownStore
-from keel.ops.actions import cancel_run, retry_from
+from keel.errors import (
+    KeelError,
+    MissingExtra,
+    RetryRefused,
+    StoreUnavailable,
+    UnknownRun,
+    UnknownStore,
+)
+from keel.ops.actions import ask_retry, cancel_run
 from keel.ops.approval import (
     PendingApproval,
     approve,
@@ -315,6 +322,7 @@ def _parser() -> argparse.ArgumentParser:
     retry.add_argument("step", metavar="STEP", help="The step to run again from.")
     retry.add_argument(
         "--only",
+        action="extend",
         nargs="*",
         metavar="STEP",
         help="Run again only STEP given first, these steps, and the checks and approval steps "
@@ -872,15 +880,26 @@ def _temporal_hint(args: argparse.Namespace, does: str) -> list[str]:
 
 
 def _retry(args: argparse.Namespace) -> Reply:
-    retry_from(
-        args.store,
-        args.run_id,
-        args.step,
-        by=args.by,
-        note=args.note,
-        only=args.only,
-        schema=args.schema,
-    )
+    where = _where(args)
+    flags = ""
+    if where is not None:
+        schema = f" --schema {shlex.quote(str(where.schema))}" if where.schema else ""
+        flags = f"--store {where.given}{schema}"
+    try:
+        ask_retry(
+            args.store,
+            args.run_id,
+            args.step,
+            by=args.by,
+            note=args.note,
+            only=args.only,
+            schema=args.schema,
+            where=flags,
+        )
+    except RetryRefused as refused:
+        if not refused.only or where is None or not where.note:
+            raise
+        raise RetryRefused(f"{refused}\n{where.note}") from None
     return Reply(
         [
             f"queued {args.run_id} from {args.step} by {args.by.strip()}",
