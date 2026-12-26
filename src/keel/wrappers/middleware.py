@@ -1347,6 +1347,9 @@ class WrappedModel:
         # the turns this start has made or replayed there.
         self._beside: dict[str, Beside] = {}
         self._met: dict[str, set[str]] = {}
+        # Position -> the prompts this start has out there now: the name of each one's own turn,
+        # and the name it is stored under.
+        self._out: dict[str, dict[object, tuple[str, str]]] = {}
         # Whether this start has said that a stored reply went to another kind of request.
         self._kind_said = False
         self._places = threading.Lock()
@@ -1419,28 +1422,34 @@ class WrappedModel:
         ``{step}~{start of its request hash}``, and a later start replays it for the same
         request, in whatever order the calls come.
 
-        Before a second request goes out at a position whose first reply is not stored yet, both
-        are written down (``note_asked``), so a restart after a kill knows them apart by what
-        they ask. While a reply that an earlier start stored there has not been asked for, a
-        request that is not written down raises ``StepMismatch``: it may be that reply's own
-        request with another text, and its tools would act a second time. Only for a wrapper
+        Before a request goes out at a position where another one is out, or where the first
+        reply is not stored yet, they are all written down with the position's first one
+        (``note_asked``), so a restart after a kill knows them apart by what they ask. While a
+        reply that an earlier start stored there has not been asked for, a request that is not
+        written down raises ``StepMismatch``: it may be that reply's own request with another
+        text, and its tools would act a second time. Only for a wrapper
         ``wrap`` made from a store path, and a request with a step and a hash.
         """
 
-        at = self._place(request)
-        step, digest = _position(at), getattr(request, "request_hash", None)
+        step, digest = _position(request), getattr(request, "request_hash", None)
+        turn = object()
         try:
-            yield at
-        except BaseException:
+            at = self._place(request, turn)
+            try:
+                yield at
+            except BaseException:
+                with self._places:
+                    if step not in self._turned and digest and self._claimed.get(step) == digest:
+                        del self._claimed[step]
+                raise
+            if step:
+                with self._places:
+                    self._turned.add(step)
+        finally:
             with self._places:
-                if step not in self._turned and digest and self._claimed.get(step) == digest:
-                    del self._claimed[step]
-            raise
-        if step:
-            with self._places:
-                self._turned.add(step)
+                self._out.get(step, {}).pop(turn, None)
 
-    def _place(self, request: CompletionRequest) -> CompletionRequest:
+    def _place(self, request: CompletionRequest, turn: object) -> CompletionRequest:
         step, digest = _position(request), getattr(request, "request_hash", None)
         db = next((x._db for x in self._layers if isinstance(x, CheckpointLayer)), None)
         if (
@@ -1475,23 +1484,43 @@ class WrappedModel:
             if name in left.asked:
                 # Asked before the kill. The first one there goes on where it was.
                 return self._at(request, step if left.asked[name] and first is None else name)
+        within = self._within()
         with self._places:
+            # The same prompt asked again is no other one, and a turn whose client asks this waits
+            # for it.
+            out = self._out.setdefault(step, {})
+            others = [was for was, at in out.values() if was != own and at not in within]
             waiting = set(left.stored) if first is None else {*left.stored, step}
-            if (left.asked or first is None) and waiting - self._met.get(step, set()):
+            waiting = {name for name in waiting if left.inside.get(name) not in waiting}
+            if (left.asked or others or first is None) and waiting - self._met.get(step, set()):
                 raise _unknown_beside(self.run_id, step)
             claimed = self._claimed.setdefault(step, digest)
-        if first is not None and not left.asked:
-            # The first request here is held to what is stored, and any other is a new turn.
-            return request if claimed == digest else self._at(request, own)
-        takes = first is None and claimed == digest and not left.asked
-        if not takes or left.stored:
-            new = {own: takes}
-            if claimed != digest and first is None and not left.asked:
-                new[f"{step}{_OWN_TURN}{claimed[:12]}"] = True
-            note_asked(db, self.run_id, new)
+            if first is not None and claimed == digest and not left.asked:
+                # The first request here is held to what is stored.
+                return request
+            takes = first is None and claimed == digest and not left.asked
+            name = step if takes else own
+            out[turn] = own, name
+        if left.asked or others or (first is None and (not takes or left.stored)):
+            new = {**dict.fromkeys(others, False), own: takes}
+            lead = claimed if first is None else first.request_hash
+            if lead and not left.asked:
+                new[f"{step}{_OWN_TURN}{lead[:12]}"] = True
+            asker = next((x for x in within if x.partition(_OWN_TURN)[0] == step), None)
+            note_asked(db, self.run_id, new, inside={own: asker} if asker else {})
             with self._places:
                 left.asked.update(new)
-        return self._at(request, step if takes else own)
+        return self._at(request, name)
+
+    def _within(self) -> list[str]:
+        """The turns of this run whose client makes the call that is made now, nearest first."""
+
+        names, around, head = list[str](), _in_flight.get(), f"{self.run_id}:"
+        while around is not None:
+            if (key := around.hold.step_key or "").startswith(head):
+                names.append(key.removeprefix(head))
+            around = around.around
+        return names
 
     def _claim(self, step: str, digest: str) -> None:
         """Hold the position ``step`` for the request ``digest``, unless one has it."""

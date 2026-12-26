@@ -203,7 +203,7 @@ def test_a_prompt_that_only_failed_leaves_no_reply_that_waits(backend: str, tmp_
     store, run_id = store_case(tmp_path, backend, "failed")
     note_failed_try(db := Store(store), f"{run_id}:turn-0~abc", RuntimeError("no"))
     with db:
-        assert beside(db, run_id, "turn-0~") == (frozenset(), {})
+        assert beside(db, run_id, "turn-0~") == (frozenset(), {}, {})
 
 
 def _fresh(sdk: str, backend: str, tmp_path: Path) -> Case:

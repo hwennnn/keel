@@ -380,10 +380,12 @@ ASKED_SUFFIX = ":asked"
 class Beside(NamedTuple):
     """What earlier starts left at one position, beside its first turn: the names of the turns
     with a stored reply, and the prompts known to have been asked there at once, by the name
-    their own turn has, with whether each is the position's first."""
+    their own turn has, with whether each is the position's first. ``inside`` names the turn whose
+    client asked one: once that turn is stored, a replay of it asks for nothing."""
 
     stored: frozenset[str]
     asked: dict[str, bool]
+    inside: dict[str, str]
 
 
 def beside(store: Store, run_id: str, mark: str) -> Beside:
@@ -395,32 +397,40 @@ def beside(store: Store, run_id: str, mark: str) -> Beside:
         f"AS result FROM idempotency WHERE {KEY_STARTS}",
         prefix_range(head + mark),
     )
-    stored, asked = set[str](), dict[str, bool]()
+    stored, asked, inside = set[str](), dict[str, bool](), dict[str, str]()
     for row in rows:
         name = str(row["key"])[len(head) :]
         if name.endswith(ASKED_SUFFIX):
-            first = _json_object(row["result"]).get("first") is True
-            asked[name.removesuffix(ASKED_SUFFIX)] = first
+            said, name = _json_object(row["result"]), name.removesuffix(ASKED_SUFFIX)
+            asked[name] = said.get("first") is True
+            if around := said.get("inside"):
+                inside[name] = str(around)
         elif ":" not in name[len(mark) :] and row["status"] == "completed":
             stored.add(name)
-    return Beside(frozenset(stored), asked)
+    return Beside(frozenset(stored), asked, inside)
 
 
 @rerun
-def note_asked(store: Store, run_id: str, asked: Mapping[str, bool]) -> None:
+def note_asked(
+    store: Store, run_id: str, asked: Mapping[str, bool], *, inside: Mapping[str, str]
+) -> None:
     """Keep that the prompts ``asked`` go out at one position at the same time, before the later
-    one does. One row for each, so that two workers cannot lose each other's."""
+    one does, and which of them a turn's own client asks. One row for each, so that two workers
+    cannot lose each other's."""
 
     with store.transaction() as conn:
         now = store.clock().isoformat()
         for name, first in asked.items():
+            body: dict[str, object] = {"kind": "model_asked", "first": first}
+            if name in inside:
+                body["inside"] = inside[name]
             conn.execute(
                 "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
                 "VALUES (?, ?, 'completed', ?, ?) ON CONFLICT(key) DO NOTHING",
                 (
                     f"{run_id}:{name}{ASKED_SUFFIX}",
                     "keel",
-                    json.dumps({"kind": "model_asked", "first": first}),
+                    json.dumps(body),
                     now,
                 ),
             )
