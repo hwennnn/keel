@@ -491,6 +491,7 @@ def run_view(
     *,
     schema: str | None = None,
     held: bool = False,
+    token: str = "",
 ) -> RunView:
     """One run's status, spend, open wait and steps: the body of ``GET /runs/<id>`` and of
     ``keel runs show --json``, so the two always agree.
@@ -498,8 +499,11 @@ def run_view(
     A run ``keel serve --queue`` accepted reads ``queued`` while its job is in the queue
     (``keel.runtime.queue``), from the moment it was accepted: a run nothing has started yet
     has only its job, and an older stopped start reads ``queued`` again. A run that is
-    ``running``, ``cancelled`` or ``denied`` keeps that word. ``held`` is for the server
-    that asks: True when one of its own workers holds the run, which then reads ``running``.
+    ``running``, ``cancelled`` or ``denied`` keeps that word. A job that a server has claimed
+    reads ``running`` too: the server may be in the task's own code before ``run()``. ``held``
+    and ``token`` are for the server that asks. ``held`` is True when one of its own workers
+    holds the run. ``token`` is its ``Claims.token``: it keeps the claim for a while on a job
+    that waits for the store.
 
     Masked as the report is (``mask_secrets``), but ``waiting_on.call``, the approver's view
     (``keel.ops.approval_view``). Raises ``UnknownRun`` and ``UnknownStore`` as
@@ -522,17 +526,18 @@ def run_view(
         status = read.outcome.status
         if status is None and not jobs:
             raise unknown_run(reader, run)
+    claimed = any(job.claimed_by not in ("", token) for job in jobs)
     if status is None:
         job = jobs[0]
         # Masked as every other view is: the input is the caller's, as it was posted.
         accepted: RunView = mask_secrets(
-            _queued_view(job.run_id, job.task, job.tenant, job.payload, held)
+            _queued_view(job.run_id, job.task, job.tenant, job.payload, held or claimed)
         )
         return accepted
     report = _report(run, read, status)
     word: str = status
     if jobs and not held and word not in ("running", "cancelled", "denied"):
-        word = "queued"
+        word = "running" if claimed else "queued"
     spend = report["spend"]
     view: RunView = {
         "run_id": run,
@@ -571,7 +576,7 @@ def run_view(
 
 def _queued_view(run: str, task: str, tenant: str, given: Stored, held: bool) -> RunView:
     """The view of a run that has only its queued job: nothing has started it yet. ``held``:
-    a worker of the asking server has taken the job and not opened the run yet."""
+    a worker of some server has taken the job and not opened the run yet."""
 
     return {
         "run_id": run,

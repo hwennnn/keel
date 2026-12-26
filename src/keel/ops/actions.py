@@ -33,6 +33,7 @@ from typing import Any, Final, Literal, TypedDict
 
 from keel._checks import require_text
 from keel.errors import CancelRefused, RetryRefused
+from keel.ops.asked_calls import storable
 from keel.ops.loop_calls import LoopCalls, approvals_asked_by, calls_after, loop_calls
 from keel.runtime.control import (
     ConnReader,
@@ -56,7 +57,7 @@ from keel.runtime.keys import (
 )
 from keel.runtime.loop_tries import loop_tries
 from keel.runtime.task_steps import step_rows
-from keel.store.db import Store
+from keel.store.db import Store, open_made
 from keel.store.dialect import KEY_STARTS, existing_store, prefix_range
 from keel.store.events import Event, EventLog
 from keel.store.patience import rerun
@@ -218,13 +219,15 @@ def ask_retry(
     that asks, for the command a refusal prints."""
 
     run = check_run_id(run_id)
-    name = require_text(step, "step")
+    name = storable(require_text(step, "step"))
     who = require_text(by, "by")
     if note is not None and not isinstance(note, str):
         raise ValueError("note must be text")
     if isinstance(only, str):
         raise TypeError("only must be a list of step names, not one string")
-    others = None if only is None else sorted({require_text(o, "only") for o in only} - {name})
+    others = None
+    if only is not None:
+        others = sorted({storable(require_text(one, "only")) for one in only} - {name})
     return _mark_retry(store, schema, run, name, others, who, note, where)
 
 
@@ -286,7 +289,7 @@ def _mark_retry(
         for key in (f"{run}:failed", f"{run}:done", *(f"{run}:{one}" for one in now)):
             conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
         # In a loop, ``news:live:1`` is no call inside ``news`` but another turn: it is kept.
-        spared = calls.turns.keys() - redone
+        spared = {*(calls.turns.keys() - redone), *_not_of_a_turn(conn, run, redone, calls)}
         for one in now:
             _drop_step_rows(conn, run, one, spared)
             if loop:
@@ -576,9 +579,22 @@ def _retire_charge(conn: Conn, run: str, name: str, *, inside: bool = True) -> N
     )
 
 
+def _not_of_a_turn(conn: Conn, run: str, redone: set[str], calls: LoopCalls) -> list[str]:
+    """The wait and signal rows a loop's retry keeps, though a turn it asks again has the wait's
+    name: an approval given before the turn, and any wait for a signal or a timer."""
+
+    kept = []
+    for one in redone & calls.turns.keys():
+        asked = calls.approvals.get(one)
+        if asked is None or (asked < calls.turns[one] and _stands_approved(conn, run, one)):
+            head = (f"{run}:wait:{one}:", f"{run}:signal:{one}:")
+            kept += [key for key in step_rows(conn, run, one) if key.startswith(head)]
+    return [key[len(run) + 1 :] for key in kept]
+
+
 def _drop_step_rows(conn: Conn, run: str, name: str, spared: Collection[str] = ()) -> None:
     """Delete this step's own tail, wait, and signal rows by exact key, not prefix. ``spared``
-    names other steps, whose rows stay."""
+    names rows that stay, by their key after ``{run}:``."""
 
     for key in step_rows(conn, run, name):
         if key[len(run) + 1 :] in spared:
@@ -900,7 +916,6 @@ def append_action(
 
 
 def open_existing(store: str | os.PathLike[str], schema: str | None = None) -> Store:
-    """Open a store for an operator action; a missing SQLite file raises ``UnknownStore``."""
+    """Open a store for an operator action, which has nothing to do in a new one (``open_made``)."""
 
-    path = existing_store(store, "operator action")
-    return Store(path, schema=schema, policy=None)
+    return open_made(existing_store(store, "operator action"), schema)

@@ -330,6 +330,8 @@ class CapLayer:
             scope=RunScope(policy=self.policy),
             schema=self.schema if ledger is None else ledger.schema,
         )
+        if ledger is not None and run.store == ":memory:":
+            run.in_memory = ledger
         return run, self.amount
 
     def charges_as(self, other: CapLayer) -> bool:
@@ -1189,10 +1191,14 @@ def wrap_step(
     layer.account_cap = account_cap
     if spend_cap is None:
         layer.amount = math.inf
+    # A live call beside a step replays nothing, so one paid from a ledger in memory has no store.
+    kept: list[Middleware] = (
+        [] if db is None and isinstance(store, SpendLedger) else [checkpoint(db), trace(db)]
+    )
     return _wrap_model(
         model,
         _run_id(run_id),
-        middleware=[layer, retry(None), checkpoint(db), trace(db)],
+        middleware=[layer, retry(None), *kept],
         store=store,
         policy=policy,
         lease_seconds=lease_seconds,

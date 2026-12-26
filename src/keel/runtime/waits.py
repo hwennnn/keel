@@ -43,8 +43,8 @@ from keel.runtime.control import (
 )
 from keel.runtime.keys import check_name, check_run_id, packed, signal_key, wait_key
 from keel.runtime.tool_run import ToolRun, stopping, tool_run
-from keel.store.db import Store
-from keel.store.dialect import KEY_STARTS, missing_relation, prefix_range, store_path
+from keel.store.db import Store, open_made
+from keel.store.dialect import KEY_STARTS, is_postgres, missing_relation, prefix_range, store_path
 from keel.store.idempotency import put_completed
 from keel.store.patience import rerun
 from keel.store.readonly import open_readonly
@@ -183,7 +183,8 @@ def signal(
 
     A signal may be stored before the run reaches the wait, or before the run starts: the
     wait takes it when the run gets there. Until then the run id has no status and is not
-    listed. Because a signal may come first, it creates a missing SQLite store, as a run does.
+    listed. Because a signal may come first, it creates a missing store, as a run does. A
+    Postgres schema named with ``schema=`` that has no Keel tables raises ``UnknownStore``.
     """
 
     store_signal(
@@ -258,7 +259,10 @@ def _keep_signal(
     """``store_signal``'s one transaction. ``also`` is Keel's own and only writes on ``conn``."""
 
     canonical = _canonical(stored)
-    with Store(path, schema=schema, policy=None) as db, db.transaction() as conn:
+    # A schema named here is one the run's own start made, or a typing mistake.
+    named = schema is not None and is_postgres(path)
+    opened = open_made(path, schema) if named else Store(path, schema=schema, policy=None)
+    with opened as db, db.transaction() as conn:
         if _cancel_row(conn, run):
             what = "signal"
             if decision:

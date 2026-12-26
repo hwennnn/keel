@@ -23,18 +23,24 @@ from keel import (
     LeaseHeld,
     Policy,
     RetryRefused,
+    RunSuspended,
     Step,
     StepMismatch,
+    approve,
     durable_tool,
+    pending_approvals,
     retry_from,
     run,
     run_report,
     run_status,
+    signal,
+    wait_for,
+    wait_for_approval,
     wrap,
 )
 from keel.llm.factory import live_complete
 from keel.llm.fake import FakeLLM, ScriptedTurn
-from keel.llm.types import Completion, CompletionRequest, Message
+from keel.llm.types import Completion, CompletionRequest, Message, ToolCall
 from keel.ops.cli import main as runs_main
 from keel.runtime.drain import clear_drain
 from keel.spend.ledger import SpendLedger
@@ -566,3 +572,94 @@ def test_a_turn_whose_client_calls_live_complete_can_be_retried(
     start()
     assert once is not None and once > ONE
     assert run_status(store, run_id).charged_usd == pytest.approx(2 * once)
+
+
+def test_a_retry_can_name_a_tool_whose_name_holds_half_a_surrogate_pair(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "surrogate")
+
+    class _Client:
+        model = GPT6_LUNA
+
+        async def complete(self, request: CompletionRequest) -> Completion:
+            return Completion("a", [ToolCall("c1", "send\ud800", "{}")], 10, 5)
+
+    with wrap(_Client(), store=store, run_id=run_id, spend_cap=1.0).as_run() as model:
+        asked = CompletionRequest([Message("user", "hi")], step="turn-0", request_hash="hi")
+        asyncio.run(model.complete(asked))
+    with pytest.raises(RetryRefused, match="1 tool call") as refused:
+        retry_from(store, run_id, "turn-0", by="sam")
+    # As text a shell can hold: the command in the message can be copied.
+    assert refused.value.only == ("tool:send\\ud800:id-c1",)
+    with pytest.raises(RetryRefused, match="has no step"):
+        retry_from(store, run_id, "gone\ud800", by="sam")
+    # The name as the model wrote it is taken too.
+    marked = retry_from(store, run_id, "turn-0", by="sam", only=["tool:send\ud800:id-c1"])
+    assert marked["only"] == list(refused.value.only)
+
+
+@pytest.mark.parametrize("first", ["approval", "turn"])
+def test_a_retried_turn_with_the_name_of_an_approval(
+    tmp_path: Path, backend: str, first: str
+) -> None:
+    """A yes given before the turn stands. One given on the turn's reply is asked again."""
+
+    store, run_id = store_case(tmp_path, backend, f"named-{first}")
+    asked: list[str] = []
+
+    class _Client:
+        model = GPT6_LUNA
+
+        async def complete(self, request: CompletionRequest) -> Completion:
+            asked.append("ship")
+            return Completion(f"a{len(asked)}", [], 10, 5)
+
+    def start() -> None:
+        with wrap(_Client(), store=store, run_id=run_id, spend_cap=1.0).as_run() as model:
+            request = CompletionRequest([Message("user", "hi")], step="ship", request_hash="hi")
+            if first == "turn":
+                asyncio.run(model.complete(request))
+            wait_for_approval("ship")
+            wait_for("address")
+            if first == "approval":
+                asyncio.run(model.complete(request))
+
+    def approve_it() -> None:
+        with pytest.raises(RunSuspended):
+            start()
+        (pending,) = pending_approvals(store, run_id)
+        approve(store, run_id, "ship", by="ana", request=pending["request"])
+
+    signal(store, run_id, "address", {})
+    approve_it()
+    start()
+    assert run_status(store, run_id).status == "done" and len(asked) == 1
+    retry_from(store, run_id, "ship", by="sam")
+    if first == "turn":
+        approve_it()
+    start()
+    assert run_status(store, run_id).status == "done" and len(asked) == 2
+
+
+def test_a_retried_turn_keeps_the_signal_of_its_own_name(tmp_path: Path, backend: str) -> None:
+    store, run_id = store_case(tmp_path, backend, "signalled")
+    got: list[Any] = []
+
+    class _Client:
+        model = GPT6_LUNA
+
+        async def complete(self, request: CompletionRequest) -> Completion:
+            return Completion("a", [], 10, 5)
+
+    def start() -> None:
+        with wrap(_Client(), store=store, run_id=run_id, spend_cap=1.0).as_run() as model:
+            request = CompletionRequest([Message("user", "hi")], step="reply", request_hash="hi")
+            asyncio.run(model.complete(request))
+            got.append(wait_for("reply"))
+
+    signal(store, run_id, "reply", {"to": "ana"})
+    start()
+    retry_from(store, run_id, "reply", by="sam")
+    start()
+    assert got == [{"to": "ana"}] * 2

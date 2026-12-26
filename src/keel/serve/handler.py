@@ -595,14 +595,15 @@ class Handler(BaseHTTPRequestHandler):
     def _status(self, run_id: str) -> None:
         """``GET /runs/<id>``: ``run_view``, the body ``keel runs show --json`` prints. A run
         the queue holds reads ``queued``, even over an older stopped start, until a worker
-        here starts it."""
+        of any server has it."""
 
         service = self.service
         # ``held`` is read before the job: a worker drops the job before it lets the run go,
         # so a run not held here whose job is still queued has not been started by this
         # server since.
         held = service._held(run_id)
-        body = dict(run_view(service.store, run_id, schema=service.schema, held=held))
+        token = service._claims.token
+        body = dict(run_view(service.store, run_id, schema=service.schema, held=held, token=token))
         wait = service.store_wait(run_id) if body["status"] == "queued" else None
         if wait is not None:
             body["store_wait"] = {"why": _wait_words(wait[0]), "next_try": wait[1].isoformat()}

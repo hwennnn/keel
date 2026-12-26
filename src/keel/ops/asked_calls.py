@@ -55,7 +55,14 @@ def _names(turn: str, calls: Iterator[tuple[object, object]]) -> Iterator[str]:
         if safe is None:
             safe = key_safe(f"{_UNSAFE.sub('.', turn)}.{unnumbered[str(tool)]}")
             unnumbered[str(tool)] += 1
-        yield f"tool:{tool}:id-{safe}"
+        yield storable(f"tool:{tool}:id-{safe}")
+
+
+def storable(name: str) -> str:
+    """``name`` as a store and a shell can take it: half a surrogate pair, which a model's reply
+    can hold, is written out as ``\\udXXX``. No step is stored under such a name."""
+
+    return name.encode("utf-8", "backslashreplace").decode()
 
 
 def _in_sdk_reply(body: dict[str, Any]) -> Iterator[tuple[object, object]]:

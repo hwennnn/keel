@@ -175,7 +175,7 @@ In `steps`:
 - A refused step has `denied`: `{system, access, reason, by, at, note}`.
 - A wait or approval step has `wait`, what it waits for in words. An approval also has `request` and `call`.
 
-A run `--queue` accepted reads `queued` from the moment of the `202`, on every server that shares the store and in `keel runs show` and `keel runs list`, until a worker starts it; then `running`. Before its first start it has no steps and no spend, and `input` is the input it was queued with.
+A run `--queue` accepted reads `queued` from the moment of the `202`, on every server that shares the store and in `keel runs show` and `keel runs list`, until a worker of any server takes it; then `running`, also while the task's own code before `run()` runs. Before its first start it has no steps and no spend, and `input` is the input it was queued with.
 
 ### Report, trace and cursor
 

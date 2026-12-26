@@ -11,6 +11,14 @@ All notable changes to this project are recorded here. The format follows
 - **A run posted again to another queue server is started once more.** This concerns you if two or more `keel serve --queue` servers share a store, for example behind a load balancer. When one server ran the run and the same `POST /runs` came to another, the answer was `queued`, but no start followed: a run that then failed stayed `failed`. The answer is now `running`, and the run is started once more after that start, as on the server that runs it.
   - A client that sends its request again after a timeout can cause that second start too. Finished steps are not run or paid for again, but a task function's own code outside `run()` runs again. Put every effect in a step or a `durable_tool`.
   - Upgrade every queue server on the store. An older one still answers `queued` for a run that another server runs, and starts nothing.
+- **`GET /runs/<id>` on every server, and `keel runs show`, read `running` as soon as a queue worker has the run.** Another server read `queued` while the task's own code before `run()` ran.
+- **A wrong `schema=` creates no tables.** `cancel_run`, `retry_from`, `pause_run`, `resume_run`, `label`, `signal` and `keel runs prune` made a new, empty store in a Postgres schema with a typing mistake, and a signal was stored there, where no run reads it. They now raise `UnknownStore`, as `approve` and `deny` do. So does an SQLite file with no Keel tables, except for `signal`.
+  - This concerns you if you send a signal with `schema=` before the first run has made that schema. Create it first: `keel migrate --mode create --schema NAME`.
+- **A store in a folder this user may not read raises `StoreUnavailable`, which says what to check.** It was a bare `PermissionError`. `keel runs tick` said that there was nothing to tick, and exited 0.
+- For a store behind a symbolic link, the message about a write that a killed process left half done names the journal where it is, beside the real file.
+- **`live_complete` inside the client of a model whose ledger is `SpendLedger(":memory:")` is charged to that ledger.** The call was sent and paid, no cap counted it, and it raised `UnknownStore`. With `KEEL_LEDGER_PATH=":memory:"`, `live_complete` outside a run now says that it needs a file or a Postgres URL. It named `keel migrate`, which could not help.
+- `retry_from` takes a tool name with half of a surrogate pair, which a model's reply can hold, and the command that a refusal prints works. It raised `UnicodeEncodeError`.
+- A retried turn of a wrapped loop leaves a wait with the same name alone. An approval given before the turn was asked again, and a signal was lost, so the run waited for it once more. An approval given after the turn is still asked again, as it was given on the reply that the retry replaces.
 
 ## 0.6.0 - 2026-12-26
 

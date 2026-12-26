@@ -16,6 +16,7 @@ from keel.errors import install_hint
 from keel.runtime.credentials import all_known_secrets, known_secrets, scrub, scrub_message
 from keel.runtime.run import check_store
 from keel.store.dialect import (
+    has_file,
     is_postgres,
     keyword_dsn,
     password_literals,
@@ -326,7 +327,7 @@ def probe_sqlite(path: str) -> None:
 
     from keel.store.readonly import open_file
 
-    if not Path(path).is_file():
+    if not has_file(path):
         return
     try:
         open_file(path).close()

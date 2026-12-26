@@ -64,7 +64,8 @@ the run reaches the wait too, once a start of the run has listed the step.
 
 A signal may be stored before the run reaches the wait, or before the run starts: the
 wait takes it when the run gets there. Until then the run id has no status and is not
-listed. Because a signal may come first, it creates a missing SQLite store, as a run does.
+listed. Because a signal may come first, it creates a missing store, as a run does. A
+Postgres schema named with `schema=` that has no Keel tables raises `UnknownStore`.
 
 ### `SignalConflict`
 

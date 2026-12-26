@@ -192,6 +192,8 @@ class ToolRun:
         # again before anything is sent, stored or billed (``stopping``).
         self.stopped: BaseException | None = None
         self._block = held
+        # A ledger in memory, which no path opens: that of the wrapper around the call.
+        self.in_memory: SpendLedger | None = None
         # The run cap the ``with`` block was given.
         self.cap: float | None = None
         # The cap stop an earlier start left on the run, as the ``with`` block found it.

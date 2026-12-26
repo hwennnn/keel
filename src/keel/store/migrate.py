@@ -18,14 +18,13 @@ choice: a writer cannot ``create``, and a reader cannot migrate.
 
 import argparse
 import sys
-from pathlib import Path
 
 from keel._cli import add_store, need_store
 from keel.errors import PolicyError
 from keel.policy import Policy
 from keel.store.catalog import LATEST, Changes, SchemaMismatch, has_other_parts, totals_state
 from keel.store.db import Store
-from keel.store.dialect import is_postgres, refuse_keyword_dsn
+from keel.store.dialect import has_file, is_postgres, refuse_keyword_dsn
 from keel.store.grants import MIGRATOR, READER, WRITER, grant_statements
 from keel.store.names import resolve_schema
 
@@ -64,7 +63,7 @@ def main(argv: list[str] | None = None) -> None:
         refuse_keyword_dsn(url)
     except ValueError as err:
         raise SystemExit(str(err)) from err
-    if not is_postgres(url) and mode != "create" and url != ":memory:" and not Path(url).is_file():
+    if not is_postgres(url) and mode != "create" and url != ":memory:" and not has_file(url):
         raise SystemExit(f"database file does not exist: {url}")
     try:
         changes, totals, other = _open(url, mode, args.schema, args.role)

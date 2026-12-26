@@ -7,7 +7,7 @@ At execute time a Postgres connection translates ``?`` placeholders, ``INSERT OR
 import os
 import re
 import sqlite3
-from pathlib import Path
+import stat
 from urllib.parse import quote, unquote
 
 from keel._units import DUST, MOST, MOST_DUST, PER_USD
@@ -231,9 +231,25 @@ def existing_store(store: object, who: str) -> str:
     """``store_path``, raising ``UnknownStore`` for a SQLite file that is not there."""
 
     path = store_path(store, who)
-    if not is_postgres(path) and not Path(path).is_file():
+    if not is_postgres(path) and not has_file(path):
         raise UnknownStore(path)
     return path
+
+
+def has_file(path: str) -> bool:
+    """Whether the SQLite file ``path`` is there. ``StoreUnavailable`` when a folder on the way
+    does not let this user look, so that a store nobody may read is not taken for a missing one."""
+
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except PermissionError as err:
+        # ``names`` imports this module.
+        from keel.store.names import worded
+
+        said = sqlite3.OperationalError(f"unable to open database file: {err.strerror}")
+        raise worded(path, said) from err
+    except (OSError, ValueError):
+        return False
 
 
 def redact_dsn(text: str) -> str:
