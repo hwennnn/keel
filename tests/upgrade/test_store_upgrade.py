@@ -38,7 +38,18 @@ _ROOT = Path(__file__).resolve().parents[2]
 _SCENARIO = Path(__file__).with_name("scenario.py")
 
 # Every version on PyPI. The release checklist adds each one here once it is released.
-RELEASED = ("0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2", "0.5.0", "0.5.1")
+RELEASED = (
+    "0.1.0",
+    "0.1.1",
+    "0.2.0",
+    "0.3.0",
+    "0.4.0",
+    "0.4.1",
+    "0.4.2",
+    "0.5.0",
+    "0.5.1",
+    "0.6.0",
+)
 
 
 def _from_0_1(version: str) -> bool:

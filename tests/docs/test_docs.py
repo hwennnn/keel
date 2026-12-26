@@ -371,9 +371,10 @@ def test_upgrade_yml_has_a_job_for_each_released_version() -> None:
     """Here and not in tests/upgrade: pages.yml runs this for a change to upgrade.yml alone."""
 
     known = _read(_ROOT / "tests" / "upgrade" / "test_store_upgrade.py")
-    (released,) = re.findall(r"^RELEASED = \((.+)\)$", known, re.MULTILINE)
-    (listed,) = re.findall(r"^ +version: \[(.+)\]$", _read(_UPGRADE), re.MULTILINE)
-    assert listed == released
+    (released,) = re.findall(r"^RELEASED = \(([^)]+)\)$", known, re.MULTILINE)
+    (listed,) = re.findall(r"^ +version: \[([^]]+)\]$", _read(_UPGRADE), re.MULTILINE)
+    versions = re.findall(r'"(.+?)"', released)
+    assert versions and re.findall(r'"(.+?)"', listed) == versions
 
 
 @pytest.mark.parametrize("name", ["test_late.py", "late_test.py"])
