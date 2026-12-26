@@ -31,6 +31,7 @@ from keel import (
 from keel.errors import RetryRefused, RunSuspended
 from keel.llm.types import Completion, CompletionRequest, Message
 from keel.ops.cli import main as runs_main
+from keel.ops.holds import void_billed_charge
 from keel.store.db import Store
 
 MODEL = "gpt-6-luna"
@@ -186,6 +187,19 @@ def test_a_tool_killed_on_its_second_try_is_named(tmp_path: Path, backend: str) 
     with Store(store, policy=None) as db:
         left = db.fetchall("SELECT key FROM idempotency", ())
     assert not [row["key"] for row in left if "call_1" in str(row["key"])]
+
+
+def test_the_price_of_a_lost_call_can_be_taken_back_out(tmp_path: Path, backend: str) -> None:
+    store, run_id = store_case(tmp_path, backend, "void")
+    agent = _Agent(store, run_id)
+    agent.tool = {"cost": PRICE}
+    agent.stop(KILLED)
+    retry_from(store, run_id, "chat:0", by="sam", only=["tool:send:id-call_1"])
+    assert run_status(store, run_id).charged_usd == pytest.approx(PRICE + 3.5e-6)
+    with Store(store, policy=None) as db:
+        (row,) = db.fetchall("SELECT id FROM spend WHERE step_key LIKE ?", ("%#est#billed",))
+    void_billed_charge(store, int(row["id"]), by="sam", note="the other system shows no mail")
+    assert run_status(store, run_id).charged_usd == pytest.approx(3.5e-6)
 
 
 def test_a_plain_restart_still_takes_the_lost_call_over(tmp_path: Path, backend: str) -> None:
