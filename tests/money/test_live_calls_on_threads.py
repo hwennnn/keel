@@ -700,14 +700,24 @@ def test_a_chain_of_blocks_keeps_no_earlier_block(tmp_path: Path, start: str) ->
     """Each block starts the thread or the job that opens the next one."""
 
     blocks: list[weakref.ref[Any]] = []
-    done: Future[None] = Future()
+    threads: list[threading.Thread] = []
+    read: Future[list[int]] = Future()
+
+    def alive() -> list[int]:
+        # A thread keeps the block it was started in until it ends, so each earlier one has to
+        # have ended. The last one reads this itself: a chain that is kept hangs on it.
+        while threads:
+            threads.pop().join(20)
+        gc.collect()
+        return [number for number, block in enumerate(blocks) if block() is not None]
 
     def link(number: int, pool: ThreadPoolExecutor) -> None:
         try:
             if number == 6:
-                gc.collect()
-                done.set_result(None)
+                read.set_result(alive())
                 return
+            if start == "thread":
+                threads.append(threading.current_thread())
             with _loop(str(tmp_path / "s.sqlite"), f"r{number}"):
                 blocks.append(weakref.ref(tool_run.get()))
                 if start == "pool":
@@ -715,11 +725,11 @@ def test_a_chain_of_blocks_keeps_no_earlier_block(tmp_path: Path, start: str) ->
                 else:
                     threading.Thread(target=link, args=(number + 1, pool)).start()
         except BaseException as exc:
-            done.set_exception(exc)
+            read.set_exception(exc)
 
     with ThreadPoolExecutor(1) as pool:
         _start(lambda: link(0, pool)).result(20)
-        done.result(20)
-        # The pool's worker keeps the block it was born in, and the last one may still be ending.
-        alive = [number for number, block in enumerate(blocks) if block() is not None]
-    assert not set(alive) & {1, 2, 3}, alive
+        kept = read.result(60)
+    # The last thread or job keeps the block that started it, and in a pool the one before too.
+    # The pool's worker keeps the block it was born in.
+    assert not set(kept) & {1, 2, 3}, kept
