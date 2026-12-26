@@ -37,6 +37,7 @@ from keel.runtime.status import (
     spend_rows,
     spend_totals,
 )
+from keel.runtime.stored_refusal import with_stored
 from keel.runtime.waits import request_id
 from keel.spend.ledger import HOLD_PROVIDER
 from keel.store.db import Store
@@ -251,7 +252,8 @@ def run_outcome(store: Reader, run_id: str) -> Outcome:
 
     view = view_run(store, run_id)
     if view.status in OPERATOR_STATUSES:
-        return Outcome(view.status, view.failed, view.ready, view.paused)
+        failed = with_stored(store, run_id, view.failed)
+        return Outcome(view.status, failed, view.ready, view.paused)
     status = load_graph(store, run_id).nodes[0].status
     if not status:
         return Outcome(None, None)

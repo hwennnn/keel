@@ -19,7 +19,6 @@ import contextlib
 import functools
 import hashlib
 import inspect
-import json
 import logging
 import math
 import os
@@ -103,6 +102,7 @@ from keel.runtime.loop_limits import admit_tool, note_tool_run, release_tool_pla
 from keel.runtime.permissions import require_loop_allowed, resolve_tenant_cap, system_id
 from keel.runtime.stored_errors import error_fields as _error_fields
 from keel.runtime.stored_errors import rebuild
+from keel.runtime.stored_refusal import stored_words
 from keel.runtime.tool_hold import (
     STOPS,
     Bill,
@@ -153,7 +153,6 @@ from keel.spend.caps import (
 )
 from keel.spend.ledger import HoldLost
 from keel.store.db import Store
-from keel.store.dialect import KEY_STARTS, prefix_range
 from keel.store.idempotency import COMPLETED, completed_result, put_completed
 from keel.store.patience import rerun
 from keel.store.types import Conn
@@ -1556,7 +1555,7 @@ class _ToolBase:
         failed = rebuild(saved)
         if isinstance(failed, BudgetExceeded):
             # Beside the text, which a loop may have sent to the model: that must not change.
-            failed._keel_kept = _kept_refusal(state, key, saved)
+            failed._keel_kept = stored_words(state.db(), state.run_id, key, saved)
             failed.add_note(f"Keel: {failed._keel_kept}")
         raise failed
 
@@ -2225,54 +2224,6 @@ def _leaves(group: BaseExceptionGroup[Any]) -> Iterator[BaseException]:
             yield from _leaves(one)
         else:
             yield one
-
-
-def _kept_refusal(state: ToolRun, key: str, saved: Stored) -> str:
-    """What to do about a cap's refusal that is stored as the outcome of the tool at ``key``.
-
-    A refusal of the tool's own run stores nothing now (``_stops_the_run``). A stored one is
-    from Keel 0.4.2 or earlier, from another run or store, or the user's own. None of them says
-    that the function can run again without repeating what it did.
-    """
-
-    tail = key.removeprefix(f"{state.run_id}:")
-    step, also, them = tail, "", "the tool"
-    if not tail.startswith("tool:"):
-        step = tail.split(":", 1)[0]  # A retry of the ``run()`` step runs its tools again too.
-    elif same := _same_refusals(state, key, saved):
-        also, them = f", only={json.dumps(same)}", "each of these tools"
-    return (
-        f"This refusal is stored as the outcome of {tail}, so a higher cap does not change it. "
-        "Keel 0.4.2 or earlier stored it, or it came from another run, another store or your own "
-        "code. The tool is not called again, because it may have acted before the refusal. Start "
-        f'a new run id, or call retry_from(store, run_id, "{step}"{also}, by=...) if it is safe '
-        f"to call {them} again."
-    )
-
-
-def _same_refusals(state: ToolRun, key: str, saved: Stored) -> list[str]:
-    """The tool calls that stored the same refusal as ``key`` did and started after it.
-
-    A refusal that passed through several tools was stored for each, and ``key`` run again meets
-    the next one. A call beside ``key`` can look the same, so a person has to name them.
-    """
-
-    head = f"{state.run_id}:"
-    rows = state.db().fetchall(
-        f"SELECT key, status, result FROM idempotency WHERE {KEY_STARTS} ORDER BY key",
-        prefix_range(f"{head}tool:"),
-    )
-    same = []
-    for row in rows:
-        found, tail = completed_result(row), str(row["key"]).removeprefix(head)
-        if (
-            str(row["key"]) != key
-            and isinstance(found, dict)
-            and all(found.get(name) == saved.get(name) for name in ("error_type", "error_message"))
-            and str(found.get("started_at")) >= str(saved.get("started_at"))
-        ):
-            same.append(tail)
-    return same
 
 
 @rerun
