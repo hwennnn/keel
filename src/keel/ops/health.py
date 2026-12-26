@@ -35,6 +35,7 @@ from keel.ops.holds import StuckHold, stuck_holds
 from keel.runtime.cap_gate import stopped_by_provider_cap
 from keel.runtime.control import RunView, stopped_by_cap
 from keel.runtime.queue import UNSERVED_SECONDS, queued_in, unserved
+from keel.runtime.stored_refusal import to_go_on, with_stored
 from keel.store.db import Store
 from keel.store.dialect import missing_relation
 from keel.store.patience import rerun
@@ -228,7 +229,8 @@ def check_health(
         if view.ready:
             ready += 1
         elif tick_retries_cap_stop(view):
-            capped += 1
+            stop = with_stored(reader, run_id, view.failed)
+            capped += stop is not None and not to_go_on(stop["message"])
         lost = view.marked_at
         if view.status == "interrupted" and view.ready and lost is not None:
             if moment - lost > limit:
@@ -256,7 +258,8 @@ def tick_retries_cap_stop(view: RunView) -> bool:
     """True for a run a spend cap stopped that ``tick`` starts again once the cap has room.
 
     That is ``tick``'s own rule (``_startable``): failed with a ``BudgetExceeded``, not
-    paused. A run a provider cap stopped is left for a person, so it is not counted.
+    paused. A run a provider cap stopped is left for a person, so it is not counted. Nor is
+    one whose refusal is stored (``keel.runtime.stored_refusal``), which its caller looks up.
     """
 
     return (

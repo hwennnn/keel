@@ -654,6 +654,12 @@ class _Away:
         monkeypatch.setattr(psycopg, "connect", connect)
 
 
+def _by_keel(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """What Keel logged. A telemetry exporter another test left in this process can log too."""
+
+    return [record for record in caplog.records if record.name.split(".")[0] == "keel"]
+
+
 def test_a_renewal_waits_for_a_server_that_is_away_within_its_lease(
     pg_db: str, mine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -669,7 +675,7 @@ def test_a_renewal_waits_for_a_server_that_is_away_within_its_lease(
 
     assert _job(pg_db, mine, long, lease_seconds=3.0).status == "done"
     # The first renewal asked again until it was let in: the lease is live after 3.3 seconds.
-    assert held == [1] and server.refused == 3 and caplog.records == []
+    assert held == [1] and server.refused == 3 and _by_keel(caplog) == []
 
 
 def test_a_renewal_does_not_wait_past_its_lease_nor_keep_a_step_or_a_store(
@@ -779,7 +785,7 @@ def test_a_lease_another_start_took_is_lost_without_a_warning(
         row = _reserve(ledger, "r:s")
         assert idem.renew_beside("r:s", "another", timedelta(seconds=60)) is False
         assert ledger.renew_holds([(row, "another"), (row, "t")], 60.0) == {(row, "t")}
-    assert caplog.records == []
+    assert _by_keel(caplog) == []
 
 
 class _FailsBeforeCommit(_Slots):

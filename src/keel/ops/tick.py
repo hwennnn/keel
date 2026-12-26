@@ -191,7 +191,8 @@ def tick(
     since. While the call still does not fit, the run is ``skipped``: nothing is started,
     charged or written, however often ``tick`` runs. Raise the cap where the task sets it
     (``spend_cap``, the policy, or the tenant's cap in the policy file) and the next ``tick``
-    continues the run from its checkpoints. A run a provider cap stopped is not started.
+    continues the run from its checkpoints. A run a provider cap stopped is not started, nor
+    one whose tool call stored the refusal: ``detail`` says how that one goes on.
 
     A run that ``keel serve --queue`` accepted and no queue server is serving is started as
     well, with the task, input and tenant it was queued with: every queue server on the store
