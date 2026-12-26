@@ -24,6 +24,7 @@ A run now pays for two more kinds of model call: `live_complete` on a thread or 
 | A model client of your own, such as a router, a guard or a fallback, that calls a second wrapped model or `run()` | These calls were charged to nobody. Each is charged to its own run now and held to that run's cap. Raise that `spend_cap` by what they cost, and leave room for both estimates at once: the turn stays held at its own while the client asks. |
 | Such a client, and an account cap | A reply that it only hands on counts on each run it went through. In a wrapped loop, give both wrappers one run id: it is then charged once. |
 | Such a client that changes the reply's text and copies its usage | It is charged twice. Report only the client's own part: see [A model call inside a model's client](/docs/reference/spend-accounting#a-model-call-inside-a-models-client). |
+| `max_turns`, and one asyncio task of the client that asks a guard with the run id of the loop for every turn | Each of its calls after the first turn counts as a turn, so a program that 0.5.1 finished can stop with `LoopLimit`. Give the guard a run id of its own. |
 | `max_turns` in a loop that calls `live_complete` | Such a loop can make more turns than before: 0.5 counted these calls as turns. Lower `max_turns` if you raised it for this. Only the spend cap stops these calls now. |
 | Such a loop that is half done when you upgrade | The `live_complete` calls that 0.5 stored still count as turns, so this run stops at `max_turns` sooner than a new one. Raise `max_turns` for it. |
 
