@@ -20,7 +20,7 @@ import os
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
-from typing import Any, TypeVar, overload
+from typing import Any, TypeGuard, TypeVar, overload
 
 from keel._clock import utcnow
 from keel.api import JSON, Step
@@ -43,8 +43,8 @@ from keel.runtime.control import (
 )
 from keel.runtime.keys import check_name, check_run_id, packed, signal_key, wait_key
 from keel.runtime.tool_run import ToolRun, stopping, tool_run
-from keel.store.db import Store
-from keel.store.dialect import KEY_STARTS, missing_relation, prefix_range, store_path
+from keel.store.db import Store, open_made
+from keel.store.dialect import KEY_STARTS, is_postgres, missing_relation, prefix_range, store_path
 from keel.store.idempotency import put_completed
 from keel.store.patience import rerun
 from keel.store.readonly import open_readonly
@@ -90,6 +90,9 @@ def wait_for(
     block, or ``store`` and ``run_id`` with no open run, restarts at the first occurrence as a new
     process would. Reaching an occurrence the first time records a pending row and raises
     ``RunSuspended`` instead of sleeping; ``timeout`` counts seconds from that moment.
+
+    A wait and an approval of one run need two names: the name of an approval raises
+    ``SignalConflict``, and its decision is not returned.
     """
 
     return _wait(name, timeout=timeout, store=store, run_id=run_id, decode=decode)
@@ -183,7 +186,8 @@ def signal(
 
     A signal may be stored before the run reaches the wait, or before the run starts: the
     wait takes it when the run gets there. Until then the run id has no status and is not
-    listed. Because a signal may come first, it creates a missing SQLite store, as a run does.
+    listed. Because a signal may come first, it creates a missing store, as a run does. A
+    Postgres schema named with ``schema=`` that has no Keel tables raises ``UnknownStore``.
     """
 
     store_signal(
@@ -258,7 +262,10 @@ def _keep_signal(
     """``store_signal``'s one transaction. ``also`` is Keel's own and only writes on ``conn``."""
 
     canonical = _canonical(stored)
-    with Store(path, schema=schema, policy=None) as db, db.transaction() as conn:
+    # A schema named here is one the run's own start made, or a typing mistake.
+    named = schema is not None and is_postgres(path)
+    opened = open_made(path, schema) if named else Store(path, schema=schema, policy=None)
+    with opened as db, db.transaction() as conn:
         if _cancel_row(conn, run):
             what = "signal"
             if decision:
@@ -346,13 +353,14 @@ def _wait(
             key = wait_key(state.run_id, label, index)
             db = state.db()
             saved = load_row(db, key)
-            if saved is not None and saved.get("status") == "signaled":
+            # An approval's row is ``_decide``'s to refuse.
+            if _no_approval(saved) and saved.get("status") == "signaled":
                 return _unwrap(saved.get("payload"), decode)
-            if saved is not None and saved.get("status") == "timed_out":
+            if _no_approval(saved) and saved.get("status") == "timed_out":
                 raise WaitTimedOut(state.run_id, key, label)
-            action, payload = _decide(db, key, state.run_id, label, index, timeout)
+            action, kept = _decide(db, key, state.run_id, label, index, timeout)
         if action == "return":
-            return _unwrap(payload, decode)
+            return _unwrap(kept.get("payload"), decode)
         if action == "timeout":
             raise WaitTimedOut(state.run_id, key, label)
         if action == "cancelled":
@@ -377,37 +385,51 @@ def _decide(
     *,
     carry: dict[str, Any] | None = None,
     due: str | None = None,
-) -> tuple[str, Any]:
+) -> tuple[str, dict[str, Any]]:
     """Store one outcome under the write lock ``signal`` also takes, so it cannot commit between.
+
+    Returns ``return``, ``timeout``, ``suspend`` or ``cancelled``, and with the first two the row
+    that holds the outcome, as stored or found.
 
     ``due`` is the deadline a wait opened here gets, in place of one counted from ``timeout``;
     a wait that is already open keeps the deadline on its row.
+    A wait for a signal raises ``SignalConflict`` where the name is an approval's, asked or
+    decided, and changes nothing: a decision is no signal, and a denial must stay.
     ``carry`` fields go on the pending row and survive onto the row that replaces it. Raises
     ``Fenced``, storing nothing, when a later start overtook this one and finished the run
     (``fence_done_run``).
     """
 
-    action = "suspend"
-    payload = None
     with db.transaction() as conn:
         saved = _load_conn(conn, key)
         if saved is None or saved.get("status") == "pending":
             if before_outcome is not None:
                 before_outcome(conn)
             saved = _load_conn(conn, key)
+        approval = bool(carry and carry.get("approval"))
+        # What a wait for a signal took is no decision, whatever it looks like.
+        other = approval and _no_approval(saved)
+        if other:
+            saved = None
+        arrived = _signal_record(conn, run_id, name, index)
+        if not approval and ((saved or {}).get("approval") or (arrived or {}).get("decision")):
+            if _cancel_row(conn, run_id):
+                return "cancelled", {}
+            raise _no_signal(run_id, name)
         if saved is not None and saved.get("status") == "signaled":
-            return "return", saved.get("payload")
+            return "return", saved
         if saved is not None and saved.get("status") == "timed_out":
-            return "timeout", None
+            return "timeout", saved
         if _cancel_row(conn, run_id):
-            return "cancelled", None
+            return "cancelled", {}
         # Each write below opens the wait, takes its signal or times it out. A start that a
         # later one overtook and finished makes none of them.
         fence_done_run(conn, run_id)
-        arrived = _signal_record(conn, run_id, name, index)
         kept = _carried(saved, carry)
-        if kept.get("approval") and arrived is not None and not arrived.get("decision"):
-            arrived = None
+        if kept.get("approval"):
+            if other or (arrived is not None and not arrived.get("decision")):
+                arrived = None
+            kept["last_charge"] = _last_charge(conn)
         if arrived is not None:
             if kept.get("approval") and arrived.get("signal_id"):
                 # Names this decision, so its approval event is its own.
@@ -422,19 +444,19 @@ def _decide(
             )
             _drop_old_stop(conn, run_id)
             put_completed(conn, key, body, token=_TOKEN, at=db.clock().isoformat())
-            return "return", arrived.get("payload")
+            return "return", body
         deadline = None if saved is None else saved.get("deadline")
         if saved is not None and expired(deadline, db.clock()):
             _drop_old_stop(conn, run_id)
-            put_completed(
-                conn,
-                key,
-                _body(name, "timed_out", deadline=deadline, payload=None, signal_seq=None, **kept),
-                token=_TOKEN,
-                at=db.clock().isoformat(),
+            body = _body(
+                name, "timed_out", deadline=deadline, payload=None, signal_seq=None, **kept
             )
-            return "timeout", None
+            put_completed(conn, key, body, token=_TOKEN, at=db.clock().isoformat())
+            return "timeout", body
         if saved is None:
+            if other:
+                for row in [key, *signal_rows(conn, run_id, name)]:
+                    conn.execute("DELETE FROM idempotency WHERE key = ?", (row,))
             if kept.get("approval"):
                 # A new id for each request a person is asked: a decision names the one it
                 # was made on, so it never lands on a request asked again since.
@@ -454,7 +476,19 @@ def _decide(
                 token=_TOKEN,
                 at=db.clock().isoformat(),
             )
-    return action, payload
+    return "suspend", {}
+
+
+def _no_signal(run_id: str, name: str) -> SignalConflict:
+    """What a wait for a signal raises where its name is an approval's."""
+
+    return SignalConflict(
+        run_id,
+        name,
+        f"run {run_id} {name} is an approval, and its decision is no signal. The wait "
+        "read nothing, and the approval stays as it is. Give the wait_for or the wait "
+        "step a name of its own, and start the run again.",
+    )
 
 
 def step_wait(
@@ -467,6 +501,7 @@ def step_wait(
     approval: bool = False,
     until: Callable[[], object] | None = None,
     call: dict[str, Any] | None = None,
+    stands: bool = False,
 ) -> tuple[str, Any, bool]:
     """The single-occurrence wait for one ``run()`` step named ``name``.
 
@@ -474,6 +509,10 @@ def step_wait(
     that opens the wait, before any row is written, and what it returns is stored; a start
     that finds the wait open reads the stored deadline. When it raises or returns anything
     else, nothing is stored and the next start asks again.
+
+    With ``approval`` a stored wait of this name that was for a signal is dropped with its
+    signals, open or not, and the approval is asked. Without it, the name of an approval raises
+    ``SignalConflict``.
 
     Returns ``("signaled", payload, replayed)`` once a signal is stored, or ``("elapsed", None,
     replayed)`` past the deadline with ``on_timeout="continue"``; ``replayed`` means an earlier
@@ -483,12 +522,24 @@ def step_wait(
 
     ``call`` is ``{tool, arguments, args_hash}`` for the approval of one tool call
     (``durable_tool(approval=)``). The tool and arguments are stored on the wait's row, for
-    whoever decides, and the hash as ``call_hash``, which the decision is bound to.
+    whoever decides, and the hash as ``call_hash``, which the decision is bound to. A decision on
+    another call is not returned, unless ``stands`` (``decision_stands``).
+
+    The row is read again once the outcome is stored, as another start may have opened the wait
+    again by then. The outcome is returned only when that row is still the one this start stored,
+    or found, in all it says; anything else suspends.
     """
 
     key = wait_key(run_id, name, 0)
     saved = load_row(db, key)
-    settled = saved is not None and saved.get("status") in {"signaled", "timed_out"}
+    if approval and _no_approval(saved):
+        saved = None
+    # An approval's row is ``_decide``'s to refuse to a wait for a signal.
+    settled = (
+        saved is not None
+        and bool(saved.get("approval")) == approval
+        and saved.get("status") in {"signaled", "timed_out"}
+    )
     if not settled:
         carry: dict[str, Any] = {"on_timeout": on_timeout, "approval": approval}
         if call is not None:
@@ -506,19 +557,25 @@ def step_wait(
         due = None
         if until is not None and saved is None:
             due = until_deadline(name, until())
-        action, payload = _decide(db, key, run_id, name, 0, timeout, carry=carry, due=due)
+        action, kept = _decide(db, key, run_id, name, 0, timeout, carry=carry, due=due)
         if action == "suspend":
             parked = load_row(db, key)
             if parked is not None and expired(parked.get("deadline"), db.clock()):
-                action, payload = _decide(db, key, run_id, name, 0, timeout, carry=carry)
-        saved = load_row(db, key)
+                action, kept = _decide(db, key, run_id, name, 0, timeout, carry=carry)
         if action == "cancelled":
             raise RunCancelled(run_id)
-        if action == "suspend":
+        saved = load_row(db, key)
+        if saved is not None and saved.get("approval") and not approval:
+            raise _no_signal(run_id, name)
+        if action == "suspend" or not _same(saved, kept):
+            # ``retry_from`` can drop the row after the outcome was stored, once this attempt's
+            # lease has lapsed. The wait is open again, and the next start decides.
             raise RunSuspended(run_id, key, name, approval=approval)
-    if saved is None:
-        # ``retry_from`` dropped the row after the outcome was stored, which it can do once
-        # this attempt's lease has lapsed. The wait is open again, and the next start decides.
+    assert saved is not None
+    bound = saved.get("call_hash")
+    if call is not None and not stands and isinstance(bound, str) and bound != call["args_hash"]:
+        # Another start asked for another call since ``check_asked_arguments`` looked. The next
+        # start looks again.
         raise RunSuspended(run_id, key, name, approval=approval)
     if saved.get("status") == "signaled":
         return "signaled", saved.get("payload"), settled
@@ -699,6 +756,37 @@ def _body(
         "signal_seq": signal_seq,
         **extra,
     }
+
+
+def _no_approval(saved: dict[str, Any] | None) -> TypeGuard[dict[str, Any]]:
+    """True for the row of a wait that a signal answers, not ``approve`` or ``deny``."""
+
+    return saved is not None and not saved.get("approval")
+
+
+def _same(saved: dict[str, Any] | None, kept: dict[str, Any]) -> bool:
+    """True when the row read again is ``kept``: the same kind, outcome, payload, deadline and
+    ``on_timeout``. As JSON text, since Python takes ``true`` and ``1`` for equal."""
+
+    return _canonical(saved) == _canonical(kept)
+
+
+def _last_charge(conn: Conn) -> int:
+    """The id of the newest spend row in the store. An approval keeps it, from when it was asked
+    and then from when the run took the decision: the database gives the ids out in order, so
+    they say what came first when two machines' clocks do not agree (``loop_calls``)."""
+
+    row = conn.execute("SELECT MAX(id) AS id FROM spend").fetchone()
+    return int(row["id"] or 0) if row is not None else 0
+
+
+def signal_rows(conn: Conn, run: str, name: str) -> list[str]:
+    """The keys of the signals stored for wait ``name``."""
+
+    rows = conn.execute(
+        f"SELECT key FROM idempotency WHERE {KEY_STARTS}", prefix_range(f"{run}:signal:{name}:")
+    ).fetchall()
+    return [str(row["key"]) for row in rows]
 
 
 def _carried(saved: dict[str, Any] | None, carry: dict[str, Any] | None) -> dict[str, Any]:

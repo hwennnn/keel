@@ -359,6 +359,24 @@ def test_a_user_who_may_not_write_is_told_what_to_do(
 
 
 @pytest.mark.skipif(_AS_ROOT, reason="root writes a read-only file")
+def test_the_journal_of_a_store_behind_a_link_is_named_where_it_is(
+    store: str, tmp_path: Path
+) -> None:
+    link = tmp_path / "link.sqlite"
+    link.symlink_to(store)
+    folder = Path(store).parent
+    folder.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        with pytest.raises(StoreUnavailable) as raised:
+            keel.run_status(link, "r")
+    finally:
+        folder.chmod(stat.S_IRWXU)
+    said = str(raised.value)
+    assert f"store {link} cannot be read yet" in said
+    assert f"undone from {_journal(store).resolve()} first" in said
+
+
+@pytest.mark.skipif(_AS_ROOT, reason="root writes a read-only file")
 def test_a_server_that_may_not_write_answers_503_and_reads_once_it_may(tmp_path: Path) -> None:
     pytest.importorskip("jinja2")
     from tests.serve_support import _exchange, _get, _served

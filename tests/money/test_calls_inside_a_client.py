@@ -15,7 +15,7 @@ from tests.support import store_case
 
 import keel
 from keel import Policy, Step, Tool, durable_tool, run, run_status
-from keel.errors import BudgetExceeded
+from keel.errors import BudgetExceeded, PolicyError
 from keel.llm.factory import live_complete
 from keel.llm.fake import FakeLLM
 from keel.llm.types import Completion, CompletionRequest, Message
@@ -444,3 +444,46 @@ def test_a_turn_in_a_named_schema_pays_there(
         with pytest.raises(BudgetExceeded, match="exceeds the cap"):
             _turn(model)
     assert not elsewhere.exists()
+
+
+def test_a_call_inside_a_client_is_charged_to_the_ledger_in_memory_of_its_wrapper() -> None:
+    """It was sent and paid, charged to a second, empty ledger, and raised ``UnknownStore``."""
+
+    paid = _Paid()
+    asks = _Client(lambda: live_complete("safe?", client=paid))
+    ledger = SpendLedger(":memory:")
+    try:
+        layers = [middleware.cap(0.7)]
+        with wrap_model(asks, middleware=layers, store=ledger, run_id="r") as wrapped:
+            assert asyncio.run(wrapped.complete(QUESTION)).content == "reply 1"
+            assert ledger.total("r") == pytest.approx(0.3)
+            asyncio.run(wrapped.complete(QUESTION))
+            with pytest.raises(BudgetExceeded):
+                asyncio.run(wrapped.complete(QUESTION))
+        assert paid.sent == 2 and ledger.total("r") == pytest.approx(0.6)
+    finally:
+        ledger.close()
+
+
+def test_a_call_inside_a_client_is_charged_with_the_store_in_memory() -> None:
+    """``store=":memory:"`` names no ledger that a second open would find."""
+
+    paid = _Paid()
+    asks = _Client(lambda: live_complete("safe?", client=paid))
+    with wrap_model(
+        asks, middleware=[middleware.cap(0.4)], store=":memory:", run_id="r"
+    ) as wrapped:
+        assert asyncio.run(wrapped.complete(QUESTION)).content == "reply 1"
+        with pytest.raises(BudgetExceeded):
+            asyncio.run(wrapped.complete(QUESTION))
+    assert paid.sent == 1
+
+
+def test_live_complete_refuses_a_ledger_in_memory_before_the_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KEEL_LEDGER_PATH", ":memory:")
+    paid = _Paid()
+    with pytest.raises(PolicyError, match="KEEL_LEDGER_PATH cannot be :memory:"):
+        live_complete("hi", client=paid)
+    assert paid.sent == 0

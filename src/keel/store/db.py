@@ -15,10 +15,16 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from keel._clock import utcnow
-from keel.errors import StoreUnavailable
+from keel.errors import StoreUnavailable, UnknownStore
 from keel.policy import Policy
 from keel.store.catalog import Changes, NoCatalog, migrate_conn
-from keel.store.dialect import is_postgres, redact_dsn, refuse_keyword_dsn
+from keel.store.dialect import (
+    has_file,
+    is_postgres,
+    redact_dsn,
+    refuse_keyword_dsn,
+    shown_store,
+)
 from keel.store.forks import StoreLock, keep_copied, refuse_fork_locked
 from keel.store.names import (
     SqliteConnection,
@@ -333,12 +339,25 @@ def open_mode(policy: Policy | None) -> str:
     return "off"
 
 
+def open_made(path: str, schema: str | None) -> Store:
+    """Open a store for a call that has nothing to do in a new one. One with no Keel tables, such
+    as a Postgres schema with a typing mistake, raises ``UnknownStore`` and is left as it is."""
+
+    try:
+        return Store(path, migrate="existing", schema=schema, policy=None)
+    except NoCatalog:
+        if not is_postgres(path):
+            raise UnknownStore(path) from None
+        named = f"schema {resolve_schema(schema)} of {shown_store(path)}"
+        raise UnknownStore(named) from None
+
+
 def refuse_missing(path: str, migrate: str, policy: Policy | None) -> None:
     """Raise ``NoCatalog`` for a SQLite file that is not there when ``migrate`` only looks at
     the store: ``verify`` and ``off`` must not create it."""
 
     file, _ = sqlite_file(path)
-    if migrate not in {"verify", "off"} or file is None or os.path.isfile(file):
+    if migrate not in {"verify", "off"} or file is None or has_file(file):
         return
     if policy is not None:
         raise NoCatalog(

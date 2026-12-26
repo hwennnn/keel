@@ -728,6 +728,9 @@ def _apply(
         conn.execute(MIGRATIONS_DDL)
     applied = _applied(conn)
     _refuse_unknown(applied)
+    if not applied and not new:
+        # The table that lists the versions, and nothing in it: no store was made here.
+        raise NoCatalog(_NO_CATALOG)
     made = index_statements(postgres=postgres)
     if applied and repair:
         # Before any statement: one that named a lost table or column would fail with the

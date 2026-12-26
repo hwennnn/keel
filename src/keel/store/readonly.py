@@ -186,7 +186,8 @@ def open_file(path: str) -> sqlite3.Connection:
             raise
         # Not for a locked file: closing it here would drop this process's own locks on it.
         if not _busy(err) and _in_wal_mode(path):
-            raise SqliteRefused(path, _WAL_UNREADABLE.format(path=path), err) from err
+            words = _WAL_UNREADABLE.format(path=path, file=_real(path))
+            raise SqliteRefused(path, words, err) from err
         told = worded(path, err)
         if told is err:
             raise
@@ -260,12 +261,19 @@ def _may_not_write(err: sqlite3.OperationalError) -> bool:
 
 
 def _half_written(path: str, err: sqlite3.OperationalError) -> SqliteRefused:
-    return SqliteRefused(path, _HALF_WRITTEN.format(path=path), err, _HALF_WRITTEN_PUBLIC)
+    words = _HALF_WRITTEN.format(path=path, file=_real(path))
+    return SqliteRefused(path, words, err, _HALF_WRITTEN_PUBLIC)
+
+
+def _real(path: str) -> str:
+    """The file ``path`` names. SQLite keeps the journal beside that one, not beside a link."""
+
+    return os.path.realpath(path) if os.path.islink(path) else path
 
 
 _HALF_WRITTEN = (
     "store {path} cannot be read yet: a process was killed while it wrote to it, and that "
-    "write must be undone from {path}-journal first. Keel does so by itself for a user who "
+    "write must be undone from {file}-journal first. Keel does so by itself for a user who "
     "may write the file, its folder and the journal; this one may not. Give this user write "
     "access, or run keel runs list --store {path} once as a user who has it. Do not delete "
     "the journal: without it the store is damaged."
@@ -279,7 +287,7 @@ _HALF_WRITTEN_PUBLIC = (
 
 _WAL_UNREADABLE = (
     "store {path} is in SQLite's WAL journal mode, which Keel does not support, and this "
-    "process cannot write the directory to create the {path}-shm file a WAL reader needs. "
+    "process cannot write the directory to create the {file}-shm file a WAL reader needs. "
     "As the file's owner, run: sqlite3 {path} 'PRAGMA journal_mode=DELETE'"
 )
 

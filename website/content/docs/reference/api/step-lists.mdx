@@ -167,9 +167,10 @@ class StepInput(
 What a model step sees: the goal, this step, and every earlier step's output.
 
 `prior` maps each earlier step's name to its stored checkpoint, in step order: a model
-step's `{"text": ...}`, a tool step's dict (or `{"value": ...}`), a wait's payload. It
-is read back from the store, so a resumed run gives a step the same input as the first
-attempt did. `input` is the run's input, the `input=` its first start passed.
+step's `{"text": ...}`, a tool step's dict or a wait's payload (`{"value": ...}` for
+one that is no dict). It is read back from the store, so a resumed run gives a step the
+same input as the first attempt did. `input` is the run's input, the `input=` its first
+start passed.
 `messages()` is the chat form Keel sends to a client passed as `model=`.
 
 ### `Tool`

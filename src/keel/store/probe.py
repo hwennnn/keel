@@ -10,12 +10,11 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
 
 from keel.errors import UnknownStore
 from keel.policy import Policy
 from keel.store.db import Store, open_store
-from keel.store.dialect import is_postgres, missing_relation
+from keel.store.dialect import has_file, is_postgres, missing_relation
 from keel.store.patience import rerun
 from keel.store.readonly import open_readonly
 from keel.store.types import Params
@@ -45,7 +44,7 @@ def shares_tables(written: Tables, read: Tables, *, policy: Policy | None = None
     """
 
     key = f"{PROBE_HEAD}{uuid.uuid4().hex}"
-    if is_postgres(written.store) or Path(written.store).is_file():
+    if is_postgres(written.store) or has_file(written.store):
         with Store(
             written.store,
             migrate="off",

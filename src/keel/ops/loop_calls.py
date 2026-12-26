@@ -38,7 +38,11 @@ class LoopCalls:
 
     ``approvals`` are the approvals the loop asked for outside a tool. ``rows`` holds the number
     of the last spend row of a turn or a tool: the database gives them out in order, so they say
-    which came first when two machines' clocks do not agree.
+    which came first when two machines' clocks do not agree. ``first_rows`` holds the number of
+    the first one, whatever became of it: given back, billed late, or set aside by a retry.
+    ``paid_before`` holds the number of the newest one when an approval was asked or decided, by
+    the approval or by the tool that asked it. An approval of Keel 0.6.0 or earlier has none.
+    ``approved`` are all that asked for one, by the same names.
     """
 
     turns: dict[str, str] = field(default_factory=dict)
@@ -47,6 +51,9 @@ class LoopCalls:
     asked: defaultdict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     approvals: dict[str, str] = field(default_factory=dict)
     rows: dict[str, int] = field(default_factory=dict)
+    first_rows: dict[str, int] = field(default_factory=dict)
+    paid_before: dict[str, int] = field(default_factory=dict)
+    approved: set[str] = field(default_factory=set)
 
     def all(self) -> dict[str, str]:
         """Each call with its time. One that only a reply asks for has that of the last reply."""
@@ -89,16 +96,23 @@ def loop_calls(conn: Conn, run: str) -> LoopCalls:
                 tool(call, at)
             elif kept.get("approval"):
                 found.approvals[label] = at
+            if kept.get("approval"):
+                found.approved.add(call or label)
+                if isinstance(kept.get("last_charge"), int):
+                    found.paid_before[call or label] = kept["last_charge"]
     for row in conn.execute(
         "SELECT id, step_key, status, at FROM spend WHERE run_id = ? ORDER BY id",
         (run,),
     ).fetchall():
         key = str(row["step_key"] or "")
         tail = key[len(run) + 1 :]
-        # ``#retried-``: a charge an earlier retry set aside.
-        if not key.startswith(f"{run}:") or "#retried-" in tail.rpartition(":")[2]:
+        if not key.startswith(f"{run}:"):
             continue
         name = charged_name(tail)
+        found.first_rows.setdefault(name, int(row["id"]))
+        # A charge an earlier retry set aside.
+        if "#retried-" in tail.rpartition(":")[2]:
+            continue
         if name.startswith("tool:") and is_tool_call(name) and name not in found.turns:
             tool(name, str(row["at"]))
             found.rows[name] = int(row["id"])
@@ -145,6 +159,19 @@ def approvals_asked_by(waits: Iterable[Any], run: str, calls: set[str]) -> dict[
     return found
 
 
+def unplaced(calls: LoopCalls, redone: set[str]) -> set[str]:
+    """The approvals that no spend row says came before the replies ``redone`` replaces.
+
+    One of Keel 0.6.0 or earlier keeps no number, and a reply with no charge in this store has
+    none. Only a clock is left then, and it can have been set back. The approval of a tool
+    call that finished is not one: the call replays its result, so it allows nothing more.
+    """
+
+    if not all(one in calls.rows for one in redone if one in calls.turns):
+        return calls.approved - calls.finished
+    return calls.approved - calls.finished - calls.paid_before.keys()
+
+
 def calls_after(calls: LoopCalls, redone: set[str]) -> list[str]:
     """The calls made after a reply the retry of ``redone`` replaces, that it keeps.
 
@@ -153,7 +180,8 @@ def calls_after(calls: LoopCalls, redone: set[str]) -> list[str]:
     SDK gives it. A wait for a signal or a timer is not one: its answer came from outside.
 
     A call is later when its time or its spend row says so, and when such a reply asked for it. A
-    call that only may be later is named: the person who retries can then look.
+    call that only may be later is named: the person who retries can then look. So is an approval
+    that the spend rows do not place (``unplaced``), whatever its time says.
     """
 
     replaced = [one for one in redone if one in calls.turns]
@@ -162,12 +190,18 @@ def calls_after(calls: LoopCalls, redone: set[str]) -> list[str]:
     since = min(calls.turns[one] for one in replaced)
     first = min((calls.rows[one] for one in replaced if one in calls.rows), default=None)
     everything = calls.all()
+    unknown = unplaced(calls, redone)
 
     def later(one: str) -> bool:
         if one in calls.asked and one not in calls.tools:
             return False
-        row = calls.rows.get(one)
-        return everything[one] >= since or (first is not None and row is not None and row > first)
+        if one in unknown:
+            return True
+        row, before = calls.rows.get(one), calls.paid_before.get(one)
+        return everything[one] >= since or (
+            first is not None
+            and ((row is not None and row > first) or (before is not None and before >= first))
+        )
 
     after = {one for one in everything if later(one)}
     gone = after | redone

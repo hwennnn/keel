@@ -22,7 +22,6 @@ import os
 import sys
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from keel._checks import dollars
@@ -44,7 +43,7 @@ from keel.runtime.secret_names import mask_secrets
 from keel.spend.caps import FROM_SERVER, holding_account_cap
 from keel.store.catalog import NoCatalog
 from keel.store.db import Store
-from keel.store.dialect import is_postgres, missing_relation
+from keel.store.dialect import has_file, is_postgres, missing_relation
 from keel.store.names import resolve_schema
 from keel.store.readonly import open_readonly
 
@@ -381,7 +380,7 @@ def _stored(call: Call) -> TaskView:
     # A store that is not there yet gives nothing. One that cannot be read is waited for, as
     # ``run()`` waits, and then raises: the function must not start with an empty input.
     store = os.fspath(call.store)
-    if not is_postgres(store) and not Path(store).is_file():
+    if not is_postgres(store) and not has_file(store):
         return task_view(None)
     try:
         with Store(store, migrate="verify", schema=call.schema, policy=None) as db:

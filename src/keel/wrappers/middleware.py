@@ -323,13 +323,17 @@ class CapLayer:
         given = self.store
         if given is None or not self.run_id or self.amount is None:
             return None
-        ledger = given if isinstance(given, SpendLedger) else None
+        # For ``store=":memory:"`` the ledger this layer opened: no path opens it a second time.
+        mine = self.ledger if str(given) == ":memory:" else None
+        ledger = given if isinstance(given, SpendLedger) else mine
         run = ToolRun(
             str(given if ledger is None else ledger.path),
             self.run_id,
             scope=RunScope(policy=self.policy),
             schema=self.schema if ledger is None else ledger.schema,
         )
+        if ledger is not None and run.store == ":memory:":
+            run.in_memory = ledger
         return run, self.amount
 
     def charges_as(self, other: CapLayer) -> bool:
@@ -1189,10 +1193,14 @@ def wrap_step(
     layer.account_cap = account_cap
     if spend_cap is None:
         layer.amount = math.inf
+    # A live call beside a step replays nothing, so one paid from a ledger in memory has no store.
+    kept: list[Middleware] = (
+        [] if db is None and isinstance(store, SpendLedger) else [checkpoint(db), trace(db)]
+    )
     return _wrap_model(
         model,
         _run_id(run_id),
-        middleware=[layer, retry(None), checkpoint(db), trace(db)],
+        middleware=[layer, retry(None), *kept],
         store=store,
         policy=policy,
         lease_seconds=lease_seconds,

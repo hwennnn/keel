@@ -28,12 +28,13 @@ import json
 import os
 import shlex
 import uuid
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from typing import Any, Final, Literal, TypedDict
 
 from keel._checks import require_text
 from keel.errors import CancelRefused, RetryRefused
-from keel.ops.loop_calls import LoopCalls, approvals_asked_by, calls_after, loop_calls
+from keel.ops.asked_calls import storable
+from keel.ops.loop_calls import LoopCalls, approvals_asked_by, calls_after, loop_calls, unplaced
 from keel.runtime.control import (
     ConnReader,
     failed_view,
@@ -56,7 +57,7 @@ from keel.runtime.keys import (
 )
 from keel.runtime.loop_tries import loop_tries
 from keel.runtime.task_steps import step_rows
-from keel.store.db import Store
+from keel.store.db import Store, open_made
 from keel.store.dialect import KEY_STARTS, existing_store, prefix_range
 from keel.store.events import Event, EventLog
 from keel.store.patience import rerun
@@ -218,13 +219,15 @@ def ask_retry(
     that asks, for the command a refusal prints."""
 
     run = check_run_id(run_id)
-    name = require_text(step, "step")
+    name = storable(require_text(step, "step"))
     who = require_text(by, "by")
     if note is not None and not isinstance(note, str):
         raise ValueError("note must be text")
     if isinstance(only, str):
         raise TypeError("only must be a list of step names, not one string")
-    others = None if only is None else sorted({require_text(o, "only") for o in only} - {name})
+    others = None
+    if only is not None:
+        others = sorted({storable(require_text(one, "only")) for one in only} - {name})
     return _mark_retry(store, schema, run, name, others, who, note, where)
 
 
@@ -278,15 +281,15 @@ def _mark_retry(
             _refuse_kept_after_a_turn(run, name, who, redone, calls, where)
         # Read before anything is dropped: these rows are what said why the run stopped.
         was = _stopped_as(conn, run, name, word or "")
+        # In a loop, ``news:live:1`` is no call inside ``news`` but another turn: it is kept.
+        spared = {*(calls.turns.keys() - redone), *_not_of_a_turn(conn, run, redone, calls)}
         for approval in asked_now:
-            _drop_step_rows(conn, run, approval)
+            _drop_step_rows(conn, run, approval, spared)
         # ``consume_retry`` drops the other steps of a ``run()``. No start drops a tool call, or
         # a turn of a wrapped loop.
         now = (name, *(one for one in others or () if loop or is_tool_call(one)))
         for key in (f"{run}:failed", f"{run}:done", *(f"{run}:{one}" for one in now)):
             conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
-        # In a loop, ``news:live:1`` is no call inside ``news`` but another turn: it is kept.
-        spared = calls.turns.keys() - redone
         for one in now:
             _drop_step_rows(conn, run, one, spared)
             if loop:
@@ -410,7 +413,8 @@ def _stands_approved(source: Conn | Store, run: str, name: str) -> bool:
     wait = _wait_state(source, run, name)
     decision = wait.get("payload")
     return (
-        wait.get("status") == "signaled"
+        bool(wait.get("approval"))
+        and wait.get("status") == "signaled"
         and isinstance(decision, dict)
         and decision.get("decision") == "approve"
     )
@@ -576,9 +580,50 @@ def _retire_charge(conn: Conn, run: str, name: str, *, inside: bool = True) -> N
     )
 
 
+def _not_of_a_turn(conn: Conn, run: str, redone: set[str], calls: LoopCalls) -> list[str]:
+    """The wait and signal rows a loop's retry keeps, though a turn it asks again has the wait's
+    name: any wait for a signal or a timer, and an approval given before all that runs again."""
+
+    kept = []
+    for one in redone & calls.turns.keys():
+        wait = _wait_state(conn, run, one)
+        if wait.get("approval") and not (
+            _stands_approved(conn, run, one) and _decided_before(wait, redone, calls)
+        ):
+            continue
+        head = (f"{run}:wait:{one}:", f"{run}:signal:{one}:")
+        kept += [key for key in step_rows(conn, run, one) if key.startswith(head)]
+    return [key[len(run) + 1 :] for key in kept]
+
+
+def _decided_before(wait: Mapping[str, Any], redone: set[str], calls: LoopCalls) -> bool:
+    """True when the run took the decision on ``wait`` before anything in ``redone`` was paid.
+
+    By the ids of the spend rows, not by a clock: two machines' clocks may not agree, and one can
+    be set back. False when they cannot say: an approval of Keel 0.6.0 or earlier, or a call with
+    no spend row in this store. A tool call that only a turn after the decision asked for came
+    after it too.
+    """
+
+    decided = wait.get("last_charge")
+    if not isinstance(decided, int):
+        return False
+
+    def paid_later(one: str) -> bool:
+        return calls.first_rows.get(one, decided) > decided
+
+    def later(one: str) -> bool:
+        turns = calls.asked.get(one) if one not in calls.turns else None
+        return all(map(paid_later, turns)) if turns else paid_later(one)
+
+    # Another approval that is asked again is nothing this decision was made on.
+    others = calls.approvals.keys() - calls.turns.keys()
+    return all(later(one) for one in redone - others)
+
+
 def _drop_step_rows(conn: Conn, run: str, name: str, spared: Collection[str] = ()) -> None:
     """Delete this step's own tail, wait, and signal rows by exact key, not prefix. ``spared``
-    names other steps, whose rows stay."""
+    names rows that stay, by their key after ``{run}:``."""
 
     for key in step_rows(conn, run, name):
         if key[len(run) + 1 :] in spared:
@@ -770,6 +815,11 @@ def _refuse_kept_after_a_turn(
     said = [f"{n} {what}{'s' if n > 1 else ''}{how}" for n, what, how in counted if n]
     listed = " and ".join(filter(None, (", ".join(said[:-1]), said[-1])))
     head = f"run {run}: {listed} came after the reply this retry replaces. Nothing was changed. "
+    if unplaced(calls, redone).intersection(kept):
+        head += (
+            "An approval counts as later when the store does not say which came first, as for one "
+            "of Keel 0.6.0 or earlier. Name it, and it is asked again. "
+        )
     if unsure:
         head += (
             "A tool call with no stored result is one the model asked for. It never started, it "
@@ -900,7 +950,6 @@ def append_action(
 
 
 def open_existing(store: str | os.PathLike[str], schema: str | None = None) -> Store:
-    """Open a store for an operator action; a missing SQLite file raises ``UnknownStore``."""
+    """Open a store for an operator action, which has nothing to do in a new one (``open_made``)."""
 
-    path = existing_store(store, "operator action")
-    return Store(path, schema=schema, policy=None)
+    return open_made(existing_store(store, "operator action"), schema)

@@ -78,7 +78,7 @@ from keel.spend.caps import (
 from keel.spend.guard import account_cap_for
 from keel.spend.ledger import HoldLost, SpendLedger
 from keel.store.db import Store, open_mode
-from keel.store.dialect import is_postgres, refuse_keyword_dsn
+from keel.store.dialect import has_file, is_postgres, refuse_keyword_dsn
 from keel.store.forks import working
 from keel.store.names import resolve_schema
 from keel.store.patience import CallersTransaction, rerun
@@ -332,7 +332,9 @@ def check_store(store: object) -> str:
         return store
     refuse_keyword_dsn(store)
     path = Path(store)
-    if path.exists() and not path.is_file():
+    # First: another start may be making the file at this moment.
+    there = os.path.exists(store)
+    if there and not has_file(store):
         raise ValueError(f"store path is not a file: {store}")
     parent = path.parent
     if str(parent) not in {"", "."} and not parent.is_dir():

@@ -32,7 +32,6 @@ from tests.race import Worker, until
 from tests.support import empty_store, expire_spend, reserve_hold, store_case
 
 import keel.runtime.model_step as model_step
-import keel.runtime.run as run_module
 import keel.runtime.steps as steps_mod
 from keel import App, Retry, Step, Tool, current_attempt, current_step_key, durable_tool, run_status
 from keel.errors import BudgetExceeded, Fenced, LeaseHeld
@@ -971,15 +970,16 @@ def test_the_tool_step_lease_heartbeat_stops(
 ) -> None:
     # The heartbeat thread is joined on success, on an exception, and on Fenced.
     threads: list[threading.Thread] = []
-    real = threading.Thread
+    real = threading.Thread.start
 
-    def track(*args, **kwargs):
-        thread = real(*args, **kwargs)
-        if kwargs.get("name") == "keel-tool-lease":
+    def start(thread: threading.Thread) -> None:
+        if thread.name == "keel-tool-lease":
             threads.append(thread)
-        return thread
+        real(thread)
 
-    monkeypatch.setattr(run_module.threading, "Thread", track)
+    # Not ``threading.Thread`` itself: Keel's thread hook would be put on the stand-in, and every
+    # later test of this process would find threads that do not inherit.
+    monkeypatch.setattr(threading.Thread, "start", start)
     store = str(tmp_path / "beat.sqlite")
 
     def run_and_check(run_id: str, fn, raises: type[BaseException] | None = None):

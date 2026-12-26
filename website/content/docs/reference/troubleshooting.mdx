@@ -197,6 +197,12 @@ See [Permissions](/docs/add-keel/permissions).
 
 **Fix.** Use `approve` or `deny` with `request=` (`--request` in the shell).
 
+### `SignalConflict: run <run> <name> is an approval, and its decision is no signal.`
+
+**Cause.** A `wait_for` or a wait step has the name of an approval of the same run, asked or decided. The wait was given nothing, and the approval and its decision stay as they are.
+
+**Fix.** Give the wait a name of its own, start the run again, and signal that name.
+
 ### `SignalConflict: run <run> approval <name> was asked again after you read it.`
 
 **Cause.** The request changed while you decided: a rerun or a changed input asked it again. Nothing was stored.
@@ -268,6 +274,8 @@ A warning in Keel's log, under Pydantic AI, LangGraph and the OpenAI Agents SDK.
 ### `RetryRefused: run <run>: <calls> came after the reply this retry replaces`
 
 **Cause.** You retried a model turn of a wrapped loop that is not its last call. `<calls>` counts what came after it: model turns, tool calls, tool calls with no stored result, and approvals. The later calls were made from the old reply. With a new one, a kept turn would stop the run, and a tool could act a second time.
+
+An approval also counts when the store does not say whether it came before the reply. That is so for one of Keel 0.6.0 or earlier. Only a clock would be left to say it, and a clock can be wrong. Name it in `--only`, and it is asked again. Naming it does not help a run whose spend is in a second database (`Policy.ledger`): a paid turn cannot be retried there, and the work needs a new run id.
 
 **Fix.** Retry the last turn, or start the work under a new run id. To go on in this run, copy the command in the message: it names every later call in `--only`. Each turn is paid again and each tool runs again, so check first that they can.
 

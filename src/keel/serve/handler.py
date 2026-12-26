@@ -595,14 +595,20 @@ class Handler(BaseHTTPRequestHandler):
     def _status(self, run_id: str) -> None:
         """``GET /runs/<id>``: ``run_view``, the body ``keel runs show --json`` prints. A run
         the queue holds reads ``queued``, even over an older stopped start, until a worker
-        here starts it."""
+        of any server has it."""
 
         service = self.service
         # ``held`` is read before the job: a worker drops the job before it lets the run go,
         # so a run not held here whose job is still queued has not been started by this
         # server since.
         held = service._held(run_id)
-        body = dict(run_view(service.store, run_id, schema=service.schema, held=held))
+        over = service.dropping(run_id) if held else None
+        token = service._claims.token
+        body = dict(
+            run_view(
+                service.store, run_id, schema=service.schema, held=held, over=over, token=token
+            )
+        )
         wait = service.store_wait(run_id) if body["status"] == "queued" else None
         if wait is not None:
             body["store_wait"] = {"why": _wait_words(wait[0]), "next_try": wait[1].isoformat()}
@@ -628,8 +634,11 @@ class Handler(BaseHTTPRequestHandler):
             missing = not run_known(reader, run_id)
             wait = None if service._held(run_id) else service.store_wait(run_id)
             queued = ""
-            if missing and any(job.run_id == run_id for job in queued_in(reader)):
-                queued = "This run was accepted and is queued. No step of it has run yet."
+            job = next((job for job in queued_in(reader) if job.run_id == run_id), None)
+            if missing and job is not None:
+                taken = job.claimed_by not in ("", service._claims.token) or service._held(run_id)
+                word = "a worker has it" if taken else "is queued"
+                queued = f"This run was accepted and {word}. No step of it has run yet."
             elif not missing and wait is not None:
                 queued = "This run is queued to be started."
             if queued and wait is not None:

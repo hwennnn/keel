@@ -76,6 +76,7 @@ from keel.runtime.tasks import check_app_stores, check_tasks, load_tasks, result
 from keel.runtime.waits import due_waits, signal
 from keel.store.dialect import (
     KEY_STARTS,
+    has_file,
     is_postgres,
     missing_relation,
     prefix_range,
@@ -194,7 +195,7 @@ def _need_catalog(args: argparse.Namespace) -> None:
     store = os.fspath(args.store)
     made = "Check the name, or create the store first: keel migrate --store"
     if not is_postgres(store):
-        if not os.path.isfile(store):
+        if not has_file(store):
             return  # ``open_readonly`` says "no such store"
     with open_readonly(store, schema=args.schema) as reader:
         try:
@@ -1036,7 +1037,7 @@ def _tick(args: argparse.Namespace) -> Reply:
         # A table that does not fit the store is said first; then a store nobody made.
         check_app_stores(check_tasks(tasks, "the task table"), args.store, args.schema)
         store = os.fspath(args.store)
-        if not is_postgres(store) and store != ":memory:" and not os.path.isfile(store):
+        if not is_postgres(store) and store != ":memory:" and not has_file(store):
             # A cron that starts before the first run: no store file yet is nothing to do,
             # not a failure. The file is not created; a run's first start does that.
             there = f"no store at {shown_store(store)} yet"
