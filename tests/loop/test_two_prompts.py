@@ -63,7 +63,7 @@ class Case(NamedTuple):
         return [str(row["key"]) for row in rows]
 
     def forget(self) -> None:
-        """Leave the store as Keel 0.6 and earlier would have, without those rows."""
+        """Leave the store as Keel 0.6.1 and earlier would have, without those rows."""
 
         notes = self.notes()
         assert notes
@@ -122,7 +122,7 @@ def test_a_kill_at_any_point_sends_each_mail_once(killed: Killed, order: tuple[s
         assert run_status(case.store, case.run_id).status == "done"
 
 
-_VERSIONS = pytest.mark.parametrize("old", [False, True], ids=["this version", "0.6 and earlier"])
+_VERSIONS = pytest.mark.parametrize("old", [False, True], ids=["this version", "0.6.1 and earlier"])
 
 
 @_VERSIONS

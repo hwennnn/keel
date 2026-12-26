@@ -254,7 +254,7 @@ See [Permissions](/docs/add-keel/permissions).
 **Fix.** It depends on the prompt:
 
 - **You changed the text.** Start the run with the prompts it was first started with, or give the new work a new run id.
-- **You changed nothing, and Keel 0.6 or earlier started the run.** That version did not store which prompts were asked. Ask the ones that have a stored reply first, one at a time, then this one. `keel runs show` lists the stored replies.
+- **You changed nothing, and Keel 0.6.1 or earlier started the run.** That version did not store which prompts were asked. Ask the ones that have a stored reply first, one at a time, then this one. `keel runs show` lists the stored replies.
 - **The prompt is new.** Ask it after the ones the run knows.
 
 ### `the stored reply goes to a request with another output type or tool_choice than it was stored for`
