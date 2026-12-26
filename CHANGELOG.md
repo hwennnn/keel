@@ -67,6 +67,11 @@ All notable changes to this project are recorded here. The format follows
   - **If your client adds the tokens or the price of its `live_complete` calls to its own usage, stop adding them.** That gave the right figure before, and now counts them twice.
   - A client that reports no usage is still charged its estimate for the turn, and its `live_complete` calls now come on top. If yours only passes on the reply of `live_complete`, that reply counts twice, unless the client reports that its own part cost nothing. In a `Completion`, return `input_tokens=0` and `output_tokens=0`. In a reply shaped as an SDK's, as `wrap_messages` and `wrap_openai` get, report 1 input and 1 output token: Keel takes zeros there for a wrong count and charges the estimate.
   - Not covered yet: a second wrapped model or a whole `run()` called inside the client. Its model calls are still charged to nobody, whatever its cap. Make them beside the turn instead, in a `durable_tool` of the loop or in a step, and not from inside the client. A plain thread that the client starts can still be charged to `KEEL_LEDGER_PATH`, as before.
+- **A second wrapped model, or a `run()`, inside a model's own client is charged to its own run.** This concerns you if the client you pass to `keel.wrap` or `run(model=)` calls another wrapped model or `run()`, as a router, a guard or a fallback does. Those calls were charged to nobody, and no cap held them: a `run()` with a cap of $0.10 made a $0.30 call and ended `done` at $0. Each is now charged to its own run and held to its own cap. Keel 0.4.2 has the same fault.
+  - Runs with such a client show more spend than before, and can stop at a cap they used to pass.
+  - A reply that your client only hands on is charged once, when both wrappers have the same run id. With two run ids it counts on each run, and twice under an account cap.
+  - An adapter that changes the text of a reply and copies its usage is charged twice. Report only what the client's own part used: `input_tokens=0` and `output_tokens=0` in a `Completion`.
+  - A guard with the run id of the turn around it no longer has its reply stored as the turn's. After a restart that raised `StepMismatch`.
 
 ### Changed
 

@@ -46,8 +46,8 @@ from keel.spend.ledger import SpendLedger
 from keel.wrappers.middleware import (
     CapLayer,
     WrappedModel,
-    another_call,
     retry,
+    turn_in_flight,
     wrap_model,
     wrap_step,
 )
@@ -133,22 +133,10 @@ def live_complete(
 def _charged(
     model: LLMClient, prompt: str, source: Mapping[str, str], step: LiveStep | None
 ) -> str:
-    """One call and its charge, also when a model's client makes it while its own is in flight."""
+    """One call, charged to ``step``, to the run of the call whose client makes it, to the
+    wrapped loop or tool around it, or to the ledger ``source`` names."""
 
-    with another_call() as turn:
-        return _charge(model, prompt, source, step, turn)
-
-
-def _charge(
-    model: LLMClient,
-    prompt: str,
-    source: Mapping[str, str],
-    step: LiveStep | None,
-    turn: tuple[ToolRun, float] | None,
-) -> str:
-    """One call, charged to ``step``, to the run of the ``turn`` in flight, to the wrapped loop
-    or tool around it, or to the ledger ``source`` names."""
-
+    turn = turn_in_flight()
     if turn is not None and (step is None or step.tool):
         paying: tuple[ToolRun, float] | None = turn
     elif step is None:
