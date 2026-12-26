@@ -291,6 +291,7 @@ The email is sent once because `reconcile` asks the mail system whether this cal
 Four more rules hold under every SDK:
 
 - **Give each output type a run id of its own.** Keel compares the messages and the tools of a request with the stored ones. It does not compare the output type or `tool_choice`. Ask the same question for another output type in one run, and it gets the stored reply, which can fail to parse, on every start.
+  - A new run id is a new run: its tools run again. If a run already sent or wrote something, keep its run id and go back to the output type it began with. To get its answer in another type too, ask for that under a new run id, with an agent that has no such tools.
   - Keel's log then warns once for each start and names the run and the step. A turn stored by Keel 0.4.2 or earlier gives no warning.
   - This is on purpose. A new reply could call a tool that already ran, under a new tool-call id, and an email would go out twice.
   - Other settings, such as `temperature`, are not compared either.

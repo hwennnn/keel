@@ -1282,24 +1282,24 @@ class WrappedModel:
             or _OWN_TURN in str(request.step)
         ):
             return request
-        # Where this request's turn is when it is not the first here. Keel 0.1 stored it under
-        # the digest it gave the request.
         own, *older = (f"{step}{_OWN_TURN}{was[:12]}" for was in (digest, *request.earlier_hashes))
         keys = {f"{self.run_id}:{name}": name for name in (step, own, *older)}
         found = {keys[key]: was for key, was in stored_for(db, list(keys)).items()}
-        beside = next((name for name in (*older, own) if name in found), None)
         first = found.get(step)
-        if first is None and beside is not None:
-            # Paid for by an earlier start, which ended before the first turn here was stored.
-            # The position is still that turn's to take.
-            return self._replays(replace(request, step=beside), found[beside])
         with self._places:
             claimed = self._claimed.setdefault(step, digest)
+        if first is None and claimed == digest:
+            # The first request at this position is a new turn, also when an earlier start stored
+            # it beside a first turn that was cut off. It is paid for again, but it takes the
+            # position, so a later start with another prompt is held to it.
+            return request
         if first is not None and same_request(first.request_hash, request):
             return self._replays(request, first)
-        if beside is not None:
-            return self._replays(replace(request, step=beside), found[beside])
-        # The first request at this position is a new turn, or one held to what is stored.
+        # A turn of its own. Keel 0.1 stored it under the digest it gave this request.
+        for name in (*(older if first is not None else ()), own):
+            if name in found:
+                return self._replays(replace(request, step=name), found[name])
+        # The first request here is held to what is stored, and any other is a new turn.
         return request if claimed == digest else replace(request, step=own)
 
     def _replays(self, request: CompletionRequest, was: StoredFor) -> CompletionRequest:
@@ -1314,7 +1314,7 @@ class WrappedModel:
                 logger.warning(
                     "run %s step %s: the stored reply goes to a request with another output type "
                     "or tool_choice than it was stored for. Keel does not compare these, so the "
-                    "reply may not parse. Give each output type a run id of its own.",
+                    "reply may not parse. For new work, give each output type a run id of its own.",
                     self.run_id,
                     request.step,
                 )

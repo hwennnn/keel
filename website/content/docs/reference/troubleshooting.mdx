@@ -247,7 +247,11 @@ A warning in Keel's log, under Pydantic AI, LangGraph and the OpenAI Agents SDK.
 
 **Cause.** One run asked the same question for two output types, or the output type changed between two starts. Keel does not compare the output type, so the request got the reply stored for the first one. Nothing was asked or charged again.
 
-**Fix.** Give each output type a run id of its own. If only the description of the output type changed, the stored reply still parses, and there is nothing to do.
+**Fix.** It depends on what the run has done:
+
+- **Only the description of the output type changed.** The stored reply still parses, and there is nothing to do.
+- **No tool has written anything yet.** Give each output type a run id of its own.
+- **A tool already sent or wrote something.** Do not start the work under a new run id: that is a new run, and its tools run again. Keep the run id and go back to the output type the run began with. To get the answer in another type too, ask for it under a new run id, with an agent that has no such tools.
 
 ### `RetryRefused: run <run>: every step after approval <step> is finished and this retry keeps it`
 

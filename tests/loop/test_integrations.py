@@ -1602,21 +1602,28 @@ def test_known_limit_the_second_output_type_of_a_question_gets_the_first_ones_re
     assert ask("another", ["age"])["replies"] == [{"age": 7}]
 
 
-@pytest.mark.parametrize("sdk", SDKS)
-def test_a_turn_stored_before_the_first_at_its_place_is_not_paid_for_again(ask: _Ask) -> None:
-    """Two questions asked at once: the process died with the second stored and not the first."""
+def _cut_off(store: str, key: str) -> None:
+    """Take the turn ``key`` out of the store, as if its process had died before the reply."""
 
-    whole = ask("r", ["text", "other"])
-    store, run_id = ask.run("r")
     with Store(store, policy=None) as db, db.transaction() as conn:
-        key = f"{run_id}:{agent_sdks.STEP[ask.sdk]}"
         conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
         conn.execute("DELETE FROM spend WHERE step_key = ?", (key,))
-    found = ask("r", ["other", "text"])
-    assert (found["sent"], found["charged_usd"]) == (1, whole["charged_usd"])
-    # The first question is back in its own place, where its cut-off call is held.
-    assert found["hash"] == whole["hash"]
-    assert ask("r", ["text", "other"])["sent"] == 0
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_known_limit_a_turn_beside_a_cut_off_one_is_paid_for_again_when_it_comes_first(
+    ask: _Ask,
+) -> None:
+    """Two questions asked at once: the process died with the second stored and not the first.
+    The page on crash cases says so."""
+
+    for name, again, sent in (("same", ["text", "other"], 1), ("turned", ["other", "text"], 2)):
+        ask(name, ["text", "other"])
+        store, run_id = ask.run(name)
+        _cut_off(store, f"{run_id}:{agent_sdks.STEP[ask.sdk]}")
+        assert ask(name, again)["sent"] == sent
+        for kinds in (again, again[::-1]):
+            assert ask(name, kinds)["sent"] == 0
 
 
 class _Refused(Exception):
@@ -1662,7 +1669,7 @@ class _Mailer:
                 call = {"name": "mail", "args": {"to": "ann"}, "id": f"call_{new}"}
                 said = AIMessage(
                     content=new,
-                    tool_calls=[call] if messages[-1].content == "mail" else [],
+                    tool_calls=[call] if str(messages[-1].content).startswith("mail") else [],
                     usage_metadata={"input_tokens": 9, "output_tokens": 9, "total_tokens": 18},
                 )
                 return ChatResult(generations=[ChatGeneration(message=said)])
@@ -1671,11 +1678,7 @@ class _Mailer:
             app(model)
         return len(sent)
 
-    def talk(self, model: Any, kind: str, prompts: Sequence[str], planner: bool = False) -> None:
-        """One conversation. Without ``planner`` every prompt offers the tool, else ``mail``."""
-
-        from langchain_core.messages import HumanMessage
-
+    def tool(self) -> Any:
         from keel.integrations.langgraph import guarded_tool
 
         def mail(to: str) -> str:
@@ -1684,7 +1687,14 @@ class _Mailer:
             self.mails.append(to)
             return "sent"
 
-        tool = guarded_tool(mail)
+        return guarded_tool(mail)
+
+    def talk(self, model: Any, kind: str, prompts: Sequence[str], planner: bool = False) -> None:
+        """One conversation. Without ``planner`` every prompt offers the tool, else ``mail``."""
+
+        from langchain_core.messages import HumanMessage
+
+        tool = self.tool()
         history: list[Any] = []
         for prompt in prompts:
             history.append(HumanMessage(prompt))
@@ -1747,6 +1757,27 @@ def test_an_output_type_that_changes_and_changes_back_mails_once(mailer: _Mailer
     assert mailer.start(app("b")) == 2
     for kind in ("a", "b"):
         assert mailer.start(app(kind)) == 0
+    assert mailer.mails == ["ann"]
+
+
+def test_a_changed_prompt_mails_nothing_after_a_kill_left_only_the_second_turn(
+    mailer: _Mailer,
+) -> None:
+    """Two prompts at once, killed with only the second one's reply stored, before its mail. The
+    second is then asked first and paid for again. That holds the place: were the stored reply
+    used from beside it, a changed prompt would count as new there and mail a second time."""
+
+    def killed(model: Any) -> None:
+        for prompt in ("report", "mail"):
+            model.bind_tools([mailer.tool()]).invoke(prompt)
+
+    assert mailer.start(killed) == 2
+    _cut_off(mailer.store, f"{mailer.run_id}:turn-0")
+    assert mailer.start(lambda model: mailer.talk(model, "a", ["mail"])) == 2
+    assert mailer.mails == ["ann"]
+    for _ in range(2):
+        with pytest.raises(StepMismatch):
+            mailer.start(lambda model: mailer.talk(model, "a", ["mail now"]))
     assert mailer.mails == ["ann"]
 
 
