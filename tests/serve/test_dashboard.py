@@ -1535,7 +1535,7 @@ def fresh(tmp_path: Path) -> Iterator[tuple[str, str]]:
             yield base, store
 
 
-def _act(base: str, run_id: str, verb: str, **body: str) -> tuple[int, dict]:
+def _act(base: str, run_id: str, verb: str, **body: object) -> tuple[int, dict]:
     """Send what a button of the run page sends: ``POST /runs/<id>/<verb>``."""
 
     status, raw = _exchange(f"{base}/runs/{run_id}/{verb}", json.dumps(body).encode())[:2]
@@ -1588,7 +1588,13 @@ def test_retry_from_asks_first_and_the_failure_stays_on_record(
     assert events[-1]["value"]["was"]["step"] == "tool:send:0"
 
     # A loop limit names no step: the record says what stopped the run.
-    assert _act(base, "email-quin", "retry", by="Dana (ops)", step="1")[0] == 200
+    code, refused = _act(base, "email-quin", "retry", by="Dana (ops)", step="1")
+    assert code == 409 and "came after the reply this retry replaces" in str(refused)
+    # Its last reply asked for a tool, and nothing says whether that one began.
+    code, refused = _act(base, "email-quin", "retry", by="Dana (ops)", step="3")
+    assert code == 409 and "1 tool call with no stored result came after" in str(refused)
+    named = ["tool:read_contact:id-t1"]
+    assert _act(base, "email-quin", "retry", by="Dana (ops)", step="3", only=named)[0] == 200
     limited = _banners(_fetch(base, "/ui/runs/email-quin")[1])
     assert "Until then the run had failed with LoopLimit: run email-quin has called" in limited
 

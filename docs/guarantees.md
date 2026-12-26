@@ -423,6 +423,18 @@ Limits:
   (`tests/ops/test_status_and_report.py::test_a_write_during_a_status_read_is_seen_whole_or_not_at_all`).
 - `retry_from(only=)` is refused when it leaves out the step whose denial or timeout stopped
   the run.
+- A retried model turn of a wrapped loop is a new call. What the first one cost stays in the run's
+  cap, the account cap and the reports
+  (`tests/loop/test_retry_wrapped_turn.py::test_a_retried_turn_is_sent_again_and_both_calls_count`).
+  A turn that has later calls is refused until `only=` names them all, so no tool acts again
+  unasked
+  (`tests/loop/test_retry_wrapped_turn.py::test_no_tool_acts_again_unless_the_retry_names_it`).
+  That holds for a tool call that was killed or that raised too
+  (`tests/loop/test_retry_lost_calls.py::test_a_tool_that_may_have_acted_is_named`), and for
+  each kind of call a stored reply asks for
+  (`tests/loop/test_retry_asked_calls.py::test_a_tool_a_responses_reply_asked_for_and_that_raised_is_named`).
+  Not for a call that stored nothing and that no stored reply asks for, as when the loop itself
+  chose a `retry=True` tool that raised.
 - A pause stops a run at a step boundary without ending it. Signals and decisions sent while
   paused are taken on resume, and a tenant pause stops its runs and new starts.
 - `keel serve --queue` never drops an accepted job without a word: a job refused before its run

@@ -386,7 +386,8 @@ _RETRY_ASK = (
 )
 _RETRY_ASK_LOOP = (
     "Run this run again from {step}? That call is made again the next time the run's "
-    "program starts it. What happened so far, with the error, stays on record under Events."
+    "program starts it, and both calls count toward its cap. What happened so far, with the "
+    "error, stays on record under Events."
 )
 
 
