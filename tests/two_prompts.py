@@ -108,7 +108,10 @@ def _client(world: World) -> Any:
         call = await world.reply(sum(m["role"] == "assistant" for m in body["messages"]))
         made = await answer(request)
         said = json.loads(made.content)
-        message: dict[str, Any] = {"role": "assistant", "content": None if call else "done"}
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": None if call else f"mailed {_who.get()}",
+        }
         if call:
             function = {"name": "mail", "arguments": json.dumps(call[1])}
             message["tool_calls"] = [{"id": call[0], "type": "function", "function": function}]
@@ -170,7 +173,7 @@ def _langgraph(world: World, tool: Any) -> tuple[Any, Any]:
         ) -> ChatResult:
             call = await world.reply(sum(m.type == "ai" for m in messages))
             said = AIMessage(
-                content="" if call else "done",
+                content="" if call else f"mailed {_who.get()}",
                 tool_calls=[{"name": "mail", "args": call[1], "id": call[0]}] if call else [],
                 usage_metadata={"input_tokens": 9, "output_tokens": 9, "total_tokens": 18},
             )

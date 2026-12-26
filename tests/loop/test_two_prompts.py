@@ -24,7 +24,8 @@ from keel.wrappers.store_layers import ASKED_SUFFIX, beside, note_failed_try
 _PACKAGES = {"pydantic_ai": "pydantic_ai", "langgraph": "langchain", "openai_agents": "agents"}
 _ROOT = Path(__file__).resolve().parents[2]
 Killed = Callable[[Sequence[int]], "list[Case]"]
-_BOTH = {"ann": "done", "bob": "done"}
+# Each prompt's own answer.
+_BOTH = {"ann": "mailed ann", "bob": "mailed bob"}
 _SECOND_MAILED = POINTS.index("the second mail's result is stored")
 _BOTH_REPLIED = POINTS.index("both replies are stored")
 _AHEAD = POINTS.index("the second prompt has its last reply, and the first mail is not out")
@@ -185,7 +186,7 @@ def test_a_third_prompt_the_run_never_asked_goes_on_after_the_known_ones(killed:
     (case,) = killed([_SECOND_MAILED])
     assert case.start("cat", "bob", "ann", at_once=False)["cat"] is StepMismatch
     for _ in range(2):
-        assert case.start("bob", "ann", "cat", at_once=False) == {**_BOTH, "cat": "done"}
+        assert case.start("bob", "ann", "cat", at_once=False) == {**_BOTH, "cat": "mailed cat"}
     assert case.mails() == {"ann": 1, "bob": 1, "cat": 1}
 
 
@@ -194,7 +195,7 @@ def test_three_prompts_at_once_go_on_in_any_order(killed: Killed) -> None:
 
     (case,) = killed([0])
     for order in (("cat", "bob", "ann"), ("bob", "ann", "cat"), ("ann", "cat", "bob")):
-        assert case.start(*order) == {**_BOTH, "cat": "done"}
+        assert case.start(*order) == {**_BOTH, "cat": "mailed cat"}
     assert case.mails() == {"ann": 1, "bob": 1, "cat": 1}
 
 
@@ -230,11 +231,12 @@ def test_the_same_prompt_asked_twice_at_once_is_one_turn_and_one_mail(
 ) -> None:
     """The second asker is told that the turn is held. A later start gives both the reply."""
 
+    both = {"ann": "mailed ann", "bob": "mailed ann"}
     case = _fresh(sdk, backend, tmp_path)
     texts = {"bob": "mail ann"}
     ends = case.start("ann", "bob", texts=texts)
-    assert ends == {"ann": "done", "bob": LeaseHeld}
-    assert case.start("ann", "bob", texts=texts) == _BOTH
+    assert ends == {**both, "bob": LeaseHeld}
+    assert case.start("ann", "bob", texts=texts) == both
     assert len(case.world.asked) == 2
     assert case.mails() == {"ann": 1}
     assert case.notes() == []
@@ -260,12 +262,17 @@ def test_the_rows_that_say_what_was_asked_are_no_step(
 def test_known_limit_the_prompt_that_was_behind_is_refused_at_its_second_turn(
     killed: Killed,
 ) -> None:
-    """The page on crash cases says so. No mail goes out twice, and the other order finishes."""
+    """The page on crash cases says so. Asked first, ``ann`` finds ``bob``'s second reply at
+    its second turn. It gets an error and not that reply, and nothing is written or sent again,
+    on any start in that order. The order that asks ``bob`` first finishes."""
 
     (case,) = killed([_AHEAD])
-    for _ in range(2):
-        assert case.start("ann", "bob", at_once=False)["ann"] is StepMismatch
+    for start in range(2):
+        ends = case.start("ann", "bob", at_once=False)
+        assert ends["ann"] is StepMismatch
+        assert ends["bob"] in ("mailed bob", StepMismatch)
         assert case.mails() == {"ann": 1, "bob": 1}
+        assert len(case.world.asked) == 3, start
     assert case.start("bob", "ann", at_once=False) == _BOTH
     assert case.mails() == {"ann": 1, "bob": 1}
 
