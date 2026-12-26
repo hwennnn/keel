@@ -63,10 +63,14 @@ def render_panels(
     report: RunReport,
     spend: Sequence[Mapping[str, Any]],
     *,
+    beside: Sequence[Mapping[str, Any]] = (),
     input_value: Mapping[str, Any] | None = None,
     approvals: Mapping[str, Any] | None = None,
 ) -> Markup:
     """One panel per node of ``trace``. The page shows the one selected.
+
+    ``beside`` are the rows of ``spend`` that no step paid for, as ``page_report`` chose them
+    from the names as stored: ``report`` has them masked. The run's own panel lists them.
 
     ``approvals`` holds each approval request's call as the approver sees it
     (``keel.ops.readmodel.approval_calls``): an approval's Input tab shows those arguments and
@@ -90,8 +94,11 @@ def render_panels(
         if name not in own_calls:
             seen.append(name)
     ids = {str(node["key"]): str(node["id"]) for node in now}
+    apart = {row["id"] for row in beside}
     paid: dict[str, list[Mapping[str, Any]]] = {}
     for row in spend:
+        if row.get("id") in apart:
+            continue
         owner = spend_owner(str(row.get("step_key") or ""), run, names)
         if owner is not None:
             paid.setdefault(owner, []).append(row)
@@ -101,6 +108,7 @@ def render_panels(
     for node in nodes:
         if node["depth"] == 0:
             panel = _run_panel(trace, report, labels.get(None))
+            panel["spend"] = [_spend_row(row) for row in beside]
         elif node["kind"] == "try":
             panel = _try_panel(node, steps.get(str(node["key"]), {}))
         else:
@@ -214,7 +222,7 @@ def _try_panel(node: Mapping[str, Any], step: Mapping[str, Any]) -> dict[str, An
         ("Outcome", str(node["word"])),
         ("Took", took(node["took"], estimated=bool(node["estimated"]))),
         ("Charged", usd(float(node["cost"])) if node["cost"] else ""),
-        ("Model", str(item.get("model") or "")),
+        ("Model", _redact(str(item.get("model") or ""))),
         ("Started", "" if node["estimated"] else _stamp(_parse(node["start"]))),
         ("Ended", _stamp(_parse(node["end"]))),
     ]
@@ -267,7 +275,7 @@ def _step_panel(
     }
     sub = what.get(kind, kind)
     if node.get("model") and node["model"] != "scripted":
-        sub += " · " + str(node["model"])
+        sub += " · " + _redact(str(node["model"]))
     if node.get("tool"):
         sub += " · " + str(node["tool"])
     if name and name != node["name"]:
@@ -457,7 +465,7 @@ def _spend_row(row: Mapping[str, Any]) -> dict[str, Any]:
         counted = f"{int(row['input_tokens']):,} in · {int(row['output_tokens']):,} out"
     return {
         "status": str(row.get("status")),
-        "call": str(row.get("provider")) + " " + str(row.get("model")),
+        "call": _redact(f"{row.get('provider')} {row.get('model')}"),
         "notes": " · ".join([counted, *notes]).strip(" ·"),
         "cost": float(row.get("cost_usd") or 0.0),
         "at": _parse(row.get("at")),

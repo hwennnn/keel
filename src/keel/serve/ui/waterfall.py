@@ -16,7 +16,7 @@ from markupsafe import Markup
 
 from keel._money import usd
 from keel.serve.ui.layout import render
-from keel.serve.ui.parts import _cls, _parse, _stamp, tokens, took
+from keel.serve.ui.parts import _cls, _parse, _redact, _stamp, tokens, took
 
 __all__ = ["Axis", "render_trace"]
 
@@ -158,7 +158,7 @@ def render_trace(trace: Mapping[str, Any]) -> Markup:
         kind = str(node["kind"])
         hint = _KIND_WORD.get(kind, kind)
         if kind == "model" and node.get("model") and node["model"] != "scripted":
-            hint += " · " + str(node["model"])
+            hint += " · " + _redact(str(node["model"]))
         if tokens(node):
             hint += " · " + tokens(node)
         cost = usd(float(node["cost"] or 0.0)) if node["cost"] else "—"

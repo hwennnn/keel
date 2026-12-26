@@ -47,7 +47,7 @@ browser shows no tooltip for some disabled controls. #}
   {% if graph.node_total > graph.nodes|length %}<p class='notice'>showing {{ graph.nodes|length }} of {{ graph.node_total }} nodes</p>{% endif %}
   <div class='blocks'><div>
   {% for node, meta in blocks %}
-    <button class='node kind-{{ node.kind }} status-{{ node.status }}' data-node='{{ node.id }}' title='{{ node.name }}'><span class='kind'>{{ node.kind }}</span>
+    <button class='node kind-{{ node.kind }} status-{{ node.status }}' data-node='{{ node.id|masked }}' title='{{ node.name }}'><span class='kind'>{{ node.kind }}</span>
     <span class='name'>{{ node.name|clip }}</span><span class='meta'><span class='pill'>{{ meta }}</span></span></button>
   {% endfor %}
   </div><div class='detail'><p id='hint'>Click a block.</p><dl id='facts'></dl></div></div></details></section>
