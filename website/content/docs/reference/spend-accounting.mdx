@@ -147,9 +147,18 @@ The three SDK adapters do the same for the inner model's client. Pydantic AI's p
 - **In a model step** the step pays for every call made inside it, also in a wrapped loop or a `durable_tool`: the run's cap and its tenant's hold them, and a later start gets each stored reply back for the same question.
 - **Inside a model's own client,** such as a router's or a guard's, the call is charged to the run of the turn that is in flight, beside the turn, and held to its cap. A step, a loop or a `durable_tool` that the client opens pays as above instead.
   - **Report what the client's own part used.** A reply with no usage settles at its estimate, and the `live_complete` calls come on top. If the client only passes on a reply of `live_complete`, return `input_tokens=0` and `output_tokens=0`, or the run is charged for that reply twice and can stop too early.
-  - **Do not call a second wrapped model or `run()` inside a client.** Its model calls are charged to nobody, also when it has a run id and a cap of its own, because Keel takes them for part of the turn. Make them in a `durable_tool` of the loop or in a step, where they are charged to their own run.
 - **In a `durable_tool` with `store=` and `run_id=` and no block around it,** the call is charged to that run if the run has a cap.
 - **Everywhere else** it is charged to `KEEL_LEDGER_PATH` and held to `KEEL_SPEND_CAP`: outside a run, in a lone tool of a run with no cap, and on a thread started in a loop without a copy of its context (`asyncio.to_thread` copies it), also a thread that a model's client starts. In a loop inside a step of `run()`, such a thread is charged to the outer run.
+
+## A model call inside a model's client
+
+A router, a guard or a fallback is a client that calls a model itself. What it calls while its own turn is in flight is charged like this:
+
+- **A second wrapped model or a `run()`** is charged to its own run and held to its own cap, beside the turn. So is `live_complete`, to the run of the turn.
+- **A reply the client only hands on is charged once.** When the client returns the reply of a wrapped model that this turn already paid for on the same run, the turn itself is charged $0. Keel takes it for the same reply when it is the same object, or when its text, tool calls, token counts and price are all the same.
+- **With a run id of its own, the inner model charges its run, and the turn charges its own too.** Each run's cap holds what went through it. Under an account cap the call counts twice, so give both wrappers one run id if they share such a cap.
+- **An adapter that changes the text and copies the usage is charged twice.** Return `input_tokens=0` and `output_tokens=0` if the client's own part cost nothing.
+- **`wrap(wrap(client))` is one call.** The outer wrapper charges it and the inner one does not. The same holds for a wrapper that is asked for the same step of the same run.
 
 ## What a failed tool call costs
 
