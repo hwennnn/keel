@@ -75,7 +75,7 @@ Upgrade every worker and server, then restart them. [Upgrade](https://hwennnn.gi
 
 ### Known limit
 
-- **Under an agent SDK, give each output type a run id of its own.** Keel does not compare the output type of a turn, as in 0.4.2. If one run asks the same question for `City` and then for `Age`, the second gets the stored reply to the first, on every restart too. It fails to parse, or passes when it happens to fit. [The guide](https://hwennnn.github.io/keel/docs/guides/integrations#what-you-do-not-get) has the details.
+- **Under an agent SDK, give each output type a run id of its own.** Keel does not compare the output type of a turn, as in 0.4.2. If one run asks the same question for `City` and then for `Age`, the second gets the stored reply to the first, on every restart too. It fails to parse, or passes when it happens to fit. A new run id starts from the beginning, so its tools run again. If a run has already sent an email, keep its run id and its output type, and ask only the new question under a second run id, with an agent that has no tool that writes. [The guide](https://hwennnn.github.io/keel/docs/guides/integrations#what-you-do-not-get) has the details.
 
 ## 0.4.2 - 2026-12-26
 
