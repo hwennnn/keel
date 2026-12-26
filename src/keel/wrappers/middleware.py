@@ -99,7 +99,6 @@ from keel.spend.guard import (
     max_output_tokens,
 )
 from keel.spend.ledger import (
-    BILLED_TAIL,
     INSIDE,
     HoldLost,
     LateBill,
@@ -433,6 +432,7 @@ class CapLayer:
             finally:
                 _failed_try.reset(noting)
                 stop_watching(watching)
+                hold.ended.set()
                 _in_flight.reset(in_flight)
             if turn is not None and turn.settled:
                 return completion
@@ -747,6 +747,19 @@ class _Opened:
     model: _Adapted
 
 
+class _Bill(TypedDict):
+    """What a provider charged for a failed try, as a row that is settled at once."""
+
+    run_id: str
+    provider: str
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+    step_key: str | None
+    settled: bool
+
+
 class _Charge(TypedDict):
     """The ``reserve_within`` arguments one call reserves with.
 
@@ -786,6 +799,8 @@ class _Hold:
     inside: bool = False
     # The replies the client got from wrapped models of its own, charged to the same run.
     inner: list[Completion] = field(default_factory=list, repr=False)
+    # Set when the call has ended: a task its client started may still run, and make turns.
+    ended: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def usage(self, completion: Completion) -> tuple[int, int, float]:
         """The input tokens, output tokens and dollars ``completion`` settles this call at: none
@@ -861,10 +876,10 @@ class _InFlight:
         )
 
     def is_in_run_of(self, layer: CapLayer) -> bool:
-        """True when ``layer`` charges the run of this call or of one around it: a call made
-        through it now is made inside a turn of that run, and is no turn itself."""
+        """True when ``layer`` charges the run of this call or of one around it that has not
+        ended: a call made through it now is made inside a turn of that run, and is no turn."""
 
-        return self.layer.charges_as(layer) or (
+        return (not self.hold.ended.is_set() and self.layer.charges_as(layer)) or (
             self.around is not None and self.around.is_in_run_of(layer)
         )
 
@@ -1790,6 +1805,7 @@ def _bill_apart(opened: _Opened, hold: _Hold, key: str, usage: tuple[int, int, f
         cost_usd=price,
         input_tokens=incoming,
         output_tokens=outgoing,
+        mark=INSIDE if hold.inside else None,
     )
     bill_late(opened.ledger, bill, late_recorder(opened.run_id, opened.ledger))
 
@@ -1988,34 +2004,28 @@ def _note_billed(cost: float | None, error: BaseException, *, estimate: bool = F
     # provider's reported bill cannot.
     key = estimate_key(row.step_key, row.id) if estimate else billed_key(row.step_key)
     turn = _in_flight.get()
-    if key is None and turn is not None and turn.hold.inside:
-        # Named by its call, so ``max_turns`` leaves the bill out with it.
-        key = f"loose:{row.id}{BILLED_TAIL}"
+    bill: _Bill = {
+        "run_id": row.run_id,
+        "provider": row.provider,
+        "model": row.model,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost_usd": cost,
+        "step_key": key,
+        "settled": True,
+    }
+    mark = INSIDE if turn is not None and turn.hold.inside else None
     try:
         ledger.reserve_within(
             account_cap=_account.get(),
             spend_cap=cap if cap is not None else math.inf,
             provider_cap=_provider_cap.get(),
-            run_id=row.run_id,
-            provider=row.provider,
-            model=row.model,
-            input_tokens=0,
-            output_tokens=0,
-            cost_usd=cost,
-            step_key=key,
-            settled=True,
+            owner_token=mark,
+            **bill,
         )
     except BudgetExceeded as refused:
-        ledger.reserve(
-            run_id=row.run_id,
-            provider=row.provider,
-            model=row.model,
-            input_tokens=0,
-            output_tokens=0,
-            cost_usd=cost,
-            step_key=key,
-            settled=True,
-        )
+        # No cap is asked: the tenant's would refuse it as well.
+        ledger._add(**bill, late=False, mark=mark)
         raise billed_past_cap(cost, error, refused, estimate=estimate) from None
     return True
 

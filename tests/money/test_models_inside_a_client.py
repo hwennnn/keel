@@ -19,7 +19,8 @@ from keel.errors import BudgetExceeded, LoopLimit, RunSuspended
 from keel.llm.factory import live_complete
 from keel.llm.fake import FakeLLM
 from keel.llm.types import Completion, CompletionRequest, Message, ToolCall
-from keel.spend.ledger import SpendLedger
+from keel.runtime.loop_limits import model_turns
+from keel.spend.ledger import HoldLost, SpendLedger
 from keel.store.db import Store
 from keel.wrappers.middleware import RetryPolicy
 
@@ -463,6 +464,12 @@ def _bills(request: CompletionRequest) -> Completion:
     raise _Refusal("no answer, and a bill")
 
 
+def _bills_past_the_cap(request: CompletionRequest) -> Completion:
+    refused = _Refusal("no answer, and a large bill")
+    refused.billed_usd = 5.0
+    raise refused
+
+
 async def _guard(store: str, run_id: str, kind: str, turn: int) -> None:
     """One guard call of ``kind`` under the run id of the loop."""
 
@@ -486,12 +493,14 @@ async def _guard(store: str, run_id: str, kind: str, turn: int) -> None:
                 await mid.complete(QUESTION)
         return
     step = {"step": f"guard-{turn}", "request_hash": f"g{turn}"} if kind.startswith("step") else {}
-    model: Any = {"fails": _fails, "bills": _bills}.get(kind.split()[-1], paid)
+    model: Any = {"fails": _fails, "bills": _bills, "cap": _bills_past_the_cap}.get(
+        kind.split()[-1], paid
+    )
     retry = RetryPolicy(max_attempts=1)
-    with _wrap(model, store, run_id, max_turns=1, retry_policy=retry) as guard:
+    with _wrap(model, store, run_id, cap=4.0, max_turns=1, retry_policy=retry) as guard:
         try:
             await guard.complete(replace(QUESTION, **step))
-        except TimeoutError:
+        except (TimeoutError, BudgetExceeded):
             assert model is not paid
 
 
@@ -506,6 +515,8 @@ async def _guard(store: str, run_id: str, kind: str, turn: int) -> None:
         "step fails",
         "plain bills",
         "step bills",
+        "plain bills past the cap",
+        "step bills past the cap",
         "around another run",
     ],
 )
@@ -531,6 +542,173 @@ def test_max_turns_counts_the_turns_of_the_loop_and_no_call_inside_one(
     with pytest.raises(LoopLimit) as refused:
         loop(4)
     assert (refused.value.count, own.sent) == (3, 3)
+
+
+class _Limited(Exception):
+    """A 429: the provider answered, and bills nothing."""
+
+    status_code = 429
+
+
+def _limited(request: CompletionRequest) -> Completion:
+    raise _Limited("too many requests")
+
+
+_DOWN: dict[str, Any] = {"429": _limited, "timeout": _fails, "bill": _bills}
+
+
+@pytest.mark.parametrize("down", list(_DOWN))
+@pytest.mark.parametrize("own_down", [False, True], ids=["turn-answers", "turn-times-out"])
+def test_a_guard_that_fails_at_the_position_of_the_next_turn_hides_no_turn(
+    tmp_path: Path, backend: str, down: str, own_down: bool
+) -> None:
+    # The guard asks about the transcript with the reply in it, which is where the next turn
+    # stands. Its provider is down, and the client goes on without it. The guard's mark took the
+    # whole step out of the count, so ``max_turns`` never stopped the loop.
+    store, run_id = store_case(tmp_path, backend, "inner-down")
+    own = _Paid(0.01)
+    once = RetryPolicy(max_attempts=1)
+
+    async def answer(request: CompletionRequest) -> Completion:
+        done = await own.complete(request)
+        turn = int(str(request.step)) + 1
+        with _wrap(_DOWN[down], store, run_id, retry_policy=once) as guard:
+            with pytest.raises((TimeoutError, _Limited)):
+                await guard.complete(replace(QUESTION, step=str(turn), request_hash=f"g{turn}"))
+        if own_down:
+            raise TimeoutError("no answer")
+        return done
+
+    with _wrap(_Client(answer), store, run_id, max_turns=3, retry_policy=once) as model:
+        with pytest.raises(LoopLimit) as refused:
+            for turn in range(6):
+                try:
+                    asked = replace(QUESTION, step=str(turn), request_hash=f"h{turn}")
+                    asyncio.run(model.complete(asked))
+                except TimeoutError:
+                    assert own_down
+    assert (refused.value.count, own.sent) == (3, 3)
+
+
+@pytest.mark.parametrize("down", ["429", "timeout"])
+def test_a_guard_that_fails_hides_no_turn_of_an_sdk_loop(
+    tmp_path: Path, backend: str, down: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "inner-down-sdk")
+    more: dict[str, Any] = {"spend_cap": 9.0, "store": store, "run_id": run_id}
+    asked: list[Any] = []
+    sent = 0
+
+    def ask(client: Any, messages: list[Any]) -> None:
+        client.messages.create(model="claude-haiku-4-5", max_tokens=100, messages=messages)
+
+    def guard() -> None:
+        nonlocal sent
+        sent += 1
+        replied = [{"role": "assistant", "content": "a"}, {"role": "user", "content": "safe?"}]
+        with keel.wrap_messages(_sdk("", 0, lambda: _DOWN[down](QUESTION)), **more) as client:
+            with pytest.raises((TimeoutError, _Limited)):
+                ask(client, [*asked, *replied])
+
+    with keel.wrap_messages(_sdk("a", 100, guard), max_turns=3, **more) as client:
+        with pytest.raises(LoopLimit):
+            for turn in range(6):
+                asked.append({"role": "user", "content": f"go {turn}"})
+                ask(client, asked)
+                asked.append({"role": "assistant", "content": "a"})
+    assert sent == 3
+
+
+@pytest.mark.parametrize("in_a_step", [False, True], ids=["block", "run-step"])
+@pytest.mark.parametrize("ending", ["answers", "times-out"])
+def test_a_guard_whose_hold_was_lost_or_released_is_still_no_turn(
+    tmp_path: Path, backend: str, ending: str, in_a_step: bool
+) -> None:
+    # The call is billed on a row of its own then, which has to say what it is as well.
+    store, run_id = store_case(tmp_path, backend, "inner-lost")
+    once = RetryPolicy(max_attempts=1)
+
+    def lose(status: str, owner: str) -> None:
+        with Store(store) as db, db.transaction() as conn:
+            conn.execute(
+                f"UPDATE spend SET status = ?, owner_token = {owner} "
+                "WHERE run_id = ? AND status = 'reserved' AND owner_token LIKE ?",
+                (status, run_id, "inside:%"),
+            )
+
+    async def answer(request: CompletionRequest) -> Completion:
+        for step, status, owner in (
+            ("guard", "reserved", "'inside:other'"),
+            (None, "abandoned", "owner_token"),
+        ):
+
+            async def reply(request: CompletionRequest) -> Completion:
+                lose(status, owner)  # noqa: B023
+                return _fails(request) if ending == "times-out" else _free("safe")
+
+            asked = replace(QUESTION, step=step, request_hash="g" if step else None)
+            with _wrap(_Client(reply), store, run_id, retry_policy=once) as guard:
+                try:
+                    await guard.complete(asked)
+                except (HoldLost, TimeoutError):
+                    pass
+        return _free()
+
+    def loop() -> str:
+        with _wrap(_Client(answer), store, run_id, max_turns=1) as model:
+            asyncio.run(model.complete(replace(QUESTION, step="t0", request_hash="h0")))
+        return "done"
+
+    if in_a_step:
+        run(
+            name="n",
+            goal="g",
+            run_id=run_id,
+            steps=[Step("loop", tool="loop", system="app")],
+            tools=[keel.Tool("loop", loop)],
+            tool_allow=("app",),
+            store=store,
+            spend_cap=9.0,
+        )
+    else:
+        loop()
+    with SpendLedger(store, policy=None) as ledger:
+        turns = model_turns(ledger.rows(run_id), ledger.calls_inside(run_id))
+        late = [row for row in ledger.rows(run_id) if row.late_billed]
+    assert turns == ({f"{run_id}:t0"}, 0)
+    assert len(late) == 2
+
+
+def test_a_task_that_outlives_the_turn_it_was_started_in_makes_turns(
+    tmp_path: Path, backend: str
+) -> None:
+    # The task keeps the context of the turn, and passed for a call inside it for good.
+    store, run_id = store_case(tmp_path, backend, "inner-task")
+    own = _Paid(0.01)
+    tasks: list[asyncio.Task[None]] = []
+
+    async def answer(request: CompletionRequest) -> Completion:
+        if not tasks:
+            tasks.append(asyncio.create_task(rest(ended)))
+        return await own.complete(request)
+
+    async def rest(ended: asyncio.Event) -> None:
+        await ended.wait()
+        for turn in range(1, 6):
+            await model.complete(replace(QUESTION, step=f"t{turn}", request_hash=f"h{turn}"))
+
+    async def loop() -> None:
+        nonlocal ended
+        ended = asyncio.Event()
+        await model.complete(replace(QUESTION, step="t0", request_hash="h0"))
+        ended.set()
+        await tasks[0]
+
+    ended: asyncio.Event
+    with _wrap(_Client(answer), store, run_id, max_turns=3) as model:
+        with pytest.raises(LoopLimit):
+            asyncio.run(loop())
+    assert own.sent == 3
 
 
 def test_max_turns_does_not_count_live_complete_in_the_block(tmp_path: Path, backend: str) -> None:

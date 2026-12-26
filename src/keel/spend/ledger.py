@@ -195,8 +195,15 @@ def estimate_key(step_key: str | None, row_id: int) -> str:
 
 
 # How the ``owner_token`` starts of a call that is no turn of its run: a ``live_complete``, or a
-# call the client of a turn makes. ``max_turns`` leaves these out, also after a restart.
+# call the client of a turn makes. Every row such a call is billed on has it, so ``max_turns``
+# leaves them out, also after a restart.
 INSIDE = "inside:"
+
+
+def inside_mark(token: str | None) -> str | None:
+    """What a second row of the call that holds ``token`` keeps of it: only that it is no turn."""
+
+    return INSIDE if token and token.startswith(INSIDE) else None
 
 
 def late_key(step_key: str) -> str:
@@ -220,6 +227,7 @@ class LateBill:
     cost_usd: float
     input_tokens: int = 0
     output_tokens: int = 0
+    mark: str | None = None
 
     def insert(self, conn: Conn) -> None:
         """Insert the bill on ``conn``, inside the caller's transaction."""
@@ -227,8 +235,8 @@ class LateBill:
         conn.execute(
             "INSERT INTO spend("
             "at, run_id, provider, model, input_tokens, output_tokens, cost_usd, status, "
-            "late_billed, step_key"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, 'settled', 1, ?)",
+            "late_billed, step_key, owner_token"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, 'settled', 1, ?, ?)",
             (
                 utcnow().isoformat(),
                 self.run_id,
@@ -238,6 +246,7 @@ class LateBill:
                 self.output_tokens,
                 self.cost_usd,
                 self.step_key,
+                self.mark,
             ),
         )
 
@@ -256,7 +265,7 @@ def bill_late(ledger: SpendLedger, bill: LateBill, record: RecordLate | None) ->
     if record is not None:
         record(bill)
         return
-    ledger.reserve(
+    ledger._add(
         run_id=bill.run_id,
         provider=bill.provider,
         model=bill.model,
@@ -264,7 +273,9 @@ def bill_late(ledger: SpendLedger, bill: LateBill, record: RecordLate | None) ->
         output_tokens=bill.output_tokens,
         cost_usd=bill.cost_usd,
         late=True,
+        settled=True,
         step_key=bill.step_key,
+        mark=bill.mark,
     )
 
 
@@ -494,11 +505,38 @@ class SpendLedger(OwnsConnection):
         ``step_key`` names the step the row is charged to.
         """
 
+        return self._add(
+            run_id=run_id,
+            provider=provider,
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_usd=cost_usd,
+            late=late,
+            settled=settled or late,
+            step_key=step_key,
+        )
+
+    def _add(
+        self,
+        *,
+        run_id: str,
+        provider: str,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        cost_usd: float,
+        late: bool,
+        settled: bool,
+        step_key: str | None,
+        mark: str | None = None,
+    ) -> int:
+        """``reserve``, for a row that may say its call is no turn (``inside_mark``)."""
+
         self._require_write()
-        settled = settled or late
         row = (run_id, provider, model, input_tokens, output_tokens, cost_usd)
         with self._lock:
-            row_id = self._insert(row, "settled" if settled else "reserved", late, step_key)
+            row_id = self._insert(row, "settled" if settled else "reserved", late, step_key, mark)
         self._tell_reserved(
             row_id, run_id, provider, model, cost_usd, input_tokens, output_tokens, settled, late
         )
@@ -510,6 +548,7 @@ class SpendLedger(OwnsConnection):
         status: str,
         late: bool,
         step_key: str | None,
+        mark: str | None = None,
     ) -> int:
         """Insert ``(run_id, provider, model, input_tokens, output_tokens, cost_usd)`` and return
         its id. Caller holds the lock."""
@@ -517,9 +556,9 @@ class SpendLedger(OwnsConnection):
         cursor = self._conn.execute(
             "INSERT INTO spend("
             "at, run_id, provider, model, input_tokens, output_tokens, cost_usd, status, "
-            "late_billed, step_key"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (utcnow().isoformat(), *row, status, 1 if late else 0, step_key),
+            "late_billed, step_key, owner_token"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (utcnow().isoformat(), *row, status, 1 if late else 0, step_key, mark),
         )
         return _new_id(cursor)
 
@@ -658,7 +697,7 @@ class SpendLedger(OwnsConnection):
                 if guard is not None and cursor.rowcount != 1:
                     guard.refuse()
                 row_id = _new_id(cursor)
-                if step_key is not None or lease_seconds:
+                if not settled and (step_key is not None or lease_seconds):
                     _remember_hold(self.path, run_id, owner_token, 0)
                 self._drop_stop(old_stop)
             if old_stop is not None:
@@ -1123,8 +1162,8 @@ class SpendLedger(OwnsConnection):
                 )
                 cursor = self._conn.execute(
                     "INSERT INTO spend(at, run_id, provider, model, input_tokens, "
-                    "output_tokens, cost_usd, status, late_billed, step_key) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'settled', ?, ?)",
+                    "output_tokens, cost_usd, status, late_billed, step_key, owner_token) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'settled', ?, ?, ?)",
                     (
                         _stamp(),
                         row["run_id"],
@@ -1135,6 +1174,7 @@ class SpendLedger(OwnsConnection):
                         row["cost_usd"],
                         late,
                         estimate_key(row["step_key"], row_id),
+                        inside_mark(row["owner_token"]),
                     ),
                 )
                 settled_id = _new_id(cursor)
@@ -1154,15 +1194,15 @@ class SpendLedger(OwnsConnection):
         )
         return True
 
-    def calls_inside(self, run_id: str) -> list[tuple[int, str | None]]:
-        """The id and the step of each call of the run that is no turn (``INSIDE``)."""
+    def calls_inside(self, run_id: str) -> set[int]:
+        """The ids of the run's rows whose call is no turn (``INSIDE``)."""
 
         with self._lock:
             found = self._conn.execute(
-                "SELECT id, step_key FROM spend WHERE run_id = ? AND owner_token LIKE ?",
+                "SELECT id FROM spend WHERE run_id = ? AND owner_token LIKE ?",
                 (run_id, INSIDE + "%"),
             ).fetchall()
-        return [(int(row["id"]), row["step_key"]) for row in found]
+        return {int(row["id"]) for row in found}
 
     def _step_reserved(self, run_id: str, step_key: str) -> bool:
         row = self._conn.execute(
