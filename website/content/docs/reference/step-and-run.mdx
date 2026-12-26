@@ -17,7 +17,7 @@ Use this page to look up a field of `Step`, an argument of `run()`, or what a re
 | `args` | `{}` | Keyword arguments for the tool function. Stored as given: never put a secret here. |
 | `system` | `None` | The system a tool step touches, checked against the allow list. Required on a tool step. |
 | `access` | `"write"` | `"read"` or `"write"`. A grant of `mail:read` allows read steps on `mail` and refuses write steps. |
-| `wait` | `False` | The run returns `waiting` here until `signal(store, run_id, name, payload)`. The payload is the step's output. |
+| `wait` | `False` | The run returns `waiting` here until `signal(store, run_id, name, payload)`. The payload is the step's output, or `{"value": payload}` when it is no dict. |
 | `approval` | `False` | A wait whose signal is a decision from `approve` or `deny`. See [Approval](/docs/add-keel/approval). |
 | `timeout` | `None` | Seconds from the first time the run reaches a wait or approval. Only on those steps. |
 | `until` | `None` | A function that returns the deadline as an aware `datetime`. Not with `timeout`. |
@@ -85,7 +85,7 @@ A check's function reads the real system and returns its verdict:
 - Storing a signal does not start the run. It reads `waiting` and ready until something starts it again: your code, `keel runs tick` or `POST /runs`. See [Run in production](/docs/guides/production).
 - `timeout=0` times out on the first start. A wait with `on_timeout="continue"` and no signal is a durable timer.
 - `until` takes `prior` and `input` by parameter name. It is called once, when the run first reaches the step, and the deadline is stored. A moment already past takes the `on_timeout` path on that start.
-- A wait takes one signal. A different second signal, or one after the timeout, raises `SignalConflict`. `retry_from` on the step opens the wait again. A signal may arrive before the run reaches the wait.
+- A wait takes one signal. A different second signal, or one after the timeout, raises `SignalConflict`. `retry_from` on the step opens the wait again. A signal may arrive before the run reaches the wait. A wait with the name of a `wait_for_approval` of the same run raises `SignalConflict` too, so give each its own name.
 
 ## `StepInput`
 
@@ -142,7 +142,7 @@ A `RunResult` with `run_id`, `status`, and:
 
 | Field | Value |
 | --- | --- |
-| `outputs` | Each finished step's output, by step name: a model step's `{"text": ...}`, a tool's dict or `{"value": ...}`, a wait's payload, an approval's decision. |
+| `outputs` | Each finished step's output, by step name: a model step's `{"text": ...}`, a tool's dict, a wait's payload, an approval's decision. A tool's result or a payload that is no dict is `{"value": ...}`. |
 | `replayed`, `skipped` | The steps this call restored from checkpoints, and the steps a `when` passed over. |
 | `charged_usd` | Reserved plus settled: the figure `spend_cap` checks. |
 | `waiting_on` | `Waiting(step, kind, deadline, request)` when `status` is `waiting`. `kind` is `wait` or `approval`. `request` is the id to pass to `approve` or `deny`; `None` for a wait. |

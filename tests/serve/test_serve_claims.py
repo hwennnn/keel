@@ -12,20 +12,24 @@ from typing import Any
 
 import pytest
 from tests.serve_cases import _job_row
-from tests.serve_support import _post, _served, _until
+from tests.serve_support import _get, _post, _served, _until
 
 import keel.runtime.queue as queue
 from keel import Step, Tool, durable_tool, run, run_status
 from keel._clock import override_clock
 from keel.errors import BudgetExceeded
 from keel.ops.actions import cancel_run
+from keel.ops.cli import main as runs_main
+from keel.ops.overview import brief_lines, run_lines
+from keel.ops.report import run_view
 from keel.ops.tick import tick
-from keel.runtime.control import open_attempt
+from keel.runtime.control import mark_failed, open_attempt
 from keel.runtime.queue import CLAIM_SECONDS, Claims, drop, enqueue, queued
 from keel.runtime.tasks import Call
 from keel.serve.app import Service
 from keel.store.db import Store
 from keel.store.idempotency import Idempotency
+from keel.store.readonly import open_readonly
 
 Layout = tuple[str, str | None]
 _Make = Callable[..., Claims]
@@ -409,6 +413,52 @@ def test_a_servers_own_claim_does_not_make_a_new_job(layout: Layout, claims: _Ma
     assert mine.take(job) is True
     assert _again(layout, mine.token) == "accepted"
     assert _queued(layout) == job
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["first start", "failed before"])
+def test_every_server_reads_running_while_one_runs_the_tasks_own_code(
+    layout: Layout, older: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store, schema = layout
+    called: list[str] = []
+    go_on = threading.Event()
+    if older:
+        mark_failed(store, "r", "RuntimeError", schema=schema)
+    tasks = {"t": _task(called, lambda: go_on.wait(20))}
+    options: dict[str, Any] = {"queue": True, "schema": schema, "workers": 1, "tasks": tasks}
+
+    def read(base: str) -> str:
+        return str(_get(base + "/runs/r")[1]["status"])
+
+    with _served(store, **options) as (_first, one):
+        _accept(layout)
+        assert _until(lambda: called, 20)
+        with _served(store, **options) as (_second, two):
+            assert (read(one), read(two)) == ("running", "running")
+            named = ["--store", store, *(["--schema", schema] if schema else [])]
+            assert runs_main(["show", "r", *named]) == 0
+            assert "status running" in capsys.readouterr().out
+            for command in (["list"], ["list", "--status", "running"], ["list", "--json"]):
+                assert runs_main([*command, *named]) == 0
+                said = capsys.readouterr().out
+                assert "running" in said and "queued" not in said
+            with open_readonly(store, schema=schema) as reader:
+                words = [lines(reader)[0].status for lines in (brief_lines, run_lines)]
+            assert words == ["running", "running"]
+            go_on.set()
+            assert _until(lambda: not queued(store, schema=schema), 20)
+            assert (read(one), read(two)) == ("done", "done")
+
+
+def test_a_server_reads_queued_for_a_job_it_let_go_of(layout: Layout, claims: _Make) -> None:
+    """It keeps its claim for a while on a job that waits for the store."""
+
+    store, schema = layout
+    job, mine = _accept(layout), claims()
+    assert run_view(store, "r", schema=schema)["status"] == "queued"
+    assert mine.take(job) is True
+    assert run_view(store, "r", schema=schema, token=mine.token)["status"] == "queued"
+    assert run_view(store, "r", schema=schema, token="other")["status"] == "running"
 
 
 def test_tick_and_a_server_do_not_both_call_a_task(layout: Layout, claims: _Make) -> None:

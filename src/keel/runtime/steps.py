@@ -476,7 +476,7 @@ def _wait_step(
         with charging():
             return _invoke(fn, {}, prior, given)
 
-    call = None
+    call, stands = None, False
     if step.approval and step.shows is not None:
         from keel.ops.approval import check_asked_arguments, shows_call
 
@@ -486,7 +486,8 @@ def _wait_step(
         # What the approver is shown is part of the request: when it changed, ask again.
         # Not once it is approved and all the work behind it is finished: a no could stop
         # nothing then, so the decision stands.
-        if not decision_stands(store, run_id, step.name, behind):
+        stands = decision_stands(store, run_id, step.name, behind)
+        if not stands:
             check_asked_arguments(store, run_id, step.name, call["args_hash"])
     outcome, payload, replayed = step_wait(
         store,
@@ -496,6 +497,7 @@ def _wait_step(
         on_timeout=step.on_timeout,
         approval=step.approval,
         call=call,
+        stands=stands,
         # Asked only by the start that opens the wait: the deadline is then on its row.
         until=None if until is None else lambda: asked(until),
     )

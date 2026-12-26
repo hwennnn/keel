@@ -26,7 +26,6 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from keel._checks import as_utc
@@ -56,6 +55,7 @@ from keel.store.catalog import NoCatalog
 from keel.store.db import Store
 from keel.store.dialect import (
     KEY_STARTS,
+    has_file,
     is_postgres,
     missing_relation,
     prefix_range,
@@ -194,7 +194,7 @@ def queued(store: str, *, schema: str | None = None) -> list[Job]:
     table, and nothing is created; any other error raises, so a broken store, or one at
     another catalog version, does not read as empty."""
 
-    if not is_postgres(store) and not Path(store).is_file():
+    if not is_postgres(store) and not has_file(store):
         return []
     try:
         # ``verify``: a store at another catalog version raises, so no job is started there.
@@ -227,7 +227,7 @@ def stamp_served(store: str, *, schema: str | None = None) -> bool:
     False, and nothing is created, for a store that does not exist yet: it holds no job.
     """
 
-    if not is_postgres(store) and not Path(store).is_file():
+    if not is_postgres(store) and not has_file(store):
         return False
     try:
         with (

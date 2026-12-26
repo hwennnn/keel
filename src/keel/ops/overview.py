@@ -12,7 +12,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from keel._checks import as_utc
 from keel._clock import utcnow
@@ -38,7 +38,7 @@ from keel.runtime.control import (
     stored_caps,
 )
 from keel.runtime.keys import body as stored_body
-from keel.runtime.queue import queued_in
+from keel.runtime.queue import Job, queued_in
 from keel.runtime.secret_names import MASK, mask_secrets
 from keel.runtime.status import RunTotals, expired_reservation, totals_of
 from keel.spend.caps import Cap, window_since
@@ -271,9 +271,10 @@ def run_lines(
     """One ``RunLine`` for each run in ``ids`` (every run when None), in the order given.
 
     A run id the store holds no status for (``run_outcome`` None) reads with status ``""``.
-    A run ``keel serve --queue`` accepted reads ``queued`` while its job is in the queue, as
-    in ``run_view``. With ``ids`` None, the runs that have only their job, which nothing has
-    started yet, follow the others, oldest first.
+    A run ``keel serve --queue`` accepted reads ``queued`` while its job is in the queue, and
+    ``running`` once a server has claimed the job, as in ``run_view``. With ``ids`` None, the
+    runs that have only their job, which nothing has started yet, follow the others, oldest
+    first.
     """
 
     chosen = all_run_ids(reader) if ids is None else ids
@@ -289,7 +290,7 @@ def run_lines(
             job = jobs[run_id]
             line = replace(
                 line,
-                status="queued",
+                status=_job_word(job),
                 task=line.task or job.task,
                 tenant=line.tenant or job.tenant,
             )
@@ -305,13 +306,19 @@ def run_lines(
                     run_id=job.run_id,
                     task=job.task,
                     tenant=job.tenant,
-                    status="queued",
+                    status=_job_word(job),
                     input=redact_shown(job.payload),
                     opened=queued_at,
                     last=queued_at,
                 )
             )
     return lines
+
+
+def _job_word(job: Job) -> Literal["running", "queued"]:
+    """The status of a run whose ``job`` is in the queue and that no start has open."""
+
+    return "running" if job.claimed_by else "queued"
 
 
 def _midnight(moment: datetime) -> datetime:
@@ -569,7 +576,7 @@ def _brief_lines(reader: ReadStore, now: datetime, texts: dict[str, str]) -> lis
         waiting = status == "waiting" and bool(view.wait_name)
         name, tenant = task["name"], task["tenant"]
         if run_id in jobs and status not in ("running", "cancelled", "denied"):
-            status = "queued"
+            status = _job_word(jobs[run_id])
             name, tenant = name or jobs[run_id].task, tenant or jobs[run_id].tenant
         reserved, settled = money.get(run_id, (0.0, 0.0))
         texts[run_id] = " ".join(
@@ -610,7 +617,7 @@ def _brief_lines(reader: ReadStore, now: datetime, texts: dict[str, str]) -> lis
                 run_id=job.run_id,
                 task=job.task,
                 tenant=job.tenant,
-                status="queued",
+                status=_job_word(job),
                 opened=queued_at,
                 last=queued_at,
                 brief=True,

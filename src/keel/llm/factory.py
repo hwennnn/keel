@@ -12,7 +12,7 @@ from contextlib import suppress
 
 from keel._aio import run_sync
 from keel._money import usd
-from keel.errors import BudgetExceeded
+from keel.errors import BudgetExceeded, PolicyError
 from keel.llm.live_replies import live_reply
 from keel.llm.provider import (
     NetworkDisabled,
@@ -163,6 +163,12 @@ def _charged(
         # call creates a missing catalog, then the cap wrapper verifies it. An older
         # catalog is left for keel migrate.
         path = ledger_path(source)
+        if path == ":memory:":
+            raise PolicyError(
+                "KEEL_LEDGER_PATH cannot be :memory: for live_complete: each call opens the "
+                "ledger anew, so no cap would count the call before it. Set it to a file path "
+                "or a postgres URL. No call was made."
+            )
         run_id = source.get("KEEL_RUN_ID", "").strip() or "live"
         SpendLedger(path, policy=None).close()
         with _with_cap(model, source, run_id) as wrapped:
@@ -213,7 +219,7 @@ def _in_loop(model: LLMClient, prompt: str, run: ToolRun, cap: float) -> str:
         wrapped = wrap_step(
             model,
             spend_cap=cap,
-            store=run.store,
+            store=run.store if run.in_memory is None else run.in_memory,
             policy=run.scope.policy,
             run_id=run.run_id,
             lease_seconds=LEASE_SECONDS if run.lease is None else run.lease,
@@ -222,7 +228,7 @@ def _in_loop(model: LLMClient, prompt: str, run: ToolRun, cap: float) -> str:
         )
         with wrapped, stopping(run.store, run.run_id):
             text = run_sync(_complete_text(wrapped, prompt))
-            _stop_if_over(run.store, run.run_id, cap, schema=run.schema)
+            _stop_if_over(run.store, run.run_id, cap, run.in_memory, run.schema)
         return text
     finally:
         if bound is not None:

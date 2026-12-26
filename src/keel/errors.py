@@ -710,7 +710,8 @@ class WaitTimedOut(KeelError):
 
 
 class SignalConflict(KeelError, RuntimeError):
-    """Raised when ``signal`` cannot store a payload for the occurrence; nothing is stored."""
+    """Raised when ``signal`` cannot store a payload for the occurrence, and when a wait for a
+    signal has the name of an approval; nothing is stored."""
 
     def __init__(self, run_id: str, name: str, detail: str | None = None) -> None:
         self.run_id = run_id

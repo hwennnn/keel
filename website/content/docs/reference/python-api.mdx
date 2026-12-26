@@ -161,7 +161,7 @@ Public means a name listed here, and [Compatibility](/docs/reference/compatibili
 | `ScriptedTurn` | [Testing](/docs/reference/api/testing#scriptedturn) | One canned assistant turn. |
 | `ScriptExhausted` | [Testing](/docs/reference/api/testing#scriptexhausted) | The transcript asked for a turn the script does not contain. |
 | `signal` | [Waits and signals](/docs/reference/api/waits#signal) | Store a payload for the next open occurrence of `name`, or for one chosen occurrence. |
-| `SignalConflict` | [Waits and signals](/docs/reference/api/waits#signalconflict) | Raised when `signal` cannot store a payload for the occurrence; nothing is stored. |
+| `SignalConflict` | [Waits and signals](/docs/reference/api/waits#signalconflict) | Raised when `signal` cannot store a payload for the occurrence, and when a wait for a signal has the name of an approval; nothing is stored. |
 | `SpendLedger` (`keel.spend.ledger`) | [Spend and policy](/docs/reference/api/spend-and-policy#spendledger) | Spend file with one connection and one lock, shaped like `Store`. |
 | `SpendRow` (`keel.spend.ledger`) | [Spend and policy](/docs/reference/api/spend-and-policy#spendrow) | One ledger line; `status` is reserved, settled, released, or abandoned (released by an operator, `release_stuck_hold`). |
 | `SpendTotal` | [Run status](/docs/reference/api/status#spendtotal) | One run's spend in dollars, counted one way: `own` or `with_children`. |

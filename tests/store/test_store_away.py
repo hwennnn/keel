@@ -7,10 +7,12 @@ raises ``StoreUnavailable``, and the next start asks the tool's ``reconcile`` fi
 import os
 import sqlite3
 import stat
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -24,13 +26,16 @@ from keel import (
     Step,
     StoreUnavailable,
     Tool,
+    cancel_run,
     durable_tool,
     run,
     run_report,
     run_status,
     wrap,
 )
+from keel.cli import main as keel_main
 from keel.llm.fake import FakeLLM, ScriptedTurn
+from keel.runtime.queue import queued
 from keel.spend.guard import SpendGuard
 from keel.spend.ledger import SpendLedger
 from keel.store.db import Store, open_store
@@ -318,6 +323,47 @@ def test_a_store_that_may_not_be_read_is_a_store_error_that_names_it(
     with pytest.raises(StoreUnavailable, match="cannot be opened") as raised:
         read(str(path), "r")
     assert str(path) in str(raised.value)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+def test_a_store_in_a_folder_that_may_not_be_read_is_a_store_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """It is neither the bare ``PermissionError`` nor a store that is not there yet."""
+
+    folder = tmp_path / "locked"
+    folder.mkdir()
+    path = str(folder / "store.sqlite")
+    Store(path, policy=None).close()
+
+    def start() -> None:
+        run(name="t", goal="g", store=path, run_id="r", steps=(Step("a"),), model=lambda _: "x")
+
+    calls: list[Callable[[], object]] = [
+        start,
+        lambda: run_status(path, "r"),
+        lambda: run_report(path, "r"),
+        lambda: cancel_run(path, "r", by="ana"),
+        lambda: queued(path),
+        lambda: open_store(path, policy=Policy(role="writer", spend_cap=1.0)),
+    ]
+    folder.chmod(0)
+    try:
+        for call in calls:
+            with pytest.raises(StoreUnavailable, match="cannot be opened") as raised:
+                call()
+            assert path in str(raised.value) and "this user may read" in str(raised.value)
+        for argv in (["runs", "list"], ["runs", "tick", "--app", "app:tasks"], ["migrate"]):
+            assert "cannot be opened" in _refused_by_cli([*argv, "--store", path], capsys)
+    finally:
+        folder.chmod(0o700)
+
+
+def _refused_by_cli(argv: list[str], capsys: pytest.CaptureFixture[str]) -> str:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "app", SimpleNamespace(tasks={"t": lambda call: None}))
+        assert keel_main(argv) == 1
+    return capsys.readouterr().err
 
 
 @pytest.mark.parametrize("raw", ["-1", "nan", "soon"])
