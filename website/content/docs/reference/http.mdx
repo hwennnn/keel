@@ -225,7 +225,7 @@ curl -X POST http://127.0.0.1:8000/runs/review-1/approve \
 
 ### Retry
 
-`POST /runs/<id>/retry`, with the body `{"step", "by", "note"?, "only"?: [step, ...]}`, marks a stopped run to run again from `step`. A field it does not take is `400` `unknown field`, so a misspelt `only` does not run every later step again. It answers `200` with the mark:
+`POST /runs/<id>/retry`, with the body `{"step", "by", "note"?, "only"?: [step, ...]}`, marks a stopped run to run again from `step`. A field it does not take is `400` `unknown field`, so a misspelt `only` does not run every later step again. In a wrapped loop, a model turn that has later calls is refused with `409` until `only` names them all; `detail` lists them. It answers `200` with the mark:
 
 <include cwd lang="text" meta='title="POST /runs/greet-1/retry"'>../docs/snippets/http_api.retry.out</include>
 

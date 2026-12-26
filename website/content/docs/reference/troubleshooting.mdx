@@ -308,7 +308,7 @@ You can also retry one tool call alone. If its new result differs, the next turn
 
 **Cause.** `retry_from` or `keel runs retry` of Keel 0.5.0 or earlier dropped the reply of a model turn and left its charge in the way.
 
-**Fix.** Upgrade, start the run once if it reads `queued`, and retry the same step again. Both calls count. The old reply is gone, so Keel cannot name a tool that acted for it and stored nothing, such as a `retry=True` tool that raised. If the loop has one, look in the other system first.
+**Fix.** Upgrade, start the run once if it reads `queued`, and retry the same step again. Both calls count. The old reply is gone, so Keel cannot name a tool that acted for it and stored nothing, such as a `retry=True` tool that raised. If the loop has one, look in the other system first. [Upgrade](/docs/guides/upgrade#a-run-that-a-retry-left-stuck) has the steps.
 
 ### `UnknownRun: run <run> is not in this store`
 

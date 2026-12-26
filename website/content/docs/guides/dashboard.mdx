@@ -176,7 +176,7 @@ This is `email-mia`, which waits on the approval of its send. Look at the yellow
 ### Retry, pause, resume and cancel
 
 - **A button that does not apply** is greyed out, and says why when you point at it. For example, retry is off while the run is running.
-- **Retry from** lists the steps by the names the trace gives them. It asks first, naming the step, and says what runs again. What had failed stays on record: see the Events tab above.
+- **Retry from** lists the steps by the names the trace gives them. It asks first, naming the step, and says what runs again. In a wrapped loop, a model turn that has later calls is refused, and the page shows the `keel runs retry` command that names them all. What had failed stays on record: see the Events tab above.
 - **Like an approval, these change what is stored.** None starts the run again by itself.
 
 What each action does to a run is in [Operate runs](/docs/guides/production#operate-runs).

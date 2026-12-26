@@ -4,21 +4,25 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.5.1 - 2026-12-26
+
+A model turn of a wrapped loop can be retried, and a run that such a retry left stuck can go on. The store does not change: catalog 19, no new table, nothing to migrate.
+
+There is nothing to do before you upgrade. [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade#from-050-to-051) says how to free a stuck run.
 
 ### Fixed
 
-- **The reservation of a turn under an agent SDK counts the output schema.** The schema is sent and billed, but Keel reserved nothing for it, so a turn could go past the cap. A turn with a large schema is now refused with `BudgetExceeded` before it is sent when it does not fit, so a run close to its cap can stop there sooner. What a turn is charged does not change.
-- **A model turn of a wrapped loop can be retried.** `keel runs retry` and `retry_from` dropped the paid reply and left its charge in the way, so every later start stopped with `WrapError: ... already charged and has no stored completion`. This hit `wrap_openai`, `wrap_messages`, `wrap` and the agent SDK adapters. The turn is now sent again as a new call, and both calls count toward every cap and in every report.
-  - A turn that has later calls is refused, and nothing changes. The later turns answered the old reply, and a tool could act a second time. The message names those calls and prints the command that makes them all again, with `--only`. A tool call that was killed, raised or waits for an approval is one of them, and so is every call a stored reply asked for, because it may have acted. A call that stored nothing and that no stored reply asks for cannot be named: [Troubleshooting](https://hwennnn.github.io/keel/docs/reference/troubleshooting) says when that is.
-  - A tool that runs again in a loop asks for its approval again. That now holds for a call without an id too, which kept its old approval.
-  - A run that a retry of 0.5.0 or earlier left stuck goes on after one more retry of the same step.
-  - A priced `durable_tool` call that you retry in a loop counts both times. The first charge was missing from the run.
+- **A model turn of a wrapped loop can be retried.** This concerns you if you use `keel runs retry`, `retry_from` or the dashboard's retry on a run of `wrap_openai`, `wrap_messages`, `wrap` or an agent SDK adapter. The retry dropped the paid reply and left its charge in the way, so every later start stopped with `WrapError: ... already charged and has no stored completion`. The turn is now sent again as a new call, and both calls count toward every cap and in every report.
+  - **A run that a retry of 0.5.0 or earlier left stuck** goes on after one more retry of the same step.
+  - **A turn that has later calls is refused, and nothing changes.** The later calls were made from the old reply, and a tool could act a second time. The message prints the command that makes them all again, with `--only`. It names every tool call that may have acted, also one that was killed, that raised or that waits for an approval. One kind cannot be named: a call that stored nothing and that no stored reply asks for. [Troubleshooting](https://hwennnn.github.io/keel/docs/reference/troubleshooting) says when that is.
   - With spend in a second database (`Policy.ledger`) the retry is refused and the run stays as it was, also under `run()`. It used to leave the run stuck.
+- **A priced `durable_tool` call that you retry in a wrapped loop counts both times.** The first charge was missing from the run, so its cap held less than was spent.
+- **A tool that a retry runs again in a wrapped loop asks for its approval again,** also when its call has no id. Such a call kept its old approval.
+- **The output schema of a turn under an agent SDK counts toward the cap.** This concerns you if you use Pydantic AI, LangGraph or the OpenAI Agents SDK with an output type. The schema is sent and billed, but Keel reserved nothing for it, so a turn could go past the cap. A turn that does not fit is now refused with `BudgetExceeded` before it is sent, so a run close to its cap can stop there sooner. What a turn is charged does not change.
 
 ### Added
 
-- **A warning when a stored reply goes to a request with another output type.** That Keel does not compare the output type or `tool_choice` under an agent SDK stays so, because a new reply could call a tool that already ran. Keel's log now names the run and the step, once for each start. A turn that 0.5.0 or earlier stored gives no warning. [The guide](https://hwennnn.github.io/keel/docs/guides/integrations#another-output-type-for-a-run-that-has-already-acted) says what to do when the run has already acted.
+- **A warning when a stored reply goes to a request with another output type.** Under an agent SDK, Keel does not compare the output type or `tool_choice` of a turn, because a new reply could call a tool that already ran. That stays so, but Keel's log now names the run and the step, once for each start. A turn that 0.5.0 or earlier stored gives no warning. [The guide](https://hwennnn.github.io/keel/docs/guides/integrations#another-output-type-for-a-run-that-has-already-acted) says what to do when the run has already acted.
 
 ## 0.5.0 - 2026-12-26
 
