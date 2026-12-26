@@ -1,6 +1,6 @@
 # Keel
 
-Keel is a Python library that puts guardrails on the AI agent you already have. It wraps the model client and the tools, and adds spend caps, writes that happen once, permissions, approvals and a record of every run. No server and no account: runs are stored in a SQLite file. Beta (0.4.2): a minor release can still change the API, and [says how](https://hwennnn.github.io/keel/docs/reference/compatibility).
+Keel is a Python library that puts guardrails on the AI agent you already have. It wraps the model client and the tools, and adds spend caps, writes that happen once, permissions, approvals and a record of every run. No server and no account: runs are stored in a SQLite file. Beta (0.5.0): a minor release can still change the API, and [says how](https://hwennnn.github.io/keel/docs/reference/compatibility).
 
 [![CI](https://github.com/hwennnn/keel/actions/workflows/ci.yml/badge.svg)](https://github.com/hwennnn/keel/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/keel-runtime)](https://pypi.org/project/keel-runtime/) [![Python versions](https://img.shields.io/pypi/pyversions/keel-runtime)](https://pypi.org/project/keel-runtime/) [![License](https://img.shields.io/github/license/hwennnn/keel)](LICENSE)
 
@@ -97,7 +97,7 @@ This runs an email agent three times and prints what Keel did each time. It is o
 
 ## Status and limits
 
-- Beta, version 0.4.2, Python only. A 0.x minor release can still change the API: see [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility).
+- Beta, version 0.5.0, Python only. A 0.x minor release can still change the API: see [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility).
 - No streaming: a streamed call is refused before anything is sent. That is `stream=True` and `messages.stream()` on `wrap_messages`, `stream=True` on `wrap_openai`, and the agent SDK adapters' stream methods.
 - A wrapped loop has no `when` rules (run a step only if a condition holds) and no check steps (a last step that reads the real system, so the run is done only if it passes). Both need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps), where Keel runs the steps.
 - A tool whose write cannot be read back can still write twice after a crash.

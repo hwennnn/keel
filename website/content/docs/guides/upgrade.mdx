@@ -1,9 +1,40 @@
 ---
 title: Upgrade
-description: What to check before you move Keel to a new release, how to upgrade, and every change you may have to act on. From 0.4.1 to 0.4.2, from 0.4.0 to 0.4.1, from 0.3 to 0.4, from 0.2 to 0.3, and from 0.1 to 0.2.
+description: What to check before you move Keel to a new release, how to upgrade, and every change you may have to act on. From 0.4 to 0.5, from 0.4.1 to 0.4.2, from 0.4.0 to 0.4.1, from 0.3 to 0.4, from 0.2 to 0.3, and from 0.1 to 0.2.
 ---
 
 After this page your agent runs on the new release, with its store and its runs. Read the section for the release you leave, then each one above it. From 0.1.x, do [0.1 to 0.2](#from-01-to-02) first.
+
+## From 0.4 to 0.5
+
+A run's cap now holds the `live_complete` calls in its tools, conditions and wrapped loops, so some runs reach their cap sooner. The store does not change: catalog 19, no new table, nothing to migrate. The [changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md) has every change.
+
+1. Raise the caps in the first row below, if you have any.
+2. Run `pip install --upgrade "keel-runtime>=0.5,<0.6"` for every worker and server, and restart them.
+
+| If you have | What changes, and what to do |
+| --- | --- |
+| `live_complete` in a tool of `run()`, in `when=`, `until=`, `shows=` or `approval_when=`, or in a wrapped loop | The run pays for it, and `KEEL_SPEND_CAP` no longer holds it. Raise `spend_cap` by what these calls cost. A tool that starts again asks its questions again, so leave room for the whole tool more than once. |
+| Two or more `keel serve --queue` servers on one store | Only one of them calls the task of a run, once every server is on 0.5. Until the last older one is gone, a task function can still be called twice, as before. |
+| A run left halfway in a model step that calls `live_complete` | The step asks its questions again, once, and pays for them. If the run stops at its cap, start it with a higher one. |
+| A prompt with the time, or another value that changes with every start, in a model step | Each start asks and pays again. Make the value in an earlier step. |
+| A run that a cap stopped inside a tool under 0.4.2 or earlier | It [stays stopped](#a-run-that-a-cap-stopped-inside-a-tool), whatever the cap is now. |
+| `connection=`, with transactions of your own on it | A Keel call inside your open transaction raises `RuntimeError`, and so does `live_complete`. Commit or roll back before the call, and before your tool returns: [the rules](/docs/reference/lower-level#policy-store-and-roles). |
+| Code that builds a `Decision` | An empty `step` or `by` raises `ValueError`. |
+| Approvals on Temporal | A deny is safe only when the last older worker is gone: see [Upgrade with runs parked](/docs/guides/temporal#upgrade-with-runs-parked). |
+
+### A run that a cap stopped inside a tool
+
+0.4.2 stored the refusal as the result of the tool around the refused call. Keel does not call that tool again by itself, because it may have acted before the refusal. `keel runs show RUN` names the tool and what to do. If it is safe to call the tool again:
+
+1. Run `keel runs retry RUN STEP --by NAME`, with the step the message names, such as `tool:research:0` in a wrapped loop.
+2. Start the run again with a higher cap.
+
+In a wrapped loop, the calls inside the tool that finished replay. In `run()`, the whole step runs again, and the calls inside its tool are made and paid again. If that is not safe, start a new run id for the work that is left.
+
+Retry only a tool call in this way. On a turn of a wrapped client, `keel runs retry` still ends the run.
+
+To go back, install 0.4.2 again: it continues the same store, and has the faults of 0.4.2 again. A model step left halfway asks its questions again then too. On Temporal, read [what an older worker cannot continue](/docs/guides/temporal#upgrade-with-runs-parked) first.
 
 ## From 0.4.1 to 0.4.2
 
