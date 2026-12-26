@@ -486,6 +486,10 @@ def test_every_view_of_a_stored_refusal_says_how_the_run_goes_on(
         with _block(store, run_id, 5.0, task=run_id):
             return _nested(calls, "sync")()
 
+    # The Postgres store is shared: runs that other tests left stopped by a cap count too.
+    Store(store, policy=None).close()
+    with open_readonly(store) as reader:
+        others = check_health(reader).capped
     head = f"{run_id}:{'s:' if where == 'run-step' else ''}tool:"
     kept = json.loads(json.dumps(_BY_0_4_1).replace("run r ", f"run {run_id} "))
     with Store(store, policy=None) as db, db.transaction() as conn:
@@ -509,7 +513,7 @@ def test_every_view_of_a_stored_refusal_says_how_the_run_goes_on(
     report = run_report(store, run_id)
     with open_readonly(store) as reader:
         graph = load_graph(reader, run_id)
-        assert check_health(reader).capped == 0
+        assert check_health(reader).capped == others
     assert runs_cli.main(["show", run_id, "--store", store]) == 0
     shown = capsys.readouterr().out
     [ticked] = [one for one in tick({run_id: task}, store) if one.run_id == run_id]
