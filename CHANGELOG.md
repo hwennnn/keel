@@ -8,6 +8,11 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- **Two prompts asked at once, and then a kill, no longer send a write twice.** This concerns you if one run under an agent SDK or a wrapped client asks several prompts at the same time, for example with `asyncio.gather`. When the process died with only the second reply stored, and the restart asked the second prompt first, that prompt was asked and paid for again, and its tool ran again: a second email. The run could end `done` with no error. Every version since 0.1.1 has the fault.
+  - Before a second prompt goes out while the first still waits, Keel now stores which prompts are out. After a crash each prompt goes on from its own replies, in any order. One prompt at a time stores nothing more. There is no new table.
+  - A prompt that the run does not know now raises `StepMismatch` while a stored reply waits, and nothing is sent. It may be the stored prompt with another text. Before, it was asked, and its tool could act a second time.
+  - **A run that 0.6 or earlier started, and that was killed at this point, can stop with that error too,** because those versions did not store which prompts were out. A prompt with a stored reply still gets it. Ask those first, then the others: [Troubleshooting](https://hwennnn.github.io/keel/docs/reference/troubleshooting#starting-a-run-again) has the steps.
+  - Upgrade every worker on the store. An older one still asks again.
 - **A run posted again to another queue server is started once more.** This concerns you if two or more `keel serve --queue` servers share a store, for example behind a load balancer. When one server ran the run and the same `POST /runs` came to another, the answer was `queued`, but no start followed: a run that then failed stayed `failed`. The answer is now `running`, and the run is started once more after that start, as on the server that runs it.
   - A client that sends its request again after a timeout can cause that second start too. Finished steps are not run or paid for again, but a task function's own code outside `run()` runs again. Put every effect in a step or a `durable_tool`.
   - Upgrade every queue server on the store. An older one still answers `queued` for a run that another server runs, and starts nothing.

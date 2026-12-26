@@ -1611,19 +1611,18 @@ def _cut_off(store: str, key: str) -> None:
 
 
 @pytest.mark.parametrize("sdk", SDKS)
-def test_known_limit_a_turn_beside_a_cut_off_one_is_paid_for_again_when_it_comes_first(
-    ask: _Ask,
-) -> None:
-    """Two questions asked at once: the process died with the second stored and not the first.
-    The page on crash cases says so."""
+def test_a_turn_beside_a_cut_off_one_replays_when_it_comes_first(ask: _Ask) -> None:
+    """Two questions asked at once by Keel 0.6 or earlier, which kept no list of them: the process
+    died with the second stored and not the first. The second gets its reply. The first may be the
+    second with another text, so it is sent only after that."""
 
-    for name, again, sent in (("same", ["text", "other"], 1), ("turned", ["other", "text"], 2)):
-        ask(name, ["text", "other"])
-        store, run_id = ask.run(name)
-        _cut_off(store, f"{run_id}:{agent_sdks.STEP[ask.sdk]}")
-        assert ask(name, again)["sent"] == sent
-        for kinds in (again, again[::-1]):
-            assert ask(name, kinds)["sent"] == 0
+    ask("r", ["text", "other"])
+    store, run_id = ask.run("r")
+    _cut_off(store, f"{run_id}:{agent_sdks.STEP[ask.sdk]}")
+    with pytest.raises(StepMismatch, match="ask the ones with a stored reply first"):
+        ask("r", ["text", "other"])
+    for kinds, sent in ((["other", "text"], 1), (["other", "text"], 0), (["text", "other"], 0)):
+        assert ask("r", kinds)["sent"] == sent
 
 
 class _Refused(Exception):
@@ -1763,9 +1762,9 @@ def test_an_output_type_that_changes_and_changes_back_mails_once(mailer: _Mailer
 def test_a_changed_prompt_mails_nothing_after_a_kill_left_only_the_second_turn(
     mailer: _Mailer,
 ) -> None:
-    """Two prompts at once, killed with only the second one's reply stored, before its mail. The
-    second is then asked first and paid for again. That holds the place: were the stored reply
-    used from beside it, a changed prompt would count as new there and mail a second time."""
+    """Two prompts at once in a store of Keel 0.6 or earlier, killed with only the second one's
+    reply stored, before its mail. Asked first, the second gets that reply and mails. A changed
+    prompt does not count as new there, which would mail a second time."""
 
     def killed(model: Any) -> None:
         for prompt in ("report", "mail"):
@@ -1773,7 +1772,7 @@ def test_a_changed_prompt_mails_nothing_after_a_kill_left_only_the_second_turn(
 
     assert mailer.start(killed) == 2
     _cut_off(mailer.store, f"{mailer.run_id}:turn-0")
-    assert mailer.start(lambda model: mailer.talk(model, "a", ["mail"])) == 2
+    assert mailer.start(lambda model: mailer.talk(model, "a", ["mail"])) == 1
     assert mailer.mails == ["ann"]
     for _ in range(2):
         with pytest.raises(StepMismatch):

@@ -290,9 +290,10 @@ The email is sent once because `reconcile` asks the mail system whether this cal
 | Another output type when a run starts again | The stored reply to the old type comes back; with `ToolStrategy` the start raises `StepMismatch`. Another prompt under the old run id raises `StepMismatch` too. Start a new run id, unless the run [has already acted](#another-output-type-for-a-run-that-has-already-acted). |
 | `when` rules and check steps | Step lists only. See [Or let Keel run the steps](/docs/add-keel/steps). |
 
-Three more rules hold under every SDK:
+Four more rules hold under every SDK:
 
 - **Tool-call ids must be unique in a run.** Two calls with one id are one step: the second returns the first's result, or raises `StepMismatch` when its arguments differ.
+- **Prompts asked at once are told apart by what they ask.** After a crash each one goes on from its own stored replies, in any order. Keep their text the same from one start to the next, without a time or a random id in it: a prompt the run does not know raises `StepMismatch` while a stored reply waits. See [the crash cases](/docs/reference/crash-cases#a-wrapped-loop).
 - **A restart waits out a dead process.** A step a killed process was running raises `LeaseHeld` for 30 seconds (`lease_seconds`), the time a process's claim on a step lasts. Until then `keel runs show` reads `running`: the store cannot tell a dead holder from a slow one before the claim runs out.
 - **A tool call that raised is stored, and raised again on every restart.** The function is not called a second time, so a restart cannot repeat a write. For a call that is safe to make again, pass `retry=True` to `guarded_tool`: the next start then calls the function again. A tool that Keel stopped is not stored this way: after a spend cap refused a call inside it, or while such a call is held by another process, the next start calls the function again from its first line.
 

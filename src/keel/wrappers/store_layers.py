@@ -30,6 +30,7 @@ from keel.runtime.credentials import (
 )
 from keel.spend.ledger import HoldLost, SpendLedger
 from keel.store.db import Store, open_store
+from keel.store.dialect import KEY_STARTS, prefix_range
 from keel.store.idempotency import COMPLETED, completed_result, put_completed
 from keel.store.identity import StoreName
 from keel.store.patience import rerun
@@ -369,6 +370,60 @@ def stored_for(store: Store, keys: Sequence[str]) -> dict[str, StoredFor]:
         for key, payload in found
         if payload is not None
     }
+
+
+# A prompt asked at a position of the conversation beside another one: ``{run}:{step}~{start of
+# its request hash}:asked``. The one that has the position itself is marked ``first``.
+ASKED_SUFFIX = ":asked"
+
+
+class Beside(NamedTuple):
+    """What earlier starts left at one position, beside its first turn: the names of the turns
+    with a stored reply, and the prompts known to have been asked there at once, by the name
+    their own turn has, with whether each is the position's first."""
+
+    stored: frozenset[str]
+    asked: dict[str, bool]
+
+
+def beside(store: Store, run_id: str, mark: str) -> Beside:
+    """What is stored for ``run_id`` under the names that start with ``mark``, ``{step}~``."""
+
+    head = f"{run_id}:"
+    rows = store.fetchall(
+        "SELECT key, status, CASE WHEN status = 'completed' AND token = 'keel' THEN result END "
+        f"AS result FROM idempotency WHERE {KEY_STARTS}",
+        prefix_range(head + mark),
+    )
+    stored, asked = set[str](), dict[str, bool]()
+    for row in rows:
+        name = str(row["key"])[len(head) :]
+        if name.endswith(ASKED_SUFFIX):
+            first = _json_object(row["result"]).get("first") is True
+            asked[name.removesuffix(ASKED_SUFFIX)] = first
+        elif ":" not in name[len(mark) :] and row["status"] == "completed":
+            stored.add(name)
+    return Beside(frozenset(stored), asked)
+
+
+@rerun
+def note_asked(store: Store, run_id: str, asked: Mapping[str, bool]) -> None:
+    """Keep that the prompts ``asked`` go out at one position at the same time, before the later
+    one does. One row for each, so that two workers cannot lose each other's."""
+
+    with store.transaction() as conn:
+        now = store.clock().isoformat()
+        for name, first in asked.items():
+            conn.execute(
+                "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
+                "VALUES (?, ?, 'completed', ?, ?) ON CONFLICT(key) DO NOTHING",
+                (
+                    f"{run_id}:{name}{ASKED_SUFFIX}",
+                    "keel",
+                    json.dumps({"kind": "model_asked", "first": first}),
+                    now,
+                ),
+            )
 
 
 # A wrapped model turn's failed tries: ``{turn key}:tries``, beside the turn's checkpoint.

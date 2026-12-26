@@ -120,6 +120,7 @@ from keel.telemetry import hooks as telemetry
 from keel.wrappers.sends import charged, entering, last_try_unsent, stop_watching, watch
 from keel.wrappers.store_layers import (
     LEASE_SECONDS,
+    Beside,
     CheckpointLayer,
     StoredFor,
     StoredForAnotherRequest,
@@ -127,9 +128,11 @@ from keel.wrappers.store_layers import (
     TurnHold,
     _run_secrets,
     _same_database,
+    beside,
     checkpoint,
     checkpoint_key,
     checkpoint_owner,
+    note_asked,
     note_failed_try,
     read_checkpoint,
     replayed,
@@ -1340,6 +1343,10 @@ class WrappedModel:
         # the steps a turn has finished under.
         self._claimed: dict[str, str] = {}
         self._turned: set[str] = set()
+        # Position -> what earlier starts left beside its first turn, read once, and the names of
+        # the turns this start has made or replayed there.
+        self._beside: dict[str, Beside] = {}
+        self._met: dict[str, set[str]] = {}
         # Whether this start has said that a stored reply went to another kind of request.
         self._kind_said = False
         self._places = threading.Lock()
@@ -1410,8 +1417,14 @@ class WrappedModel:
         a replay gone wrong. It is another turn of the same run: a history the loop trimmed,
         or a helper call with a conversation of its own. It is stored as
         ``{step}~{start of its request hash}``, and a later start replays it for the same
-        request, in whatever order the calls come. Only for a wrapper ``wrap`` made from a
-        store path, and a request with a step and a hash.
+        request, in whatever order the calls come.
+
+        Before a second request goes out at a position whose first reply is not stored yet, both
+        are written down (``note_asked``), so a restart after a kill knows them apart by what
+        they ask. While a reply that an earlier start stored there has not been asked for, a
+        request that is not written down raises ``StepMismatch``: it may be that reply's own
+        request with another text, and its tools would act a second time. Only for a wrapper
+        ``wrap`` made from a store path, and a request with a step and a hash.
         """
 
         at = self._place(request)
@@ -1444,28 +1457,63 @@ class WrappedModel:
         found = {keys[key]: was for key, was in stored_for(db, list(keys)).items()}
         first = found.get(step)
         around = _in_flight.get()
-        with self._places:
-            if (
-                around is not None
-                and around.digest
-                and around.hold.step_key == f"{self.run_id}:{step}"
-            ):
+        if around is not None and around.digest:
+            if around.hold.step_key == f"{self.run_id}:{step}":
                 # Made by the client of the turn at this position, which came first.
-                self._claimed.setdefault(step, around.digest)
-            claimed = self._claimed.setdefault(step, digest)
-        if first is None and claimed == digest:
-            # The first request at this position is a new turn, also when an earlier start stored
-            # it beside a first turn that was cut off. It is paid for again, but it takes the
-            # position, so a later start with another prompt is held to it.
-            return request
+                self._claim(step, around.digest)
         if first is not None and same_request(first.request_hash, request):
-            return self._replays(request, first)
+            self._claim(step, digest)
+            return self._replays(self._at(request, step), first)
         # A turn of its own. Keel 0.1 stored it under the digest it gave this request.
-        for name in (*(older if first is not None else ()), own):
+        for name in (*older, own):
             if name in found:
-                return self._replays(replace(request, step=name), found[name])
-        # The first request here is held to what is stored, and any other is a new turn.
-        return request if claimed == digest else replace(request, step=own)
+                if first is not None:
+                    self._claim(step, digest)
+                return self._replays(self._at(request, name), found[name])
+        left = self._left_beside(db, step)
+        for name in (own, *older):
+            if name in left.asked:
+                # Asked before the kill. The first one there goes on where it was.
+                return self._at(request, step if left.asked[name] and first is None else name)
+        with self._places:
+            waiting = set(left.stored) if first is None else {*left.stored, step}
+            if (left.asked or first is None) and waiting - self._met.get(step, set()):
+                raise _unknown_beside(self.run_id, step)
+            claimed = self._claimed.setdefault(step, digest)
+        if first is not None and not left.asked:
+            # The first request here is held to what is stored, and any other is a new turn.
+            return request if claimed == digest else self._at(request, own)
+        takes = first is None and claimed == digest and not left.asked
+        if not takes or left.stored:
+            new = {own: takes}
+            if claimed != digest and first is None and not left.asked:
+                new[f"{step}{_OWN_TURN}{claimed[:12]}"] = True
+            note_asked(db, self.run_id, new)
+            with self._places:
+                left.asked.update(new)
+        return self._at(request, step if takes else own)
+
+    def _claim(self, step: str, digest: str) -> None:
+        """Hold the position ``step`` for the request ``digest``, unless one has it."""
+
+        with self._places:
+            self._claimed.setdefault(step, digest)
+
+    def _at(self, request: CompletionRequest, name: str) -> CompletionRequest:
+        """``request`` under the turn ``name``, which this start has now asked for."""
+
+        step = _position(request)
+        with self._places:
+            self._met.setdefault(step, set()).add(name)
+        return request if name == step else replace(request, step=name)
+
+    def _left_beside(self, db: Store, step: str) -> Beside:
+        left = self._beside.get(step)
+        if left is None:
+            read = beside(db, self.run_id, f"{step}{_OWN_TURN}")
+            with self._places:
+                left = self._beside.setdefault(step, read)
+        return left
 
     def _replays(self, request: CompletionRequest, was: StoredFor) -> CompletionRequest:
         """``request``, which gets the turn stored for ``was``. The first one of a start that
@@ -1645,6 +1693,21 @@ class _Adapted:
 
 # Between a step and the request hash of a turn stored beside the step's first one.
 _OWN_TURN = "~"
+
+
+def _unknown_beside(run_id: str, step: str) -> StepMismatch:
+    """The refusal of a prompt that may be a stored one with another text."""
+
+    clash = StepMismatch(run_id, step)
+    clash.args = (
+        f"run {run_id} step {step}: an earlier start asked several prompts here at once and "
+        "stopped before every reply was stored. This prompt is not one the run is known to have "
+        "asked, and it may be a stored one with another text, whose tools would act a second "
+        "time. Nothing was sent. Start the run again with the prompts it was first started "
+        "with. If they are unchanged, ask the ones with a stored reply first, then this one. "
+        "Give new work a new run id.",
+    )
+    return clash
 
 
 def _position(request: CompletionRequest) -> str:

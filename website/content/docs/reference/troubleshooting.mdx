@@ -241,6 +241,16 @@ See [Permissions](/docs/add-keel/permissions).
 
 **Fix.** Give new work a new run id. To continue the run, start it with the input and prompt it was first started with.
 
+### `StepMismatch: run <run> step <step>: an earlier start asked several prompts here at once`
+
+**Cause.** An earlier start asked several prompts at the same time, for example with `asyncio.gather`, and stopped before every reply was stored. This start asked a prompt that the run does not know, while a stored reply still waits for its own prompt. It may be that same prompt with another text, whose tools would act a second time. Nothing was sent.
+
+**Fix.** It depends on the prompt:
+
+- **You changed the text.** Start the run with the prompts it was first started with, or give the new work a new run id.
+- **You changed nothing, and Keel 0.6 or earlier started the run.** That version did not store which prompts were asked. Ask the ones that have a stored reply first, one at a time, then this one. `keel runs show` lists the stored replies.
+- **The prompt is new.** Ask it after the ones the run knows.
+
 ### `the stored reply goes to a request with another output type or tool_choice than it was stored for`
 
 A warning in Keel's log, under Pydantic AI, LangGraph and the OpenAI Agents SDK. The SDK can then raise an error of its own because the reply does not parse: `OutputRetriesExceeded` in Pydantic AI, `ModelBehaviorError` in the Agents SDK, a validation error in LangGraph.
