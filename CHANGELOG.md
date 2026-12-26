@@ -6,6 +6,11 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **The `live_complete` calls of a wrapped loop are listed beside its steps.** They were in the run's total and on no step, so the steps added up to less. `run_report`, `GET /runs/<id>` and `keel runs show --json` have them as `other_calls`, with the time, the model and the cost of each. The report and `keel runs show` print them, and the run page has them on the run's own panel.
+  - Keel's estimate for a call that lost its connection is one of them, and so is a turn that a retry sent back, until it runs again.
+
 ### Fixed
 
 - **A run posted again to another queue server is started once more.** This concerns you if two or more `keel serve --queue` servers share a store, for example behind a load balancer. When one server ran the run and the same `POST /runs` came to another, the answer was `queued`, but no start followed: a run that then failed stayed `failed`. The answer is now `running`, and the run is started once more after that start, as on the server that runs it.
@@ -24,6 +29,7 @@ All notable changes to this project are recorded here. The format follows
 - **A start that is held up does not go on with an answer to another request.** Another start can open a wait or an approval again after the first one read it, once the lease of the first has lapsed. The first start then took the new row for its own: a decision as a signal, a new request as a timeout, or a yes to other arguments or another `shows`. It could also record its old decision on the new request. It now waits, or raises `SignalConflict` where the name became an approval, and the next start reads what is there.
 - `retry_from` finds an approval that was asked after the reply it replaces also when the clock of the machine that asked was behind. It kept that approval without a word.
   - It names every approval given under Keel 0.6.0 or earlier too, unless it is the one of a tool call that finished: those do not say which came first. Name them in `only=`, or `--only`, and they are asked again.
+- The run page and the overview's table of stuck holds mask a secret in the name of a provider or a model, as the reports and the API do.
 
 ## 0.6.0 - 2026-12-26
 

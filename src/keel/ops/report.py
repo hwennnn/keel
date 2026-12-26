@@ -43,6 +43,7 @@ from keel.runtime.control import (
 from keel.runtime.keys import charged_name, check_run_id, is_tool_call, wait_name
 from keel.runtime.loop_tries import (
     call_tries,
+    calls_beside,
     is_model_turn,
     loop_tries,
     outside_call,
@@ -161,6 +162,15 @@ class ReportStep(TypedDict, total=False):
     attempts: list[Stored]
 
 
+class ReportCall(TypedDict):
+    """A paid model call of a wrapped loop that is on no step: when it was charged, the model it
+    called and what it cost."""
+
+    at: str
+    model: str
+    charge_usd: float
+
+
 class ReportEvent(TypedDict):
     """One event the run recorded; ``value`` is the event's stored JSON."""
 
@@ -205,6 +215,11 @@ class RunReport(TypedDict):
     ``stopped_by_provider_cap`` is True when
     that cap was a provider cap, which ``tick`` cannot continue. ``stopped_by_limit`` is True
     for a ``failed`` run that stopped at a loop limit, as ``RunStatus.stopped_by_limit`` says.
+    ``other_calls`` are the settled model calls of a wrapped loop that are on no step: a
+    ``live_complete`` in the ``with`` block or in a ``durable_tool``, Keel's estimate for one
+    that failed and may have been billed, and a turn that a retry sent back and that has not run
+    again. With the tries of the steps they add up to the settled spend. It is empty for a
+    ``run()``, where a step's try pays. A report that Keel 0.6.0 or earlier made has no such key.
     """
 
     run_id: str
@@ -213,6 +228,7 @@ class RunReport(TypedDict):
     task: str
     spend: ReportSpend
     steps: list[ReportStep]
+    other_calls: list[ReportCall]
     events: list[ReportEvent]
     labels: list[Stored]
     cancel: Stored | None
@@ -251,6 +267,18 @@ def run_report(
     ``UnknownStore`` for a missing SQLite file.
     """
 
+    return page_report(store, run_id, schema=schema)[0]
+
+
+def page_report(
+    store: str | os.PathLike[str], run_id: str, *, schema: str | None = None
+) -> tuple[RunReport, list[dict[str, Any]]]:
+    """``run_report``, and for the run page the spend row of each of its ``other_calls``.
+
+    The rows are chosen here, by the keys as stored: a masked name matches no key. They go out
+    masked as the report is, and without their key. ``id`` tells the page which rows they are.
+    """
+
     run = check_run_id(run_id)
     # One moment: a retry that drops a step, or a try recorded meanwhile, would otherwise
     # leave the spans, the stored rows, the tries and the spend from different moments.
@@ -261,12 +289,15 @@ def run_report(
     # Every secret is masked before anything shows it, by name whatever its shape and by
     # pattern in every text (``mask_secrets``), the whole report at once: a tool's output is
     # stored as it returned it, and a pause reason or a refusal is free text.
-    shown: RunReport = mask_secrets(_report(run, read, read.outcome.status))
+    report, beside = _report(run, read, read.outcome.status)
+    rows = [{name: row[name] for name in _PAGE_COLUMNS} for row in beside]
+    shown: tuple[RunReport, list[dict[str, Any]]] = (mask_secrets(report), mask_secrets(rows))
     return shown
 
 
-def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
-    """The report of a run that started, from the rows ``read``. Nothing in it is masked."""
+def _report(run: str, read: _Read, status: OperatorState) -> tuple[RunReport, list[Row]]:
+    """The report of a run that started, from the rows ``read``, and the spend rows of its
+    ``other_calls``. Nothing in them is masked."""
 
     spans, rows, events, held, paid, outcome, money, _spent, totals, refusal = read
     _status, failed, _ready, paused = outcome
@@ -388,7 +419,7 @@ def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
     _add_unfinished(steps, stored, held, prefix, loop=not order)
     place = {name: index for index, name in enumerate(order)}
     unplaced = [row for row in paid if int(row["id"]) not in calls]
-    _add_unlisted(steps, events, unplaced, prefix, place)
+    on_tries = _add_unlisted(steps, events, unplaced, prefix, place)
     for step in steps.values():
         named = [item["model"] for item in step.setdefault("attempts", []) if item.get("model")]
         if named:
@@ -415,7 +446,13 @@ def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
         # Every step has a status: one with no outcome yet has started, and no more is known.
         step.setdefault("status", "started")
     ordered = _in_order(steps.values(), place)
-    return {
+    tried = {step["name"] for step in ordered if step["attempts"]}
+    beside = [] if on_tries else calls_beside(run, paid, tried)
+    other_calls: list[ReportCall] = [
+        {"at": str(row["at"]), "model": str(row["model"]), "charge_usd": float(row["cost_usd"])}
+        for row in beside
+    ]
+    report: RunReport = {
         "run_id": run,
         "status": status,
         "input": task["input"],
@@ -435,6 +472,7 @@ def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
             "child_runs": totals.child_runs,
         },
         "steps": ordered,
+        "other_calls": other_calls,
         "events": timeline,
         "labels": list(latest.values()),
         "cancel": cancel,
@@ -446,15 +484,16 @@ def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
         "stopped_by_provider_cap": stopped_by_provider_cap(failed),
         "stopped_by_limit": stopped_by_limit(failed),
     }
+    return report, beside
 
 
 class RunView(TypedDict):
     """One run as ``keel runs show --json`` and ``GET /runs/<id>`` give it: ``run_view``.
 
-    ``steps``, ``failed``, ``input``, the spend and ``last_refusal`` are the report's
-    (``run_report``). ``settled`` counts settled spend rows and ``charged_usd`` is what the run
-    counts against its cap (``RunStatus``). ``waiting_on`` is what a ``waiting`` run waits on,
-    as the person who decides it sees it, and ``wait`` the open wait as stored, with the row
+    ``steps``, ``other_calls``, ``failed``, ``input``, the spend and ``last_refusal`` are the
+    report's (``run_report``). ``settled`` counts settled spend rows and ``charged_usd`` is what
+    the run counts against its cap (``RunStatus``). ``waiting_on`` is what a ``waiting`` run waits
+    on, as the person who decides it sees it, and ``wait`` the open wait as stored, with the row
     key ``keel runs signal --step`` takes. ``reopened`` is each start that reopened a ``done``
     run, and the step it ran anew. ``task`` is the task name the run started under and
     ``tenant`` the tenant it runs for, each ``""`` when it has none.
@@ -483,6 +522,7 @@ class RunView(TypedDict):
     last_refusal: dict[str, str] | None
     reopened: list[dict[str, str]]
     steps: list[ReportStep]
+    other_calls: list[ReportCall]
 
 
 def run_view(
@@ -536,7 +576,7 @@ def run_view(
             _queued_view(job.run_id, job.task, job.tenant, job.payload, held or claimed)
         )
         return accepted
-    report = _report(run, read, status)
+    report, _beside = _report(run, read, status)
     word: str = status
     if any(job != over for job in jobs) and word not in ("running", "cancelled", "denied"):
         word = "running" if held or claimed else "queued"
@@ -569,6 +609,7 @@ def run_view(
             if event["field"] == RUN_REOPENED and isinstance(event["value"], dict)
         ],
         "steps": report["steps"],
+        "other_calls": report["other_calls"],
     }
     # Masked at once, as ``run_report`` is. What waits for a decision is the approver's view,
     # which ``mask_secrets`` leaves as it is.
@@ -604,6 +645,7 @@ def _queued_view(run: str, task: str, tenant: str, given: Stored, held: bool) ->
         "last_refusal": None,
         "reopened": [],
         "steps": [],
+        "other_calls": [],
     }
 
 
@@ -648,10 +690,11 @@ def _add_unlisted(
     paid: list[Row],
     prefix: str,
     place: dict[str, int],
-) -> None:
+) -> bool:
     """Charge each settled row in ``paid`` that no try lists to a try, as ``ReportStep`` says.
 
-    A run with neither a step list nor a try, a wrapped loop's, has no tries to charge.
+    False for a run with neither a step list nor a try, a wrapped loop's: it has no tries to
+    charge, so ``other_calls`` lists the rows that are on no step.
     """
 
     listed: set[int] = set()
@@ -663,7 +706,7 @@ def _add_unlisted(
         listed.update(int(row_id) for row_id in body.get("spend_rows") or ())
         tried = True
     if not tried and not place:
-        return
+        return False
     for row in paid:
         cost = float(row["cost_usd"])
         if int(row["id"]) in listed or not cost:
@@ -705,6 +748,7 @@ def _add_unlisted(
                     "charge_usd": cost,
                 }
             )
+    return True
 
 
 def render_report(report: RunReport) -> str:
@@ -743,6 +787,13 @@ def render_report(report: RunReport) -> str:
         lines.append("No step has run.")
     for index, step in enumerate(report["steps"], 1):
         lines.extend(_step_lines(index, step))
+    # A report that Keel 0.6.0 or earlier made has none.
+    if beside := report.get("other_calls"):
+        lines += ["", "## Model calls beside the steps", ""]
+        for call in beside:
+            lines.append(
+                f"- {_when(call['at'])}: {call['model']}, charged {usd(call['charge_usd'])}."
+            )
     if report.get("labels"):
         lines += ["", "## Labels", ""]
         for item in report["labels"]:
@@ -1302,6 +1353,13 @@ def _ns(span: Row) -> str | None:
     return datetime.fromtimestamp(int(started) / 1e9, UTC).isoformat()
 
 
+# What the run page shows of a charge. Not its ``step_key``, which has the raw names.
+_PAGE_COLUMNS = (
+    "id", "at", "provider", "model", "input_tokens", "output_tokens", "cost_usd", "status",
+    "late_billed", "claims", "fence",
+)  # fmt: skip
+
+
 class _Read(NamedTuple):
     spans: list[Row]
     rows: list[Row]
@@ -1358,7 +1416,7 @@ def _read(reader: ReadStore, run: str) -> _Read:
         ),
         paid=_rows(
             reader,
-            "SELECT id, step_key, cost_usd, at, model FROM spend "
+            f"SELECT step_key, {', '.join(_PAGE_COLUMNS)} FROM spend "
             "WHERE run_id = ? AND status = 'settled' AND provider <> ? ORDER BY id",
             (run, HOLD_PROVIDER),
         ),

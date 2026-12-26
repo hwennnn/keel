@@ -72,6 +72,7 @@ def render_page(
     tenant_cap: float | None = None,
     now: datetime | None = None,
     spend: Sequence[Mapping[str, Any]] = (),
+    beside: Sequence[Mapping[str, Any]] = (),
     step_list: bool | None = None,
     cursor: str = "",
     approvals: Mapping[str, Any] | None = None,
@@ -87,8 +88,10 @@ def render_page(
     text; without it, the stored blocks and the spend. ``opened`` is when the run first
     started. ``tenant_spend`` and ``tenant_cap`` are what the run's tenant has spent across
     its runs and the cap on that, each None when unknown. ``spend`` is the run's spend rows,
-    for tokens and the Spend tab of each step. ``step_list`` is False for a wrapped loop or an
-    agent SDK run; None reads it from ``task`` (a run with a task name has a step list).
+    for tokens and the Spend tab of each step. ``beside`` are those of ``report``'s
+    ``other_calls``, as ``keel.ops.report.page_report`` gives them. ``step_list`` is False for a
+    wrapped loop or an agent SDK run; None reads it from ``task`` (a run with a task name has a
+    step list).
     ``cursor`` is the run's ``GET /runs/<id>/cursor`` value when the page was drawn.
     ``approvals`` holds each approval request's call as the approver sees it
     (``keel.ops.readmodel.approval_calls``, ``mask_for_approval``): the approval panel and an
@@ -116,6 +119,7 @@ def render_page(
                 tenant_spend,
                 tenant_cap,
                 spend=spend,
+                beside=beside,
                 step_list=bool(task) if step_list is None else step_list,
                 cursor=cursor,
                 approvals=approvals,
@@ -148,6 +152,7 @@ def _run_main(
     tenant_cap: float | None = None,
     *,
     spend: Sequence[Mapping[str, Any]] = (),
+    beside: Sequence[Mapping[str, Any]] = (),
     step_list: bool = True,
     cursor: str = "",
     approvals: Mapping[str, Any] | None = None,
@@ -192,7 +197,12 @@ def _run_main(
         stats=_stats(trace, report),
         trace_html=render_trace(trace),
         panels=render_panels(
-            trace, report, spend, input_value=report["input"], approvals=approvals
+            trace,
+            report,
+            spend,
+            beside=beside,
+            input_value=report["input"],
+            approvals=approvals,
         ),
         events=render_events(report, trace),
         approvals=_approval_rows(report, approvals),

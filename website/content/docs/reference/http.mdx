@@ -157,6 +157,7 @@ The body is the one `keel runs show --json` prints.
 | `wait` | For a `waiting` run: `{"name", "kind", "occurrence", "step", "request"?}`, the wait row as stored, else `null`. |
 | `reopened` | Each time a start reopened the run because its step list had a step the run never ran. |
 | `steps` | The run's steps in task order, as in the report: `name`, `kind`, `at`, `status`, `result` and `attempts`. See the notes below. |
+| `other_calls` | The paid model calls of a wrapped loop that are on no step, such as `live_complete` in the loop or in a `durable_tool`, oldest first: `[{"at": "2026-12-26T09:33:38.253823+00:00", "model": "claude-haiku-4-5", "charge_usd": 0.0021}]`. Keel's estimate for one that failed and may have been billed is one of them, and so is a turn that a retry sent back, until it runs again. With the steps they add up to `settled_usd`. `[]` for a `run()`. |
 | `failed` | For a `failed` run: `{"step", "error", "message", "reasons", "checks"}`, plus `cap` (`{kind, window, limit, spent, amount}` and the tenant or provider) when a spend cap stopped it. |
 | `last_refusal` | `{"error", "message", "at"}`: the latest queued start the run refused, or that ended with an error while the run waited, or `null`. |
 | `store_wait` | `{"why", "next_try"}`: only while this server keeps the queued run back because the store failed. See [Queue and drain](#queue-and-drain). |

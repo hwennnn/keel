@@ -685,6 +685,12 @@ def _show(args: argparse.Namespace) -> Reply:
         # As in the report page, a function passed as the model has no name to print.
         extra += f" model={step['model']}" if step.get("model", "scripted") != "scripted" else ""
         out.append(f"  {step['kind']} {step['name']}{extra}")
+    if body["other_calls"]:
+        out.append("model calls beside the steps")
+        out += [
+            f"  {call['model']} {usd(call['charge_usd'])} at {call['at']}"
+            for call in body["other_calls"]
+        ]
     return Reply(out, body)
 
 

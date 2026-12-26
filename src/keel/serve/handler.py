@@ -82,7 +82,7 @@ from keel.ops.readmodel import (
     load_graph,
     redact_shown,
 )
-from keel.ops.report import run_report, run_view
+from keel.ops.report import RunReport, page_report, run_report, run_view
 from keel.policy import operator_tenant_caps
 from keel.runtime.cap_gate import _tenant_spend
 from keel.runtime.control import (
@@ -649,10 +649,11 @@ class Handler(BaseHTTPRequestHandler):
             if graph is not None and not graph.nodes:
                 graph = None
             seen = None if graph is None else _run_reads(reader, graph.run_id, service)
-        report = None
+        report: RunReport | None = None
+        beside: list[dict[str, Any]] = []
         if graph is not None:
             try:
-                report = run_report(service.store, graph.run_id, schema=service.schema)
+                report, beside = page_report(service.store, graph.run_id, schema=service.schema)
             except (UnknownRun, UnknownStore):
                 # The run went, or never was more than a row: the page shows what is left.
                 report = None
@@ -663,6 +664,7 @@ class Handler(BaseHTTPRequestHandler):
             pruned=pruned,
             queued=queued,
             report=report,
+            beside=beside,
             **(seen or {}),
         )
         self._html(page, found=not missing or bool(queued))
