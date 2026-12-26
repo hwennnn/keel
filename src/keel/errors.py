@@ -489,7 +489,8 @@ class StepMismatch(KeelError, RuntimeError):
     with another input or prompt raises this, calls nothing, and leaves a run that had
     finished ``done``. Start the run with what it was first started with, or give new work a
     new run id. A later, different call at a position (a trimmed history, a helper call with
-    its own messages) is a turn of its own and does not raise.
+    its own messages) is a turn of its own and does not raise. A ``durable_tool`` call raises
+    it too, when the run stored that call with other arguments.
 
     ``billed`` is True when this call reached the model before the clash was found: another
     worker took the step over and stored its reply first, and this call stays billed. Otherwise

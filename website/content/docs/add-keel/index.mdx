@@ -67,7 +67,7 @@ Every page in this section uses the same small email agent and the same names. A
 | Streaming | A streamed call is refused before anything is sent: `stream=True` and the `stream()` methods on the wrapped clients raise `StreamRefused`. |
 | The rest of the SDK client | See [What the wrapped client has](#what-the-wrapped-client-has). A method Keel does not guard raises `NotGuarded`, which names it. |
 | A run that wakes by itself | After an approval or a crash, start the run id again from your code. Or name the function that starts it with `task=`, and cron's [`keel runs tick`](/docs/guides/production#wake-runs-with-tick) starts it again. |
-| A check step at the end, and a retry from one step | Write the agent as a [step list](/docs/add-keel/steps), where Keel runs the steps. |
+| A check step at the end, and a retry from a model turn | Write the agent as a [step list](/docs/add-keel/steps), where Keel runs the steps. In a wrapped loop `retry_from` can call a finished tool call again, not a turn. |
 
 ## What the wrapped client has
 
