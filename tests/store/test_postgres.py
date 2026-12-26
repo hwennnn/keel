@@ -482,8 +482,8 @@ async def test_a_connect_retry_does_not_sleep_on_the_event_loop() -> None:
 
     started = asyncio.get_running_loop().time()
     with pytest.raises(RuntimeError, match="event loop"):
-        PgConnection("postgresql://postgres@127.0.0.1/nope", connect=boom, retry_sleep=2)
-    assert asyncio.get_running_loop().time() - started < 0.3
+        PgConnection("postgresql://postgres@127.0.0.1/nope", connect=boom, retry_sleep=10)
+    assert asyncio.get_running_loop().time() - started < 5
 
 
 def _fail_once(conn, marker: str, error: BaseException):
@@ -1146,11 +1146,9 @@ def schemas():
                 conn.execute(f'DROP SCHEMA IF EXISTS "{name}" CASCADE')
 
 
-def _write(store: Store, key: str) -> float:
-    began = time.monotonic()
+def _write(store: Store, key: str) -> None:
     with store.transaction() as conn:
         conn.execute(_INSERT_KEY, (key,))
-    return time.monotonic() - began
 
 
 def test_the_write_lock_is_per_schema(schemas, monkeypatch) -> None:
@@ -1163,8 +1161,9 @@ def test_the_write_lock_is_per_schema(schemas, monkeypatch) -> None:
     ):
         with first.transaction() as held:
             held.execute(_INSERT_KEY, ("first",))
-            # Another schema in the same database does not wait.
-            assert _write(elsewhere, "elsewhere") < 0.5
+            # Another schema in the same database does not wait: this lock is not let go, so a
+            # wait for it would end as the one below does.
+            _write(elsewhere, "elsewhere")
             with pytest.raises(psycopg.errors.LockNotAvailable, match="write lock was not free"):
                 _write(second, "second")
         # Once the first commits, the second writes and sees its row.

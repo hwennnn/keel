@@ -1139,25 +1139,35 @@ def _count_renewals(
 
 async def _ticking(
     start: Callable[[], Awaitable[Any]], period: float, counts: Callable[[], object]
-) -> tuple[Any, int, float]:
+) -> tuple[Any, int, int]:
     """Await ``start()`` while a ticker task on the same loop wakes every ``period``: its
-    result, the ticks while ``counts()`` was true, and the longest gap between two ticks."""
-    ticks, gap, stop = [0], [0.0], asyncio.Event()
+    result, the ticks while ``counts()`` was true, and the longest gap between two ticks.
+
+    The gap is counted in turns of a thread that wakes every ``period`` too. A machine that
+    stands still stops both, so only a loop that stands still alone has a long one."""
+    ticks, gap, beside, stop = [0], [0], [0], threading.Event()
+
+    def turn() -> None:
+        while not stop.wait(period):
+            beside[0] += 1
 
     async def tick() -> None:
-        last = time.monotonic()
+        last = beside[0]
         while not stop.is_set():
             await asyncio.sleep(period)
-            now = time.monotonic()
+            now = beside[0]
             gap[0], last = max(gap[0], now - last), now
             if counts():
                 ticks[0] += 1
 
     ticker = asyncio.create_task(tick())
     try:
-        result = await start()
+        with _running(turn):
+            try:
+                result = await start()
+            finally:
+                stop.set()
     finally:
-        stop.set()
         await ticker
     return result, ticks[0], gap[0]
 
@@ -1284,9 +1294,9 @@ def test_an_async_durable_tool_ends_without_blocking_the_loop_while_a_renewal_wa
 
     assert outcome == ("holder" if ending == "returns" else "cancelled")
     # The tail began half a second after the beat asked for the lock, which freed seconds
-    # later. The loop never stalled for long (the tail on the loop stalled it 2 s and more),
-    # and it turned every 20 ms while a renewal was in flight in the tail.
-    assert longest < 0.5
+    # later. The loop never stalled for long (the tail on the loop stalled it 2 s and more,
+    # some 100 turns), and it turned every 20 ms while a renewal was in flight in the tail.
+    assert longest < 40
     assert ticks >= 25
 
 

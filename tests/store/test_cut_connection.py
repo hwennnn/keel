@@ -125,28 +125,24 @@ def test_a_store_that_stays_away_is_not_stored_as_the_tools_failure(
 
 
 class _Restart:
-    """A server that takes no new connection for ``seconds`` from the ``at``-th one it is asked
-    for after ``begin``."""
+    """A server that refuses ``times`` new connections, from the ``at``-th one it is asked for
+    after ``begin``."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import psycopg
 
         self._real, self._error = psycopg.connect, psycopg.OperationalError
-        self._after: int | None = None
-        self.refused = 0
+        self.begin(0, 0)
         monkeypatch.setattr(psycopg, "connect", self._connect)
 
-    def begin(self, at: int, seconds: float) -> None:
-        self._after, self._seconds, self._until, self.refused = at, seconds, 0.0, 0
+    def begin(self, at: int, times: int) -> None:
+        self._after, self._times, self.refused = at, times, 0
 
     def _connect(self, dsn: str, **kwargs: Any) -> Any:
-        if self._after is not None:
-            self._after -= 1
-            if self._after == 0:
-                self._until = time.monotonic() + self._seconds
-            if time.monotonic() < self._until:
-                self.refused += 1
-                raise self._error("connection refused")
+        self._after -= 1
+        if self._after <= 0 and self.refused < self._times:
+            self.refused += 1
+            raise self._error("connection refused")
         return self._real(dsn, **kwargs)
 
 
@@ -176,12 +172,12 @@ def test_a_tool_call_waits_for_a_server_that_is_away_as_it_opens_the_store(
         return tool(to) if sync else asyncio.run(tool(to))
 
     assert call("ana") == "ana"
-    server.begin(at, 0.6)
+    server.begin(at, 3)
     assert call("bo") == "bo"
-    assert server.refused > 1 and sent == ["ana", "bo"]
+    assert server.refused == 3 and sent == ["ana", "bo"]
     # Past the wait it is Keel's error, which is not taken for the tool's own.
     monkeypatch.setenv("KEEL_STORE_WAIT_SECONDS", "0.2")
-    server.begin(at, 60)
+    server.begin(at, 10**6)
     with pytest.raises(StoreUnavailable, match="could not be reached"):
         call("cy")
     assert sent == ["ana", "bo"]
