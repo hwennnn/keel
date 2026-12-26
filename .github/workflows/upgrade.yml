@@ -10,6 +10,7 @@ on:
     branches: [main]
     paths:
       - "src/keel/store/**"
+      - "src/keel/integrations/**"
       - "src/keel/ops/approval.py"
       - "src/keel/runtime/arguments.py"
       - "src/keel/runtime/covered.py"
@@ -21,6 +22,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "src/keel/store/**"
+      - "src/keel/integrations/**"
       - "src/keel/ops/approval.py"
       - "src/keel/runtime/arguments.py"
       - "src/keel/runtime/covered.py"
@@ -65,11 +67,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      # openai: one test carries a run with ``provider_client()`` over to this checkout.
+      # openai: one test carries a run with ``provider_client()`` over to this checkout. The agent
+      # SDKs: test_adapter_upgrade.py carries over runs made under each, and skips without them.
       - name: Install
         run: |
           pip install uv
-          uv pip install --system -e ".[dev,postgres,openai]"
+          uv pip install --system -e ".[dev,postgres,openai,pydantic-ai,langgraph,openai-agents]"
       - name: Postgres is ready
         run: |
           timeout 90 sh -c 'until docker exec pg pg_isready -q -h 127.0.0.1; do sleep 0.3; done' \

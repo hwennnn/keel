@@ -25,6 +25,7 @@ import copy
 import json
 import os
 from collections.abc import Callable, Mapping
+from dataclasses import asdict
 from types import SimpleNamespace, TracebackType
 from typing import Any, Literal
 
@@ -34,6 +35,7 @@ try:
     from agents import Agent, Runner, RunResult, Usage, function_tool
     from agents.exceptions import UserError
     from agents.items import ModelResponse
+    from agents.model_settings import MCPToolChoice
     from agents.models.chatcmpl_converter import Converter
     from agents.models.fake_id import FAKE_RESPONSES_ID
     from agents.models.interface import Model
@@ -49,7 +51,7 @@ except ModuleNotFoundError as error:
 from keel.errors import KeelError
 from keel.policy import Policy
 from keel.spend.pricing import PRICED_AS_HINT, require_price
-from keel.wrappers.byo import ADDED, quiet_copy, retry_count
+from keel.wrappers.byo import ADDED, LEFT_OUT, is_unset, quiet_copy, retry_count
 from keel.wrappers.openai_loop import wrap_async_openai
 
 __all__ = ["KeelModel", "guarded_model", "guarded_tool", "run_agent"]
@@ -66,6 +68,7 @@ class KeelModel(Model):
 
     A turn is sent through Keel as a Chat Completions call (``wrap_async_openai``), so the
     step is ``chat:{n}``, where n counts the assistant messages already in the transcript.
+    Another ``output_type``, ``tool_choice`` or ``prompt`` is another request.
     Start a run again from the top with the same input: a turn that is already stored is
     returned from the store and the SDK
     model is not called. The reply Keel keeps is the text and the tool calls, so a reasoning
@@ -154,6 +157,16 @@ class KeelModel(Model):
         if model_settings.max_tokens:
             # What Keel reserves for the turn before it runs.
             request["max_tokens"] = model_settings.max_tokens
+        choice = model_settings.tool_choice
+        # What else changes the answer. Keel 0.4 hashed a turn without these.
+        asked = {
+            "response_format": Converter.convert_response_format(output_schema),
+            "tool_choice": asdict(choice) if isinstance(choice, MCPToolChoice) else choice,
+            "prompt": more.get("prompt"),
+        }
+        asked = {name: value for name, value in asked.items() if not is_unset(value)}
+        if asked:
+            request.update(asked, **{LEFT_OUT: tuple(asked)})
         extra_body = getattr(model_settings, "extra_body", None)
         added = {"extra_body": extra_body, **(getattr(model_settings, "extra_args", None) or {})}
         if any(value is not None for value in added.values()):

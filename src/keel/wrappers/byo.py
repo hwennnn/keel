@@ -99,6 +99,10 @@ def check_no_stream(wrapper: str, kwargs: Mapping[str, SdkValue]) -> None:
 # Settings an adapter's own SDK adds to the request, handed to ``create`` beside the arguments
 # Keel hashes. They count as sent, as ``extra_body`` does, and are no part of the hash.
 ADDED = "keel_added"
+# The names of the arguments an adapter hands ``create`` that Keel 0.4 left out of the hash.
+# ``request_fields`` lists the digest without them as an earlier one.
+LEFT_OUT = "keel_left_out"
+_LAID_OVER = frozenset({"extra_body", ADDED, LEFT_OUT})
 
 
 def sent_request(kwargs: Mapping[str, SdkValue]) -> dict[str, SdkValue]:
@@ -109,7 +113,7 @@ def sent_request(kwargs: Mapping[str, SdkValue]) -> dict[str, SdkValue]:
     here. The request hash and the step are not: a stored turn keeps the ones it has.
     """
 
-    sent = {key: value for key, value in kwargs.items() if key not in ("extra_body", ADDED)}
+    sent = {key: value for key, value in kwargs.items() if key not in _LAID_OVER}
     for name in (ADDED, "extra_body"):
         more = kwargs.get(name)
         if isinstance(more, Mapping):
@@ -445,7 +449,8 @@ def request_fields(
 
     The earlier hash is what Keel 0.1 stored: the same digest with each SDK object's None
     fields kept. It is listed only when it differs, which is when the transcript holds an SDK
-    object, so a run stored by 0.1 replays under the SDK version it was stored with.
+    object, so a run stored by 0.1 replays under the SDK version it was stored with. A call
+    with ``LEFT_OUT`` arguments lists the digest without them instead: Keel 0.1 had no adapters.
     """
 
     given = _hashed(kwargs, model, ignored)
@@ -457,6 +462,8 @@ def request_fields(
     else:
         now = _hash(read)
         was = _hash(given, lambda each: reading.dumps[id(each)]) if reading.dumps else now
+    if left_out := kwargs.get(LEFT_OUT):
+        was = hash_call(kwargs, model, ignored=ignored | set(left_out))
     return {
         "request_hash": now,
         "earlier_hashes": () if was == now else (was,),

@@ -998,7 +998,7 @@ _NOT_CONTROL = frozenset(
 _PAIR_BUILDERS = frozenset(
     """
     store/idempotency.py::_token wrappers/byo.py::_turn runtime/control.py::renew_open_in
-    wrappers/middleware.py::_place
+    wrappers/middleware.py::_place wrappers/middleware.py::_owns
     wrappers/store_layers.py::checkpoint_key ops/actions.py::_retire_charge
     ops/actions.py::_step_seen ops/actions.py::send_back ops/actions.py::_mark_retry
     ops/actions.py::_finished

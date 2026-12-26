@@ -17,11 +17,13 @@ import time
 import tomllib
 import warnings
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 from scripts.gen_api_mdx import API_DIR, INTEGRATIONS, INTEGRATIONS_GUIDE, INTEGRATIONS_PAGE
+from tests import agent_sdks
 from tests.chaos_run import expire_leases
 from tests.support import request_of, store_case, wait_until
 
@@ -43,6 +45,7 @@ from keel import (
 )
 from keel.ops.report import _flat, _turn_result
 from keel.spend.pricing import UnknownPrice
+from keel.store.db import Store
 
 _ROOT = Path(__file__).resolve().parents[2]
 SDKS = ["pydantic_ai", "langgraph", "openai_agents"]
@@ -1496,6 +1499,133 @@ def test_a_langgraph_turn_pays_for_the_openai_cache_it_asked_for(
         later = [HumanMessage(content), reply, HumanMessage("more")]
         asyncio.run(model.ainvoke(later, **options))
     assert run_status(d.store, "r").settled_usd == pytest.approx(2 * owed)
+
+
+# --- what the request hash and the estimate hold ------------------------------------------------
+
+# The hash 0.2.0 to 0.4.2 stored for the one-message question of ``tests/agent_sdks.py``,
+# whatever kind of answer it asked for. ``tests/upgrade/test_adapter_upgrade.py`` runs them.
+_PLAIN_HASH = {
+    "pydantic_ai": "e86df8f582707f5d8500fc9eee4074224a87fd29cbfab54414347215a95c19cb",
+    "langgraph": "292c83a1adb442889dceb6e2943316293c592a135c72638a9ad7bd8f7e3a8a3e",
+    "openai_agents": "e3da9da37886e9d9f226123668c01ac37a0e8a75f7349e43736f6dc17708ff45",
+}
+
+
+class _Ask:
+    """``ask(name, kinds)`` starts the run ``name`` again, under one SDK and on one backend."""
+
+    def __init__(self, sdk: str, backend: str, folder: Path) -> None:
+        self.sdk, self.backend, self.folder = sdk, backend, folder
+        self.runs: dict[str, tuple[str, str]] = {}
+
+    def run(self, name: str) -> tuple[str, str]:
+        if name not in self.runs:
+            self.runs[name] = store_case(self.folder, self.backend, name)
+        return self.runs[name]
+
+    def __call__(self, name: str, kinds: Sequence[Any], **options: Any) -> dict[str, Any]:
+        store, run_id = self.run(name)
+        return agent_sdks.ask(self.sdk, store, list(kinds), run_id=run_id, **options)
+
+
+@pytest.fixture
+def ask(sdk: str, backend: str, tmp_path: Path) -> _Ask:
+    pytest.importorskip(_PACKAGES[sdk])
+    return _Ask(sdk, backend, tmp_path)
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+@pytest.mark.parametrize(
+    "kinds",
+    [("city", "age"), ("text", "age"), ("age", "text"), ("none", "text"), ("text", "none", "age")],
+    ids="-".join,
+)
+def test_the_same_question_for_another_kind_of_answer_is_a_turn_of_its_own(
+    ask: _Ask, kinds: tuple[str, ...]
+) -> None:
+    first = ask("r", kinds)
+    assert first["sent"] == len(kinds)
+    said = dict(zip(kinds, first["replies"], strict=True))
+    for kind, reply in said.items():
+        wanted = {"city": {"city": "Oslo"}, "age": {"age": 7}}
+        assert reply == wanted.get(kind, f"text {kinds.index(kind) + 1}")
+    # A later start gets each its own reply from the store, in whatever order it asks.
+    for again in (kinds, kinds[::-1]):
+        found = ask("r", again)
+        assert (found["sent"], found["charged_usd"]) == (0, first["charged_usd"])
+        assert dict(zip(again, found["replies"], strict=True)) == said
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_a_start_with_another_output_type_does_not_get_the_stored_reply(ask: _Ask) -> None:
+    assert ask("r", ["city"])["hash"] != _PLAIN_HASH[ask.sdk]
+    with pytest.raises(StepMismatch):
+        ask("r", ["age"])
+
+
+@pytest.mark.parametrize("sdk", ["langgraph"])
+def test_known_limit_an_output_type_added_on_a_restart_gets_the_plain_reply(ask: _Ask) -> None:
+    """0.2.0 to 0.4.2 stored a turn with an output type under the hash of the plain question, so
+    the store cannot say which it holds. Keel replays it: refusing or asking again would stop or
+    bill a run that was upgraded half way. The integrations guide says so."""
+
+    from pydantic import ValidationError
+
+    asked = ask("r", ["text"])
+    with pytest.raises(ValidationError, match="text 1"):
+        ask("r", ["age"])
+    assert run_status(*ask.run("r")).charged_usd == asked["charged_usd"]
+
+
+def _as_older_versions_stored(ask: _Ask, name: str, found: dict[str, Any]) -> None:
+    """The run's first turn under the hash 0.2.0 to 0.4.2 gave it, whatever was asked."""
+
+    store, run_id = ask.run(name)
+    key = f"{run_id}:{agent_sdks.STEP[ask.sdk]}"
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        conn.execute(
+            "UPDATE idempotency SET result = replace(result, ?, ?) WHERE key = ?",
+            (found["hash"], _PLAIN_HASH[ask.sdk], key),
+        )
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_a_plain_turn_keeps_its_hash_and_an_older_typed_turn_replays(ask: _Ask) -> None:
+    assert ask("plain", ["text"])["hash"] == _PLAIN_HASH[ask.sdk]
+    for kind in ("city", "none"):
+        made = ask(kind, [kind])
+        _as_older_versions_stored(ask, kind, made)
+        replayed = ask(kind, [kind, kind])
+        assert (replayed["sent"], replayed["hash"]) == (0, _PLAIN_HASH[ask.sdk])
+        assert replayed["replies"] == made["replies"] * 2
+        assert replayed["charged_usd"] == made["charged_usd"]
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_an_upgraded_run_pays_for_no_question_twice(ask: _Ask) -> None:
+    """An older version answered both questions with the first one's reply. The second is asked
+    once, on the first start after the upgrade, and no later start asks or bills either."""
+
+    made = ask("r", ["city"])
+    _as_older_versions_stored(ask, "r", made)
+    once = made["charged_usd"]
+    first = ask("r", ["city", "age"])
+    assert (first["sent"], first["replies"]) == (1, [{"city": "Oslo"}, {"age": 7}])
+    assert first["charged_usd"] == pytest.approx(2 * once)
+    for _ in range(3):
+        again = ask("r", ["city", "age"])
+        assert (again["sent"], again["replies"]) == (0, first["replies"])
+        assert again["charged_usd"] == first["charged_usd"]
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_the_reservation_counts_the_output_schema(ask: _Ask) -> None:
+    large = agent_sdks.output_type("city", **{f"field_{i}": (str, "") for i in range(2_000)})
+    with pytest.raises(BudgetExceeded):
+        ask("large", [large], cap=0.02)
+    assert run_status(*ask.run("large")).charged_usd == 0
+    assert ask("small", ["city"], cap=0.02)["sent"] == 1
 
 
 def test_the_guide_shows_the_offline_fake_the_example_and_its_crash_tests_use(

@@ -147,11 +147,12 @@ class KeelModel(BaseChatModel):
 
     The step is ``turn-{n}``, where ``n`` is how many model replies the transcript already
     holds, so a restart asks for the same step whether the graph starts from the top or
-    from a LangGraph checkpoint. A stored turn is replayed only for the transcript and tools
-    it was stored for. The first call a start makes at a step must be the one the run stored
-    there, or it raises ``StepMismatch``. A later call at the step with other messages (a
-    node that trims the history, a second agent that shares the model) is a turn of its
-    own, stored beside the first and replayed for the same messages.
+    from a LangGraph checkpoint. A stored turn is replayed only for the transcript, tools,
+    output schema and ``tool_choice`` it was stored for. The first call a start makes at a
+    step must be the one the run stored there, or it raises ``StepMismatch``. A later call at
+    the step with other messages (a node that trims the history, a second agent that shares
+    the model) is a turn of its own, stored beside the first and replayed for the same
+    messages.
 
     A stored turn keeps the reply's text, tool calls and token counts. Other content blocks
     are dropped. Tokens are not streamed: ``stream`` makes the one capped call and yields
@@ -198,16 +199,27 @@ class KeelModel(BaseChatModel):
         self, messages: list[BaseMessage], stop: list[str] | None, options: Mapping[str, Any]
     ) -> CompletionRequest:
         turn = sum(isinstance(message, AIMessage) for message in messages)
+        settings = _settings(self.inner, options)
+        asked = {name: _schema(settings[name]) for name in _ASKED if settings.get(name)}
+        digest = _request_hash(messages, self.tool_specs, stop)
         request = CompletionRequest(
             messages=[_keel_message(message) for message in messages],
-            # The bound tools go out with every turn, so the estimate counts their schemas.
-            tools=[_tool_spec(spec) for spec in self.tool_specs],
+            # The bound tools and the output schema go out with every turn, so the estimate
+            # counts them.
+            tools=[
+                *(_tool_spec(spec) for spec in self.tool_specs),
+                *(ToolSpec("", "", {"spec": asked[name]}) for name in _SCHEMAS if name in asked),
+            ],
             model=self.wrapped.model,
             step=f"turn-{turn}",
             max_output_tokens=self.max_output_tokens,
-            request_hash=_request_hash(messages, self.tool_specs, stop),
+            request_hash=(
+                _request_hash(messages, self.tool_specs, stop, asked) if asked else digest
+            ),
+            # What 0.4 and earlier stored for this request.
+            earlier_hashes=(digest,) if asked else (),
         )
-        return as_sent(request, _settings(self.inner, options))
+        return as_sent(request, settings)
 
     def _sent(self, messages: list[BaseMessage], options: Mapping[str, Any]) -> list[Any]:
         return [_settings(self.inner, options), [message.content for message in messages]]
@@ -472,6 +484,22 @@ _COST_FIELDS = (
 )
 
 
+# The settings that hold an output schema, by the names LangChain's chat models bind it under.
+_SCHEMAS = (
+    *("response_format", "output_config", "output_format"),
+    *("response_schema", "response_json_schema"),
+)
+# All that a turn's digest has beside its messages, tools and stop words.
+_ASKED = (*_SCHEMAS, "tool_choice")
+
+
+def _schema(value: Any) -> Any:
+    """``value``, or its JSON schema when it is a Pydantic model class (``bind`` keeps it)."""
+
+    made = getattr(value, "model_json_schema", None) if isinstance(value, type) else None
+    return made() if callable(made) else value
+
+
 def _settings(model: Any, options: Mapping[str, Any]) -> dict[str, Any]:
     """What the chat model sends beside the messages, as far as it changes the cost: its own
     fields and ``model_kwargs``, then what ``bind`` added, then the call's own ``options``."""
@@ -489,10 +517,16 @@ def _own(model: object, name: str) -> Any:
     return value if isinstance(value, str | int) and not isinstance(value, bool) else None
 
 
-def _request_hash(messages: list[BaseMessage], tools: list[dict[str, Any]], stop: Any) -> str:
+def _request_hash(
+    messages: list[BaseMessage],
+    tools: list[dict[str, Any]],
+    stop: Any,
+    asked: Mapping[str, Any] | None = None,
+) -> str:
     """Hash what the model is asked. Message ids are left out: LangGraph makes new ones."""
 
     body = {
+        **(asked or {}),
         "messages": [
             [
                 message.type,

@@ -29,6 +29,7 @@ from keel.runtime.tool_run import NO_SCOPE, RunScope, ToolRunScope, run_scope
 from keel.spend.pricing import GPT5_MINI
 from keel.wrappers.byo import (
     ADDED,
+    LEFT_OUT,
     DurableStep,
     SdkValue,
     call_kwargs_var,
@@ -48,7 +49,9 @@ from keel.wrappers.client_keys import remember_client_keys
 from keel.wrappers.sends import count_requests, sending
 from keel.wrappers.surface import FREE, OPENAI_GUARDED, CallOptions, OpenAIView, Resource, absent
 
-_IGNORED = frozenset({"extra_headers", "timeout", "extra_query", "idempotency_key", ADDED})
+_IGNORED = frozenset(
+    {"extra_headers", "timeout", "extra_query", "idempotency_key", ADDED, LEFT_OUT}
+)
 
 
 class OpenAIModel:

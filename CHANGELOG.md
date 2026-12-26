@@ -63,6 +63,12 @@ All notable changes to this project are recorded here. The format follows
   - A lone `durable_tool` with `store=` and `run_id=` charges its run only if the run has a cap. With none, `KEEL_SPEND_CAP` still holds the call.
 - **`live_complete` closes the client it builds.** This concerns you if you call it without `client=`. Each call built an SDK client and left it open. It held no connection, but the SDK closes such a client when Python collects it, in a task on whichever event loop runs at that moment. A Temporal worker that was evicting a workflow then refused the task and logged an error. The client is now closed when the call returns or raises. A client you pass stays open.
 
+- **Under an agent SDK, the same question asked for another output type gets its own answer.** When one run asked a question for one output type and then for another, the second got the first one's stored reply, failed to parse it, and failed again on every restart. Keel compared the messages and the tools of a turn, and left out the output type. It now compares these too: `output_type` and `tool_choice` under Pydantic AI and the OpenAI Agents SDK, `prompt` under the Agents SDK, and a bound `response_format` or `tool_choice` under LangGraph.
+  - Runs that 0.4.2 or earlier left halfway go on, and no stored turn is paid for again. If two questions shared one reply there, the second is now asked and charged once.
+  - A restart that changes one of these settings for a turn stored from now on with one of them raises `StepMismatch`, as a changed prompt does. It got the old reply before.
+  - Before you go back to 0.4.2, let runs that use one of these settings finish. 0.4.2 raises `StepMismatch` on their stored turns. It sends and charges nothing, and the run goes on once this version is back.
+- **The reservation of a turn under an agent SDK counts the output schema.** The schema is sent and billed, but Keel reserved nothing for it, so a turn could go past the cap. A turn with a large schema is now refused with `BudgetExceeded` before it is sent when it does not fit, so a run close to its cap can stop there sooner. What a turn is charged does not change.
+
 ### Changed
 
 - **The dashboard opens faster, on Postgres most of all.** The overview, the run list and the list beside a run read every run they show with nine statements or more of its own. They now read a hundred runs together, and so does `keel runs list`. With 5,000 runs on a server one millisecond away, the overview takes 0.3 seconds instead of 3.4.

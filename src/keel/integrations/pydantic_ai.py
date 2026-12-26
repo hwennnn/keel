@@ -88,8 +88,9 @@ class KeelModel(WrapperModel):
     history, so the same ``store`` and ``run_id`` replay a finished turn and do not call the
     model. The whole ``ModelResponse`` is stored and handed back on a replay. One guarded
     model is one run. The first call a start makes at a step must be the one the run stored
-    there, or it raises ``StepMismatch``; a later call at the step with other messages, such
-    as a second agent that shares the model, is a turn of its own, stored beside the first.
+    there, or it raises ``StepMismatch``; a later call at the step with other messages,
+    another output type or ``tool_choice``, such as a second agent that shares the model, is a
+    turn of its own, stored beside the first.
 
     Streaming is refused: ``agent.run_stream`` raises ``StreamRefused`` (a ``KeelError`` and
     a ``NotImplementedError``) before the model is called. So are history compaction and
@@ -172,12 +173,18 @@ class KeelModel(WrapperModel):
         ]
         turn = sum(isinstance(message, ModelResponse) for message in messages)
         settings = {**(self.wrapped.settings or {}), **(model_settings or {})}
+        schemas = _output_schemas(model_request_parameters)
+        asked = _asked(model_request_parameters, schemas, settings)
+        digest = _digest(transcript, tools)
         request = CompletionRequest(
             messages=transcript,
-            tools=tools,
+            # The schemas of ``output_type=`` go out with the request, so the estimate counts them.
+            tools=[*tools, *schemas],
             model=self.keel.model,
             step=f"turn-{turn}",
-            request_hash=_digest(transcript, tools),
+            request_hash=_digest(transcript, tools, asked) if asked else digest,
+            # What 0.4 and earlier stored for this request.
+            earlier_hashes=(digest,) if asked else (),
         )
         request = as_sent(request, _as_named_by_the_api(settings, self.wrapped.system))
         token = _live.set((messages, model_settings, model_request_parameters))
@@ -521,8 +528,39 @@ def _entries(message: ModelMessage) -> list[Message]:
     return entries
 
 
-def _digest(transcript: list[Message], tools: list[ToolSpec]) -> str:
+def _output_schemas(parameters: ModelRequestParameters) -> list[ToolSpec]:
+    """The schemas ``output_type=`` adds to a request; none for a plain text answer."""
+
+    wanted = parameters.output_object
+    if wanted is not None and not parameters.output_tools:
+        # ``NativeOutput`` and ``PromptedOutput``: one schema, sent as no tool.
+        return [ToolSpec(wanted.name or "", wanted.description or "", wanted.json_schema)]
+    return [
+        ToolSpec(tool.name, tool.description or "", tool.parameters_json_schema)
+        for tool in parameters.output_tools
+    ]
+
+
+def _asked(
+    parameters: ModelRequestParameters, schemas: list[ToolSpec], settings: Mapping[str, Any]
+) -> dict[str, Any]:
+    """What else changes the answer, as the digest has it: ``output_type=`` and
+    ``tool_choice``. Empty for a request with neither."""
+
+    asked: dict[str, Any] = {}
+    if schemas:
+        specs = [[spec.name, spec.description, spec.parameters] for spec in schemas]
+        asked["output"] = [parameters.output_mode, parameters.allow_text_output, specs]
+    if settings.get("tool_choice") is not None:
+        asked["tool_choice"] = settings["tool_choice"]
+    return asked
+
+
+def _digest(
+    transcript: list[Message], tools: list[ToolSpec], asked: Mapping[str, Any] | None = None
+) -> str:
     body = {
+        **(asked or {}),
         "messages": [
             [
                 m.role,

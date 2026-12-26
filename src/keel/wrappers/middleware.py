@@ -1182,6 +1182,8 @@ class WrappedModel:
         # the steps a turn has finished under.
         self._claimed: dict[str, str] = {}
         self._turned: set[str] = set()
+        # (step, a stored hash) -> the hash of the one request that turn answers here (``_owns``).
+        self._owners: dict[tuple[str, str], str] = {}
         self._places = threading.Lock()
         for layer in layers:
             if isinstance(layer, CapLayer):
@@ -1280,14 +1282,18 @@ class WrappedModel:
             return request
         with self._places:
             first = self._claimed.setdefault(step, digest)
+            self._owners.setdefault((step, digest), digest)
         stored = read_checkpoint(db, f"{self.run_id}:{step}")
-        if stored is not None and same_request(stored[1], request):
-            return request
         own = replace(request, step=f"{step}{_OWN_TURN}{digest[:12]}")
+        if stored is not None and same_request(stored[1], request):
+            if stored[1] == digest or self._owns(db, step, stored[1], own):
+                return request
         for was in request.earlier_hashes if stored is not None else ():
-            # A turn of its own that Keel 0.1 stored under the digest it gave this request.
+            # A turn of its own that an earlier Keel stored under the digest it gave this request.
             older = f"{step}{_OWN_TURN}{was[:12]}"
-            if read_checkpoint(db, f"{self.run_id}:{older}") is not None:
+            if read_checkpoint(db, f"{self.run_id}:{older}") is None:
+                continue
+            if self._owns(db, step, was, own):
                 own = replace(request, step=older)
                 break
         if first != digest:
@@ -1296,6 +1302,22 @@ class WrappedModel:
             # The first request at this position: a new turn, or one held to what is stored.
             return request
         return own
+
+    def _owns(self, db: Store, step: str, was: str | None, own: CompletionRequest) -> bool:
+        """Whether the turn stored under ``was``, an earlier digest of this request, is its own.
+
+        Keel 0.4 gave one digest to requests that differ only in what it left out, such as an
+        output schema, and a request without such a setting still has that digest. So the turn
+        answers one request: the first to ask for it here, and none that has a turn of its own.
+        """
+
+        digest = own.request_hash
+        if was is None or digest is None:
+            return False
+        if read_checkpoint(db, f"{self.run_id}:{own.step}") is not None:
+            return False
+        with self._places:
+            return self._owners.setdefault((step, was), digest) == digest
 
     async def complete(self, request: CompletionRequest) -> Completion:
         if self._closed:
