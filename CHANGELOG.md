@@ -4,9 +4,9 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.5.0 - Unreleased
+## 0.5.0 - 2026-12-26
 
-A run's spend cap now holds the `live_complete` calls in its tools, conditions and wrapped loops, two queue servers no longer call one task twice, and the dashboard and Postgres stores are faster. It is 0.5.0 and not 0.4.3 because some runs now reach their cap sooner. The store does not change: catalog 19, no new table, nothing to migrate.
+A run's spend cap now holds the `live_complete` calls in its tools, conditions, wrapped loops and model clients, two queue servers no longer call one task twice, and the dashboard and Postgres stores are faster. It is 0.5.0 and not 0.4.3 because some runs now reach their cap sooner. The store does not change: catalog 19, no new table, nothing to migrate.
 
 Upgrade every worker and server, then restart them. [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade#from-04-to-05) lists what to check first.
 
@@ -16,10 +16,15 @@ Upgrade every worker and server, then restart them. [Upgrade](https://hwennnn.gi
   - Such a run reaches its cap sooner. Give its cap room for these calls: `KEEL_SPEND_CAP` and `KEEL_OPENAI_CAP` no longer hold them.
   - A tool that starts again asks its questions again and pays again. Raise a stopped run's cap by enough for the whole tool: raised by less each time, the run never ends.
   - If a process is killed during such a call in a wrapped loop, the call's estimate stays on the run, because it may have been billed. A run with a tight cap can then stop before it spent the money. Raise the cap, or free the hold after an hour with `keel runs release-hold`.
-  - A plain thread or thread pool you start in a wrapped loop is not covered: its calls can still go to `KEEL_LEDGER_PATH` and pass the loop's cap. Use `asyncio.to_thread`, or start the work with `contextvars.copy_context().run`.
+  - A plain thread or thread pool you start in a wrapped loop or in a model's client is not covered: its calls can still go to `KEEL_LEDGER_PATH` and pass the run's cap. Use `asyncio.to_thread`, or start the work with `contextvars.copy_context().run`.
   - A refused call stops the loop, as a refused turn does. The call is no turn: `max_turns` does not count it, and a restart makes it again.
   - A process forked inside a tool, and a thread that outlives its tool step, get a `RuntimeError`, as in a model step. The call is not made.
   - As before, a `durable_tool` with `cost=` charges its price or its note and not the call a second time, a loop opened inside a tool pays for its own calls, and a model step pays for every call inside it. A lone `durable_tool` with `store=` and `run_id=` charges its run only if the run has a cap; without one `KEEL_SPEND_CAP` holds the call.
+- **Breaking. `live_complete` inside a model's own client counts toward the run too.** This concerns you if the client you pass to a wrapper, `run(model=)` or `live_complete` calls `live_complete` itself, as a router, a guard or a fallback does. Those calls were charged to nobody, and no cap held them. They are now charged to the run whose turn is in flight.
+  - Such a run shows more spend, and can stop at a cap it used to pass.
+  - **If your client adds the tokens or the price of these calls to its own usage, stop adding them,** or they count twice.
+  - A client that reports no usage is charged Keel's estimate for the turn, and these calls come on top. If yours only passes on their reply, report that its own part cost nothing: `input_tokens=0` and `output_tokens=0` in a `Completion`, 1 and 1 in a reply shaped as an SDK's, where Keel takes zeros for a wrong count.
+  - Not covered: a second wrapped model or a whole `run()` inside the client. Its model calls are still charged to nobody, whatever its cap. Make them beside the turn, in a `durable_tool` of the loop or in a step, and not from inside the client.
 - **A run goes on with a higher cap when the cap stopped it inside a tool.** This concerns you if a `durable_tool` makes paid calls inside it. The outer tool stored the refusal as its own failure, so a higher cap did not help. Now it stores nothing: the next start calls it again from its first line, and the calls inside it that finished replay. Put an action that must not happen twice in a `durable_tool` of its own.
   - A run that 0.4.2 or earlier left this way stays stopped, because the tool may have acted before the refusal. So does a tool that kept a refusal from another run or store. `keel runs show`, the report and the run page say what to do, and `keel runs tick` skips the run. In a wrapped run, `retry_from(only=)` now names tool calls to run again; it did nothing for them before.
   - The same holds for a refusal, a wait or an approval in an `asyncio.TaskGroup`, unless a call in the group failed with an error of its own. A start that meets `LeaseHeld` or `Fenced` for a call inside a tool stores nothing for that tool either.

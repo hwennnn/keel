@@ -7,14 +7,15 @@ After this page your agent runs on the new release, with its store and its runs.
 
 ## From 0.4 to 0.5
 
-A run's cap now holds the `live_complete` calls in its tools, conditions and wrapped loops, so some runs reach their cap sooner. The store does not change: catalog 19, no new table, nothing to migrate. The [changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md) has every change.
+A run's cap now holds the `live_complete` calls in its tools, conditions, wrapped loops and model clients, so some runs reach their cap sooner. The store does not change: catalog 19, no new table, nothing to migrate. The [changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md) has every change.
 
-1. Raise the caps in the first row below, if you have any.
+1. Raise the caps in the first two rows below, if you have any.
 2. Run `pip install --upgrade "keel-runtime>=0.5,<0.6"` for every worker and server, and restart them.
 
 | If you have | What changes, and what to do |
 | --- | --- |
 | `live_complete` in a tool of `run()`, in `when=`, `until=`, `shows=` or `approval_when=`, or in a wrapped loop | The run pays for it, and `KEEL_SPEND_CAP` no longer holds it. Raise `spend_cap` by what these calls cost. A tool that starts again asks its questions again, so leave room for the whole tool more than once. |
+| A model client of your own that calls `live_complete`, such as a router, a guard or a fallback | These calls were charged to nobody. The run pays for them now, so it shows more spend and stops sooner: raise `spend_cap` by what they cost. If the client adds their tokens or price to its own usage, stop adding them, or they count twice. If it only passes on their reply, [report that its own part cost nothing](/docs/reference/spend-accounting#a-model-call-inside-a-tool). A second wrapped model or a `run()` inside the client is [still charged to nobody](/docs/reference/spend-accounting#a-model-call-inside-a-tool). |
 | Two or more `keel serve --queue` servers on one store | Only one of them calls the task of a run, once every server is on 0.5. Until the last older one is gone, a task function can still be called twice, as before. |
 | A run left halfway in a model step that calls `live_complete` | The step asks its questions again, once, and pays for them. If the run stops at its cap, start it with a higher one. |
 | A prompt with the time, or another value that changes with every start, in a model step | Each start asks and pays again. Make the value in an earlier step. |
