@@ -751,17 +751,24 @@ def _refuse_kept_after_a_turn(
     kept = calls_after(calls, redone)
     if not kept:
         return
-    turns = sum(one in calls.turns for one in kept)
-    waits = sum(one in calls.approvals for one in kept)
-    counts = [
-        (turns, "model turn"),
-        (len(kept) - turns - waits, "tool call"),
-        (waits, "approval"),
-    ]
-    said = [f"{n} {what}{'s' if n > 1 else ''}" for n, what in counts if n]
-    listed = " and ".join(filter(None, (", ".join(said[:-1]), said[-1])))
+    counted = (
+        (calls.turns, "model turn"),
+        (calls.tools, "tool call"),
+        (calls.approvals, "approval"),
+    )
+    many = [(sum(one in kind for one in kept), what) for kind, what in counted]
+    said = [f"{n} {what}{'s' if n > 1 else ''}" for n, what in many if n]
+    head = f"run {run}: "
+    if said:
+        listed = " and ".join(filter(None, (", ".join(said[:-1]), said[-1])))
+        head += f"{listed} came after the reply this retry replaces. "
+    if unsure := sum(one in calls.asked for one in kept):
+        head += (
+            f"The model asked for {unsure} tool call{'s' if unsure > 1 else ''} that stored "
+            "nothing: not started, or it acted and raised. "
+        )
+    head += "Nothing was changed. "
     only = (*sorted(redone - {name}), *kept)
-    head = f"run {run}: {listed} came after the reply this retry replaces. Nothing was changed. "
     if len(kept) > _NAMED_CALLS:
         shown = f"{', '.join(kept[:_NAMED_CALLS])} and {len(kept) - _NAMED_CALLS} more"
         advice = (

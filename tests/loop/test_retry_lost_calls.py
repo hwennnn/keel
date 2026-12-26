@@ -150,7 +150,8 @@ def test_a_tool_that_may_have_acted_is_named(
     assert len(agent.acted) == 1
     call = "tool:send:0" if not by_id and traced else "tool:send:id-call_1"
     refused = _refused(agent)
-    assert refused.only == (call,) and "1 tool call came after" in str(refused)
+    known = "1 tool call came after" if traced else "asked for 1 tool call that stored nothing"
+    assert refused.only == (call,) and known in str(refused)
     assert len(agent.acted) == 1
 
     retry_from(store, run_id, "chat:0", by="sam", only=refused.only)
