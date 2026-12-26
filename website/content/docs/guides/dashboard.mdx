@@ -76,7 +76,7 @@ What each status means:
 | --- | --- |
 | `waiting` | Waiting for a person to approve or deny, for a signal, or for a time. |
 | `running` | A program is running it now. |
-| `queued` | Set to start again, by a retry or by the queue, and not started yet. |
+| `queued` | Set to start, by the queue or by a retry, and not started yet. |
 | `interrupted` | The program running it stopped part-way: a crash, a restart or a deploy. It continues from where it stopped at its next start. |
 | `failed` | It stopped on an error, a spend cap or a loop limit. |
 | `denied` | A person denied an approval, or the allow list refused a call. |
@@ -99,10 +99,11 @@ What each status means:
 | Waiting | What it waits on. |
 | Waiting, with its approval decided | Who decided, what and when, until its next start. |
 | Failed | The step and the error in words, then the error's name. |
-| Interrupted, queued, denied or cancelled | What happened, and who did it. |
+| Queued | Who asked for the retry, or that it waits for a worker to start it. If the store failed as this server tried to start it, why, and when the next try is. |
+| Interrupted, denied or cancelled | What happened, and who did it. |
 | Done or running | No banner. |
 
-Each banner also says who starts the run again. For a task `keel serve` knows, that is `keel runs tick` or a `POST /runs` with the same run id. A wrapped loop or an agent SDK run reads "run by its own program" beside its status: only that program starts it again.
+Each banner also says who starts the run again. For a task `keel serve` knows, that is `keel runs tick` or a `POST /runs` with the same run id. A run the queue accepted is started by a `--queue` server. A wrapped loop or an agent SDK run reads "run by its own program" beside its status: only that program starts it again.
 
 ### The numbers
 
@@ -125,7 +126,7 @@ Click a row, or move with the arrow keys, to open its panel. The panel has the s
 | Panel tab | Shows |
 | --- | --- |
 | Output | What the step produced. For an approval: who decided, and when it was asked again. |
-| Input | For a tool call in a wrapped loop: the arguments its turn asked for. For an approval: the call it decides on, and for a step-list tool what the tool reads besides its arguments (`reads`). For a model call: the steps it could see, because the request itself is not stored, only its hash. |
+| Input | For a tool call in a wrapped loop: the arguments its turn asked for. For an approval: the call it decides on, and for a step-list tool what the tool reads besides its arguments (`reads`). For a model call: the last ten steps it could see, and how many came before them (the trace has them all), because the request itself is not stored, only its hash. |
 | Tries | Each try with its own error. |
 | Spend | The step's spend rows. |
 | Raw | The stored record as it is. There a model's tool call keeps its arguments as JSON text, which can hold `\u` codes. |

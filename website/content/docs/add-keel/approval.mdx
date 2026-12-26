@@ -36,7 +36,7 @@ Line by line:
 - **ana** waits on `review.send.0`: the approval's name, the tool, and which call of it. `pending_approvals` lists that request with its id and arguments, and sam approves with the id, so the decision lands on exactly the call sam read. The next start sends.
 - **ben** has had an email from us, so `approval_when` returns `False` and nothing waits.
 - **cy** is denied: the next start raises `ApprovalDenied`, the run reads `denied`, and nothing is sent.
-- **ed** is approved, then the address changes before the next start. The decision stands for the arguments sam saw, so the call raises `ApprovedForOtherArguments` and is not run. It is a `StepMismatch`: catch that, since the subclass is not exported from `keel`.
+- **ed** is approved, then the address changes before the next start. The decision stands for the arguments sam saw, so the call raises `ApprovedForOtherArguments` and is not run. It is a `StepMismatch`, and both are exported from `keel`.
 
 Two emails went out: ana's and ben's. The last four lines are from the end of the file, which [A wait inside a tool](#a-wait-inside-a-tool) shows. The complete file is [`docs/snippets/add_approval.py`](https://github.com/hwennnn/keel/blob/main/docs/snippets/add_approval.py).
 
@@ -148,7 +148,7 @@ A step-list tool that takes `prior` or `input` also shows them under `reads`, si
 
 <include cwd lang="text" meta='title="Output"'>../docs/snippets/add_approval.inside.out</include>
 
-Keep the code before the wait free of side effects, or make it a `durable_tool` of its own, which replays. Called in the loop itself, outside any tool, `wait_for_approval("review")` is one decision for the run, tied to the name and not to arguments.
+Keep the code before the wait free of side effects, or make it a `durable_tool` of its own, which replays. A `live_complete` call before the wait, or in `approval_when`, is asked and paid at every start while the run waits. Put it in a `durable_tool` of its own before the call. Called in the loop itself, outside any tool, `wait_for_approval("review")` is one decision for the run, tied to the name and not to arguments.
 
 ## Show what is decided
 

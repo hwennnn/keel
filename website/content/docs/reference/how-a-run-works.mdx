@@ -21,7 +21,7 @@ A step's rows are named by its **step key**, `run_id:step_name`, such as `email-
 1. **Reserve.** The call's estimated cost is written as a `reserved` row and checked against the run, tenant, account and provider caps. If it does not fit, `BudgetExceeded` is raised and the model is not called.
 2. **Call.** The model runs. The row carries a lease, a time limit on the claim, renewed about every third of `lease_seconds`. While it is live, a second process that starts the same run gets `LeaseHeld`.
 3. **Settle.** The row becomes `settled` at the priced usage, with the reply text on it.
-4. **Checkpoint.** The step's output is stored under the step key. The step is finished.
+4. **Checkpoint.** The step's output is stored under the step key. The step is finished. Settle and checkpoint are stored in one transaction.
 
 ## A tool step
 
@@ -38,7 +38,7 @@ Find the row for the moment the process died. The last column is what starting t
 | Before the reservation | Nothing for the step. | Reserves and calls once. |
 | During the model call | A `reserved` row with no reply, and a lease. | Inside the lease: `LeaseHeld`. After it: releases the row, which is not charged, and calls once. |
 | After the reply, before the checkpoint | A `reserved` row and a lease, as above. | The same as during the model call: the reply was never stored. |
-| After the checkpoint, before the settle | A checkpoint and a `reserved` row. | Does not call the model. Replays the checkpoint and settles the same row. |
+| After the checkpoint, before the settle: only Keel 0.1 leaves this, both are one transaction now | A checkpoint and a `reserved` row. | Does not call the model. Replays the checkpoint and settles the same row. |
 | After the settle | A settled row and a checkpoint. | Replays the step. |
 | During a tool function | A lease and no result. The outside system may hold the write. | After the lease: asks the tool's `reconcile`, if it has one. When that finds nothing, calls the function again with the same `current_step_key()`. |
 

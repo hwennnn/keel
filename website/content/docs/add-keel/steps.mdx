@@ -7,9 +7,9 @@ Use this when you'd rather Keel run the steps than keep your own loop. After thi
 
 A step list (a workflow) fixes the order in your code, and the model fills in the steps. Most agents keep their loop and [wrap it](/docs/add-keel). A step list adds three things a wrapped loop does not have:
 
-- **An approval with a rule.** `Step(approval=True, when=...)` asks a person only when your function says so, with a deadline.
+- **An approval as a step of its own.** `Step(approval=True, when=...)` asks a person between two steps, only when your function says so, with a deadline. A wrapped loop asks at a tool call: `approval_when=` is its rule, and `wait_for_approval(timeout=)` its deadline.
 - **A check step.** `Step(check=True)` reads the real system at the end, and the run is `done` only if it passes.
-- **A retry from one step.** `retry_from` runs a stopped run again from the step you name.
+- **A retry from one step.** `retry_from` runs a stopped run again from the step you name. In a wrapped loop it can only call tool calls again.
 
 The rest of this page reads `examples/email_agent/agent.py` from the repository, in four pieces: the email agent as a step list. It has the same tools, systems and tenants as the loop in [Run the full example](/docs/getting-started/examples). You can read the page without a clone; only [the last section](#run-the-step-list) runs it.
 
