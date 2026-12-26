@@ -25,7 +25,7 @@ button that sends POST /holds/<id>/release with the name typed here, after the b
 <table><thead><tr><th class='num'>Spend row</th><th>Run</th><th>Model</th><th>Reserved</th><th class='num'>Holds</th><th></th></tr></thead><tbody>
 {% for hold in holds[:20] %}
   <tr><td class='num'>{{ hold.id }}</td><td class='keep'>{{ p.run_link(hold.run_id) }}</td>
-  <td>{{ [hold.provider, hold.model]|select|join(" ") }}</td>
+  <td>{{ [hold.provider, hold.model]|select|join(" ")|masked }}</td>
   <td>{% if hold.at is not none %}{{ p.time(hold.at, now) }}{% else %}<span class='small'>unknown</span>{% endif %}</td>
   <td class='num'>{{ hold.cost_usd|usd }}</td>
   <td><button type='button' class='btn sm stop' data-verb='release-hold' data-hold='{{ hold.id }}' data-ask='Release spend row {{ hold.id }} of run {{ hold.run_id }} ({{ hold.cost_usd|usd }})? It then counts toward none of the caps. Release it only when its call is over.'>Release</button></td></tr>

@@ -6,11 +6,17 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **The `live_complete` calls of a wrapped loop are listed beside its steps.** They were in the run's total and on no step, so the steps added up to less. `run_report`, `GET /runs/<id>` and `keel runs show --json` have them as `other_calls`, with the time, the model and the cost of each. The report and `keel runs show` print them, and the run page has them on the run's own panel.
+  - Keel's estimate for a call that lost its connection is one of them, and so is a turn that a retry sent back, until it runs again.
+
 ### Fixed
 
 - **A run posted again to another queue server is started once more.** This concerns you if two or more `keel serve --queue` servers share a store, for example behind a load balancer. When one server ran the run and the same `POST /runs` came to another, the answer was `queued`, but no start followed: a run that then failed stayed `failed`. The answer is now `running`, and the run is started once more after that start, as on the server that runs it.
   - A client that sends its request again after a timeout can cause that second start too. Finished steps are not run or paid for again, but a task function's own code outside `run()` runs again. Put every effect in a step or a `durable_tool`.
   - Upgrade every queue server on the store. An older one still answers `queued` for a run that another server runs, and starts nothing.
+- The run page and the overview's table of stuck holds mask a secret in the name of a provider or a model, as the reports and the API do.
 
 ## 0.6.0 - 2026-12-26
 
