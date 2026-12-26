@@ -30,6 +30,7 @@ from keel.runtime.credentials import (
 )
 from keel.spend.ledger import HoldLost, SpendLedger
 from keel.store.db import Store, open_store
+from keel.store.dialect import KEY_STARTS, prefix_range
 from keel.store.idempotency import COMPLETED, completed_result, put_completed
 from keel.store.identity import StoreName
 from keel.store.patience import rerun
@@ -369,6 +370,94 @@ def stored_for(store: Store, keys: Sequence[str]) -> dict[str, StoredFor]:
         for key, payload in found
         if payload is not None
     }
+
+
+# A prompt asked at a position of the conversation beside another one: ``{run}:{step}~{start of
+# its request hash}:asked``. The one that has the position itself is marked ``first``.
+ASKED_SUFFIX = ":asked"
+
+
+class Asked(NamedTuple):
+    """How a prompt that is written down was asked."""
+
+    # It has the position itself: its turn is the one with no mark.
+    first: bool = False
+    # The turn whose own client asked it. Once that turn is stored, a replay of it asks nothing.
+    inside: str | None = None
+    # No prompt was out beside it, only the turn it was asked in.
+    alone: bool = False
+
+
+class Beside(NamedTuple):
+    """What earlier starts left at one position, beside its first turn: the names of the turns
+    with a stored reply, and the prompts that are written down, by the name of their own turn."""
+
+    stored: frozenset[str]
+    asked: dict[str, Asked]
+
+    def waiting(self, first: str | None) -> set[str]:
+        """The stored replies that may belong to a prompt this start asks with another text.
+        ``first`` is the position, when its own reply is stored.
+
+        A reply beside a first one that is missing is one, and so is every reply of prompts
+        that were out at once. A prompt asked with no other one out is not written down: another
+        text there is a new turn. Nor is the reply to a prompt that a stored turn's client asked.
+        """
+
+        have = {*self.stored, first} if first else set(self.stored)
+        may = have if first is None else {*self.asked, first} if self.overlaps() else set[str]()
+        inside = {name: was.inside for name, was in self.asked.items()}
+        return {name for name in have & may if inside.get(name) not in have}
+
+    def overlaps(self) -> bool:
+        """Whether prompts were out here at once."""
+
+        return any(not (was.first or was.alone) for was in self.asked.values())
+
+
+def beside(store: Store, run_id: str, mark: str) -> Beside:
+    """What is stored for ``run_id`` under the names that start with ``mark``, ``{step}~``."""
+
+    head = f"{run_id}:"
+    rows = store.fetchall(
+        "SELECT key, status, CASE WHEN status = 'completed' AND token = 'keel' THEN result END "
+        f"AS result FROM idempotency WHERE {KEY_STARTS}",
+        prefix_range(head + mark),
+    )
+    stored, asked = set[str](), dict[str, Asked]()
+    for row in rows:
+        name = str(row["key"])[len(head) :]
+        if name.endswith(ASKED_SUFFIX):
+            was = _json_object(row["result"])
+            inside = was.get("inside")
+            asked[name.removesuffix(ASKED_SUFFIX)] = Asked(
+                was.get("first") is True,
+                inside if isinstance(inside, str) else None,
+                was.get("alone") is True,
+            )
+        elif ":" not in name[len(mark) :] and row["status"] == "completed":
+            stored.add(name)
+    return Beside(frozenset(stored), asked)
+
+
+@rerun
+def note_asked(store: Store, run_id: str, asked: Mapping[str, Asked]) -> None:
+    """Keep that the prompts ``asked`` go out at one position at the same time, before the later
+    one does. One row for each, so that two workers cannot lose each other's."""
+
+    with store.transaction() as conn:
+        now = store.clock().isoformat()
+        for name, was in asked.items():
+            conn.execute(
+                "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
+                "VALUES (?, ?, 'completed', ?, ?) ON CONFLICT(key) DO NOTHING",
+                (
+                    f"{run_id}:{name}{ASKED_SUFFIX}",
+                    "keel",
+                    json.dumps({"kind": "model_asked", **was._asdict()}),
+                    now,
+                ),
+            )
 
 
 # A wrapped model turn's failed tries: ``{turn key}:tries``, beside the turn's checkpoint.

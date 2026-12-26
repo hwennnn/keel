@@ -247,6 +247,26 @@ See [Permissions](/docs/add-keel/permissions).
 
 **Fix.** Give new work a new run id. To continue the run, start it with the input and prompt it was first started with.
 
+### `StepMismatch: run <run> step <step>: an earlier start asked several prompts here at once`
+
+**Cause.** An earlier start asked several prompts at the same time, for example with `asyncio.gather`. The run may have stopped before every reply was stored, or it may have finished. This start asked a prompt that the run does not know, while a stored reply still waits for its own prompt. It may be that same prompt with another text, whose tools would act a second time. Nothing was sent.
+
+| Prompt with a stored reply | Holds up an unknown prompt until it is asked again |
+|---|---|
+| The first prompt | Yes, also when it had finished before the others went out |
+| One that was out at the same time as another | Yes |
+| One first asked after that | Yes, also when the run had finished |
+| Another one, asked alone before that | No. With another text it is a new prompt, and its tools act |
+| One that a model's own client asked | Only until the turn it belongs to is stored |
+
+**Fix.** It depends on the prompt:
+
+- **You changed the text.** Start the run with the text it was first started with. Give the new text a new run id. In this run it counts as new work once the prompts above have been asked, and its tools act.
+- **You changed nothing, and Keel 0.6.1 or earlier started the run.** That version did not store which prompts were asked. Ask the ones that have a stored reply first, one at a time, then this one. `keel runs show` lists the stored replies.
+- **The prompt is new.** Ask it after all the prompts marked "Yes" above. Those with a stored reply get it and send nothing.
+
+The first prompt is one of those, but it need not come first. If one prompt got further than the others, for example its second reply is stored and theirs are not, ask that one first. If it is asked later, a prompt asked before it can raise `StepMismatch` at its second turn, on every start in that order: see [the crash cases](/docs/reference/crash-cases#a-wrapped-loop). Keel's tests cover this for two prompts of two turns each. For a loop with more, a run id for each prompt avoids the question.
+
 ### `the stored reply goes to a request with another output type or tool_choice than it was stored for`
 
 A warning in Keel's log, under Pydantic AI, LangGraph and the OpenAI Agents SDK. The SDK can then raise an error of its own because the reply does not parse: `OutputRetriesExceeded` in Pydantic AI, `ModelBehaviorError` in the Agents SDK, a validation error in LangGraph.
