@@ -74,7 +74,8 @@ from keel import SignalConflict
 class SignalConflict(run_id: str, name: str, detail: str | None = None)
 ```
 
-Raised when `signal` cannot store a payload for the occurrence; nothing is stored.
+Raised when `signal` cannot store a payload for the occurrence, and when a wait for a
+signal has the name of an approval; nothing is stored.
 
 ### `wait_for`
 
@@ -96,6 +97,9 @@ Each call inside one `wrap_messages` / `wrap_openai` block is the next occurrenc
 block, or `store` and `run_id` with no open run, restarts at the first occurrence as a new
 process would. Reaching an occurrence the first time records a pending row and raises
 `RunSuspended` instead of sleeping; `timeout` counts seconds from that moment.
+
+A wait and an approval of one run need two names: the name of an approval raises
+`SignalConflict`, and its decision is not returned.
 
 ### `wait_for_async`
 

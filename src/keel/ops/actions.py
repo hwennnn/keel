@@ -34,7 +34,7 @@ from typing import Any, Final, Literal, TypedDict
 from keel._checks import require_text
 from keel.errors import CancelRefused, RetryRefused
 from keel.ops.asked_calls import storable
-from keel.ops.loop_calls import LoopCalls, approvals_asked_by, calls_after, loop_calls
+from keel.ops.loop_calls import LoopCalls, approvals_asked_by, calls_after, loop_calls, unplaced
 from keel.runtime.control import (
     ConnReader,
     failed_view,
@@ -815,6 +815,11 @@ def _refuse_kept_after_a_turn(
     said = [f"{n} {what}{'s' if n > 1 else ''}{how}" for n, what, how in counted if n]
     listed = " and ".join(filter(None, (", ".join(said[:-1]), said[-1])))
     head = f"run {run}: {listed} came after the reply this retry replaces. Nothing was changed. "
+    if unplaced(calls, redone).intersection(kept):
+        head += (
+            "An approval counts as later when the store does not say which came first, as for one "
+            "of Keel 0.6.0 or earlier. Name it, and it is asked again. "
+        )
     if unsure:
         head += (
             "A tool call with no stored result is one the model asked for. It never started, it "

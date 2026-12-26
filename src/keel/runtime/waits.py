@@ -20,7 +20,7 @@ import os
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
-from typing import Any, TypeVar, overload
+from typing import Any, TypeGuard, TypeVar, overload
 
 from keel._clock import utcnow
 from keel.api import JSON, Step
@@ -90,6 +90,9 @@ def wait_for(
     block, or ``store`` and ``run_id`` with no open run, restarts at the first occurrence as a new
     process would. Reaching an occurrence the first time records a pending row and raises
     ``RunSuspended`` instead of sleeping; ``timeout`` counts seconds from that moment.
+
+    A wait and an approval of one run need two names: the name of an approval raises
+    ``SignalConflict``, and its decision is not returned.
     """
 
     return _wait(name, timeout=timeout, store=store, run_id=run_id, decode=decode)
@@ -350,9 +353,10 @@ def _wait(
             key = wait_key(state.run_id, label, index)
             db = state.db()
             saved = load_row(db, key)
-            if saved is not None and saved.get("status") == "signaled":
+            # An approval's row is ``_decide``'s to refuse.
+            if _no_approval(saved) and saved.get("status") == "signaled":
                 return _unwrap(saved.get("payload"), decode)
-            if saved is not None and saved.get("status") == "timed_out":
+            if _no_approval(saved) and saved.get("status") == "timed_out":
                 raise WaitTimedOut(state.run_id, key, label)
             action, payload = _decide(db, key, state.run_id, label, index, timeout)
         if action == "return":
@@ -386,6 +390,8 @@ def _decide(
 
     ``due`` is the deadline a wait opened here gets, in place of one counted from ``timeout``;
     a wait that is already open keeps the deadline on its row.
+    A wait for a signal raises ``SignalConflict`` where the name is an approval's, asked or
+    decided, and changes nothing: a decision is no signal, and a denial must stay.
     ``carry`` fields go on the pending row and survive onto the row that replaces it. Raises
     ``Fenced``, storing nothing, when a later start overtook this one and finished the run
     (``fence_done_run``).
@@ -399,10 +405,22 @@ def _decide(
             if before_outcome is not None:
                 before_outcome(conn)
             saved = _load_conn(conn, key)
+        approval = bool(carry and carry.get("approval"))
         # What a wait for a signal took is no decision, whatever it looks like.
-        other = bool(carry and carry.get("approval")) and _no_approval(saved)
+        other = approval and _no_approval(saved)
         if other:
             saved = None
+        arrived = _signal_record(conn, run_id, name, index)
+        if not approval and ((saved or {}).get("approval") or (arrived or {}).get("decision")):
+            if _cancel_row(conn, run_id):
+                return "cancelled", None
+            raise SignalConflict(
+                run_id,
+                name,
+                f"run {run_id} {name} is an approval, and its decision is no signal. The wait "
+                "read nothing, and the approval stays as it is. Give the wait_for or the wait "
+                "step a name of its own, and start the run again.",
+            )
         if saved is not None and saved.get("status") == "signaled":
             return "return", saved.get("payload")
         if saved is not None and saved.get("status") == "timed_out":
@@ -412,7 +430,6 @@ def _decide(
         # Each write below opens the wait, takes its signal or times it out. A start that a
         # later one overtook and finished makes none of them.
         fence_done_run(conn, run_id)
-        arrived = _signal_record(conn, run_id, name, index)
         kept = _carried(saved, carry)
         if kept.get("approval"):
             if other or (arrived is not None and not arrived.get("decision")):
@@ -489,7 +506,8 @@ def step_wait(
     else, nothing is stored and the next start asks again.
 
     With ``approval`` a stored wait of this name that was for a signal is dropped with its
-    signals, open or not, and the approval is asked.
+    signals, open or not, and the approval is asked. Without it, the name of an approval raises
+    ``SignalConflict``.
 
     Returns ``("signaled", payload, replayed)`` once a signal is stored, or ``("elapsed", None,
     replayed)`` past the deadline with ``on_timeout="continue"``; ``replayed`` means an earlier
@@ -506,7 +524,12 @@ def step_wait(
     saved = load_row(db, key)
     if approval and _no_approval(saved):
         saved = None
-    settled = saved is not None and saved.get("status") in {"signaled", "timed_out"}
+    # An approval's row is ``_decide``'s to refuse to a wait for a signal.
+    settled = (
+        saved is not None
+        and bool(saved.get("approval")) == approval
+        and saved.get("status") in {"signaled", "timed_out"}
+    )
     if not settled:
         carry: dict[str, Any] = {"on_timeout": on_timeout, "approval": approval}
         if call is not None:
@@ -719,7 +742,7 @@ def _body(
     }
 
 
-def _no_approval(saved: dict[str, Any] | None) -> bool:
+def _no_approval(saved: dict[str, Any] | None) -> TypeGuard[dict[str, Any]]:
     """True for the row of a wait that a signal answers, not ``approve`` or ``deny``."""
 
     return saved is not None and not saved.get("approval")

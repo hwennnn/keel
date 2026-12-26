@@ -20,6 +20,7 @@ from tests.support import store_case
 
 import keel
 from keel import (
+    ApprovalDenied,
     ApprovalRefused,
     BudgetExceeded,
     LeaseHeld,
@@ -30,6 +31,7 @@ from keel import (
     Step,
     StepMismatch,
     approve,
+    deny,
     durable_tool,
     pending_approvals,
     retry_from,
@@ -47,6 +49,7 @@ from keel.llm.fake import FakeLLM, ScriptedTurn
 from keel.llm.types import Completion, CompletionRequest, Message, ToolCall
 from keel.ops.cli import main as runs_main
 from keel.runtime.drain import clear_drain
+from keel.runtime.waits import step_wait
 from keel.spend.ledger import SpendLedger
 from keel.spend.pricing import cost_usd
 from keel.store.db import Store
@@ -651,6 +654,17 @@ class _Ship:
         with override_clock(lambda: datetime.now(UTC) + timedelta(seconds=seconds)):
             wait_for_approval("ship")
 
+    def as_an_older_keel(self) -> None:
+        """Leave the approval as Keel 0.6.0 and earlier stored it."""
+
+        key = f"{self.run_id}:wait:ship:0"
+        with Store(self.store) as db, db.transaction() as conn:
+            row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
+            kept = json.loads(row["result"])
+            assert kept.pop("last_charge") >= 0
+            sql = "UPDATE idempotency SET result = ? WHERE key = ?"
+            conn.execute(sql, (json.dumps(kept), key))
+
     def retry(self, step: str = "ship", only: list[str] | None = None) -> None:
         retry_from(self.store, self.run_id, step, by="sam", only=only)
 
@@ -706,14 +720,7 @@ def test_an_approval_that_may_rest_on_a_replaced_reply_is_asked_again(
     if why == "an earlier turn":
         ship.retry("plan", ["ship"])
     else:
-        key = f"{ship.run_id}:wait:ship:0"
-        with Store(ship.store) as db, db.transaction() as conn:
-            row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
-            kept = json.loads(row["result"])
-            # What Keel 0.6.0 and earlier stored.
-            assert kept.pop("last_charge") >= 1
-            sql = "UPDATE idempotency SET result = ? WHERE key = ?"
-            conn.execute(sql, (json.dumps(kept), key))
+        ship.as_an_older_keel()
         ship.retry()
     ship.approve()
     assert len(ship.requests) == 2
@@ -734,6 +741,138 @@ def test_a_retry_names_an_approval_asked_after_the_reply_whatever_the_clock_said
     assert refused.value.only == ("ship",)
     ship.retry("plan", ["ship"])
     ship.approve()
+
+
+@pytest.mark.parametrize("only", [None, []], ids=["no-only", "only"])
+@pytest.mark.parametrize("seconds", [0, -5])
+@pytest.mark.parametrize("before", [False, True], ids=["after-plan", "before-plan"])
+def test_an_older_keels_approval_does_not_stand_on_a_new_reply(
+    tmp_path: Path, backend: str, only: list[str] | None, seconds: float, before: bool
+) -> None:
+    """No number says which came first, and the clock is not asked: it is named, and then
+    asked again."""
+
+    def work(ask: Callable[[str], str]) -> None:
+        if not before:
+            ask("plan")
+        _Ship.asks(seconds)
+        if before:
+            ask("plan")
+
+    ship = _Ship(*store_case(tmp_path, backend, "older"), work)
+    ship.approve()
+    ship.as_an_older_keel()
+    with pytest.raises(RetryRefused, match="Name it, and it is asked again") as refused:
+        ship.retry("plan", only)
+    assert refused.value.only == ("ship",) and "--only ship" in str(refused.value)
+    assert ship.sent == ["plan"]
+    ship.retry("plan", ["ship"])
+    ship.approve()
+    assert len(ship.requests) == 2
+
+
+@pytest.mark.parametrize("only", [None, []], ids=["no-only", "only"])
+def test_a_retry_goes_on_when_the_order_is_known(
+    tmp_path: Path, backend: str, only: list[str] | None
+) -> None:
+    """An approval that the run took before the turn stands, and is not named. So does the one of
+    a tool call that finished, also of an older Keel: the call replays."""
+
+    ran: list[int] = []
+
+    def work(ask: Callable[[str], str]) -> None:
+        wait_for_approval("ship")
+        durable_tool(lambda: ran.append(1), name="send", approval="send")()
+        ask("plan")
+
+    ship = _Ship(*store_case(tmp_path, backend, "known"), work)
+    with pytest.raises(RunSuspended):
+        ship.start()
+    for _ in range(2):
+        (asked,) = pending_approvals(ship.store, ship.run_id)
+        approve(ship.store, ship.run_id, asked["step"], by="ana", request=asked["request"])
+        with contextlib.suppress(RunSuspended):
+            ship.start()
+    key = f"{ship.run_id}:wait:send.send.0:0"
+    with Store(ship.store) as db, db.transaction() as conn:
+        row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
+        kept = json.loads(row["result"])
+        del kept["last_charge"]
+        sql = "UPDATE idempotency SET result = ? WHERE key = ?"
+        conn.execute(sql, (json.dumps(kept), key))
+    ship.retry("plan", only)
+    ship.start()
+    assert ship.sent == ["plan"] * 2 and ran == [1]
+
+
+@pytest.mark.parametrize("only", [None, []], ids=["no-only", "only"])
+@pytest.mark.parametrize("code", ["changed", "same"])
+def test_an_approval_is_never_a_signal(
+    tmp_path: Path, backend: str, only: list[str] | None, code: str
+) -> None:
+    """Changed code, or the next reply, waits for a signal with the name of an approval that the
+    retry kept."""
+
+    got: list[Any] = []
+    name = "ship"
+
+    def work(ask: Callable[[str], str]) -> None:
+        changed = code == "changed" and ship.sent
+        if not changed:
+            wait_for_approval("ship")
+        if ask("ship") == "reply 2":
+            got.append(wait_for(name))
+
+    ship = _Ship(*store_case(tmp_path, backend, "reverse"), work)
+    with pytest.raises(RunSuspended):
+        ship.start()
+    (asked,) = pending_approvals(ship.store, ship.run_id)
+    approve(
+        ship.store, ship.run_id, "ship", by="ana", request=asked["request"], note="a secret word"
+    )
+    ship.start()
+    ship.retry(only=only)
+    for _ in range(2):
+        with pytest.raises(SignalConflict, match="its decision is no signal") as refused:
+            ship.start()
+        assert "ana" not in str(refused.value) and "secret" not in str(refused.value)
+    assert got == [] and run_status(ship.store, ship.run_id).status == "failed"
+    # A name of its own, and a real signal.
+    name = "address"
+    with pytest.raises(RunSuspended):
+        ship.start()
+    signal(ship.store, ship.run_id, "address", {"to": "bo"})
+    ship.start()
+    assert got == [{"to": "bo"}] and run_status(ship.store, ship.run_id).status == "done"
+
+
+@pytest.mark.parametrize("decided", ["open", "approve", "deny", "denied"])
+def test_a_wait_does_not_take_or_drop_a_decision_that_the_run_has_not_read(
+    tmp_path: Path, backend: str, decided: str
+) -> None:
+    """Also one of a wait step, which reads the store another way."""
+
+    store, run_id = store_case(tmp_path, backend, "unread")
+    with pytest.raises(RunSuspended):
+        wait_for_approval("ship", store=store, run_id=run_id)
+    (asked,) = pending_approvals(store, run_id)
+    if decided != "open":
+        decide = approve if decided == "approve" else deny
+        decide(store, run_id, "ship", by="ana", request=asked["request"])
+    if decided == "denied":
+        with pytest.raises(ApprovalDenied):
+            wait_for_approval("ship", store=store, run_id=run_id)
+    with pytest.raises(SignalConflict, match="its decision is no signal"):
+        wait_for("ship", store=store, run_id=run_id)
+    with Store(store) as db:
+        with pytest.raises(SignalConflict, match="its decision is no signal"):
+            step_wait(db, run_id, "ship", timeout=None, on_timeout="stop")
+    # The approval is as it was.
+    if decided == "approve":
+        wait_for_approval("ship", store=store, run_id=run_id)
+        return
+    with pytest.raises(RunSuspended if decided == "open" else ApprovalDenied):
+        wait_for_approval("ship", store=store, run_id=run_id)
 
 
 _YES = {"decision": "approve", "by": "ana", "at": "2026-01-01T00:00:00+00:00", "note": None}

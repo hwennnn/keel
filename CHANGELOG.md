@@ -20,7 +20,9 @@ All notable changes to this project are recorded here. The format follows
 - `retry_from` takes a tool name with half of a surrogate pair, which a model's reply can hold, and the command that a refusal prints works. It raised `UnicodeEncodeError`.
 - A retried turn of a wrapped loop keeps a signal of its name, which was lost, so the run waited for it once more. It also keeps an approval of its name that the run took before every call that runs again. Any other approval of that name is asked again, as before, also one given under Keel 0.6.0 or earlier.
 - **A signal never stands in for an approval.** When a name was a wait for a signal and is an approval now, the approval is asked. The run took the signal as the decision when it looked like one, and raised `ValueError` when it did not.
+- **An approval never stands in for a signal.** `wait_for`, or a wait step, with the name of an approval of the same run raises `SignalConflict`. It returned the decision, with the approver's name and note, so the run went on without its signal. The approval and its decision stay as they are. This concerns you if a run uses one name for both: give the wait a name of its own.
 - `retry_from` finds an approval that was asked after the reply it replaces also when the clock of the machine that asked was behind. It kept that approval without a word.
+  - It names every approval given under Keel 0.6.0 or earlier too, unless it is the one of a tool call that finished: those do not say which came first. Name them in `only=`, or `--only`, and they are asked again.
 
 ## 0.6.0 - 2026-12-26
 
