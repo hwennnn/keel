@@ -51,7 +51,7 @@ from keel.llm.adapters import (
 from keel.llm.counts import counts_missing, reported_count
 from keel.llm.fake import FakeLLM
 from keel.llm.retry_policy import Clock, RetryPolicy
-from keel.llm.step_bind import late_recorder
+from keel.llm.step_bind import current, late_recorder
 from keel.llm.types import (
     Completion,
     CompletionRequest,
@@ -75,7 +75,14 @@ from keel.runtime.held import held_step, moment
 from keel.runtime.keys import check_run_id
 from keel.runtime.loop_limits import NO_LIMITS, check_turn, loop_limits
 from keel.runtime.permissions import resolve_tenant_cap
-from keel.runtime.tool_run import RunScope, ToolRunScope, old_stop, stopping
+from keel.runtime.tool_run import (
+    RunScope,
+    ToolRun,
+    ToolRunScope,
+    old_stop,
+    paying_place,
+    stopping,
+)
 from keel.spend.caps import (
     billed_past_cap,
     bind_tenant_cap,
@@ -164,6 +171,10 @@ class Required:
 REQUIRED = Required()
 _ledger: ContextVar[SpendLedger | None] = ContextVar("keel_ledger", default=None)
 _row: ContextVar[int | None] = ContextVar("keel_row", default=None)
+# The layer whose call is in flight, and the ``run()`` step, block and tool it was made in.
+_turn: ContextVar[tuple[CapLayer, tuple[object, ...]] | None] = ContextVar(
+    "keel_turn", default=None
+)
 _spend_cap: ContextVar[float | None] = ContextVar("keel_spend_cap", default=None)
 _account: ContextVar[float] = ContextVar("keel_account", default=math.inf)
 _provider_cap: ContextVar[float | None] = ContextVar("keel_provider_cap", default=None)
@@ -299,6 +310,21 @@ class CapLayer:
         self._opened_ledger = False
         self._ready = False
 
+    def pays(self) -> tuple[ToolRun, float] | None:
+        """The run this layer charges and its cap, for ``live_complete``."""
+
+        given = self.store
+        if given is None or not self.run_id or self.amount is None:
+            return None
+        ledger = given if isinstance(given, SpendLedger) else None
+        run = ToolRun(
+            str(given if ledger is None else ledger.path),
+            self.run_id,
+            scope=RunScope(policy=self.policy),
+            schema=self.schema if ledger is None else ledger.schema,
+        )
+        return run, self.amount
+
     def _completions(self) -> str | os.PathLike[str] | Store | SpendLedger | None:
         return self.completions if self.completions is not None else self.store
 
@@ -339,6 +365,7 @@ class CapLayer:
         pid = os.getpid()
         noting = _failed_try.set(self._try_noter(hold.step_key))
         sends, watching = watch()
+        in_flight = _turn.set((self, (current(), *paying_place())))
         with _bound(opened.ledger, hold, self.lease_seconds) as turn:
             try:
                 if turn is None:
@@ -375,6 +402,7 @@ class CapLayer:
             finally:
                 _failed_try.reset(noting)
                 stop_watching(watching)
+                _turn.reset(in_flight)
             if turn is not None and turn.settled:
                 return completion
             # A retry that replays a reply another worker stored made no call to bill.
@@ -748,6 +776,26 @@ def _bound(ledger: SpendLedger, hold: _Hold, lease_seconds: float) -> Iterator[T
         _spend_cap.reset(run_token)
         _account.reset(account_token)
         _provider_cap.reset(provider_token)
+
+
+@contextmanager
+def another_call() -> Iterator[tuple[ToolRun, float] | None]:
+    """For a call that a model's client makes of its own, such as a router's or a guard's.
+
+    A wrapped model inside a wrapped model is one call, which the outer one charges, so a
+    ``CapLayer`` reserves nothing while a charge is open. This closes that charge to the code
+    in the block, which gets a charge of its own. Gives the run of the call in flight and its
+    cap, or None when no call is, or when a step, a block or a tool was opened since: that
+    pays then.
+    """
+
+    layer, made_in = _turn.get() or (None, ())
+    same = all(was is now for was, now in zip(made_in, (current(), *paying_place()), strict=False))
+    token = _row.set(None)
+    try:
+        yield layer.pays() if layer is not None and same else None
+    finally:
+        _row.reset(token)
 
 
 class RetryLayer:

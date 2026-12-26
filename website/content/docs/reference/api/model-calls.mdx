@@ -117,7 +117,8 @@ step's store against `Task.spend_cap` and settled at the provider's usage, not t
 So is each call in a step's `when=`, `until=` or `shows=`, in `approval_when=`, and in
 the `with` block of a wrapped loop and its tools, which holds it to the block's cap. A
 loop opened inside a tool, or one of those functions, pays for its own calls. A model step
-pays for every call made inside it, also in a loop or a tool.
+pays for every call made inside it, also in a loop or a tool. A call that a model's client
+makes while its own turn is in flight is charged to the run of that turn, beside the turn.
 Outside a run it is reserved on `KEEL_LEDGER_PATH` (default `keel_spend.sqlite` in the
 working directory) under `KEEL_RUN_ID` or `live`. So is a call inside a `durable_tool`
 with `cost=`: the run is charged that tool's price, or what it notes with

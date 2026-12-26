@@ -32,6 +32,8 @@ from keel import (
     run_status,
     wrap,
 )
+from keel.llm.factory import live_complete
+from keel.llm.fake import FakeLLM, ScriptedTurn
 from keel.llm.types import Completion, CompletionRequest, Message
 from keel.ops.cli import main as runs_main
 from keel.runtime.drain import clear_drain
@@ -521,3 +523,29 @@ def test_a_wrapped_model_in_a_named_schema_is_freed_too(layout: tuple[str, str |
     retry_from(store, "r", "one", by="sam", schema=schema)
     assert start() == "a2"
     assert run_status(store, "r", schema=schema).charged_usd == pytest.approx(2 * once)
+
+
+def test_a_turn_whose_client_calls_live_complete_can_be_retried(
+    tmp_path: Path, backend: str
+) -> None:
+    # Such a call is charged beside the turn. It is part of the turn, not a call that came later.
+    store, run_id = store_case(tmp_path, backend, "retry-guarded")
+    guard = FakeLLM([ScriptedTurn("safe")] * 9, call_cost=0.05)
+
+    class _Guarded:
+        model = GPT6_LUNA
+
+        async def complete(self, request: CompletionRequest) -> Completion:
+            return Completion(live_complete("is this safe?", client=guard), [], 10, 5)
+
+    def start() -> None:
+        with wrap(_Guarded(), store=store, run_id=run_id, spend_cap=1.0).as_run() as model:
+            asked = CompletionRequest([Message("user", "hi")], step="turn-0", request_hash="hi")
+            asyncio.run(model.complete(asked))
+
+    start()
+    once = run_status(store, run_id).charged_usd
+    retry_from(store, run_id, "turn-0", by="sam")
+    start()
+    assert once is not None and once > ONE
+    assert run_status(store, run_id).charged_usd == pytest.approx(2 * once)
