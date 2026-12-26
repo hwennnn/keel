@@ -249,7 +249,7 @@ See [Permissions](/docs/add-keel/permissions).
 
 ### `StepMismatch: run <run> step <step>: an earlier start asked several prompts here at once`
 
-**Cause.** An earlier start asked several prompts at the same time, for example with `asyncio.gather`, and stopped before every reply was stored. This start asked a prompt that the run does not know, while a stored reply still waits for its own prompt. It may be that same prompt with another text, whose tools would act a second time. Nothing was sent.
+**Cause.** An earlier start asked several prompts at the same time, for example with `asyncio.gather`. The run may have stopped before every reply was stored, or it may have finished. This start asked a prompt that the run does not know, while a stored reply still waits for its own prompt. It may be that same prompt with another text, whose tools would act a second time. Nothing was sent.
 
 | Prompt with a stored reply | Holds up an unknown prompt until it is asked again |
 |---|---|
@@ -263,7 +263,9 @@ See [Permissions](/docs/add-keel/permissions).
 
 - **You changed the text.** Start the run with the text it was first started with. Give the new text a new run id. In this run it counts as new work once the prompts above have been asked, and its tools act.
 - **You changed nothing, and Keel 0.6.1 or earlier started the run.** That version did not store which prompts were asked. Ask the ones that have a stored reply first, one at a time, then this one. `keel runs show` lists the stored replies.
-- **The prompt is new.** Ask the first prompt again, then the others that were out at once or asked after that, and the new one last. Those with a stored reply get it and send nothing.
+- **The prompt is new.** Ask it after all the prompts marked "Yes" above. Those with a stored reply get it and send nothing.
+
+The first prompt is one of those, but it need not come first. If one prompt got further than the others, for example its second reply is stored and theirs are not, ask that one first. If it is asked later, a prompt asked before it can raise `StepMismatch` at its second turn, on every start in that order: see [the crash cases](/docs/reference/crash-cases#a-wrapped-loop). Keel's tests cover this for two prompts of two turns each. For a loop with more, a run id for each prompt avoids the question.
 
 ### `the stored reply goes to a request with another output type or tool_choice than it was stored for`
 
