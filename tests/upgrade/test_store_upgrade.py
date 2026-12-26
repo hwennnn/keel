@@ -23,7 +23,7 @@ from typing import NamedTuple
 
 import pytest
 from tests.store.test_taken_over_worker import _run_out
-from tests.support import at_catalog, store_rows
+from tests.support import at_catalog, store_case, store_rows
 from tests.upgrade.scenario import CALL_COST
 
 from keel import __version__
@@ -719,6 +719,106 @@ def test_a_model_step_left_halfway_asks_again_on_the_other_version(
     ran = order[1].run(*given, "ends", "c", "a", "b")
     assert ran.returncode == 0, ran.stderr
     assert json.loads(ran.stdout) == ["done", ["re c", "re a", "re b"], 3, 0.06]
+
+
+# A wrapped loop of N turns whose replies differ, a retry of it, or both, and what the run reads.
+_RETRIED_LOOP = """
+import json, sys
+from types import SimpleNamespace as NS
+from keel import KeelError, durable_tool, retry_from, run_status, wrap_openai
+
+store, run_id, tag, *steps = sys.argv[1:]
+turns, sent, ran = 3, [], []
+
+def create(**_kwargs):
+    sent.append(1)
+    message = NS(role="assistant", content=f"{tag}{len(sent)}", tool_calls=None)
+    usage = NS(prompt_tokens=1000, completion_tokens=1000)
+    choice = NS(message=message, finish_reason="stop")
+    return NS(id="c", choices=[choice], usage=usage, model="gpt-6-luna")
+
+def start():
+    said, got = [{"role": "user", "content": "hi"}], []
+    client = NS(chat=NS(completions=NS(create=create)))
+    with wrap_openai(client, store=store, run_id=run_id, spend_cap=1.0) as wrapped:
+        for number in range(turns):
+            reply = wrapped.chat.completions.create(
+                model="gpt-6-luna", max_tokens=2000, messages=said)
+            got.append(reply.choices[0].message.content)
+            result = "go on"
+            if number == 0:
+                result = durable_tool(lambda: ran.append(1) or "sent", name="send")()
+            said = [*said, {"role": "assistant", "content": got[-1]},
+                    {"role": "user", "content": result}]
+    return got
+
+found = []
+for step in steps:
+    try:
+        if step == "start":
+            found.append(start())
+        else:
+            name, _, only = step.partition("+")
+            retry_from(store, run_id, name, by="sam", only=only.split("+") if only else None)
+            found.append("queued")
+    except KeelError as err:
+        found.append([type(err).__name__, *getattr(err, "only", ())])
+charged = run_status(store, run_id).charged_usd
+print(json.dumps({"found": found, "sent": len(sent), "ran": len(ran), "charged": charged}))
+"""
+
+
+def _retried_loop(store: str, run_id: str):
+    def ran(keel, *args: str) -> dict:
+        done = keel.run("-c", _RETRIED_LOOP, store, run_id, *args)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+
+    return ran
+
+
+@_needs_pypi
+@pytest.mark.parametrize("version", ["0.4.2", "0.5.0"])
+def test_a_wrapped_run_that_version_left_stuck_with_a_retry_goes_on(
+    version: str, tmp_path: Path, backend: str, released
+) -> None:
+    """It dropped the reply and left the charge in the way, so each later start stopped."""
+
+    ran = _retried_loop(*store_case(tmp_path, backend, "retried"))
+    old = released(version)
+    first = ran(old, "old", "start", "chat:0", "start")
+    assert first["found"] == [["old1", "old2", "old3"], "queued", ["WrapError"]]
+    every = "chat:0+tool:send:0+chat:1+chat:2"
+    now = ran(CHECKOUT, "new", "start", "chat:0", every, "start", "start")
+    again = ["new1", "new2", "new3"]
+    kept = ["RetryRefused", "tool:send:0", "chat:1", "chat:2"]
+    assert now["found"] == [["WrapError"], kept, "queued", again, again]
+    assert (now["sent"], now["ran"]) == (3, 1)
+    assert now["charged"] == pytest.approx(2 * first["charged"])
+    # That version reads the run as this one left it, and sends nothing.
+    back = ran(old, "old", "start")
+    assert back == {"found": [again], "sent": 0, "ran": 0, "charged": now["charged"]}
+
+
+@_needs_pypi
+@pytest.mark.parametrize("version", ["0.4.2", "0.5.0"])
+def test_after_a_rollback_that_version_goes_on_with_a_wrapped_run_this_one_retried(
+    version: str, tmp_path: Path, backend: str, released
+) -> None:
+    ran = _retried_loop(*store_case(tmp_path, backend, "retried"))
+    old = released(version)
+    first = ran(CHECKOUT, "new", "start", "chat:2")
+    assert first["found"] == [["new1", "new2", "new3"], "queued"]
+    # The retry freed the turn, so that version sends it, and counts both calls.
+    then = ran(old, "old", "start", "start", "chat:2", "start")
+    again = ["new1", "new2", "old1"]
+    assert then["found"] == [again, again, "queued", ["WrapError"]]
+    assert (then["sent"], then["ran"]) == (1, 0)
+    assert then["charged"] == pytest.approx(first["charged"] * 4 / 3)
+    # Its own retry sticks the run, and one more by this version frees it.
+    last = ran(CHECKOUT, "new", "chat:2", "start")
+    assert last["found"] == ["queued", ["new1", "new2", "new1"]]
+    assert last["charged"] == pytest.approx(first["charged"] * 5 / 3)
 
 
 @pytest.fixture

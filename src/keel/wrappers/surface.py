@@ -208,6 +208,17 @@ class _View:
         raise absent(held.get("_wrapper", "wrap"), name, self._guarded)
 
 
+def wrapped_behind(client: object, kind: str) -> object:
+    """The ``WrappedModel`` that a ``create`` of ``kind`` on ``client`` reaches first, when
+    ``client`` was made by a wrapper of an SDK client (or is a view of one), else None."""
+
+    while isinstance(client, _View):
+        client = client._parent
+    # Not ``getattr``: a wrapped client answers a name it does not have with ``NotGuarded``.
+    made = getattr(client, "__dict__", {}).get("_wrapped_models")
+    return made.get(kind) if isinstance(made, dict) else None
+
+
 class MessagesView(_View):
     """``wrap_messages(...).with_options(...)``: ``messages.create`` with the options."""
 

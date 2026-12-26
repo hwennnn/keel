@@ -75,7 +75,7 @@ from keel.spend import ledger as ledger_mod
 from keel.spend.caps import window_since
 from keel.spend.guard import SpendGuard
 from keel.spend.hold_beat import HoldBeat, HoldBeats
-from keel.spend.ledger import SpendLedger
+from keel.spend.ledger import INSIDE, SpendLedger
 from keel.store import renewal
 from keel.store.db import Store
 from keel.store.idempotency import Idempotency, renew_until, renewing
@@ -877,10 +877,15 @@ def test_a_release_whose_call_failed_bills_nothing(tmp_path: Path, backend: str)
         assert ledger._sum() == pytest.approx(0.0)
 
 
-def test_a_live_loose_call_is_renewed_so_it_is_never_stuck(tmp_path: Path, backend: str) -> None:
+@pytest.mark.parametrize("mark", [None, INSIDE], ids=["turn", "inside-a-turn"])
+def test_a_live_loose_call_is_renewed_so_it_is_never_stuck(
+    tmp_path: Path, backend: str, mark: str | None
+) -> None:
     store, run_id = store_case(tmp_path, backend, "renewed")
     with fake_clock(NOON) as clock, SpendLedger(store) as ledger:
-        row = _reserve(ledger, Cap(10.0), 0.9, run_id)
+        call = _Call()
+        row = _reserve(ledger, Cap(10.0), 0.9, run_id, owner_token=mark, keep_alive=call)
+        assert row in ledger._loose_held
         for _ in range(4):  # two hours, renewed every half hour
             clock.advance(minutes=30)
             assert ledger._renew_loose([(row, "")]) == {(row, "")}

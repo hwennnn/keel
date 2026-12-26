@@ -182,6 +182,7 @@ def _charged(
         schema=None,
         # On the step, since a thread it started may not have the run's context.
         account_cap=step.account_cap,
+        live=True,
     )
     # The step's tenant cap, even on a thread that did not copy the
     # caller's context variables.
@@ -217,6 +218,7 @@ def _in_loop(model: LLMClient, prompt: str, run: ToolRun, cap: float) -> str:
             run_id=run.run_id,
             lease_seconds=LEASE_SECONDS if run.lease is None else run.lease,
             schema=run.schema,
+            live=True,
         )
         with wrapped, stopping(run.store, run.run_id):
             text = run_sync(_complete_text(wrapped, prompt))

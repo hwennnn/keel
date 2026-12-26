@@ -330,7 +330,11 @@ class PermissionDenied(KeelError):
 
 
 class RetryRefused(KeelError, RuntimeError):
-    """The run cannot be retried from that step. Nothing was changed."""
+    """The run cannot be retried from that step. Nothing was changed.
+    ``only`` lists the later calls of a wrapped loop when a retry that names them too is accepted.
+    """
+
+    only: tuple[str, ...] = ()
 
 
 class RunPruned(KeelError, ValueError):

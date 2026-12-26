@@ -136,10 +136,20 @@ records that the decision was made before the steps ahead of it ran again. One t
 retry names that was denied, timed out or never decided is asked. A tool step that runs
 again asks for its approval again (`Tool(approval=)`): the earlier decision was for
 what the tool ran with then. A kept step is not rerun even when it used the output of a rerun
-one, so name every step whose output must change. In a wrapped run `only` names the tool
-calls to run again besides `step`. A step that stopped the run with a
+one, so name every step whose output must change. A step that stopped the run with a
 stored decision (a denied approval, a refused tool step, a wait that timed out) keeps that
 decision unless it is rerun, so `only` must name it.
+
+In a wrapped loop (`wrap_openai`, `wrap_messages`, `wrap`, an agent SDK adapter)
+`step` is a model turn or a `durable_tool` call. It is made again as a new call, and what
+the first one cost still counts toward every cap. The other calls keep their results, but a
+new reply replaces what every later call was made from. So a model turn that has later calls
+is refused until `only` names them all: their turns are then sent and paid again, and their
+tools run again and ask for their approval again. A tool call counts as made when it left any
+trace, also when its process was killed, and when a stored reply asked for it: it may have
+acted. One call cannot be named, as nothing says it was made: one that stored nothing and
+that no stored reply asks for, such as a `retry=True` tool the loop chose itself and that
+raised.
 
 The `operator_action` event this appends keeps why the run had stopped, as `was`:
 `{status, step, error, message, at}`. The rows that said so are dropped here, so the event
@@ -148,6 +158,10 @@ is where the report, the dashboard and `keel runs report` read the earlier failu
 Raises `RetryRefused` when the run is not stopped, has no such step, `only` leaves
 out the step whose denial or timeout stopped it, or `only` names an approval step that
 stands approved while keeping every finished step after it: a no could then stop nothing.
+Also when a call of a wrapped run is still in flight, when calls came after a model turn and
+`only` does not name them (the error's `only` does), and when a model call to make again
+was charged in a second database (`Policy.ledger`), where a retry cannot free it, or is
+a turn of a wrapped loop that shares its run id with a `run()`.
 
 ### `RetryMark`
 

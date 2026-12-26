@@ -194,6 +194,11 @@ def estimate_key(step_key: str | None, row_id: int) -> str:
     return (step_key or f"loose:{row_id}") + ESTIMATE_TAIL
 
 
+# How the ``owner_token`` starts of a call that is no turn of its run: a ``live_complete``, or a
+# call the client of a turn makes. ``max_turns`` leaves these out, also after a restart.
+INSIDE = "inside:"
+
+
 def late_key(step_key: str) -> str:
     """The key of a late bill for a call that ran after another worker took ``step_key``'s row.
 
@@ -653,7 +658,8 @@ class SpendLedger(OwnsConnection):
                 if guard is not None and cursor.rowcount != 1:
                     guard.refuse()
                 row_id = _new_id(cursor)
-                _remember_hold(self.path, run_id, owner_token, 0)
+                if step_key is not None or lease_seconds:
+                    _remember_hold(self.path, run_id, owner_token, 0)
                 self._drop_stop(old_stop)
             if old_stop is not None:
                 old_stop.gone = True
@@ -662,7 +668,7 @@ class SpendLedger(OwnsConnection):
             if not settled:
                 self._fences[row_id] = 0
                 self._caps[row_id] = account_cap, spend_cap, provider_cap
-        loose = not settled and step_key is None and owner_token is None and not lease_seconds
+        loose = not settled and step_key is None and not lease_seconds
         if loose and keep_alive is not None:
             # No lease: this process marks it live while its call does.
             self.keep_loose(row_id, keep_alive)
@@ -1147,6 +1153,16 @@ class SpendLedger(OwnsConnection):
             model=row["model"],
         )
         return True
+
+    def calls_inside(self, run_id: str) -> list[tuple[int, str | None]]:
+        """The id and the step of each call of the run that is no turn (``INSIDE``)."""
+
+        with self._lock:
+            found = self._conn.execute(
+                "SELECT id, step_key FROM spend WHERE run_id = ? AND owner_token LIKE ?",
+                (run_id, INSIDE + "%"),
+            ).fetchall()
+        return [(int(row["id"]), row["step_key"]) for row in found]
 
     def _step_reserved(self, run_id: str, step_key: str) -> bool:
         row = self._conn.execute(
@@ -1777,9 +1793,9 @@ class SpendLedger(OwnsConnection):
         marks = ", ".join("?" for _ in holds)
         match = (
             "status = 'reserved' AND lease_expires_at IS NULL AND step_key IS NULL "
-            f"AND owner_token IS NULL AND id IN ({marks})"
+            f"AND (owner_token IS NULL OR owner_token = ?) AND id IN ({marks})"
         )
-        ids = [row_id for row_id, _token in holds]
+        ids: list[object] = [INSIDE, *(row_id for row_id, _token in holds)]
 
         @rerun
         def renew(conn: SqliteConnection | PgConnection) -> set[tuple[int, str]]:

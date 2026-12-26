@@ -61,7 +61,7 @@ On Temporal, a parked workflow also replays its history. `tests/temporal/test_te
 
 ## Python and dependencies
 
-Keel is tested on Python 3.11, 3.12, 3.13 and 3.14. The tests run on macOS and Linux; Windows is not tested yet. Postgres 16 is the only Postgres version tested.
+Keel is tested on Python 3.11, 3.12, 3.13 and 3.14. Free-threaded Python is not tested, and neither is `-X thread_inherit_context=1`: a pool worker can then charge a job to another block. The tests run on macOS and Linux; Windows is not tested yet. Postgres 16 is the only Postgres version tested.
 
 | Installed by | Versions |
 | --- | --- |
