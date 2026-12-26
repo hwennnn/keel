@@ -249,7 +249,7 @@ See [Permissions](/docs/add-keel/permissions).
 
 ### `StepMismatch: run <run> step <step>: an earlier start asked several prompts here at once`
 
-**Cause.** An earlier start asked several prompts at the same time, for example with `asyncio.gather`, and stopped before every reply was stored. This start asked a prompt that the run does not know, while a stored reply still waits for its own prompt. It may be that same prompt with another text, whose tools would act a second time. Nothing was sent.
+**Cause.** An earlier start asked several prompts at the same time, for example with `asyncio.gather`, and stopped before every reply was stored. This start asked a prompt that the run does not know, while the stored reply to one of them still waits for its own prompt. It may be that same prompt with another text, whose tools would act a second time. Nothing was sent.
 
 **Fix.** It depends on the prompt:
 

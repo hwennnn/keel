@@ -164,8 +164,8 @@ def test_a_store_of_an_older_version_goes_on_where_the_prompts_can_be_told_apart
         raise case.ends("ann")["ann"]
     assert len(case.world.asked) == sent
     assert case.start("bob", "ann", at_once=False) == _BOTH
-    # Now the run knows the other one too, and their order is free.
-    assert len(case.notes()) == 1
+    # Now the run knows both, and their order is free.
+    assert len(case.notes()) == 2
     asked = len(case.world.asked)
     assert case.start("ann", "bob", at_once=False) == _BOTH
     assert len(case.world.asked) == asked
@@ -203,7 +203,7 @@ def test_a_prompt_that_only_failed_leaves_no_reply_that_waits(backend: str, tmp_
     store, run_id = store_case(tmp_path, backend, "failed")
     note_failed_try(db := Store(store), f"{run_id}:turn-0~abc", RuntimeError("no"))
     with db:
-        assert beside(db, run_id, "turn-0~") == (frozenset(), {}, {})
+        assert beside(db, run_id, "turn-0~") == (frozenset(), {})
 
 
 def _fresh(sdk: str, backend: str, tmp_path: Path) -> Case:

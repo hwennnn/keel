@@ -377,15 +377,42 @@ def stored_for(store: Store, keys: Sequence[str]) -> dict[str, StoredFor]:
 ASKED_SUFFIX = ":asked"
 
 
+class Asked(NamedTuple):
+    """How a prompt that is written down was asked."""
+
+    # It has the position itself: its turn is the one with no mark.
+    first: bool = False
+    # The turn whose own client asked it. Once that turn is stored, a replay of it asks nothing.
+    inside: str | None = None
+    # No prompt was out beside it, only the turn it was asked in.
+    alone: bool = False
+
+
 class Beside(NamedTuple):
     """What earlier starts left at one position, beside its first turn: the names of the turns
-    with a stored reply, and the prompts known to have been asked there at once, by the name
-    their own turn has, with whether each is the position's first. ``inside`` names the turn whose
-    client asked one: once that turn is stored, a replay of it asks for nothing."""
+    with a stored reply, and the prompts that are written down, by the name of their own turn."""
 
     stored: frozenset[str]
-    asked: dict[str, bool]
-    inside: dict[str, str]
+    asked: dict[str, Asked]
+
+    def waiting(self, first: str | None) -> set[str]:
+        """The stored replies that may belong to a prompt this start asks with another text.
+        ``first`` is the position, when its own reply is stored.
+
+        A reply beside a first one that is missing is one, and so is every reply of prompts
+        that were out at once. A prompt asked with no other one out is not written down: another
+        text there is a new turn. Nor is the reply to a prompt that a stored turn's client asked.
+        """
+
+        have = {*self.stored, first} if first else set(self.stored)
+        may = have if first is None else {*self.asked, first} if self.overlaps() else set[str]()
+        inside = {name: was.inside for name, was in self.asked.items()}
+        return {name for name in have & may if inside.get(name) not in have}
+
+    def overlaps(self) -> bool:
+        """Whether prompts were out here at once."""
+
+        return any(not (was.first or was.alone) for was in self.asked.values())
 
 
 def beside(store: Store, run_id: str, mark: str) -> Beside:
@@ -397,40 +424,37 @@ def beside(store: Store, run_id: str, mark: str) -> Beside:
         f"AS result FROM idempotency WHERE {KEY_STARTS}",
         prefix_range(head + mark),
     )
-    stored, asked, inside = set[str](), dict[str, bool](), dict[str, str]()
+    stored, asked = set[str](), dict[str, Asked]()
     for row in rows:
         name = str(row["key"])[len(head) :]
         if name.endswith(ASKED_SUFFIX):
-            said, name = _json_object(row["result"]), name.removesuffix(ASKED_SUFFIX)
-            asked[name] = said.get("first") is True
-            if around := said.get("inside"):
-                inside[name] = str(around)
+            was = _json_object(row["result"])
+            inside = was.get("inside")
+            asked[name.removesuffix(ASKED_SUFFIX)] = Asked(
+                was.get("first") is True,
+                inside if isinstance(inside, str) else None,
+                was.get("alone") is True,
+            )
         elif ":" not in name[len(mark) :] and row["status"] == "completed":
             stored.add(name)
-    return Beside(frozenset(stored), asked, inside)
+    return Beside(frozenset(stored), asked)
 
 
 @rerun
-def note_asked(
-    store: Store, run_id: str, asked: Mapping[str, bool], *, inside: Mapping[str, str]
-) -> None:
+def note_asked(store: Store, run_id: str, asked: Mapping[str, Asked]) -> None:
     """Keep that the prompts ``asked`` go out at one position at the same time, before the later
-    one does, and which of them a turn's own client asks. One row for each, so that two workers
-    cannot lose each other's."""
+    one does. One row for each, so that two workers cannot lose each other's."""
 
     with store.transaction() as conn:
         now = store.clock().isoformat()
-        for name, first in asked.items():
-            body: dict[str, object] = {"kind": "model_asked", "first": first}
-            if name in inside:
-                body["inside"] = inside[name]
+        for name, was in asked.items():
             conn.execute(
                 "INSERT INTO idempotency(key, token, status, result, lease_expires_at) "
                 "VALUES (?, ?, 'completed', ?, ?) ON CONFLICT(key) DO NOTHING",
                 (
                     f"{run_id}:{name}{ASKED_SUFFIX}",
                     "keel",
-                    json.dumps(body),
+                    json.dumps({"kind": "model_asked", **was._asdict()}),
                     now,
                 ),
             )

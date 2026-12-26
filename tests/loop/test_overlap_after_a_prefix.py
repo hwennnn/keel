@@ -78,6 +78,10 @@ class Loop:
             call_id=lambda: called["id"],
         )
         self.called = called
+        # The client of X asks Y through the same wrapper before it sends X.
+        self.provider.before["X"] = lambda: self.client.chat.completions.create(
+            model="gpt-5.4-mini", messages=[{"role": "user", "content": "Y"}], tools=_TOOLS
+        )
 
     async def ask(self, prompt: str) -> Any:
         """What the prompt's one write returned, or the type of the error."""
@@ -207,10 +211,11 @@ def test_three_that_overlap_after_a_prefix_are_told_apart(stopped: Any) -> None:
 def test_prompts_that_overlap_in_a_later_start_are_told_apart_too(
     stopped: Any, tmp_path: Path
 ) -> None:
-    """A and Z are stored by one start, and B and C overlap in the next."""
+    """A and Z are asked one at a time by one start, and B and C overlap in the next, which has not
+    asked Z yet. Z was never out beside another prompt, so its reply holds up nothing."""
 
     store, writes = stopped("AZ", "", "")
-    assert _notes(store) == 0
+    again = tmp_path / "again.sqlite"
 
     async def start() -> None:
         loop = Loop(store, writes)
@@ -218,9 +223,6 @@ def test_prompts_that_overlap_in_a_later_start_are_told_apart_too(
         loop.provider.held["B"] = asyncio.Event()
         out = asyncio.create_task(loop.ask("B"))
         await loop.provider.has("B")
-        # The reply to Z waits for its own prompt, and C may be that prompt with another text.
-        assert await loop.ask("C") is StepMismatch
-        assert await loop.ask("Z") == "wrote Z"
         assert await loop.ask("C") == "wrote C"
         with Store(str(store), policy=None) as db:
             db.fetchall("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -229,13 +231,11 @@ def test_prompts_that_overlap_in_a_later_start_are_told_apart_too(
         await out
         loop.client.close()
 
-    again = tmp_path / "again.sqlite"
     asyncio.run(start())
-    assert _counts(writes) == {**_ONCE, "Z": 1}
     writes.remove("B")  # it was written after the copy
     expire_leases(str(again), _RUN)
-    ended, asked = _starts(again, writes, "A", "C changed", "Z", "C changed", "B")
-    assert ended == ["wrote A", StepMismatch, "wrote Z", StepMismatch, "wrote B"]
+    ended, asked = _starts(again, writes, "A", "C changed", "Z", "C changed", "B", "C")
+    assert ended == ["wrote A", StepMismatch, "wrote Z", StepMismatch, "wrote B", "wrote C"]
     assert asked == ["B"]
     assert _counts(writes) == {**_ONCE, "Z": 1}
 
@@ -297,26 +297,115 @@ def test_a_prompt_that_ended_is_no_longer_out(stopped: Any) -> None:
 
 
 @pytest.mark.parametrize("prefix", ["", "A"])
-def test_a_prompt_that_a_turns_own_client_asks_does_not_wait_for_ever(
+def test_a_helper_of_a_stored_turn_leaves_a_run_one_at_a_time(stopped: Any, prefix: str) -> None:
+    """The client of X asks Y through the same wrapper. Once X is stored a restart replays it and
+    never asks Y, so the reply to Y holds up nothing, and Z is a turn like any other."""
+
+    store, writes = stopped(prefix + "X", "", "")
+    # Only beside a first prompt that is still out does Y have to be known.
+    assert _notes(store) == (0 if prefix else 2)
+    turns = [*prefix, "X"]
+    once = dict.fromkeys(turns, 1)
+    for prompt in ("Z", "Z changed"):
+        for sent in ([prompt], []):
+            ended, asked = _starts(store, writes, *turns, prompt)
+            assert (ended[-1], asked) == (f"wrote {prompt}", sent)
+        once[prompt] = 1
+        assert _counts(writes) == once
+    assert _notes(store) == (0 if prefix else 2)
+
+
+def test_a_helpers_reply_is_held_until_its_turn_is_stored(tmp_path: Path) -> None:
+    """X is killed after its client got Y. X goes on and Y replays, and neither comes twice."""
+
+    store, writes = tmp_path / "live.sqlite", list[str]()
+
+    async def start() -> None:
+        loop = Loop(store, writes)
+        loop.provider.held["X"] = asyncio.Event()
+        out = asyncio.create_task(loop.ask("X"))
+        await loop.provider.has("X")
+        out.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await out
+        loop.client.close()
+
+    asyncio.run(start())
+    expire_leases(str(store), _RUN)
+    assert _starts(store, writes, "X changed") == ([StepMismatch], [])
+    assert _starts(store, writes, "X", "Z") == (["wrote X", "wrote Z"], ["X", "Z"])
+
+
+@pytest.mark.parametrize("prompts", ["AXBCZ", "AXCBZ", "XABCZ", "CBAXZ"])
+@pytest.mark.parametrize("prefix", ["AX", "XA"])
+def test_a_helper_before_an_overlap_does_not_hold_up_a_new_prompt(
+    stopped: Any, prefix: str, prompts: str
+) -> None:
+    """A and X finished, and the client of X asked Y. Then C wrote while B was out."""
+
+    if prefix[0] == "X" and prompts[0] == "A":
+        prompts = prompts.replace("AX", "XA")
+    store, writes = stopped(prefix, "B", "C")
+    wrote = [f"wrote {prompt}" for prompt in prompts]
+    for sent in (["B", "Z"], []):
+        assert _starts(store, writes, *prompts) == (wrote, [one for one in prompts if one in sent])
+        assert _counts(writes) == dict.fromkeys("AXBCZ", 1)
+
+
+@pytest.mark.parametrize("prompts", [["A", "X", "B", "C2"], ["A", "X", "C2", "B"]])
+def test_a_changed_prompt_is_refused_after_a_helper_and_an_overlap(
+    stopped: Any, prompts: list[str]
+) -> None:
+    store, writes = stopped("AX", "B", "C")
+    for _ in range(2):
+        ended, asked = _starts(store, writes, *prompts)
+        assert ended[prompts.index("C2")] is StepMismatch and "C2" not in asked
+    assert _counts(writes) == dict.fromkeys("AXBC", 1)
+
+
+def test_a_helper_asked_during_an_overlap_holds_up_nothing_once_its_turn_is_stored(
+    stopped: Any,
+) -> None:
+    """X goes out while B is, and its client asks Y."""
+
+    store, writes = stopped("A", "B", "XC")
+    assert _notes(store) == 5
+    ended, asked = _starts(store, writes, "A", "X", "C2", "C", "Z", "B")
+    assert ended == ["wrote A", "wrote X", StepMismatch, "wrote C", "wrote Z", "wrote B"]
+    assert asked == ["Z", "B"]
+    assert _counts(writes) == dict.fromkeys("AXBCZ", 1)
+
+
+def test_a_changed_first_prompt_is_refused_after_its_helper(stopped: Any) -> None:
+    store, writes = stopped("X", "", "")
+    for _ in range(2):
+        assert _starts(store, writes, "X changed") == ([StepMismatch], [])
+    assert _counts(writes) == {"X": 1}
+
+
+@pytest.mark.parametrize("prefix", ["", "A"])
+def test_a_helper_that_is_out_when_another_prompt_goes_belongs_to_its_turn(
     tmp_path: Path, prefix: str
 ) -> None:
-    """The client of X asks Y through the same wrapper. Once X is stored a restart replays it and
-    never asks Y, so the reply to Y must not hold up the prompts that come after."""
+    """The client of X waits for Y when B goes out."""
 
     store, writes = tmp_path / "runs.sqlite", list[str]()
 
-    async def start(*prompts: str) -> tuple[list[Any], list[str]]:
+    async def start() -> None:
         loop = Loop(store, writes)
-        loop.provider.before["X"] = lambda: loop.client.chat.completions.create(
-            model="gpt-5.4-mini", messages=[{"role": "user", "content": "Y"}], tools=_TOOLS
-        )
-        ended = [await loop.ask(prompt) for prompt in prompts]
+        for prompt in prefix:
+            await loop.ask(prompt)
+        held = loop.provider.held["Y"] = asyncio.Event()
+        out = asyncio.create_task(loop.ask("X"))
+        await loop.provider.has("Y")
+        assert await loop.ask("B") == "wrote B"
+        held.set()
+        assert await out == "wrote X"
         loop.client.close()
-        return ended, loop.provider.asked
 
-    assert asyncio.run(start(*prefix, "X"))[1] == [*prefix, "Y", "X"]
-    # X waits for Y, so past the first prompt this is a loop that asks one at a time.
-    assert _notes(store) == (0 if prefix else 2)
-    ended, asked = asyncio.run(start(*prefix, "X", "Z"))
-    assert (ended[-1], asked) == ("wrote Z", ["Z"])
-    assert _counts(writes) == dict.fromkeys([*prefix, "X", "Z"], 1)
+    asyncio.run(start())
+    prompts = [*prefix, "X", "B", "Z"]
+    for sent in (["Z"], []):
+        assert _starts(store, writes, *prompts) == ([f"wrote {one}" for one in prompts], sent)
+    assert _starts(store, writes, *prefix, "X", "B changed")[0][-1] is StepMismatch
+    assert _counts(writes) == dict.fromkeys(prompts, 1)

@@ -120,6 +120,7 @@ from keel.telemetry import hooks as telemetry
 from keel.wrappers.sends import charged, entering, last_try_unsent, stop_watching, watch
 from keel.wrappers.store_layers import (
     LEASE_SECONDS,
+    Asked,
     Beside,
     CheckpointLayer,
     StoredFor,
@@ -1356,8 +1357,8 @@ class WrappedModel:
         self._beside: dict[str, Beside] = {}
         self._met: dict[str, set[str]] = {}
         # Position -> the prompts this start has out there now: the name of each one's own turn,
-        # and the name it is stored under.
-        self._out: dict[str, dict[object, tuple[str, str]]] = {}
+        # the name it is stored under, and the turn whose client asked it, if one did.
+        self._out: dict[str, dict[object, tuple[str, str, str | None]]] = {}
         # Whether this start has said that a stored reply went to another kind of request.
         self._kind_said = False
         self._places = threading.Lock()
@@ -1432,10 +1433,10 @@ class WrappedModel:
 
         Before a request goes out at a position where another one is out, or where the first
         reply is not stored yet, they are all written down with the position's first one
-        (``note_asked``), so a restart after a kill knows them apart by what they ask. While a
-        reply that an earlier start stored there has not been asked for, a request that is not
-        written down raises ``StepMismatch``: it may be that reply's own request with another
-        text, and its tools would act a second time. Only for a wrapper
+        (``note_asked``), so a restart after a kill knows them apart by what they ask. While the
+        reply to one of them has not been asked for, a request that is not written down raises
+        ``StepMismatch``: it may be that reply's own request with another text, and its tools
+        would act a second time (``Beside.waiting``). Only for a wrapper
         ``wrap`` made from a store path, and a request with a step and a hash.
         """
 
@@ -1487,35 +1488,45 @@ class WrappedModel:
                 if first is not None:
                     self._claim(step, digest)
                 return self._replays(self._at(request, name), found[name])
-        left = self._left_beside(db, step)
-        for name in (own, *older):
-            if name in left.asked:
-                # Asked before the kill. The first one there goes on where it was.
-                return self._at(request, step if left.asked[name] and first is None else name)
-        within = self._within()
+        left, within = self._left_beside(db, step), self._within()
+        asker = next((name for name in within if name.partition(_OWN_TURN)[0] == step), None)
+        known = next((name for name in (own, *older) if name in left.asked), None)
         with self._places:
-            # The same prompt asked again is no other one, and a turn whose client asks this waits
-            # for it.
             out = self._out.setdefault(step, {})
-            others = [was for was, at in out.values() if was != own and at not in within]
-            waiting = set(left.stored) if first is None else {*left.stored, step}
-            waiting = {name for name in waiting if left.inside.get(name) not in waiting}
-            if (left.asked or others or first is None) and waiting - self._met.get(step, set()):
-                raise _unknown_beside(self.run_id, step)
-            claimed = self._claimed.setdefault(step, digest)
-            if first is not None and claimed == digest and not left.asked:
-                # The first request here is held to what is stored.
-                return request
-            takes = first is None and claimed == digest and not left.asked
-            name = step if takes else own
-            out[turn] = own, name
-        if left.asked or others or (first is None and (not takes or left.stored)):
-            new = {**dict.fromkeys(others, False), own: takes}
-            lead = claimed if first is None else first.request_hash
-            if lead and not left.asked:
-                new[f"{step}{_OWN_TURN}{lead[:12]}"] = True
-            asker = next((x for x in within if x.partition(_OWN_TURN)[0] == step), None)
-            note_asked(db, self.run_id, new, inside={own: asker} if asker else {})
+            if known is not None:
+                # Asked before the kill. The first one there goes on where it was.
+                name = step if left.asked[known].first and first is None else known
+                out[turn] = known, name, asker
+                new = dict[str, Asked]()
+            else:
+                waiting = left.waiting(step if first is not None else None)
+                if waiting - self._met.get(step, set()):
+                    raise _unknown_beside(self.run_id, step)
+                claimed, overlaps = self._claimed.setdefault(step, digest), left.overlaps()
+                if first is not None and claimed == digest and not overlaps:
+                    # The first request here is held to what is stored.
+                    return request
+                takes = first is None and claimed == digest and not left.asked
+                name = step if takes else own
+                # The same prompt asked again is no other one, and a turn whose client asks this
+                # waits for it.
+                new = {
+                    was: Asked(inside=by)
+                    for was, at, by in out.values()
+                    if was != own and at not in within
+                }
+                out[turn] = own, name, asker
+                if overlaps or new or (first is None and (not takes or left.stored)):
+                    new[own] = Asked(takes, asker, alone=bool(asker) and not new)
+                    lead = claimed if first is None else first.request_hash
+                    if lead and not any(was.first for was in left.asked.values()):
+                        new[f"{step}{_OWN_TURN}{lead[:12]}"] = Asked(first=True)
+                    if first is None:
+                        # Stored beside a first one that is missing, so asked beside it.
+                        new = {**dict.fromkeys(left.stored, Asked()), **new}
+                    new = {was: how for was, how in new.items() if was not in left.asked}
+        if new:
+            note_asked(db, self.run_id, new)
             with self._places:
                 left.asked.update(new)
         return self._at(request, name)
