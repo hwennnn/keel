@@ -1,3 +1,5 @@
+<img src="https://raw.githubusercontent.com/hwennnn/keel/main/website/app/icon.svg" width="72" height="72" alt="">
+
 # Keel
 
 Keel is a Python library that puts guardrails on the AI agent you already have. It wraps the
