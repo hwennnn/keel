@@ -114,11 +114,14 @@ Call the provider through the spend cap.
 Inside a `run()` step, a model step or a tool's function, the call is reserved on that
 step's store against `Task.spend_cap` and settled at the provider's usage, not the flat
 `call_cost`. A tool's function that runs again makes its calls again, and each is charged.
-Outside a step it is reserved on `KEEL_LEDGER_PATH` (default `keel_spend.sqlite` in the
+So is each call in a step's `when=`, `until=` or `shows=`, in `approval_when=`, and in
+the `with` block of a wrapped loop and its tools, which holds it to the block's cap. A
+loop opened inside a tool, or one of those functions, pays for its own calls. A model step
+pays for every call made inside it, also in a loop or a tool.
+Outside a run it is reserved on `KEEL_LEDGER_PATH` (default `keel_spend.sqlite` in the
 working directory) under `KEEL_RUN_ID` or `live`. So is a call inside a `durable_tool`
-with `cost=` that a tool's function calls: the run is charged that tool's price, or what it
-notes with `note_tool_cost`. `keel.llm.step_bind` says which step a call on another
-thread charges.
+with `cost=`: the run is charged that tool's price, or what it notes with
+`note_tool_cost`. `keel.llm.step_bind` says which step a call on another thread charges.
 
 Raises:
     BudgetExceeded: Recorded usage is over `KEEL_SPEND_CAP`.

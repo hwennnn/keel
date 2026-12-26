@@ -138,6 +138,7 @@ from keel.runtime.tool_run import (
     ToolRun,
     check_caps_outside,
     open_block_of,
+    paying,
     run_scope,
     stopping,
     tool_run,
@@ -454,6 +455,16 @@ def calling(key: str, attempt: int) -> Iterator[None]:
         yield
     finally:
         _step.reset(token)
+
+
+@contextmanager
+def _charged(state: ToolRun, bill: Bill) -> Iterator[None]:
+    """Say whom a ``live_complete`` in the tool's function charges: the tool's price, else the
+    run the call is in."""
+
+    priced = not bill.hold
+    with charged_by_tool(priced), paying(state, priced=priced):
+        yield
 
 
 def note_tool_cost(cost_usd: float) -> None:
@@ -1755,7 +1766,7 @@ class _ToolBase:
 
         note = begin_note(state.run_id, self._name)
         try:
-            with calling(key, done + 1), charged_by_tool(not bill.hold):
+            with calling(key, done + 1), _charged(state, bill):
                 return call_held(
                     bill,
                     lambda: self._body(state, bill, args, kwargs),
@@ -1791,7 +1802,7 @@ class _ToolBase:
 
         note = begin_note(state.run_id, self._name)
         try:
-            with calling(key, done + 1), charged_by_tool(not bill.hold):
+            with calling(key, done + 1), _charged(state, bill):
                 return await call_held_async(
                     bill,
                     functools.partial(self._body_async, state, bill, args, kwargs),
@@ -1910,7 +1921,7 @@ class _SyncTool(_ToolBase):
 
         note = begin_note(state.run_id, self._name)
         try:
-            with calling(key, 1), charged_by_tool(not bill.hold):
+            with calling(key, 1), _charged(state, bill):
                 return call_held(
                     bill,
                     lambda: self._body(state, bill, args, kwargs),
@@ -2007,7 +2018,7 @@ class _AsyncTool(_ToolBase):
 
         note = begin_note(state.run_id, self._name)
         try:
-            with calling(key, 1), charged_by_tool(not bill.hold):
+            with calling(key, 1), _charged(state, bill):
                 return await call_held_async(
                     bill,
                     functools.partial(self._body_async, state, bill, args, kwargs),

@@ -46,7 +46,8 @@ class LiveStep:
     start's ``(owner, fence)`` for the run: the table that holds it is per thread and per task,
     so a call on a thread or event loop the step started finds it here. ``late_try`` is the
     try the step is in, so a late bill on such a thread is written with it too. ``tool`` is
-    True for a tool step.
+    True for a tool step and for a function beside a step, such as ``when=``. ``place`` is what
+    was open around such a step (``paying_place``): a loop opened inside it pays for its own calls.
     """
 
     store: str
@@ -64,6 +65,7 @@ class LiveStep:
     fence: tuple[str, int] | None = None
     late_try: "LateTry | None" = None
     tool: bool = False
+    place: tuple[object, object] = (None, None)
     used: bool = False
     asked: dict[str, int] = field(default_factory=dict)
     closed: bool = False
