@@ -15,7 +15,7 @@ python -m pip install keel-runtime
 
 **Is your Python new enough?** `python3 --version` must say 3.11 or newer. `No matching distribution found for keel-runtime` means that Python is too old, as the 3.9 that comes with Apple's command line tools is: install a newer one from [python.org](https://www.python.org/downloads/) and make the environment again with it, such as `python3.13 -m venv --clear .venv`. In the fish shell, activate it with `source .venv/bin/activate.fish`.
 
-Keel is beta (0.5.0): [Compatibility](/docs/reference/compatibility) says what a new version may change. The package on PyPI is `keel-runtime`; the import name and the command are `keel`. Keel does not install `anthropic` or `openai`: keep the one you use. Runs are stored in a SQLite file, so there is no server to start. The extras, such as `serve` for the dashboard, are in [Configuration](/docs/reference/configuration).
+Keel is beta (0.5.1): [Compatibility](/docs/reference/compatibility) says what a new version may change. The package on PyPI is `keel-runtime`; the import name and the command are `keel`. Keel does not install `anthropic` or `openai`: keep the one you use. Runs are stored in a SQLite file, so there is no server to start. The extras, such as `serve` for the dashboard, are in [Configuration](/docs/reference/configuration).
 
 </Step>
 <Step title="Run a loop under Keel">

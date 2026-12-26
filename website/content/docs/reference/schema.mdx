@@ -146,7 +146,7 @@ Index: `CREATE INDEX IF NOT EXISTS spend_reserved ON spend(id) WHERE status = 'r
 - `step_key`, `owner_token` and `lease_expires_at` are the lease on a step's call. A takeover adds one to `claims` and `fence` and writes a new owner. The `one_reserved_step` index allows one `reserved` row per `(run_id, step_key)`.
 - `late_billed` is 1 on a call that returned after its lease was lost. A model reply is kept in its step's checkpoint (`idempotency`), not here.
 - An unpriced `durable_tool` call holds its lease on a row under provider `hold` at a cost of 0; a priced one uses provider `tool`.
-- A `step_key` ending in `#late` is a call billed after another worker took the row. One ending in `#billed` is a provider's bill for a failed call, and one ending in `#est#billed` is Keel's estimate for a failed call that may have been billed (`keel runs void-charge` voids only these).
+- A `step_key` ending in `#late` is a call billed after another worker took the row. One ending in `#billed` is a provider's bill for a failed call, and one ending in `#est#billed` is Keel's estimate for a failed call that may have been billed, or the price of a killed `durable_tool` call that was retried (`keel runs void-charge` voids only these).
 
 ## `spend_total`
 

@@ -38,7 +38,7 @@ flowchart LR
   E --> F[Settle at the real cost]
 ```
 
-1. **Reserve.** Keel writes the call's estimated cost to the store: everything the request sends (messages, the system prompt, tool schemas, documents), plus the most output the call may write (its `max_tokens`).
+1. **Reserve.** Keel writes the call's estimated cost to the store: everything the request sends (messages, the system prompt, tool schemas, an output schema, documents), plus the most output the call may write (its `max_tokens`).
 2. **Call.** The model runs only if the estimate fits every cap.
 3. **Settle.** The reservation becomes a charge at what the reply really used.
 
