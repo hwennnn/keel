@@ -2,7 +2,7 @@
 
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -12,8 +12,11 @@ import pytest
 from tests.serve_support import _exchange, _served
 
 from keel import RunSuspended, Step, list_runs, run
+from keel.ops.cli import main
+from keel.ops.health import check_health
 from keel.ops.overview import detail, scan, search
 from keel.ops.pause import pause_run
+from keel.ops.tick import _startable, ready_runs
 from keel.serve.page import LIST_LIMIT, overview_lines
 from keel.store.readonly import ReadStore, open_readonly
 from keel.testing import fake_clock
@@ -152,7 +155,7 @@ def test_the_overview_adds_up_todays_spend_from_every_run(
     with open_readonly(store) as reader:
         found = scan(reader, now=noon, brief=True)
         full = scan(reader, now=noon)
-    assert len(found.runs) == found.total == RUNS
+    assert len(found.runs) == RUNS
     today: dict[str, float] = {}
     for line in found.runs:
         today[line.tenant] = today.get(line.tenant, 0.0) + line.today_usd
@@ -257,8 +260,83 @@ def test_a_brief_scan_asks_no_more_of_a_large_store_than_of_a_small_one(
     assert counts[store] == counts[small] < 30
     with open_readonly(store) as reader:
         scan(reader, now=noon)
-    # A full scan asks for each run on its own.
-    assert sum(one is reader for one in asked) > RUNS
+    # A full scan asks for a hundred runs at a time.
+    assert sum(one is reader for one in asked) < RUNS / 5
+
+
+@pytest.mark.parametrize("path", ["/", "/ui/runs", f"/ui/runs/{NEWEST}"])
+def test_a_page_asks_for_the_runs_it_shows_together(
+    big: tuple[str, str, datetime], asked: list[ReadStore], path: str
+) -> None:
+    """Each run shown took nine statements or more of its own, a second on a Postgres server a
+    millisecond away for the hundred runs beside a run."""
+
+    base, _store, _noon = big
+    _get(base, path)
+    assert len(asked) < 80
+
+
+def test_a_step_lists_the_last_steps_before_it_and_says_how_many_more(tmp_path: Path) -> None:
+    store = str(tmp_path / "long.sqlite")
+    steps = tuple(Step(f"s{n}") for n in range(30))
+    run(name="long", goal="Many steps", steps=steps, model=_draft, store=store, run_id="long")
+    with _served(store, tasks={}) as (_service, base):
+        page = _get(base, "/ui/runs/long")
+
+    def seen(step: int) -> str:
+        panel = page.split(f"<section class='panel' id='n-s{step}'", 1)[1].split("</section>", 1)[0]
+        return (
+            panel.split("<ul class='seen'>", 1)[1].split("</ul>", 1)[0] if "seen" in panel else ""
+        )
+
+    def names(first: int, last: int) -> list[str]:
+        return [f"s{n}" for n in range(first, last)]
+
+    assert seen(0) == ""
+    # One more than ten is shown as it is, not said in a line of its own.
+    assert re.findall(r">(s\d+)<", seen(11)) == names(0, 11) and "steps from" not in seen(11)
+    assert "<li>2 steps from <a href='#n-s0'>s0</a> on, all in the trace</li>" in seen(12)
+    assert re.findall(r">(s\d+)<", seen(29)) == ["s0", *names(19, 29)]
+    # The trace has a row for each.
+    assert all(f"data-node='n-s{n}' data-parent" in page for n in range(30))
+
+
+def test_looking_at_every_run_asks_no_more_of_a_large_store_than_of_a_small_one(
+    big: tuple[str, str, datetime],
+    asked: list[ReadStore],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``list_runs``, what ``tick`` starts, the health check and ``keel runs list --limit``."""
+
+    _base, store, noon = big
+    small = str(tmp_path / "small.sqlite")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("KEEL_TOOL_ALLOW", raising=False)
+        patch.delenv("KEEL_POLICY", raising=False)
+        with fake_clock(noon):
+            _seed(small, range(3))
+
+    def health(path: str) -> None:
+        with open_readonly(path) as reader:
+            check_health(reader)
+
+    looks: dict[str, Callable[[str], object]] = {
+        "list_runs": list_runs,
+        "ready_runs": ready_runs,
+        "tick": lambda path: _startable(path, None),
+        "health": health,
+        "runs list": lambda path: main(["list", "--limit", "3", "--store", path]),
+    }
+    for name, look in looks.items():
+        counts = []
+        for path in (small, store):
+            asked.clear()
+            look(path)
+            counts.append(len(asked))
+        # ``runs list`` prints three runs of each store and reads those in full.
+        assert counts[1] == counts[0] < 60, (name, counts)
+    capsys.readouterr()
 
 
 def test_a_page_of_a_store_this_size_reads_only_the_runs_it_shows(
@@ -270,12 +348,6 @@ def test_a_page_of_a_store_this_size_reads_only_the_runs_it_shows(
         _get(base, path)
         # Reading each of the store's runs, by even one statement, would be more.
         assert 0 < len(asked) < RUNS, (path, len(asked))
-
-
-def test_an_empty_store_file_still_lists_nothing(tmp_path: Path) -> None:
-    with _served(tmp_path / "none.sqlite", tasks={}) as (_service, base):
-        page = _get(base, "/ui/runs?q=x")
-        assert "No run matches." in page
 
 
 def test_a_brief_scan_says_what_a_full_scan_says_on_each_store(

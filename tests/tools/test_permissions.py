@@ -37,8 +37,8 @@ from keel.errors import BudgetExceeded, PolicyError
 from keel.ops.cli import main as runs_main
 from keel.runtime.drain import clear_drain
 from keel.runtime.keys import CONTROL_SUFFIXES
+from keel.runtime.queue import job_key
 from keel.serve.app import Service
-from keel.serve.queue import job_key
 from keel.spend.ledger import SpendLedger
 from keel.store.db import Store
 from keel.temporal.worker import Activities
@@ -126,8 +126,7 @@ def test_the_refusal_names_every_missing_grant_and_the_report_lists_each_step(
 
 def test_a_tenant_without_the_grant_is_refused_at_the_start(tmp_path: Path, backend: str) -> None:
     hire = _Hire(tmp_path, backend, "g3")
-    if backend == "sqlite":
-        empty_store(hire.store)  # With a policy, a run does not create its store.
+    empty_store(hire.store)  # With a policy, a run does not create its store.
     hire.allow = None
     hire.tenant = "globex"
     hire.policy = Policy(
@@ -724,18 +723,6 @@ def test_an_allowed_tool_runs_once_and_a_restart_skips_it(tmp_path: Path, backen
     assert second.replayed == ("touch", "after")
 
 
-def test_a_denial_stays_denied_after_the_allow_list_grows(tmp_path: Path) -> None:
-    store = str(tmp_path / "stay.sqlite")
-    calls: list = []
-    with pytest.raises(PermissionDenied):
-        _crm(store, calls, tool_allow=frozenset())
-    with pytest.raises(PermissionDenied, match="system 'crm' is not allowed"):
-        _crm(store, calls, tool_allow=frozenset({"crm"}))
-    assert calls == []
-    assert _spend_rows(store, "permit-1") == []
-    assert run_status(store, "permit-1").status == "denied"
-
-
 def test_permission_and_the_spend_cap_both_refuse_before_the_body(tmp_path: Path) -> None:
     store = str(tmp_path / "both.sqlite")
     calls: list = []
@@ -775,35 +762,12 @@ def test_policy_tools_are_the_allow_list(tmp_path: Path) -> None:
     assert calls == ["touch", "app"]
 
 
-def test_a_passed_policy_cannot_widen_the_env_list(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("KEEL_TOOL_ALLOW", "mail")
-    store = empty_store(tmp_path / "narrow.sqlite")
-    calls: list = []
-    policy = Policy(spend_cap=1, tools={"crm"})
-
-    with pytest.raises(PermissionDenied, match="system 'crm' is not allowed"):
-        _crm(store, calls, run_id="narrow-run", after=False, policy=policy)
-    app = App(
-        name="note",
-        goal="Touch",
-        steps=(Step("touch", tool="touch", system="crm"),),
-        spend_cap=1,
-        tools=(Tool("touch", lambda: calls.append("app") or "ok"),),
-        store=store,
-        policy=policy,
-    )
-    with pytest.raises(PermissionDenied, match="system 'crm' is not allowed"):
-        app.run("narrow-preview")
-    assert calls == []
-
-
 @pytest.mark.parametrize(
     ("env", "file", "policy", "allow", "runs"),
     [
         pytest.param(None, None, [], {"crm"}, False, id="empty-policy-list-not-widened-by-code"),
         pytest.param("mail", None, None, {"crm"}, False, id="env-list-not-widened-by-code"),
+        pytest.param("mail", None, ["crm"], None, False, id="policy-cannot-widen-the-env"),
         pytest.param("crm", None, None, None, True, id="env-list-allows"),
         pytest.param(None, ["mail"], ["crm"], None, False, id="policy-cannot-widen-the-file"),
         pytest.param("crm", None, ["crm"], None, True, id="policy-runs-when-env-allows"),
@@ -1037,8 +1001,8 @@ _PAIR_BUILDERS = frozenset(
     wrappers/middleware.py::_place
     wrappers/store_layers.py::checkpoint_key ops/actions.py::_retire_charge
     ops/actions.py::_step_seen ops/actions.py::send_back ops/actions.py::_mark_retry
-    ops/actions.py::_finished ops/actions.py::_redone_now
-    ops/actions.py::_refuse_charged_elsewhere
+    ops/actions.py::_finished ops/actions.py::_refuse_charged_elsewhere
+    ops/actions.py::_charged_at
     runtime/steps.py::_step runtime/steps.py::_forget_passes runtime/steps.py::_passes_stored
     runtime/steps.py::_reached runtime/steps.py::_reached_on
     runtime/permissions.py::_will_not_run runtime/task_steps.py::_key
@@ -1330,4 +1294,4 @@ def test_a_wrapped_run_refuses_a_tenant_id_run_refuses(tmp_path: Path, tenant: s
         wrap_messages(FakeMessages([]), store=store, spend_cap=1.0, run_id="r", tenant_id=tenant)
     with pytest.raises(ValueError, match="must not contain '\\|' or a control character"):
         durable_tool(lambda: "ok", system="crm", tenant_id=tenant)
-    assert list_runs(store) == [] if Path(store).exists() else True
+    assert not Path(store).exists()

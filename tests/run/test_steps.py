@@ -15,7 +15,14 @@ from tests.fake_systems import FakeAccounts, FakeChat, FakeHR
 from tests.left_by_0_1 import store_reply
 from tests.race import Worker
 from tests.serve_support import _bearer, _call, _post, _start
-from tests.support import asked_request, expire_spend, request_of, store_case, wait_until
+from tests.support import (
+    asked_request,
+    expire_spend,
+    request_of,
+    store_case,
+    wait_until,
+    without_hash,
+)
 
 from keel import (
     App,
@@ -733,7 +740,7 @@ def test_each_step_is_settled_at_its_own_models_price_and_named_in_the_report(
     assert result.outputs["classify"]["text"] == "billing 1"
     assert result.outputs["write"]["text"] == "Dear customer 1"
     assert [len(client.requests) for client in models.values()] == [1, 1]
-    charged = _settled(store, run_id)
+    charged = {without_hash(key): row for key, row in _settled(store, run_id).items()}
     assert charged == {
         f"{run_id}:classify:live:1": (CHEAP, pytest.approx(_price(CHEAP))),
         f"{run_id}:write:live:1": (STRONG, pytest.approx(_price(STRONG))),
@@ -1708,7 +1715,7 @@ def test_a_long_error_message_is_cut_in_the_mark_and_in_the_try(
     verify = Step("verify", tool="verify", system="hr", access="read", check=True)
     tools = (Tool("verify", lambda: reasons),)
     result = _tickets(store, f"{run_id}-reasons", verify, tools=tools, allow={"hr:read"})
-    assert result.status == "failed"
+    assert (result.status, result.reason) == ("failed", "verify failed: " + "; ".join(reasons))
     failed = _failed_mark(store, f"{run_id}-reasons")
     assert failed["message"] == ("verify failed: " + "; ".join(reasons))[:1000]
     assert failed["reasons"] == reasons

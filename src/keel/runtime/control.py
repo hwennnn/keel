@@ -24,6 +24,7 @@ from keel._clock import utcnow
 from keel._scope import local_table
 from keel.api import OperatorState, Stored
 from keel.errors import (
+    BudgetExceeded,
     Fenced,
     InputMismatch,
     RunCancelled,
@@ -49,6 +50,7 @@ from keel.runtime.keys import body as _row_body
 from keel.runtime.pause_marks import Pause, as_pause, pause_words, run_pause_key, tenant_pause_key
 from keel.runtime.task_steps import admit_steps
 from keel.spend.caps import TENANT_HEAD, cap_window, tenant_key
+from keel.spend.ledger import OldStop
 from keel.store.db import Store, open_store
 from keel.store.dialect import (
     KEY_STARTS,
@@ -186,7 +188,8 @@ def operator_status(
     2. ``{run}:retry_from`` is ``queued`` until the run starts again.
     3. A ``{run}:{step}:denied`` mark is ``denied``: a refused step or a denied approval.
        A refused ``durable_tool`` call (``{run}:tool:{name}:{n}:denied``) is rule 11.
-    4. A pending wait is ``waiting``.
+    4. A pending wait is ``waiting``. When every pending wait has its answer and a spend cap
+       stopped the start that came for it, rule 5 comes first.
     5. ``{run}:failed`` is ``failed``.
     6. A timed-out wait is ``failed``, unless the wait continues on timeout.
     7. ``{run}:done`` (a wrapped block returned) is ``done``.
@@ -255,7 +258,8 @@ class RunView:
     ``failed``. ``wait_name`` is the first pending wait, or ``""``, and ``wait_deadline`` is
     that wait's deadline, None when it has none. ``ready`` is True when a start now would
     move the run on, as ``RunStatus.ready`` says. ``leased`` is True while a
-    worker holds a live lease on the run: a step, a spend hold, or the open mark. ``paused``
+    worker holds a live lease on the run: a step, a spend hold, or the open mark. ``held``
+    leaves the open mark out: a start may take over a run that is only open. ``paused``
     says who paused the run or its tenant (``keel.ops.pause``), ``""`` when neither is.
     """
 
@@ -270,6 +274,7 @@ class RunView:
     leased: bool = False
     paused: str = ""
     held_by_pause: bool = False
+    held: bool = False
 
 
 def wait_due(
@@ -289,13 +294,22 @@ def wait_due(
     )
     if arrived:
         return True
-    deadline = wait.get("deadline")
+    return expired(wait.get("deadline"), now)
+
+
+def expired(deadline: object, now: datetime) -> bool:
     if not isinstance(deadline, str) or not deadline:
         return False
     due = datetime.fromisoformat(deadline)
     if due.tzinfo is None and now.tzinfo is not None:
         due = due.replace(tzinfo=now.tzinfo)
     return now >= due
+
+
+def _signal_of(run: str, key: str) -> str:
+    """The key of the signal or decision that answers the wait stored under ``key``."""
+
+    return f"{run}:signal:{key.removeprefix(f'{run}:wait:')}"
 
 
 def in_task_order(
@@ -507,10 +521,7 @@ def _view(run: str, rows: list[Row], now: datetime) -> RunView:
             failed = failed_view(_row_body(marks["failed"]["result"]))
         movable = status in ("queued", "interrupted") or (
             status == "waiting"
-            and any(
-                wait_due(body, signals.get(head + "signal:" + key[len(head) + 5 :]), now)
-                for key, body in pending
-            )
+            and any(wait_due(body, signals.get(_signal_of(run, key)), now) for key, body in pending)
         )
         # A paused run is never ready. ``held_by_pause``: a start would move it but for the pause.
         ready = movable and not paused
@@ -527,6 +538,7 @@ def _view(run: str, rows: list[Row], now: datetime) -> RunView:
             leased,
             paused,
             movable and bool(paused),
+            held,
         )
 
     if "cancel" in marks:
@@ -536,7 +548,19 @@ def _view(run: str, rows: list[Row], now: datetime) -> RunView:
     if denied_at:
         return view("denied", max((at for at in denied_at if at is not None), default=None))
     if pending:
-        return view("waiting")
+        mark = failed_view(_row_body(marks["failed"]["result"])) if "failed" in marks else None
+        opened = [as_utc(at) for _key, body, at in waits if body.get("status") == "pending"]
+        stopped = written("failed") if stopped_by_cap(mark) else None
+        # A mark older than a wait is from a start before it: Keel 0.4 and earlier left it there.
+        if (
+            stopped is None
+            or any(at is not None and at > stopped for at in opened)
+            or not all(
+                wait_due(body, signals.get(_signal_of(run, key)), now) for key, body in pending
+            )
+        ):
+            return view("waiting")
+        wait, wait_deadline = "", None  # Answered: nobody is waited for.
     if "failed" in marks:
         return view("failed", written("failed"), True)
     if timed_out:
@@ -584,11 +608,18 @@ def cancelled(store: Store, run_id: str) -> bool:
     return row is not None
 
 
-def ensure_running(store: Store, run_id: str) -> None:
-    """Raise ``RunCancelled`` before a new step when the run was cancelled."""
+def ensure_running(store: Store, run_id: str) -> OldStop | None:
+    """Raise ``RunCancelled`` before a new step when the run was cancelled. Return the cap stop
+    on the run's failed mark, read in the same statement, or None."""
 
-    if cancelled(store, check_run_id(run_id)):
-        raise RunCancelled(check_run_id(run_id))
+    run = check_run_id(run_id)
+    rows = store.fetchall(
+        "SELECT key, result, lease_expires_at FROM idempotency WHERE key IN (?, ?)",
+        (f"{run}:cancel", f"{run}:failed"),
+    )
+    if any(row["key"] == f"{run}:cancel" for row in rows):
+        raise RunCancelled(run)
+    return _as_cap_stop(rows[0]) if rows else None
 
 
 def stored_cap(store: StoreLike, run_id: str) -> float | None:
@@ -607,18 +638,34 @@ def stored_cap(store: StoreLike, run_id: str) -> float | None:
     run = run_id.strip()
     reader, owned = _borrow(store, who="stored_cap")
     try:
-        for key in (f"{run}:wrap_cap", f"{run}:spend_cap"):
-            cap = cap_mark(reader, key)
-            if cap is not None:
-                return cap
-        # Every run() start stores {run}:spend_cap, a run given no cap included, and that cap
-        # stands: a plain wrapper charging the same run holds only its own calls to its cap.
-        if _one(reader, _RESULT, (f"{run}:spend_cap",)) is None:
-            return cap_mark(reader, f"{run}:wrapped_cap")
-        return None
+        return stored_caps(reader, (run,))[run]
     finally:
         if owned:
             reader.close()
+
+
+def stored_caps(reader: Reader, runs: Sequence[str]) -> dict[str, float | None]:
+    """``stored_cap`` of each of ``runs``, from one statement."""
+
+    keys = [
+        key for run in runs for key in (f"{run}:wrap_cap", f"{run}:spend_cap", f"{run}:wrapped_cap")
+    ]
+    marks = ", ".join("?" for _ in keys)
+    sql = f"SELECT key, result FROM idempotency WHERE key IN ({marks})"
+    caps = {
+        str(row["key"]): _cap_amount(_row_body(row["result"]) or {})
+        for row in _many(reader, sql, tuple(keys))
+    }
+
+    def of(run: str) -> float | None:
+        for key in (f"{run}:wrap_cap", f"{run}:spend_cap"):
+            if caps.get(key) is not None:
+                return caps[key]
+        # Every run() start stores {run}:spend_cap, a run given no cap included, and that cap
+        # stands: a plain wrapper charging the same run holds only its own calls to its cap.
+        return None if f"{run}:spend_cap" in caps else caps.get(f"{run}:wrapped_cap")
+
+    return {run: of(run) for run in runs}
 
 
 _RESULT = "SELECT result FROM idempotency WHERE key = ?"
@@ -636,9 +683,10 @@ def cap_mark(reader: Reader, key: str) -> float | None:
 
 # The cap marks, each ``{"kind": kind, "cap": amount}``: ``{run}:wrap_cap``, the cap a wrapped
 # block last opened with; ``{run}:spend_cap``, the cap a ``run()`` start passed (stored without a
-# ``cap`` when it passed none); ``{run}:wrapped_cap``, the smallest cap a plain ``wrap``
-# charging the run was checked against, so it only goes down; and ``{head}{tenant}``, the cap a
-# tenant's latest wrapped run was held to, which also keeps ``tenant`` and a window's ``per``.
+# ``cap`` when it passed none); ``{run}:wrapped_cap``, the smallest cap a plain ``wrap`` or a
+# ``durable_tool`` outside a block gave the run, with ``by``, the cap each of them gave; and
+# ``{head}{tenant}``, the cap a tenant's latest wrapped run was held to, which also keeps
+# ``tenant`` and a window's ``per``.
 WRAP_CAP = "wrap_cap"
 TENANT_CAP = "tenant_cap"
 TENANT_CAP_HEAD = "keel|cap|tenant|"
@@ -653,6 +701,7 @@ def record_cap(
     kind: str = WRAP_CAP,
     schema: str | None = None,
     policy: Policy | None = None,
+    by: str = "",
 ) -> None:
     """Store ``cap`` on the ``kind`` cap mark of ``owner``: a run id, or a tenant for
     ``TENANT_CAP``.
@@ -661,8 +710,10 @@ def record_cap(
     restart with a higher or lower ``spend_cap`` holds the run to that cap, as a ``run()``
     start does: model calls use the wrapper's cap, and priced tools read this row.
 
-    ``WRAPPED_CAP``: the cap a plain ``wrap`` reserves against, if smaller than the stored one.
-    Two wrappers with different caps store the same one whichever charges first.
+    ``WRAPPED_CAP``: the smallest cap given to the run (``_smallest_cap``). ``by`` names the
+    tool call that gives this one, and a later start of that call replaces its own cap only.
+    A plain ``wrap`` names nothing: two wrappers with different caps store the same one
+    whichever charges first.
 
     ``TENANT_CAP``: the cap a wrapped run of the tenant is held to, for the dashboard to show.
     The cap is set in the run's code (a ``Policy``) or the policy file, and a server started
@@ -683,16 +734,22 @@ def record_cap(
         db.transaction() as conn,
     ):
         # The transaction holds every other writer off, so the read and the write cannot race.
-        _put_cap(conn, key, kind, cap, db.clock().isoformat(), tenant=owner)
+        _put_cap(conn, key, kind, cap, db.clock().isoformat(), tenant=owner, by=by)
 
 
 def _put_cap(
-    conn: Conn, key: str, kind: str, cap: float | None, clock_iso: str, *, tenant: str = ""
+    conn: Conn,
+    key: str,
+    kind: str,
+    cap: float | None,
+    clock_iso: str,
+    *,
+    tenant: str = "",
+    by: str = "",
 ) -> None:
     """Write the cap mark at ``key`` in the caller's transaction, as ``record_cap`` says.
 
-    No row is made for a None cap; a stored one is replaced only when the new one differs,
-    and a ``WRAPPED_CAP`` only when it is lower.
+    No row is made for a None cap, and a stored one is replaced only when the new one differs.
     """
 
     amount = None if cap is None else float(cap)
@@ -702,18 +759,35 @@ def _put_cap(
         if cap is not None and cap_window(cap) != "lifetime":
             body["per"] = cap_window(cap)
     row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
+    stored = {} if row is None else _row_body(row["result"]) or {}
+    if kind == WRAPPED_CAP and amount is not None:
+        body.update(_smallest_cap(stored, amount, by))
     if row is None:
         if cap is not None:
             _insert(conn, key, body, clock_iso)
         return
-    stored = _row_body(row["result"]) or {}
     held = _cap_amount(stored)
     if kind == WRAPPED_CAP:
-        replace = held is None or (amount is not None and amount < held)
+        replace = amount is not None and stored != body
     else:
         replace = (held, stored.get("per")) != (amount, body.get("per"))
     if replace:
         conn.execute("UPDATE idempotency SET result = ? WHERE key = ?", (json.dumps(body), key))
+
+
+def _smallest_cap(stored: Mapping[str, Any], amount: float, by: str) -> dict[str, object]:
+    """The ``cap`` and ``by`` of a ``WRAPPED_CAP`` mark once ``by`` has given ``amount``.
+
+    The caps nobody is named for share the entry ``""``, which only goes down: a plain
+    ``wrap``'s, and the number of a mark without ``by``, which Keel 0.4.0 and earlier wrote.
+    """
+
+    held, given = _cap_amount(stored), stored.get("by")
+    caps: dict[str, float] = given if isinstance(given, dict) else {}
+    if not caps and held is not None:
+        caps = {"": held}
+    caps = {**caps, by: amount if by else min(amount, caps.get("", amount))}
+    return {"cap": min(caps.values()), "by": caps}
 
 
 def _cap_amount(body: Mapping[str, Any]) -> float | None:
@@ -911,8 +985,7 @@ def open_attempt(
                 {"kind": "spend_cap"},
                 db.clock().isoformat(),
             )
-        owner, fence = _bump_fence(conn, run, db.clock().isoformat())
-        owner = owner or uuid.uuid4().hex
+        owner, fence = _bump_fence(conn, run)
         if task is not None:
             _reopen_if_listed_step_left(db, conn, run)
         _write_lease(
@@ -920,7 +993,7 @@ def open_attempt(
             f"{run}:open",
             owner,
             {"kind": "open", "owner": owner, "fence": fence},
-            _expires(db, lease_seconds),
+            _expires(lease_seconds),
         )
         return owner, fence
 
@@ -987,12 +1060,9 @@ def _admit_task(conn: Conn, run: str, task: TaskView, now: datetime) -> None:
 def _refuse_pruned(conn: Conn, run: str) -> None:
     """Raise ``RunPruned`` when ``keel runs prune`` removed ``run``: its tombstone is kept."""
 
-    row = conn.execute(_TOMBSTONE, (pruned_key(run),)).fetchone()
+    row = conn.execute(_RESULT, (pruned_key(run),)).fetchone()
     if row is not None:
         raise RunPruned(f"run {run} was pruned{_pruned_on(_buried(row))}; use a new run id")
-
-
-_TOMBSTONE = "SELECT result FROM idempotency WHERE key = ?"
 
 
 def _buried(row: Row) -> datetime | None:
@@ -1013,7 +1083,7 @@ def _pruned_on(at: datetime | None) -> str:
 def pruned_at(reader: Reader, run: str) -> datetime | None:
     """When ``keel runs prune`` removed ``run``, in UTC; None for a run that was not pruned."""
 
-    row = _one(reader, _TOMBSTONE, (pruned_key(run),))
+    row = _one(reader, _RESULT, (pruned_key(run),))
     return _buried(row) if row is not None else None
 
 
@@ -1021,7 +1091,7 @@ def unknown_run(reader: Reader, run: str, but: str = "") -> UnknownRun:
     """The error for a run the store does not hold: that it was pruned and when, or that the
     store never held it. ``but`` is what was not done (``"no label was stored"``)."""
 
-    row = _one(reader, _TOMBSTONE, (pruned_key(run),))
+    row = _one(reader, _RESULT, (pruned_key(run),))
     also = f"; {but}" if but else ""
     if row is None:
         return UnknownRun(f"run {run} is not in this store{also}")
@@ -1298,7 +1368,8 @@ def mark_failed(
     keep_done: bool = False,
     cap: dict[str, Any] | None = None,
 ) -> None:
-    """Record why the run stopped, unless a pending wait or a cancel wins.
+    """Record why the run stopped, unless a pending wait or a cancel wins. A spend cap's refusal
+    is recorded beside a pending wait too, once that wait has its answer.
 
     Stores the error's type name, and for a ``run()`` step also ``step``, the error
     ``message`` and a failed check's ``reasons``. The caller redacts the credentials it knows
@@ -1336,6 +1407,17 @@ def mark_failed(
         )
 
 
+def write_cap_stop(conn: Conn, run: str, over: BudgetExceeded, now: str, message: str) -> None:
+    """Store a cap's refusal of a call outside a block, if the run waited, as for an approval.
+
+    Nothing else says why such a run stopped. The start that takes the answer drops the mark, and
+    so does the first paid call that fits the cap (``OldStop``).
+    """
+
+    if _wait_rows(ConnReader(conn), run):
+        write_failed(conn, run, type(over).__name__, now, message=message, cap=over._stop())
+
+
 def write_failed(
     conn: Conn,
     run: str,
@@ -1357,7 +1439,9 @@ def write_failed(
     reader = ConnReader(conn)
     if done_by_later_start(reader, run) or (keep_done and outcome_stands(reader, run)):
         return
-    if _pending_wait(conn, run) or _exists(conn, f"{run}:cancel"):
+    if _exists(conn, f"{run}:cancel"):
+        return
+    if _pending_wait(conn, run) and (cap is None or _unanswered(conn, run, now)):
         return
     body: dict[str, Any] = {"kind": "failed", "error_type": label[:80]}
     if step is not None:
@@ -1374,6 +1458,9 @@ def write_failed(
     kept_cap = _kept_cap(cap)
     if kept_cap is not None:
         body["cap"] = kept_cap
+        needs = _cap_needs(cap or {})
+        if needs:
+            body["needs"] = needs
     payload = json.dumps(body)
     key = f"{run}:failed"
     if step is None:
@@ -1398,6 +1485,49 @@ def write_failed(
 # The fields of a spend cap's refusal a failed mark keeps, and the words each may hold.
 _CAP_KINDS = ("account", "run", "tenant", "provider")
 _CAP_WINDOWS = ("lifetime", "day", "month")
+
+
+def _cap_needs(cap: Mapping[str, Any]) -> dict[str, Any]:
+    """What the refused call needs beside its amount, for ``cap_gate``. It is stored beside
+    ``cap``, where ``failed_view`` does not show it and an earlier version does not read it.
+
+    ``held`` is what the run's own calls held then, which a new start holds again. ``own`` says
+    that code inside a tool gave the cap, and that it is lower than the run's. ``apart`` says
+    that the spend is in a second database. ``keep_cap_stop`` adds ``inside``.
+    """
+
+    needs = {
+        "held": [[str(key), float(cost)] for key, cost in cap.get("held") or ()],
+        "own": bool(cap.get("own")),
+        "apart": bool(cap.get("apart")),
+    }
+    return {name: value for name, value in needs.items() if value}
+
+
+@rerun
+def keep_cap_stop(store: str, run_id: str) -> None:
+    """Note on the run's cap stop that ``tick`` met the cap again only inside a tool.
+
+    The caps ``tick`` reads before it calls that tool had room, so it would call it on every
+    tick. With ``inside`` stored it does not, until a start by hand gets past the cap or stores
+    another reason. The reason the run stopped stays as it is.
+    """
+
+    key = f"{check_run_id(run_id)}:failed"
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
+        body = _row_body(row["result"]) if row is not None else None
+        if body is not None:
+            body["needs"] = {**(body.get("needs") or {}), "inside": True}
+            conn.execute("UPDATE idempotency SET result = ? WHERE key = ?", (json.dumps(body), key))
+
+
+def cap_needs(reader: Reader, run: str) -> dict[str, Any]:
+    """``_cap_needs`` as the run's failed mark holds it; ``{}`` when it has none."""
+
+    row = reader.fetchone("SELECT result FROM idempotency WHERE key = ?", (f"{run}:failed",))
+    needs = (_row_body(row["result"]) or {}).get("needs") if row is not None else None
+    return needs if isinstance(needs, dict) else {}
 
 
 def _kept_cap(cap: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -1744,8 +1874,7 @@ def clear_queued(store: str, run_id: str) -> tuple[str, int]:
     with Store(store, policy=None) as db, db.transaction() as conn:
         conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run}:drain",))
         conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run}:draining",))
-        owner, fence = _bump_fence(conn, run, db.clock().isoformat())
-        return owner or uuid.uuid4().hex, fence
+        return _bump_fence(conn, run)
 
 
 @rerun
@@ -1766,7 +1895,7 @@ def mark_draining(
     mark.
     """
 
-    store = _require_path(store, who="mark_draining")
+    store = store_path(store, "mark_draining")
     run = check_run_id(run_id)
     with (
         open_store(store, policy=policy, schema=schema) as db,
@@ -1786,38 +1915,17 @@ def mark_draining(
             f"{run}:draining",
             owner,
             {"kind": "draining", "owner": owner, "fence": fence},
-            _expires(db, lease_seconds),
+            _expires(lease_seconds),
         )
-
-
-def renew_open(
-    store: str,
-    run_id: str,
-    *,
-    owner: str,
-    fence: int,
-    lease_seconds: float,
-    schema: str | None = None,
-    policy: Policy | None = None,
-) -> None:
-    """Extend this fence holder's existing open and draining marks when their leases are short.
-
-    A fresh lease is left alone so a poll does not rewrite the row.
-    """
-
-    store = _require_path(store, who="renew_open")
-    if float(lease_seconds) <= 0:
-        return
-    with open_store(store, policy=policy, schema=schema) as db:
-        renew_open_in(db, run_id, owner=owner, fence=fence, lease_seconds=lease_seconds)
 
 
 @rerun
 def renew_open_in(db: Store, run_id: str, *, owner: str, fence: int, lease_seconds: float) -> None:
-    """``renew_open`` on a store the caller has open, such as the run's own.
+    """Extend this fence holder's existing open and draining marks when their leases are short.
 
-    Opening a store checks its catalog, which waits for the catalog lock; a heartbeat that
-    renews a lease must not wait behind that.
+    A fresh lease is left alone so a poll does not rewrite the row. ``db`` is a store the caller
+    has open, such as the run's own: opening one checks its catalog, which waits for the catalog
+    lock, and a heartbeat that renews a lease must not wait behind that.
     """
 
     run = check_run_id(run_id)
@@ -1843,7 +1951,7 @@ def renew_open_in(db: Store, run_id: str, *, owner: str, fence: int, lease_secon
                 key,
                 owner,
                 {"kind": kind, "owner": owner, "fence": fence},
-                _expires(db, lease_seconds),
+                _expires(lease_seconds),
             )
 
 
@@ -1867,7 +1975,7 @@ def clear_open(
     runs out, as it would have with no second start, and ``tick`` continues it.
     """
 
-    store = _require_path(store, who="clear_open")
+    store = store_path(store, "clear_open")
     run = check_run_id(run_id)
     with (
         open_store(store, policy=policy, schema=schema) as db,
@@ -1885,13 +1993,16 @@ def clear_open(
 
 
 @rerun
-def open_block(store: str, run_id: str, lease_seconds: float, *, cap: float | None = None) -> str:
-    """Write ``{run}:open`` for a wrapped block that is starting, and return its owner token.
+def open_block(
+    store: str, run_id: str, lease_seconds: float, *, cap: float | None = None
+) -> tuple[str, OldStop | None]:
+    """Write ``{run}:open`` for a wrapped block that is starting; return its owner token and the
+    cap stop an earlier start left on the run, or None.
 
     The mark says a process is driving the run, until ``lease_seconds`` from now; the block
     renews it (``renew_block``) and expires it as it ends (``close_block``). A process that
     dies leaves it to run out, and the run then reads ``interrupted`` instead of ``running``.
-    A mark another block still holds is left alone and ``""`` is returned: that block's
+    A mark another block still holds is left alone and the token is ``""``: that block's
     process owns the run's status, and this one is about to find its step held.
 
     ``cap`` is the cap this opening passed (``record_cap`` with ``WRAP_CAP``). It is stored in
@@ -1904,6 +2015,7 @@ def open_block(store: str, run_id: str, lease_seconds: float, *, cap: float | No
     run = check_run_id(run_id)
     owner = uuid.uuid4().hex
     with Store(store, policy=None) as db, db.transaction() as conn:
+        stop = _cap_stop(conn, run)
         if cap is not None:
             _put_cap(conn, f"{run}:wrap_cap", WRAP_CAP, cap, db.clock().isoformat())
         key = f"{run}:open"
@@ -1913,7 +2025,7 @@ def open_block(store: str, run_id: str, lease_seconds: float, *, cap: float | No
         if row is not None:
             expires = as_utc(row["lease_expires_at"])
             if expires is not None and expires > _now():
-                return ""
+                return "", stop
         take_retry(conn, run)
         # A drain handed the run on, and this block is the start that takes it.
         conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run}:drain",))
@@ -1923,9 +2035,32 @@ def open_block(store: str, run_id: str, lease_seconds: float, *, cap: float | No
             key,
             owner,
             {"kind": "open", "owner": owner, "block": True},
-            _expires(db, lease_seconds),
+            _expires(lease_seconds),
         )
-    return owner
+    return owner, stop
+
+
+def _cap_stop(conn: Conn, run: str) -> OldStop | None:
+    """The run's failed mark when a spend cap's refusal is on it, else None."""
+
+    row = conn.execute(
+        "SELECT key, result, lease_expires_at FROM idempotency WHERE key = ?", (f"{run}:failed",)
+    ).fetchone()
+    return None if row is None else _as_cap_stop(row)
+
+
+def _as_cap_stop(row: Row) -> OldStop | None:
+    failed = failed_view(_row_body(row["result"]))
+    if failed is None or not stopped_by_cap(failed):
+        return None
+    refused = failed.get("cap") or {}
+    amount = None if refused.get("kind") == "provider" else refused.get("amount")
+    return OldStop(
+        str(row["key"]),
+        str(row["result"]),
+        str(row["lease_expires_at"]),
+        float(amount) if isinstance(amount, int | float) else None,
+    )
 
 
 def take_retry(conn: Conn, run: str) -> bool:
@@ -1965,7 +2100,7 @@ def renew_block(store: str, run_id: str, owner: str, lease_seconds: float) -> No
     with Store(store, policy=None) as db, db.transaction() as conn:
         conn.execute(
             "UPDATE idempotency SET lease_expires_at = ? WHERE key = ? AND token = ?",
-            (_expires(db, lease_seconds), f"{run}:open", owner),
+            (_expires(lease_seconds), f"{run}:open", owner),
         )
 
 
@@ -2006,7 +2141,7 @@ def mark_queued(
     the insert share one transaction, so a stale drainer writes nothing.
     """
 
-    store = _require_path(store, who="mark_queued")
+    store = store_path(store, "mark_queued")
     hook = _before_mark_queued
     if hook is not None:
         hook()
@@ -2050,8 +2185,7 @@ def _read_fence(conn: Conn, run: str) -> tuple[str | None, int]:
     return (str(owner) if owner else None), int(row["fence"] or 0)
 
 
-def _bump_fence(conn: Conn, run: str, clock_iso: str) -> tuple[str | None, int]:
-    del clock_iso
+def _bump_fence(conn: Conn, run: str) -> tuple[str, int]:
     _owner, fence = _read_fence(conn, run)
     owner = uuid.uuid4().hex
     fence = int(fence) + 1
@@ -2091,8 +2225,19 @@ def mark_done(store: str, run_id: str) -> None:
 
 
 def _pending_wait(conn: Conn, run: str) -> bool:
+    return any(payload.get("status") == "pending" for payload in _wait_rows(ConnReader(conn), run))
+
+
+def _unanswered(conn: Conn, run: str, now: str) -> bool:
+    """True while a pending wait has no answer and its deadline has not passed."""
+
+    rows = _status_rows(ConnReader(conn), run)
+    bodies = {str(row["key"]): _row_body(row["result"]) for row in rows if row["result"]}
     return any(
-        payload.get("status") == "pending" for payload, _at in _wait_rows(ConnReader(conn), run)
+        body.get("status") == "pending"
+        and not wait_due(body, bodies.get(_signal_of(run, key)), datetime.fromisoformat(now))
+        for key, body in bodies.items()
+        if body is not None and wait_name(run, key) is not None
     )
 
 
@@ -2146,20 +2291,20 @@ def refusal_stands(reader: Reader, run: str, seq: int, refusal: Mapping[str, Any
     return expires is None or expires <= _now()
 
 
-def _wait_rows(store: Reader, run: str) -> list[tuple[dict[str, Any], object]]:
-    """This run's ``(body, lease_expires_at)`` wait rows, by key."""
+def _wait_rows(store: Reader, run: str) -> list[dict[str, Any]]:
+    """The bodies of this run's wait rows, by key."""
 
     head = run + ":wait:"
     rows = _many(
         store,
-        f"SELECT key, result, lease_expires_at FROM idempotency WHERE {KEY_STARTS} ORDER BY key",
+        f"SELECT key, result FROM idempotency WHERE {KEY_STARTS} ORDER BY key",
         prefix_range(head),
     )
     found = []
     for row in rows:
         payload = _row_body(row["result"])
         if payload is not None and wait_name(run, str(row["key"])) is not None:
-            found.append((payload, row["lease_expires_at"]))
+            found.append(payload)
     return found
 
 
@@ -2191,11 +2336,10 @@ def _write_lease(conn: Conn, key: str, owner: str, payload: dict[str, Any], expi
     )
 
 
-def _expires(db: Store, lease_seconds: float) -> str:
+def _expires(lease_seconds: float) -> str:
     seconds = float(lease_seconds)
     if seconds < 0:
         seconds = 0.0
-    del db
     return (_now() + timedelta(seconds=seconds)).isoformat()
 
 
@@ -2220,12 +2364,6 @@ def _lease_is_short(raw: object, now: datetime, threshold: float) -> bool:
 def _holds_fence(conn: Conn, run: str, owner: str, fence: int) -> bool:
     current_owner, current_fence = _read_fence(conn, run)
     return current_owner == owner and current_fence == int(fence)
-
-
-def _require_path(store: object, *, who: str) -> str:
-    """Writers open their own connection, so a ``Store`` is refused."""
-
-    return store_path(store, who)
 
 
 class ConnReader:
@@ -2284,6 +2422,6 @@ def reads_done(
 
 
 def control_kwargs(app: _Settings) -> ControlKwargs:
-    """The store arguments every mark below takes, read off a run's settings."""
+    """The store arguments every mark in this module takes, read off a run's settings."""
 
     return {"schema": app.schema, "policy": app.policy}

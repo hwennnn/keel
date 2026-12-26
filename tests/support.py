@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -223,15 +224,8 @@ def reserve_hold(
     )
 
 
-def in_shard(tests: list[str], shard: str) -> list[int]:
-    """The places in ``tests`` that ``shard``, such as ``2/4``, runs. Each is in one shard.
+def without_hash(key: object) -> str:
+    """A live call's key ``{step}:live:{hash}:{n}`` as ``{step}:live:{n}``: the hash is of what
+    the call asked. Any other key as it is."""
 
-    A test's slow siblings (the parts of a kill sweep, the cases of a crash matrix) stand next
-    to each other, so the tests are dealt out like cards, the Postgres ones first.
-    """
-
-    number, count = (int(part) for part in shard.split("/"))
-    if not 1 <= number <= count:
-        raise ValueError(f"KEEL_TEST_SHARD is {shard!r}: the first number is 1 to the second.")
-    order = sorted(range(len(tests)), key=lambda place: "postgres" not in tests[place])
-    return sorted(order[number - 1 :: count])
+    return re.sub(r":live:[0-9a-f]{12}:", ":live:", str(key))

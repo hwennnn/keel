@@ -70,6 +70,7 @@ def killed(tmp_path_factory: pytest.TempPathFactory) -> Path:
     Store(store).close()
     in_a_commit(lambda: _start(store, folder / "sent"), store)
     assert (folder / "sent").read_text() == "sent\n"
+    time.sleep(1.1)  # The killed process's lease, once for every copy.
     return folder
 
 
@@ -146,7 +147,6 @@ def test_whatever_reads_first_reads_and_the_run_goes_on(
     assert sorted(entry.name for entry in Path(store).parent.iterdir()) == ["keel.sqlite", "sent"]
 
     assert [step["status"] for step in keel.run_report(store, "r")["steps"]][0] == "done"
-    time.sleep(1.1)
     sent = Path(store).parent / "sent"
     assert _start(store, sent).status == "done"
     assert sent.read_text() == "sent\n"

@@ -62,6 +62,10 @@ A wrapped or SDK run whose process was killed reads `running` until its lease ru
 
 **Fix.** Raise that cap or lower `call_cost`, then start the run again. See [Spend](/docs/add-keel/spend).
 
+**What runs again.** If the refused call was made inside a `durable_tool`, that tool runs again from its first line. The calls inside it that finished replay. If the tool sends or writes something itself, give it a `reconcile`: Keel asks it first. Or put that action in a `durable_tool` of its own. See [Make tools safe to retry](/docs/add-keel/retries#when-a-cap-stops-a-tool).
+
+**If the error says that the refusal is stored,** a higher cap does not help. Start a new run id. If it is safe to call the tools again, copy the `retry_from` call from the error: it names every tool that has to run again.
+
 ### `BudgetExceeded: account spend a day (UTC) <x> plus <y> exceeds the built-in account cap $10.00 per day`
 
 **Cause.** No account cap is given, so all the runs in the store together may be charged $10 per UTC day: model calls and priced tools alike. The call was not sent.
@@ -221,7 +225,7 @@ See [Permissions](/docs/add-keel/permissions).
 
 **Cause.** A tool call reached its approval with arguments other than the ones the approver saw. The call was not run. A changed default, or a changed earlier output that the tool reads, does not raise this: the approval is asked again instead.
 
-**Fix.** Keep the call's arguments the same from one start to the next, by reading them from a stored step, or start a new run. Catch the error as `StepMismatch`: the subclass is not exported from `keel`.
+**Fix.** Keep the call's arguments the same from one start to the next, by reading them from a stored step, or start a new run. A start with the arguments the approver saw goes on. If Keel 0.4.2 or earlier refused a call whose approval is asked inside the tool's function, it stored the refusal as the tool's result: that run cannot go on, so start a new one. Catch the error as `StepMismatch`: the subclass is not exported from `keel`.
 
 ### A run you retried waits on an approval it had
 
@@ -249,17 +253,29 @@ See [Permissions](/docs/add-keel/permissions).
 
 **Fix.** Wait until the run stops.
 
-### `RetryRefused: run <run> still has a call in flight, which would store its result after the retry`
+### `RetryRefused: run <run>: <n> model turns and <n> tool calls came after the reply this retry replaces`
 
-**Cause.** The run reads `failed` or `done`, but a call that another thread or process of it made has not ended.
+**Cause.** You retried a model turn of a wrapped loop that is not its last call. The later calls were made from the old reply. With a new one, a kept turn would stop the run, and a tool could act a second time.
+
+**Fix.** Retry the last turn, or start the work under a new run id. To go on in this run, copy the command in the message: it names every later call in `--only`. Each turn is paid again and each tool runs again, so check first that they can.
+
+### `RetryRefused: run <run> still has a call in flight`
+
+**Cause.** The run reads `failed` or `done`, but another thread or process is still in a call of it.
 
 **Fix.** Retry once the call ends. If its process died, that is when its lease runs out.
 
 ### `RetryRefused: run <run>: the charge of <step> is not in this store`
 
-**Cause.** Spend is in a second database (`Policy.ledger`). A retry frees a model call by renaming its charge, and it cannot reach that database. The run is unchanged.
+**Cause.** Spend is in a second database (`Policy.ledger`). A retry renames the charge of the call, and it cannot reach that database. The run is unchanged.
 
-**Fix.** Start the work under a new run id. To retry an earlier step or a tool call and keep this one, use `only=`.
+**Fix.** Start the work under a new run id.
+
+### `WrapError: step <run>:<step> is already charged and has no stored completion`
+
+**Cause.** `retry_from` or `keel runs retry` of Keel 0.4.2 or earlier dropped the reply of a model turn and left its charge in the way.
+
+**Fix.** Upgrade, start the run once if it reads `queued`, and retry the same step again. Both calls count.
 
 ### `UnknownRun: run <run> is not in this store`
 
@@ -339,9 +355,9 @@ See [Permissions](/docs/add-keel/permissions).
 
 ## The store
 
-### `SchemaMismatch: store <path> does not exist.`
+### `NoCatalog: store <path> does not exist.`
 
-**Cause.** The message goes on: with a policy, Keel does not create stores. A `run()`, `App` or `replay` was given a `policy` and a SQLite file that is not there, and a writer only verifies. The wrappers (`wrap`, `wrap_messages`, `wrap_openai`, `durable_tool`) still create a missing SQLite file with a policy; on Postgres a policy makes them check the tables only (`NoCatalog`).
+**Cause.** The message goes on: with a policy, Keel does not create stores. A `run()`, `App` or `replay` was given a `policy` and a SQLite file that is not there, and a writer only verifies. Up to 0.4.0 the error was a plain `SchemaMismatch`, which `NoCatalog` is a kind of. The wrappers (`wrap`, `wrap_messages`, `wrap_openai`, `durable_tool`) still create a missing SQLite file with a policy; on Postgres a policy makes them check the tables only (`NoCatalog`).
 
 **Fix.** Create the store once: `keel migrate --store <path>`.
 

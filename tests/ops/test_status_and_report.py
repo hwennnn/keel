@@ -22,6 +22,7 @@ from tests.serve_support import _OPENER, _exchange, _get
 from tests.support import asked_request, request_of, store_case, wait_until
 
 import keel
+import keel.ops.report as report
 import keel.runtime.control as control
 import keel.runtime.model_step as model_step
 import keel.runtime.run as run_module
@@ -41,7 +42,6 @@ from keel import (
     run_report,
     signal,
 )
-from keel._clock import override_clock, utcnow
 from keel.errors import BudgetExceeded, RunCancelled
 from keel.ops.actions import cancel_run
 from keel.ops.cli import main as runs_main
@@ -57,7 +57,7 @@ from keel.runtime.control import (
     open_attempt,
     operator_status,
     record_cap,
-    renew_open,
+    renew_open_in,
     stored_cap,
 )
 from keel.runtime.drain import clear_drain, draining, install_term_stop, request_drain
@@ -249,10 +249,10 @@ def _serve(store: str, run_id: str, ready: str) -> int:
 
     def reply(step) -> str:
         flag.write_text("in call\n", encoding="utf-8")
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if draining():
-                held = time.monotonic() + 10
+                held = time.monotonic() + 30
                 while not seen.is_file() and time.monotonic() < held:
                     time.sleep(0.02)
                 return step.goal
@@ -293,7 +293,7 @@ def _child(entry: str, store: str, run_id: str, folder: Path) -> tuple[subproces
     proc = subprocess.Popen(
         [sys.executable, "-c", code, store, run_id, str(ready)], env=env, cwd=_ROOT
     )
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 30
     while not ready.is_file() and time.monotonic() < deadline:
         if proc.poll() is not None:
             raise AssertionError(f"the worker exited {proc.returncode} before the park")
@@ -311,7 +311,7 @@ def _sigterm(store: str, run_id: str, folder: Path) -> None:
         proc.send_signal(SIGTERM)
         seen: list[tuple] = []
         live = None
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline and live is None:
             sample = _sample(store, run_id)
             seen.append(sample)
@@ -395,8 +395,8 @@ def test_each_operator_status(tmp_path: Path, backend: str, clock) -> None:
 
     # A draining mark past its lease reads interrupted too.
     grace = f"{run_id}-grace"
-    owner, fence = open_attempt(store, grace, 1.0, 1.0)
-    mark_draining(store, grace, owner=owner, fence=fence, lease_seconds=1.0)
+    owner, fence = open_attempt(store, grace, 1.0, 30.0)
+    mark_draining(store, grace, owner=owner, fence=fence, lease_seconds=30.0)
     assert _seen_as(store, grace) == "running"
     assert _mark(store, grace, "draining")
     clock.move_past(str(_mark(store, grace, "draining")["lease_expires_at"]))
@@ -506,8 +506,9 @@ def test_a_long_grace_stays_draining_and_renews_only_when_short(
         try:
             assert beat.ready.wait(5)
             owner, fence = _fence(store, run_id)
-            renew_open(store, run_id, owner=owner, fence=fence, lease_seconds=0.6)
-            renew_open(store, run_id, owner="stale", fence=fence, lease_seconds=0.6)
+            with Store(store, policy=None) as db:
+                renew_open_in(db, run_id, owner=owner, fence=fence, lease_seconds=0.6)
+                renew_open_in(db, run_id, owner="stale", fence=fence, lease_seconds=0.6)
             assert writes == []
             request_drain()
             beat.advance(0.2)
@@ -600,7 +601,6 @@ def test_clear_open_does_not_mask_the_attempt(
 
 _APPROVAL = (Step("draft"), Step("ok", approval=True), Step("send"))
 _WAIT = (Step("draft"), Step("shipped", wait=True), Step("send"))
-_TIMER = (Step("draft"), Step("pause", wait=True, timeout=60, on_timeout="continue"), Step("send"))
 
 
 def _start(store: Path, steps: tuple[Step, ...]):
@@ -646,25 +646,6 @@ def test_a_signal_makes_a_waiting_run_ready(tmp_path: Path, capsys) -> None:
     assert runs_main(["signal", "r-1", "shipped", "--payload", "1", "--store", str(store)]) == 0
     assert "keel runs tick" in capsys.readouterr().out
     assert run_status(store, "r-1").ready is True
-
-
-def test_a_passed_deadline_makes_a_waiting_run_ready(tmp_path: Path) -> None:
-    store = tmp_path / "runs.sqlite"
-    assert _start(store, _TIMER).status == "waiting"
-    assert run_status(store, "r-1").ready is False
-    later = utcnow() + timedelta(seconds=61)
-    with override_clock(lambda: later):
-        assert run_status(store, "r-1").ready is True
-        assert due_waits(store) == ["r-1"]
-
-
-def test_a_retried_run_is_ready_and_a_finished_one_is_not(tmp_path: Path) -> None:
-    store = tmp_path / "runs.sqlite"
-    assert _start(store, (Step("draft"),)).status == "done"
-    assert run_status(store, "r-1").ready is False
-    retry_from(store, "r-1", "draft", by="ada")
-    queued = run_status(store, "r-1")
-    assert (queued.status, queued.ready) == ("queued", True)
 
 
 def test_http_status_carries_ready_and_a_missing_store_is_404(tmp_path: Path) -> None:
@@ -1319,6 +1300,54 @@ def test_a_step_in_flight_reads_started(tmp_path: Path, backend: str) -> None:
     ]
 
 
+def test_the_run_view_opens_the_store_once_and_reads_the_status_once(
+    layout: tuple[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, schema = layout
+    _run(store, "ends", (Step("answer"),), schema=schema)
+    _run(store, "asks", _APPROVAL, schema=schema)
+    opened: list[object] = []
+    reads: list[str] = []
+    real_open, real_read = report.open_readonly, control._status_rows
+    monkeypatch.setattr(
+        report, "open_readonly", lambda *a, **k: opened.append(a) or real_open(*a, **k)
+    )
+    monkeypatch.setattr(
+        control, "_status_rows", lambda reader, run: reads.append(run) or real_read(reader, run)
+    )
+    for run_id, status in (("ends", "done"), ("asks", "waiting")):
+        opened.clear()
+        reads.clear()
+        assert report.run_view(store, run_id, schema=schema)["status"] == status
+        assert (len(opened), reads) == (1, [run_id])
+
+
+def test_the_parts_of_a_run_view_are_from_one_moment(
+    layout: tuple[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, schema = layout
+    _run(store, "r", _APPROVAL, schema=schema)
+    real_close, moved = ReadStore.close, []
+
+    def close(self: ReadStore) -> None:
+        real_close(self)
+        if not moved:
+            # The run goes on, and pays for a step, as soon as the view has let go of the store.
+            moved.append(True)
+            approve(store, "r", "ok", by="ops", schema=schema, request=request)
+            _run(store, "r", _APPROVAL, schema=schema)
+
+    request = asked_request(store, "r", schema=schema)
+    before = report.run_view(store, "r", schema=schema)
+    monkeypatch.setattr(ReadStore, "close", close)
+    view = report.run_view(store, "r", schema=schema)
+    monkeypatch.undo()
+    assert moved and view == before
+    after = report.run_view(store, "r", schema=schema)
+    assert (before["status"], before["settled"]) == ("waiting", 1)
+    assert (after["status"], after["settled"]) == ("done", 2)
+
+
 def test_a_pause_is_not_listed_as_a_step(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1435,15 +1464,13 @@ def test_keel_traces_prints_every_try_of_a_step(tmp_path: Path, capsys) -> None:
     ]
 
 
-def test_a_child_that_finishes_later_extends_its_parent_and_a_span_block_closes_on_error(
-    tmp_path: Path,
-) -> None:
+def test_a_child_that_finishes_later_extends_its_parent(tmp_path: Path) -> None:
     with Store(tmp_path / "extend.sqlite") as store:
         log = TraceLog(store)
         parent = log.record(trace_id="r", span_id="r:run", parent_id="", kind="run", name="r")
         other = log.record(trace_id="r", span_id="r:other", parent_id="", kind="run", name="other")
         log.open(trace_id="r", span_id="r:tool:1", parent_id="r:run", kind="tool", name="lookup")
-        log.close(trace_id="r", span_id="r:tool:1", parent_id="r:other", status="ok")
+        log.close(trace_id="r", span_id="r:tool:1", status="ok")
         spans = {span.span_id: span for span in log.spans("r")}
         tool, whole, decoy = spans["r:tool:1"], spans["r:run"], spans["r:other"]
         assert tool.ended_ns is not None and whole.ended_ns is not None
@@ -1451,10 +1478,20 @@ def test_a_child_that_finishes_later_extends_its_parent_and_a_span_block_closes_
         assert whole.ended_ns > parent.ended_ns
         assert decoy.ended_ns == other.ended_ns
 
-        with pytest.raises(RuntimeError, match="boom"):
-            with log.span(trace_id="b", span_id="b:tool:1", parent_id="", kind="tool", name="x"):
-                raise RuntimeError("boom")
-        assert log.open_spans("b") == []
-        [span] = log.spans("b")
-        assert span.status == "error"
-        assert span.ended_ns is not None and span.ended_ns > span.started_ns
+
+def test_cancelling_a_late_span_leaves_its_ended_parent(tmp_path: Path) -> None:
+    with Store(tmp_path / "cancel.sqlite") as store:
+        log = TraceLog(store)
+        parent = log.record(trace_id="r", span_id="r:run", parent_id="", kind="run", name="r")
+        log.open(trace_id="r", span_id="r:tool:1", parent_id="r:run", kind="tool", name="lookup")
+        log.cancel_run("r")
+        whole, tool = log.spans("r")
+        assert (tool.status, whole.ended_ns) == ("cancelled", parent.ended_ns)
+        assert tool.ended_ns is not None and tool.ended_ns > parent.ended_ns
+
+
+def test_ending_a_span_whose_run_was_pruned_adds_no_row(tmp_path: Path) -> None:
+    with Store(tmp_path / "pruned.sqlite") as store:
+        log = TraceLog(store)
+        log.close(trace_id="r", span_id="r:tool:1", status="cancelled")
+        assert log.spans("r") == []

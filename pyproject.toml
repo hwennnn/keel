@@ -1,6 +1,6 @@
 [project]
 name = "keel-runtime"
-version = "0.4.0"
+version = "0.4.2"
 description = "Guardrails for AI agents: spend caps, writes that happen once, permissions, approvals and a record of every run."
 readme = "PACKAGE.md"
 requires-python = ">=3.11"
@@ -81,8 +81,10 @@ otel = [
     "opentelemetry-exporter-otlp-proto-http>=1.46,<2",
 ]
 dev = [
-    "pytest>=8.3",
-    "pytest-asyncio>=1.1",
+    "pytest>=8.4",
+    # Before 1.4 it left an event loop open, which failed whichever test ran when Python
+    # collected it.
+    "pytest-asyncio>=1.4",
     "pytest-timeout>=2.3",
     "pytest-xdist>=3.6",
     # The masking invariant is a property test (tests/masking/test_approval_view.py).

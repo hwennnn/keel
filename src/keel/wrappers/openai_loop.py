@@ -15,7 +15,7 @@ import inspect
 import os
 from collections.abc import Callable, Mapping
 from types import SimpleNamespace
-from typing import Any, NoReturn
+from typing import Any
 
 from keel.llm.adapters import openai_completion, openai_responses_completion
 from keel.llm.fake import chat_reply, responses_reply
@@ -31,15 +31,15 @@ from keel.wrappers.byo import (
     ADDED,
     DurableStep,
     SdkValue,
-    call_hashes,
     call_kwargs_var,
     check_no_stream,
     cost_fields,
+    is_sdk_object,
     is_unset,
     named_model,
     open_wrapped,
-    payload_tokens,
-    refuse_stream,
+    read_field,
+    request_fields,
     sdk_raw,
     sent_request,
     without_sdk_retries,
@@ -64,8 +64,12 @@ class OpenAIModel:
         rates: tuple[float, float] | None,
         kind: str,
         client: object = None,
+        hands_back: bool = False,
     ) -> None:
         self._create = create
+        # Whether the caller gets the SDK's own reply, so a tool call that is no function call
+        # reaches it. ``run()`` and ``live_complete`` read text only, and still raise on one.
+        self._hands_back = hands_back
         # The SDK client and the resource ``create`` belongs to, read for keys at every call.
         self._client = client
         self._resource = getattr(create, "__self__", None)
@@ -104,7 +108,8 @@ class OpenAIModel:
             mapped = openai_responses_completion(response, rates=self._rates, model=named)
             stop = _responses_stop(response)
         else:
-            mapped = openai_completion(response, rates=self._rates, model=named)
+            readable = _any_tool_call(response) if self._hands_back else response
+            mapped = openai_completion(readable, rates=self._rates, model=named)
             stop = _chat_stop(response)
         completion = mapped.as_completion()
         if isinstance(stop, str) and stop.strip():
@@ -152,7 +157,8 @@ class DurableOpenAI(ToolRunScope):
         self._awaitable = awaitable
         self._client = client
         if chat is not None:
-            completions = _Create(chat, awaitable=awaitable, wrapper=name, path="chat.completions")
+            create = _guarded_create(chat, awaitable, name)
+            completions = Resource(name, "chat.completions", OPENAI_GUARDED, create=create)
             self.chat = Resource(
                 name, "chat", OPENAI_GUARDED, children={"completions": completions}
             )
@@ -160,9 +166,8 @@ class DurableOpenAI(ToolRunScope):
         if responses is not None:
             # Counting a request's input tokens costs nothing and sends no turn.
             free = {"input_tokens": lambda: client.responses.input_tokens}  # type: ignore[attr-defined]
-            self.responses = _Create(
-                responses, awaitable=awaitable, wrapper=name, path="responses", passed=free
-            )
+            create = _guarded_create(responses, awaitable, name)
+            self.responses = Resource(name, "responses", OPENAI_GUARDED, create=create, passed=free)
 
     def close(self) -> None:
         for step in self._steps:
@@ -193,46 +198,16 @@ class DurableOpenAI(ToolRunScope):
         raise absent(held.get("_wrapper", "wrap_openai"), name, OPENAI_GUARDED)
 
 
-class _Create:
-    def __init__(
-        self,
-        step: DurableStep,
-        *,
-        awaitable: bool,
-        wrapper: str = "wrap_openai",
-        path: str = "chat.completions",
-        passed: Mapping[str, Callable[[], Any]] | None = None,
-    ) -> None:
-        self._step = step
-        self._awaitable = awaitable
-        self._wrapper = wrapper
-        self._path = path
-        # The free calls of this resource that go to the client as they are.
-        self._passed = dict(passed or {})
+def _guarded_create(step: DurableStep, awaitable: bool, wrapper: str) -> Callable[..., Any]:
+    """``create`` of one resource: it returns the SDK's own ``ChatCompletion`` or ``Response``
+    from an SDK client, live and on a replay, or an awaitable of one when ``awaitable``."""
 
-    # A response from ``wrap_openai``, an awaitable of one from ``wrap_async_openai``; the two
-    # share this class, so the return cannot say which. It is the SDK's own ``ChatCompletion``
-    # or ``Response`` from an SDK client, live and on a replay.
-    def create(self, **kwargs: SdkValue) -> Any:
+    def create(**kwargs: SdkValue) -> Any:
         # Here, not in the coroutine, so an async caller is refused before it awaits.
-        check_no_stream(self._wrapper, kwargs)
-        if self._awaitable:
-            return self._step.acreate(**kwargs)
-        return self._step.create(**kwargs)
+        check_no_stream(wrapper, kwargs)
+        return step.acreate(**kwargs) if awaitable else step.create(**kwargs)
 
-    def stream(self, *args: object, **kwargs: object) -> NoReturn:
-        """Refused: a streamed turn would be neither capped, billed nor replayed."""
-
-        raise refuse_stream(self._wrapper, f"{self._path}.stream()")
-
-    # ``parse``, ``with_raw_response``, ``retrieve`` and the rest (``keel.wrappers.surface``).
-    def __getattr__(self, name: str) -> Any:
-        held = self.__dict__
-        read = held.get("_passed", {}).get(name)
-        if read is not None:
-            return read()
-        path = f"{held.get('_path', 'chat.completions')}.{name}"
-        raise absent(held.get("_wrapper", "wrap_openai"), path, OPENAI_GUARDED)
+    return create
 
 
 def wrap_openai(
@@ -259,10 +234,11 @@ def wrap_openai(
     ``spend_cap``, ``rates``, ``after_turn``, ``lease_seconds``, ``tenant_id``, ``policy``,
     ``credentials``, ``task``, ``input``, ``max_turns``, ``max_tool_calls`` and ``max_repeats``
     mean what they do in ``wrap_messages``. ``create`` returns the SDK's own
-    ``ChatCompletion`` or ``Response``, live and on a replay; from a client that is not the
-    SDK's, such as ``FakeOpenAI``, a ``keel.llm.types.Reply`` with the same fields a loop
-    reads and ``model_dump()``. A model with no price raises ``UnknownPrice`` unless
-    ``rates`` is given. ``FakeOpenAI`` is a scripted client for offline use.
+    ``ChatCompletion`` or ``Response``, live and on a replay, with every tool call in it,
+    ``custom`` ones too; from a client that is not the SDK's, such as ``FakeOpenAI``, a
+    ``keel.llm.types.Reply`` with the same fields a loop reads and ``model_dump()``. A model
+    with no price raises ``UnknownPrice`` unless ``rates`` is given. ``FakeOpenAI`` is a
+    scripted client for offline use.
 
     ``model`` is the model of a call that names none; None is ``gpt-6-luna``. It was
     ``gpt-5-mini`` in 0.1, and a turn stored then is replayed as it was. A Chat Completions
@@ -455,7 +431,9 @@ def _step(
     create = getattr(resource, "create", None)
     if not callable(create):
         raise ValueError(f"wrap_openai needs {kind}.create. Got {type(resource).__name__}.")
-    model_client = OpenAIModel(create, model=model, rates=rates, kind=kind, client=client)
+    model_client = OpenAIModel(
+        create, model=model, rates=rates, kind=kind, client=client, hands_back=True
+    )
     db, wrapped = open_wrapped(
         model_client,
         store=store,
@@ -501,16 +479,17 @@ def _chat_request(kwargs: Mapping[str, SdkValue], model: str) -> CompletionReque
     messages = _chat_messages(sent)
     raw_tools = sent.get("tools")
     tools = [] if is_unset(raw_tools) else [_openai_tool(spec) for spec in raw_tools or ()]
-    assistants = sum(1 for message in _chat_messages(kwargs) if message.role == "assistant")
+    given = messages if sent.get("messages") is kwargs.get("messages") else _chat_messages(kwargs)
+    assistants = sum(1 for message in given if message.role == "assistant")
     return CompletionRequest(
         messages=messages,
         tools=tools,
         model=named_model(sent, model),
         step=f"chat:{assistants}",
         **cost_fields(sent, "max_completion_tokens", "max_tokens"),
-        **call_hashes(kwargs, model, ignored=_IGNORED),
-        # ``instructions=``, tool schemas, files and pictures are not in the messages.
-        input_estimate=payload_tokens(kwargs, ignored=_IGNORED),
+        # Its estimate counts ``instructions=``, tool schemas, files and pictures, which are
+        # not in the messages.
+        **request_fields(kwargs, sent, model, ignored=_IGNORED),
     )
 
 
@@ -525,10 +504,47 @@ def _responses_request(kwargs: Mapping[str, SdkValue], model: str) -> Completion
         model=named_model(sent, model),
         step=_responses_step(kwargs),
         **cost_fields(sent, "max_output_tokens"),
-        **call_hashes(kwargs, model, ignored=_IGNORED),
-        # ``instructions=``, tool schemas, files and pictures are not in the messages.
-        input_estimate=payload_tokens(kwargs, ignored=_IGNORED),
+        # Its estimate counts ``instructions=``, tool schemas, files and pictures, which are
+        # not in the messages.
+        **request_fields(kwargs, sent, model, ignored=_IGNORED),
     )
+
+
+def _any_tool_call(response: Any) -> Any:
+    """``response`` for ``openai_completion``, which reads function calls only, with each other
+    tool call (``custom``, or a kind that came later) in the shape of one.
+
+    Only the SDK's own reply is changed: it is stored whole (``sdk_raw``), and that is what the
+    caller gets, live and on a replay. This shape is what the report and telemetry show.
+    """
+
+    choices = getattr(response, "choices", None)
+    if not is_sdk_object(response) or not isinstance(choices, list) or not choices:
+        return response
+    message = getattr(choices[0], "message", None)
+    calls = getattr(message, "tool_calls", None)
+    if not isinstance(calls, list) or all(getattr(call, "function", None) for call in calls):
+        return response
+    shown = SimpleNamespace(
+        content=getattr(message, "content", None), tool_calls=[_as_function(call) for call in calls]
+    )
+    choice = SimpleNamespace(message=shown, error=getattr(choices[0], "error", None))
+    return SimpleNamespace(
+        choices=[choice],
+        model=getattr(response, "model", None),
+        usage=getattr(response, "usage", None),
+    )
+
+
+def _as_function(call: Any) -> Any:
+    if getattr(call, "function", None):
+        return call
+    kind = str(getattr(call, "type", None) or "")
+    custom = getattr(call, "custom", None)
+    function = SimpleNamespace(
+        name=getattr(custom, "name", None) or kind, arguments=getattr(custom, "input", None) or ""
+    )
+    return SimpleNamespace(id=getattr(call, "id", None) or "", function=function)
 
 
 def _chat_stop(response: object) -> str | None:
@@ -553,42 +569,24 @@ def _responses_stop(response: object) -> str | None:
 
 
 def _chat_message(item: object) -> Message:
-    role = item.get("role") if isinstance(item, dict) else getattr(item, "role", "")
-    content = item.get("content") if isinstance(item, dict) else getattr(item, "content", "")
-    if isinstance(item, dict):
-        raw_calls = item.get("tool_calls")
-    else:
-        raw_calls = getattr(item, "tool_calls", None)
-    calls = [] if is_unset(raw_calls) else [_chat_call(call) for call in raw_calls or ()]
-    tool_call_id = ""
-    if isinstance(item, dict):
-        tool_call_id = str(item.get("tool_call_id") or "")
-    else:
-        tool_call_id = str(getattr(item, "tool_call_id", "") or "")
+    raw_calls = read_field(item, "tool_calls")
     return Message(
-        role=str(role or ""),
-        content=_text_of(content),
-        tool_calls=calls,
-        tool_call_id=tool_call_id,
+        role=str(read_field(item, "role") or ""),
+        content=_text_of(read_field(item, "content")),
+        tool_calls=[] if is_unset(raw_calls) else [_chat_call(call) for call in raw_calls or ()],
+        tool_call_id=str(read_field(item, "tool_call_id") or ""),
     )
 
 
 def _chat_call(call: object) -> ToolCall:
-    function = call.get("function") if isinstance(call, dict) else getattr(call, "function", None)
-    if isinstance(call, dict):
-        call_id = call.get("id")
-    else:
-        call_id = getattr(call, "id", "")
-    if isinstance(function, dict):
-        name = function.get("name")
-        arguments = function.get("arguments")
-    else:
-        name = getattr(function, "name", "")
-        arguments = getattr(function, "arguments", "")
+    return _tool_call(read_field(call, "id"), read_field(call, "function"))
+
+
+def _tool_call(call_id: object, function: object) -> ToolCall:
     return ToolCall(
         call_id=str(call_id or ""),
-        name=str(name or ""),
-        arguments=str(arguments or ""),
+        name=str(read_field(function, "name") or ""),
+        arguments=str(read_field(function, "arguments") or ""),
     )
 
 
@@ -598,40 +596,16 @@ def _responses_messages(raw: SdkValue) -> list[Message]:
         return [Message(role="user", content=text)] if text else []
     messages: list[Message] = []
     for item in raw or ():
-        kind = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+        kind = read_field(item, "type")
+        call_id = read_field(item, "call_id")
         if kind == "function_call":
-            if isinstance(item, dict):
-                call_id = item.get("call_id") or item.get("id")
-                name = item.get("name")
-                arguments = item.get("arguments")
-            else:
-                call_id = getattr(item, "call_id", None) or getattr(item, "id", "")
-                name = getattr(item, "name", "")
-                arguments = getattr(item, "arguments", "")
-            messages.append(
-                Message(
-                    role="assistant",
-                    tool_calls=[
-                        ToolCall(
-                            call_id=str(call_id or ""),
-                            name=str(name or ""),
-                            arguments=str(arguments or ""),
-                        )
-                    ],
-                )
-            )
-            continue
-        if kind == "function_call_output":
-            output = item.get("output") if isinstance(item, dict) else getattr(item, "output", "")
-            if isinstance(item, dict):
-                call_id = item.get("call_id")
-            else:
-                call_id = getattr(item, "call_id", "")
-            messages.append(
-                Message(role="tool", content=_text_of(output), tool_call_id=str(call_id or ""))
-            )
-            continue
-        messages.append(_chat_message(item))
+            call = _tool_call(call_id or read_field(item, "id"), item)
+            messages.append(Message(role="assistant", tool_calls=[call]))
+        elif kind == "function_call_output":
+            output = _text_of(read_field(item, "output"))
+            messages.append(Message(role="tool", content=output, tool_call_id=str(call_id or "")))
+        else:
+            messages.append(_chat_message(item))
     return messages
 
 
@@ -652,30 +626,19 @@ def _responses_step(kwargs: Mapping[str, SdkValue]) -> str:
 
 
 def _openai_tool(spec: object) -> ToolSpec:
-    if isinstance(spec, dict):
-        function = spec.get("function")
-        if isinstance(function, dict):
-            return ToolSpec(
-                name=str(function.get("name") or ""),
-                description=str(function.get("description") or ""),
-                parameters=dict(function.get("parameters") or {}),
-            )
-        return ToolSpec(
-            name=str(spec.get("name") or ""),
-            description=str(spec.get("description") or ""),
-            parameters=dict(spec.get("parameters") or spec.get("input_schema") or {}),
-        )
-    function = getattr(spec, "function", None)
-    if function is not None:
-        return ToolSpec(
-            name=str(getattr(function, "name", "") or ""),
-            description=str(getattr(function, "description", "") or ""),
-            parameters=dict(getattr(function, "parameters", None) or {}),
-        )
+    given = isinstance(spec, dict)
+    # The tool and its ``function`` are read alike: both are dicts, or both the SDK's objects.
+    read: Any = dict.get if given else getattr
+    function = read(spec, "function", None)
+    if function is None or (given and not isinstance(function, dict)):
+        function = spec
+    parameters = read(function, "parameters", None)
+    if given and function is spec:
+        parameters = parameters or read(spec, "input_schema", None)
     return ToolSpec(
-        name=str(getattr(spec, "name", "") or ""),
-        description=str(getattr(spec, "description", "") or ""),
-        parameters=dict(getattr(spec, "parameters", None) or {}),
+        name=str(read(function, "name", None) or ""),
+        description=str(read(function, "description", None) or ""),
+        parameters=dict(parameters or {}),
     )
 
 
@@ -690,12 +653,8 @@ def _text_of(content: object) -> str:
             if isinstance(block, str):
                 parts.append(block)
                 continue
-            kind = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
-            if kind in {None, "text", "output_text"}:
-                if isinstance(block, dict):
-                    raw = block.get("text", "")
-                else:
-                    raw = getattr(block, "text", "")
+            if read_field(block, "type") in {None, "text", "output_text"}:
+                raw = read_field(block, "text")
                 if raw:
                     parts.append(str(raw))
         return "".join(parts)

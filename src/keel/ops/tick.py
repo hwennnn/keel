@@ -8,22 +8,21 @@ call it from cron or a loop and each ready run is started once.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from keel.api import RunResult
-from keel.errors import BudgetExceeded, Fenced, HoldLost, LeaseHeld
+from keel.errors import BudgetExceeded, Fenced, ForkedStore, HoldLost, LeaseHeld
+from keel.ops.all_views import all_views
 from keel.ops.health import record_tick
 from keel.ops.pause import is_paused
-from keel.ops.readmodel import all_run_ids
 from keel.runtime.cap_gate import probing
 from keel.runtime.control import (
     HOST_TEMPORAL,
+    RunView,
     TaskView,
     fence_number,
-    mark_failed,
-    recorded_task,
     recorded_tenant,
     stopped_by_cap,
     stored_task,
@@ -32,15 +31,17 @@ from keel.runtime.control import (
 from keel.runtime.credentials import public_message
 from keel.runtime.drain import Drained
 from keel.runtime.keys import check_run_id
-from keel.runtime.queue import REFUSALS, Job, job_view, store_refusal, unserved
+from keel.runtime.queue import Claims, Job, job_view, never_opened, store_end, unserved
 from keel.runtime.queue import drop as drop_job
 from keel.runtime.run import App
 from keel.runtime.tasks import (
     Call,
+    Task,
     TaskTable,
     call_task,
     check_app_stores,
     check_tasks,
+    fill_call,
     same_store,
 )
 from keel.store.dialect import existing_store
@@ -79,9 +80,9 @@ def ready_runs(
 
     found: list[tuple[str, str]] = []
     with open_readonly(store, schema=schema) as reader:
-        for run_id in all_run_ids(reader):
-            if view_run(reader, run_id).ready:
-                found.append((run_id, stored_task(reader, run_id)["name"]))
+        for run_id, (view, task, _waits) in all_views(reader).items():
+            if view.ready:
+                found.append((run_id, task["name"]))
     return found
 
 
@@ -108,22 +109,23 @@ def _startable(
 
     found: list[tuple[str, str, bool, str]] = []
     with open_readonly(store, schema=schema) as reader:
-        for run_id in all_run_ids(reader):
-            view = view_run(reader, run_id)
+        for run_id, (view, task, _waits) in all_views(reader).items():
             if view.held_by_pause:
                 # Listed so tick says why it did not start the run (``keel.ops.pause``).
-                found.append((run_id, stored_task(reader, run_id)["name"], False, view.paused))
+                found.append((run_id, task["name"], False, view.paused))
                 continue
-            capped = view.status == "failed" and stopped_by_cap(view.failed) and not view.paused
-            if view.ready or capped:
-                task = stored_task(reader, run_id)
+            if view.ready or _capped(view):
                 owned = _TEMPORAL_OWNS.format(run=run_id) if _temporal(task) else ""
                 found.append((run_id, task["name"], not view.ready, owned))
     return found
 
 
-def _temporal(task: TaskView | None) -> bool:
-    return task is not None and task.get("host") == HOST_TEMPORAL
+def _capped(view: RunView) -> bool:
+    return view.status == "failed" and stopped_by_cap(view.failed) and not view.paused
+
+
+def _temporal(task: TaskView) -> bool:
+    return task.get("host") == HOST_TEMPORAL
 
 
 def start_run(
@@ -206,8 +208,9 @@ def tick(
     anything else is ``error`` and does not stop the others. A run a Temporal workflow
     drives is ``skipped`` too, and ``detail`` says to send the workflow its ``resume``
     signal: its worker starts every attempt, and a start here would leave the workflow
-    ``RUNNING``. A store that does not exist
-    yet has no ready runs. Each store read is stamped with the time, for ``keel runs
+    ``RUNNING``. A child process that a task forks and that leaves the task gets its own
+    error, or ``ForkedStore`` when it has none: it starts no other run. A store that does not
+    exist yet has no ready runs. Each store read is stamped with the time, for ``keel runs
     health`` and the dashboard to tell a stalled ``tick``.
     """
 
@@ -223,10 +226,6 @@ def tick(
         with open_readonly(where, schema=where_schema) as reader:
             orphans = unserved(reader)
         for job in orphans:
-            if _temporal(recorded_task(where, job.run_id, schema=where_schema)):
-                said = _TEMPORAL_OWNS.format(run=job.run_id)
-                done.append(Ticked(job.run_id, job.task, "skipped", said))
-                continue
             done.append(_start_queued(tasks, job, where, where_schema, spend_cap, lease_seconds))
         taken = {job.run_id for job in orphans}
         for run_id, name, capped, paused in _startable(where, where_schema):
@@ -251,6 +250,30 @@ def tick(
         started = sum(1 for one in done[before:] if one.outcome != "skipped")
         record_tick(where, schema=where_schema, started=started)
     return done
+
+
+def _forked(parent: int) -> tuple[type[BaseException], ...]:
+    """What an ``except`` in ``parent``'s start catches first: everything in a child, else nothing.
+
+    A child ``os.fork`` made inside a task unwinds through the start with the parent's run and
+    job. Both are the parent's, so the child writes neither and gets its error as it raised it.
+    """
+
+    return () if os.getpid() == parent else (BaseException,)
+
+
+def _start(entry: Task, call: Call, parent: int) -> RunResult:
+    """``call_task``, which only ``parent`` comes back from: a child would go on as ``tick``."""
+
+    result = call_task(entry, call)
+    if os.getpid() != parent:
+        raise ForkedStore(
+            "this process was forked inside a task that tick started, and came back from that "
+            "task. The run and the rest of the tick are the parent's, so tick stops here and "
+            "wrote nothing for the run. End the child inside the task, with os._exit(), or "
+            'start it with multiprocessing\'s "spawn" or "forkserver" method.'
+        )
+    return result
 
 
 def _start_ready(
@@ -292,18 +315,60 @@ def _start_ready(
     # A queue server accepted this run and died in it, under a minute ago: the run is ready
     # (``interrupted``) while its job is not yet one ``unserved`` lists. This start is that
     # job's, so the job goes with it once the run has stopped for good, as a worker drops it.
-    job = job_view(store, run_id, schema=schema)
+    try:
+        job = job_view(store, run_id, schema=schema)
+        if job is None:
+            # A server may have finished the run since ``tick`` listed it. It drops the job only
+            # after it stored the end, so this look, after the one for the job, sees that end.
+            with open_readonly(store, schema=schema) as reader:
+                view = view_run(reader, run_id)
+            if not (_capped(view) if capped else view.ready):
+                said = "another process has changed this run since tick listed it"
+                return Ticked(run_id, name, "skipped", said)
+    except Exception as exc:
+        return _not_started(run_id, name, exc)
+    if job is None:
+        return _run_ready(entry, call, name, None, capped)
+    return _claimed(job, call, lambda: _run_ready(entry, call, name, job, capped))
+
+
+def _claimed(job: Job, call: Call, start: Callable[[], Ticked]) -> Ticked:
+    """``start()`` with ``job`` claimed, as a worker of a queue server claims it: neither one
+    nor another ``tick`` calls the task meanwhile."""
+
+    claims = Claims(call.store, call.schema, call.lease_seconds)
+    try:
+        taken = claims.take(job)
+    except Exception as exc:
+        return _not_started(job.run_id, job.task, exc)
+    if not taken:
+        return Ticked(job.run_id, job.task, "skipped", "another process holds this run")
+    parent = os.getpid()
+    try:
+        return start()
+    finally:
+        if os.getpid() == parent:
+            claims.release(job)
+
+
+def _run_ready(entry: Task, call: Call, name: str, job: Job | None, capped: bool) -> Ticked:
+    run_id, store, schema = call.run_id, call.store, call.schema
     note = ""
+    parent = os.getpid()
     try:
         if capped:
             # The task's run(), or the block of the wrapper a task function opens, checks the
             # caps before it claims the run (``cap_gate``).
             with probing(run_id) as probe:
                 try:
-                    result = call_task(entry, call)
+                    result = _start(entry, call, parent)
+                except _forked(parent):
+                    raise
                 except BudgetExceeded as over:
                     if probe.refused:
-                        return Ticked(run_id, name, "skipped", probe.refused)
+                        # ``passed``: a block inside a tool refused it, so code did run.
+                        word = "failed" if probe.passed else "skipped"
+                        return Ticked(run_id, name, word, probe.refused)
                     # It went on and a cap stopped it again: ``failed``, as its status reads,
                     # not an error, so a cron ``tick`` does not exit 1 for it.
                     return Ticked(run_id, name, "failed", _over_again(over))
@@ -312,7 +377,14 @@ def _start_ready(
                 return Ticked(run_id, name, "skipped", probe.refused)
             note = probe.note
         else:
-            result = call_task(entry, call)
+            try:
+                result = _start(entry, call, parent)
+            except _forked(parent):
+                raise
+            except BudgetExceeded as over:
+                return Ticked(run_id, name, "failed", _over_again(over))
+    except _forked(parent):
+        raise
     except LeaseHeld:
         return Ticked(run_id, name, "skipped", "another process holds this run")
     except Fenced:
@@ -328,7 +400,9 @@ def _start_ready(
     if job is not None and (
         result.status != "interrupted" or is_paused(store, run_id, schema=schema)
     ):
-        drop_job(store, job, schema=schema)
+        left = _dropped(store, job, schema)
+        if left:
+            return Ticked(run_id, name, "error", f"the run is {result.status}. {left}")
     said = " ".join(part for part in (note, result.reason) if part)
     return Ticked(run_id, name, result.status, said)
 
@@ -342,9 +416,18 @@ def _start_queued(
     lease_seconds: float,
 ) -> Ticked:
     """Start a run a queue server accepted, as one of its workers would, and take the job
-    off the queue once the run stopped where a new start would not move it on."""
+    off the queue once the run stopped where a new start would not move it on. The job stays
+    when the store failed before the task started."""
 
     run_id, name = job.run_id, job.task
+    try:
+        with open_readonly(store, schema=schema) as reader:
+            fence = fence_number(reader, run_id)
+            owned = _temporal(stored_task(reader, run_id))
+    except Exception as exc:
+        return _not_started(run_id, name, exc)
+    if owned:
+        return Ticked(run_id, name, "skipped", _TEMPORAL_OWNS.format(run=run_id))
     entry = tasks.get(name)
     if entry is None:
         return Ticked(run_id, name, "skipped", f"the task table has no task named {name!r}")
@@ -361,33 +444,70 @@ def _start_queued(
         tenant=job.tenant,
     )
 
+    try:
+        fill_call(entry, call)
+    except Exception as exc:
+        return _not_started(run_id, name, exc)
+    return _claimed(job, call, lambda: _run_queued(entry, call, job, fence))
+
+
+def _run_queued(entry: Task, call: Call, job: Job, fence: int) -> Ticked:
+    run_id, name, store, schema = job.run_id, job.task, call.store, call.schema
+
     def tenant() -> str | None:
         if isinstance(entry, App):
             return entry.tenant_id
         return recorded_tenant(store, run_id, schema=schema)
 
-    with open_readonly(store, schema=schema) as reader:
-        fence = fence_number(reader, run_id)
+    parent = os.getpid()
     try:
-        result = call_task(entry, call)
+        result = _start(entry, call, parent)
+    except _forked(parent):
+        raise
     except LeaseHeld:
         return Ticked(run_id, name, "skipped", "another process holds this run")
     except (Fenced, HoldLost, Drained):
         return Ticked(run_id, name, "skipped", "another process owns or has finished this run")
-    except REFUSALS as exc:
-        # run() stored why, or refused before it changed anything: kept where show reads it.
-        store_refusal(store, job, exc, fence, tenant=tenant(), schema=schema)
-        drop_job(store, job, schema=schema)
-        said = public_message(f"{type(exc).__name__}: {exc}", tenant(), echoed=(run_id,))
-        return Ticked(run_id, name, "error", said.splitlines()[0])
     except Exception as exc:
         said = public_message(f"{type(exc).__name__}: {exc}", tenant(), echoed=(run_id,))
-        mark_failed(store, run_id, type(exc).__name__, schema=schema, keep_done=True)
-        drop_job(store, job, schema=schema)
-        return Ticked(run_id, name, "error", said.splitlines()[0])
+        said = said.splitlines()[0]
+        ended = f"{said.rstrip('.')}."
+        app = isinstance(entry, App)
+        try:
+            if never_opened(store, job, exc, fence, app=app, schema=schema):
+                return _not_started(run_id, name, exc)
+            mine = entry.tenant_id if isinstance(entry, App) else None
+            store_end(store, job, exc, fence, app=app, tenant=mine, schema=schema)
+        except Exception as err:
+            why = f"the store failed before that was stored ({type(err).__name__})"
+            return Ticked(run_id, name, "error", f"{ended} The run stays queued: {why}.")
+        left = _dropped(store, job, schema)
+        return Ticked(run_id, name, "error", f"{ended} {left}" if left else said)
     if result.status != "interrupted" or is_paused(store, run_id, schema=schema):
-        drop_job(store, job, schema=schema)
+        left = _dropped(store, job, schema)
+        if left:
+            return Ticked(run_id, name, "error", f"the run is {result.status}. {left}")
     return Ticked(run_id, name, result.status, result.reason)
+
+
+def _dropped(store: str, job: Job, schema: str | None) -> str:
+    """Take ``job`` off the queue. A store that fails now must not keep ``tick`` from the
+    other runs: the job stays, and the words say so."""
+
+    try:
+        drop_job(store, job, schema=schema)
+    except Exception as exc:
+        failed = f"The store failed ({type(exc).__name__})"
+        return f"{failed}, so the run is still queued and the next tick starts it again."
+    return ""
+
+
+def _not_started(run_id: str, name: str, exc: Exception) -> Ticked:
+    """The store failed before the task started: nothing changed, and the next tick tries it."""
+
+    said = public_message(f"{type(exc).__name__}: {exc}", echoed=(run_id,)).splitlines()[0]
+    why = f"the store failed before the run started, so the next tick tries it again: {said}"
+    return Ticked(run_id, name, "error", why)
 
 
 def _over_again(over: BudgetExceeded) -> str:

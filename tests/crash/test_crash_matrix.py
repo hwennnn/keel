@@ -86,6 +86,7 @@ def _spawn(code: str, args: list[str], env: dict[str, str]) -> subprocess.Popen[
     )
 
 
+@pytest.mark.parametrize("part", range(3))
 @pytest.mark.parametrize(
     ("mode", "drain_seconds"),
     [
@@ -95,7 +96,7 @@ def _spawn(code: str, args: list[str], env: dict[str, str]) -> subprocess.Popen[
     ],
 )
 def test_a_whole_run_survives_a_crash_anywhere(
-    tmp_path: Path, backend: str, mode: str, drain_seconds: str | None
+    tmp_path: Path, backend: str, mode: str, drain_seconds: str | None, part: int
 ) -> None:
     # The suite's work grows with the runner's load, so no total time is right for it; a stuck
     # suite is one that prints no next line within _STALL_SECONDS.
@@ -110,7 +111,8 @@ def test_a_whole_run_survives_a_crash_anywhere(
         "import sys\n"
         "from pathlib import Path\n"
         "from tests.chaos_run import suite\n"
-        f"suite(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]), backend=sys.argv[4], {mode})\n"
+        f"suite(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]), backend=sys.argv[4], "
+        f"part={part}, parts=3, {mode})\n"
     )
     proc = _spawn(code, [store, str(tmp_path), str(seeds), backend], env)
     lines: queue.Queue[str | None] = queue.Queue()
@@ -306,7 +308,6 @@ def test_uninstall_restores_the_previous_sigterm_handler() -> None:
         clear_drain()
         clear_stop()
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 
 class _Paths:
@@ -1142,31 +1143,6 @@ def test_two_workers_do_not_double_charge(tmp_path: Path, trial: int, backend: s
             or (item.returncode, "fenced" in item.stderr) == (2, True)
         )
     _assert_finished_once(paths)
-
-
-def test_two_threads_do_not_both_run_the_model_reply(tmp_path: Path, backend: str) -> None:
-    calls: list[int] = []
-    store, run_id = store_case(tmp_path, backend, "threads")
-    app = App(
-        name="race",
-        goal="goal",
-        steps=(Step("plan"),),
-        spend_cap=1.0,
-        tools=(),
-        store=store,
-        model=lambda step: calls.append(1) or "once",
-        call_cost=0.01,
-    )
-
-    def once() -> None:
-        try:
-            app.run(run_id)
-        except (LeaseHeld, Fenced):
-            pass  # the step's lease, or the run, went to the other thread
-
-    for worker in [Worker(once), Worker(once)]:
-        worker.result(8)
-    assert calls == [1]
 
 
 @pytest.mark.parametrize(

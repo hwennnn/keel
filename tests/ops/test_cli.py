@@ -2,8 +2,10 @@
 
 import argparse
 import builtins
+import contextlib
 import hashlib
 import inspect
+import io
 import json
 import os
 import re
@@ -29,7 +31,6 @@ from keel import (
     FakeLLM,
     PermissionDenied,
     Policy,
-    Retry,
     RunCancelled,
     RunSuspended,
     ScriptedTurn,
@@ -59,7 +60,6 @@ from keel.cli import main as keel_main
 from keel.cli import temporal_parser
 from keel.errors import BudgetExceeded, RunPruned
 from keel.ops import prune as prune_module
-from keel.ops.cli import COMMANDS as RUNS_COMMANDS
 from keel.ops.cli import main as runs_main
 from keel.ops.health import check_health
 from keel.ops.overview import run_lines, scan
@@ -117,6 +117,13 @@ def test_every_flag_and_argument_has_help_text() -> None:
     assert missing == []
 
 
+# The ``runs`` subcommands, in help order.
+RUNS_COMMANDS = (
+    "list show signal report approve deny retry label due pause resume cancel prune start tick "
+    "health release-hold void-charge"
+).split()
+
+
 def test_keel_prints_its_version_help_and_usage(capsys: pytest.CaptureFixture[str]) -> None:
     def exits(*argv: str) -> tuple[int, str, str]:
         with pytest.raises(SystemExit) as stop:
@@ -145,8 +152,7 @@ def test_keel_prints_its_version_help_and_usage(capsys: pytest.CaptureFixture[st
     assert code == 2 and "usage: keel" in err
 
 
-def test_signatures_show_no_test_seam_and_no_object_address() -> None:
-    assert "clock" not in inspect.signature(Retry).parameters
+def test_signatures_show_no_object_address() -> None:
     assert str(inspect.signature(wrap_model).parameters["spend_cap"].default) == "REQUIRED"
     assert "object at" not in str(inspect.signature(wrap_model))
 
@@ -703,12 +709,12 @@ def test_only_the_chosen_statuses_are_pruned(mixed) -> None:
     assert "interrupted" not in PRUNABLE and "running" not in PRUNABLE
 
 
-def test_the_command_prints_what_it_removed(mixed, capsys) -> None:
+def test_the_command_prints_what_it_removed(mixed, clock, capsys) -> None:
     store, schema = mixed
     tables = ["--store", store] + (["--schema", schema] if schema else [])
     assert runs_main(["prune", "--older-than", "30d", *tables]) == 0
     assert capsys.readouterr().out.startswith("pruned 0 runs in 0 trees")
-    time.sleep(1.1)
+    clock.advance(2)
 
     assert runs_main(["prune", "--older-than", "1s", "--dry-run", *tables]) == 0
     planned = capsys.readouterr().out.splitlines()
@@ -916,18 +922,12 @@ def test_a_pruned_run_id_cannot_be_started_again(layout) -> None:
 
 
 def _cli(*args: str) -> subprocess.CompletedProcess[str]:
-    """``python -m keel runs ARGS`` in a process of its own."""
+    """``keel runs ARGS``. tests/serve/test_serve_api.py runs it in a process of its own."""
 
-    env = {**os.environ, "PYTHONPATH": str(_ROOT)}
-    env.pop("KEEL_LEDGER_PATH", None)
-    return subprocess.run(
-        [sys.executable, "-m", "keel", "runs", *args],
-        cwd=str(_ROOT),
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = runs_main(list(args))
+    return subprocess.CompletedProcess(args, code, out.getvalue(), err.getvalue())
 
 
 def _shown(path: str, run_id: str = "run") -> dict:

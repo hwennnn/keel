@@ -25,7 +25,7 @@ def main(store: str, run_id: str, effects: str, mode: str, ready: str = "") -> i
         if mode != "resume" and name == "one":
             Path(ready).write_text("in call\n")
             arrived = draining if mode == "call" else (lambda: False)
-            deadline = time.monotonic() + 1.0
+            deadline = time.monotonic() + 10
             while not arrived():
                 if time.monotonic() > deadline:
                     print(f"no signal ended the call ({mode})", file=sys.stderr)

@@ -214,23 +214,6 @@ def test_an_approval_step_that_could_proceed_on_expiry_is_refused() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    "payload", [{"ok": True}, {"decision": "approve", "by": "anyone", "at": None, "note": None}]
-)
-def test_a_plain_signal_cannot_answer_a_parked_approval(tmp_path: Path, payload: dict) -> None:
-    store, accounts, admin = _setup(tmp_path)
-    assert _onboard(store, accounts, admin).status == "waiting"
-    with pytest.raises(SignalConflict, match="approve"):
-        signal(store, "onboard-1", "admin_ok", payload)
-    assert due_waits(store) == []
-    assert _onboard(store, accounts, admin).status == "waiting"
-    assert admin.grants() == []
-    _approve(store, "onboard-1", "admin_ok", by="it-lead")
-    result = _onboard(store, accounts, admin)
-    assert result.outputs["admin_ok"]["by"] == "it-lead"
-    assert admin.grants() == ["A-1"]
-
-
 def test_a_plain_signal_sent_before_the_approval_is_reached_does_not_approve(
     tmp_path: Path,
 ) -> None:

@@ -34,6 +34,7 @@ from tests.secret_cases import (
     page,
     provider_key,
     resolve,
+    runs_commands,
     serving,
     store_text,
 )
@@ -43,6 +44,7 @@ from tests.serve_support import (
     _free_port,
     _post,
     _serve_env,
+    _serve_refuses,
     _start,
     _until,
     every_get,
@@ -407,7 +409,7 @@ def test_a_task_that_raises_with_the_tenant_secret_logs_it_redacted(
         shown = page(f"{base}/runs/s-1", status=None)
 
     log = "".join(seen) + capsys.readouterr().err
-    assert "keel serve: InternalError" in log
+    assert "keel serve: run s-1: InternalError" in log
     assert REDACTED in log
     for text in (log, str(body), shown, store_text(store)):
         assert token not in text
@@ -1046,7 +1048,7 @@ def _cli_runs(store: str, app: str) -> dict[str, list[list[str]]]:
 
 
 def test_every_route_and_command_is_run_or_listed() -> None:
-    assert set(runs_cli.COMMANDS) == set(_cli_runs("s", "a:B"))
+    assert runs_commands() == set(_cli_runs("s", "a:B"))
     assert set(keel_cli.COMMANDS) == {"runs", "traces"} | QUIET_KEEL
 
 
@@ -1140,43 +1142,25 @@ def test_the_password_is_hidden(shape: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("dsn", "shown", "hidden"),
+    ("dsn", "shown"),
     [
-        (
-            "postgresql://keel:secret@127.0.0.1:5432/db",
-            "postgresql://keel:***@127.0.0.1:5432/db",
-            "secret",
-        ),
-        (
-            "postgresql://keel:sec/ret@127.0.0.1:5432/db",
-            "postgresql://keel:***@127.0.0.1:5432/db",
-            "sec/ret",
-        ),
-        ("postgresql://u:hun@ter2@h/db", "postgresql://u:***@h/db", "ter2"),
-        ("postgresql://u:p#w@h/db", "postgresql://u:***@h/db", "p#w"),
-        ("password='my pass' host=localhost", "password=*** host=localhost", "my pass"),
-        (
-            "host=localhost password=hun@ter2 dbname=db",
-            "host=localhost password=*** dbname=db",
-            "ter2",
-        ),
-        (
-            "postgresql://h/db?password=secret&user=keel",
-            "postgresql://h/db?password=***&user=keel",
-            "secret",
-        ),
-        ("postgresql://h/db?password=SEC RET&x=1", "postgresql://h/db?password=***&x=1", "SEC"),
-        ("postgresql://h/db?PASSWORD=UPP ERCASE", "postgresql://h/db?PASSWORD=***", "ERCASE"),
+        ("postgresql://keel:secret@127.0.0.1:5432/db", "postgresql://keel:***@127.0.0.1:5432/db"),
+        ("postgresql://keel:sec/ret@127.0.0.1:5432/db", "postgresql://keel:***@127.0.0.1:5432/db"),
+        ("postgresql://u:hun@ter2@h/db", "postgresql://u:***@h/db"),
+        ("postgresql://u:p#w@h/db", "postgresql://u:***@h/db"),
+        ("password='my pass' host=localhost", "password=*** host=localhost"),
+        ("host=localhost password=hun@ter2 dbname=db", "host=localhost password=*** dbname=db"),
+        ("postgresql://h/db?password=secret&user=keel", "postgresql://h/db?password=***&user=keel"),
+        ("postgresql://h/db?password=SEC RET&x=1", "postgresql://h/db?password=***&x=1"),
+        ("postgresql://h/db?PASSWORD=UPP ERCASE", "postgresql://h/db?PASSWORD=***"),
         (
             "postgresql://h/db?password=ONE UNO&password=TWO DOS",
             "postgresql://h/db?password=***&password=***",
-            "UNO",
         ),
     ],
 )
-def test_a_dsn_password_is_replaced_by_stars(dsn: str, shown: str, hidden: str) -> None:
+def test_a_dsn_password_is_replaced_by_stars(dsn: str, shown: str) -> None:
     assert redact_dsn(dsn) == shown
-    assert hidden not in shown
 
 
 def test_a_url_with_no_password_is_kept() -> None:
@@ -1358,12 +1342,17 @@ _BASE = "postgresql://u@127.0.0.1:1/db?"
     ],
 )
 def test_a_malformed_postgres_url_is_one_line_and_leaks_nothing(
-    store: str, hidden: tuple[str, ...]
+    store: str, hidden: tuple[str, ...], monkeypatch, capfd
 ) -> None:
-    _no_piece_of(_serve_refused(store), hidden, store)
+    err = _serve_refuses(monkeypatch, capfd, *_APP, "--store", store)
+    assert err.endswith("\n") and err.count("\n") == 1, err
+    assert "Traceback" not in err
+    _no_piece_of(err, hidden, store)
     with pytest.raises(ServeError) as refused:
         DemoService(store).start()
-    _no_piece_of(refused.value.message, hidden, store)
+    _no_piece_of("".join(traceback.format_exception(refused.value)), hidden, store)
+    assert refused.value.__cause__ is None
+    assert refused.value.__suppress_context__
 
 
 def test_a_keyword_dsn_and_a_broken_sqlite_path_exit_before_listen(tmp_path: Path) -> None:
@@ -1400,24 +1389,6 @@ def test_scrub_drops_userinfo_pieces_and_query_values(capsys) -> None:
     quoted = capsys.readouterr().err
     assert quoted.startswith("unexpected spaces found in ")
     assert "SEC" not in quoted and "RET" not in quoted
-
-
-@pytest.mark.parametrize(
-    ("store", "hidden"),
-    [
-        ("postgresql://u:s3c ret@127.0.0.1:1/db", ("s3c ret",)),
-        ("postgresql://u:pa%zzSECRET@127.0.0.1:1/db", ("pa%zzSECRET",)),
-        (_BASE + "password=SEC%zzRET", ("SEC%zzRET",)),
-        ("postgresql://u:pa@ssSECRET@127.0.0.1:1/db", ("ssSECRET", "pa@ssSECRET")),
-    ],
-)
-def test_an_uncaught_store_error_hides_the_driver_chain(store: str, hidden: tuple) -> None:
-    with pytest.raises(ServeError) as refused:
-        DemoService(store).start()
-
-    _no_piece_of("".join(traceback.format_exception(refused.value)), hidden, store)
-    assert refused.value.__cause__ is None
-    assert refused.value.__suppress_context__
 
 
 def test_the_library_refuses_a_malformed_store_without_logging_it(capsys) -> None:

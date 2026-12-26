@@ -50,15 +50,14 @@ from keel.store.db import Store
 from keel.wrappers.byo import (
     DurableStep,
     SdkValue,
-    call_hashes,
     call_kwargs_var,
     cost_fields,
-    hash_call,
     is_unset,
     named_model,
     open_wrapped,
-    payload_tokens,
+    read_field,
     refuse_stream,
+    request_fields,
     sdk_raw,
     sent_request,
     without_sdk_retries,
@@ -465,23 +464,18 @@ def _request_from_kwargs(kwargs: Mapping[str, SdkValue], model: str) -> Completi
     messages = _messages(sent)
     raw_tools = sent.get("tools")
     tools = [] if is_unset(raw_tools) else [_tool(spec) for spec in raw_tools or ()]
-    step = str(sum(1 for message in _messages(kwargs) if message.role == "assistant"))
+    given = messages if sent.get("messages") is kwargs.get("messages") else _messages(kwargs)
+    step = str(sum(1 for message in given if message.role == "assistant"))
     return CompletionRequest(
         messages=messages,
         tools=tools,
         model=named_model(sent, model),
         step=step,
         **cost_fields(sent, "max_tokens"),
-        **call_hashes(kwargs, model, ignored=_HASH_IGNORED),
-        # ``system=``, tool schemas, documents and pictures are not in ``messages``.
-        input_estimate=payload_tokens(kwargs, ignored=_HASH_IGNORED),
+        # Its estimate counts ``system=``, tool schemas, documents and pictures, which are not
+        # in ``messages``.
+        **request_fields(kwargs, sent, model, ignored=_HASH_IGNORED),
     )
-
-
-def _request_hash(kwargs: Mapping[str, SdkValue], model: str) -> str:
-    """The Anthropic digest of a ``create`` call (``hash_call``)."""
-
-    return hash_call(kwargs, model, ignored=_HASH_IGNORED)
 
 
 def _messages(kwargs: Mapping[str, SdkValue]) -> list[Message]:
@@ -491,36 +485,24 @@ def _messages(kwargs: Mapping[str, SdkValue]) -> list[Message]:
 
 def _message(item: SdkValue) -> Message:
     role = item["role"] if isinstance(item, dict) else item.role
-    content = item.get("content", "") if isinstance(item, dict) else getattr(item, "content", "")
+    content = read_field(item, "content")
     texts: list[str] = []
     calls: list[ToolCall] = []
     if isinstance(content, list):
         for block in content:
-            if isinstance(block, dict):
-                kind = block.get("type")
-                raw_text = block.get("text", "")
-            else:
-                kind = getattr(block, "type", None)
-                raw_text = getattr(block, "text", "")
+            kind = read_field(block, "type")
             if kind == "text":
-                texts.append(str(raw_text))
+                texts.append(str(read_field(block, "text", "")))
             elif kind == "tool_use":
-                raw = block.get("input") if isinstance(block, dict) else getattr(block, "input", {})
-                call_id = block.get("id") if isinstance(block, dict) else getattr(block, "id", "")
-                name = block.get("name") if isinstance(block, dict) else getattr(block, "name", "")
                 calls.append(
                     ToolCall(
-                        call_id=str(call_id or ""),
-                        name=str(name or ""),
-                        arguments=json.dumps(raw or {}, sort_keys=True),
+                        call_id=str(read_field(block, "id") or ""),
+                        name=str(read_field(block, "name") or ""),
+                        arguments=json.dumps(read_field(block, "input") or {}, sort_keys=True),
                     )
                 )
             elif kind == "tool_result":
-                if isinstance(block, dict):
-                    payload = block.get("content")
-                else:
-                    payload = getattr(block, "content", "")
-                texts.append(_tool_result_text(payload))
+                texts.append(_tool_result_text(read_field(block, "content")))
     else:
         texts.append(str(content or ""))
     tool_call_id = ""
@@ -538,29 +520,17 @@ def _tool_result_text(payload: object) -> str:
     """Text from a tool result. A list of blocks contributes its text blocks."""
 
     if isinstance(payload, list):
-        parts: list[str] = []
-        for block in payload:
-            if isinstance(block, dict):
-                kind = block.get("type")
-                raw = block.get("text", "")
-            else:
-                kind = getattr(block, "type", None)
-                raw = getattr(block, "text", "")
-            if kind == "text":
-                parts.append(str(raw))
-        return "".join(parts)
+        return "".join(
+            str(read_field(block, "text", ""))
+            for block in payload
+            if read_field(block, "type") == "text"
+        )
     return str(payload or "")
 
 
 def _tool(spec: object) -> ToolSpec:
-    if isinstance(spec, dict):
-        return ToolSpec(
-            name=str(spec.get("name") or ""),
-            description=str(spec.get("description") or ""),
-            parameters=dict(spec.get("input_schema") or {}),
-        )
     return ToolSpec(
-        name=str(getattr(spec, "name", "") or ""),
-        description=str(getattr(spec, "description", "") or ""),
-        parameters=dict(getattr(spec, "input_schema", None) or {}),
+        name=str(read_field(spec, "name") or ""),
+        description=str(read_field(spec, "description") or ""),
+        parameters=dict(read_field(spec, "input_schema") or {}),
     )

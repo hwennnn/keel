@@ -55,6 +55,17 @@ a real provider's model and the SDKs' own session resume are not covered.
   (`tests/store/test_taken_over_worker.py::test_a_worker_taken_over_after_its_call_stores_nothing_and_is_billed_apart`).
   A result whose lease ran out while nobody took the step is kept. A stored reply is handed only to a call that asked the same
   request; any other raises `StepMismatch`, and every call made stays billed.
+- A model step that starts again gets a stored reply only for a question it asked before, of the
+  same model. This holds when the step asks in another order, from threads, or skips a question
+  because a `durable_tool` replays its result
+  (`tests/run/test_live_replies.py::test_threads_that_ask_in_another_order_get_their_own_replies`).
+  Keel knows a model by the `model` name of its client: two clients with no such name, or with the
+  same name and other settings, count as the same, and one can get the other's reply. Give them
+  different model names, or ask from them in separate steps.
+  A question that changed is asked and charged again, where a wrapped loop raises `StepMismatch`.
+  One that changes with every start, such as a prompt with the time in it, is paid by each start, so
+  a run near its cap can stop there. Keep such a value out of the prompt, or make it in an earlier
+  step.
 - A `durable_tool` call that raises stores its failure and frees its spend row in one
   transaction. The next call raises the failure again without calling the function.
 - A run that reads `done` stays `done`. A start that a later start overtook, and that wakes
@@ -72,8 +83,9 @@ a real provider's model and the SDKs' own session resume are not covered.
   (`KEEL_DRAIN_SECONDS`). A call that returns after the grace is still stored and billed, and
   the next worker replays it. Once the grace is over no `durable_tool` call starts: it raises
   `Drained`, calls nothing and reserves nothing.
-- A tool function that noted a cost with `note_tool_cost` and then failed is billed that cost,
-  on a row keyed `{step}#billed`.
+- A tool function that noted a cost with `note_tool_cost` and then failed, or asked for a wait
+  or an approval, is billed that cost, on a row keyed `{step}#billed`
+  (`tests/money/test_holds.py::test_a_cost_noted_before_a_wait_is_billed_on_every_start_that_spent_it`).
 
 Limits:
 
@@ -100,7 +112,7 @@ Limits:
   checked again, so a resumed run needs only the grants of the steps it has left, and a grant
   taken away while a run waits refuses the next start.
 - A denial sticks. It stays after the allow list grows, until `retry_from` opens the step again
-  (`tests/tools/test_permissions.py::test_a_denial_stays_denied_after_the_allow_list_grows`).
+  (`tests/tools/test_permissions.py::test_a_stored_denial_refuses_the_start_until_the_step_is_retried`).
 - The operator's lists only narrow. A policy passed in code cannot widen `KEEL_TOOL_ALLOW`.
   `keel serve` answers a refusal with `403`, and under `keel.temporal` the workflow fails and
   the tool never runs.
@@ -243,8 +255,15 @@ Limits:
   (`tests/run/test_retry_from.py::test_an_approval_keeps_its_decision_when_every_step_behind_it_is_kept`).
 - `durable_tool(approval=)` and `wait_for_approval` in a loop ask once per call, and bind the
   decision to the exact arguments the call runs with, defaults filled in. A value with no exact
-  form is refused before anything is asked. The arguments are stored as the call runs with
-  them, less the secrets Keel knows.
+  form is refused before anything is asked. A value its own type leaves out or changes
+  (pydantic's `exclude=True`, a subclass's fields, a serializer) is covered too: the approver
+  sees its name, not its value, and the store keeps only a hash
+  (`tests/tools/test_hidden_fields.py::test_an_approval_holds_for_a_value_its_type_hides`).
+  The request lists each by place in `hidden`, apart from the arguments, so text in an
+  argument cannot pass for one (`::test_every_view_names_the_marks_that_are_real`).
+  Not covered: an attribute that is not a field, such as a private one, and what a serializer
+  leaves out of a class Keel cannot write, which the request says at that value. The arguments are stored as the call runs with them,
+  less the secrets Keel knows.
 - The approval view (`pending_approvals`, `keel runs show`, `waiting_on` in
   `GET /runs/<id>`, the run page's approval panel) shows the arguments as the call will run
   them, less exact registered secrets and whole tokens of a known credential format. It parses
@@ -404,14 +423,32 @@ Limits:
   (`tests/ops/test_status_and_report.py::test_a_write_during_a_status_read_is_seen_whole_or_not_at_all`).
 - `retry_from(only=)` is refused when it leaves out the step whose denial or timeout stopped
   the run.
-- A retry of a wrapped client's model turn sends it, and every turn after it, as new calls. What
-  the earlier calls cost stays in the run's cap, the account cap and the reports
+- A retried model turn of a wrapped loop is a new call. What the first one cost stays in the run's
+  cap, the account cap and the reports
   (`tests/loop/test_retry_wrapped_turn.py::test_a_retried_turn_is_sent_again_and_both_calls_count`).
+  A turn that has later calls is refused until `only=` names them all, so no tool acts again
+  unasked
+  (`tests/loop/test_retry_wrapped_turn.py::test_no_tool_acts_again_unless_the_retry_names_it`).
 - A pause stops a run at a step boundary without ending it. Signals and decisions sent while
   paused are taken on resume, and a tenant pause stops its runs and new starts.
 - `keel serve --queue` never drops an accepted job without a word: a job refused before its run
   opened reads `failed`, with the reason, secrets removed
   (`tests/serve/test_serve_queue.py::test_a_job_refused_before_its_run_opened_reads_failed_with_why`).
+  A store that fails before the task starts does not end the job: it stays queued, the log and
+  `GET /runs/<id>` say why, and it is tried again after a pause that grows to 30 seconds
+  (`tests/serve/test_serve_store_errors.py::test_a_queued_job_outlives_a_store_error_before_its_task_starts`).
+  A server does not repeat a task function it already called, because Keel has no record of
+  its code before `run()`: the run says that the store failed and how to start it again
+  (`tests/serve/test_serve_store_errors.py::test_a_task_function_that_met_the_lock_is_not_called_again`).
+  With more than one `--queue` server, one of them claims a job in the store before it calls the
+  task function, and renews the claim while the function runs, so the others do not call it
+  (`tests/serve/test_serve_claims.py::test_two_servers_call_a_task_function_once`). The claim ends
+  by itself within 5 seconds of its server's death, when the servers' clocks agree. The function's
+  own code before `run()` can still run again: after its server died or stalled for longer than the
+  claim, or when `keel runs tick` or another server takes a job before the end of the first start is
+  stored. Put effects in a step of `run()`, a `durable_tool` or an `App`: those are not repeated so.
+  Any other job is dropped only once the run says why it ended
+  (`tests/serve/test_serve_store_errors.py::test_a_job_stays_until_why_it_ended_is_stored`).
   Under Temporal, a delivery that cannot apply never blocks the ones behind it.
 - `/healthz` answers without a token or an allowed `Host`, also over the connection cap.
   Clients that have not sent a whole request hold at most half the connection cap: one over

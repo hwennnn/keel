@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from tests.chaos_run import expire_leases
-from tests.killed import every_statement
+from tests.killed import every_write
 from tests.support import store_case
 
 from keel import Step, durable_tool, note_tool_cost, run, run_report, signal, wrap_messages
@@ -221,8 +221,8 @@ def test_a_loops_tool_that_kept_no_failure_has_a_line_for_what_it_cost(
         assert "tool:look:" in TraceLog(db).render(run_id)
 
 
-@pytest.mark.parametrize("part", range(4))
-def test_a_kill_at_any_statement_leaves_every_cost_on_its_own_line(
+@pytest.mark.parametrize("part", range(8))
+def test_a_kill_after_any_write_leaves_every_cost_on_its_own_line(
     tmp_path: Path, backend: str, part: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("KEEL_ACCOUNT_CAP", "1000")
@@ -242,7 +242,7 @@ def test_a_kill_at_any_statement_leaves_every_cost_on_its_own_line(
         return work
 
     points = 0
-    for point in every_statement(fresh, part=part, parts=4):
+    for point in every_write(fresh, part=part, parts=8):
         points += 1
         run_id = case[0]
         # What the dead process left is on lines that add up to what it spent.

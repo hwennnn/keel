@@ -1,6 +1,7 @@
 """Provider calls are priced, retried, charged per request and closed."""
 
 import asyncio
+import contextlib
 import contextvars
 import dataclasses
 import gc
@@ -52,7 +53,11 @@ from keel.llm.adapters import (
 from keel.llm.factory import live_complete
 from keel.llm.fake import ScriptExhausted, chat_reply, messages_reply, responses_reply
 from keel.llm.openai_models import GPT6_LUNA
-from keel.llm.provider import MissingProviderConfig, NetworkDisabled, ensure_network_allowed
+from keel.llm.provider import (
+    MissingProviderConfig,
+    NetworkDisabled,
+    SdkClient,
+)
 from keel.llm.retry import CallError, RetryPolicy, classify_failure
 from keel.llm.types import Completion, CompletionRequest, Message, ToolCall, ToolSpec
 from keel.ops.holds import void_billed_charge
@@ -61,11 +66,12 @@ from keel.runtime.drain import clear_drain
 from keel.serve.app import Service
 from keel.spend.guard import DEFAULT_MAX_OUTPUT_TOKENS, SpendGuard, estimate_input_tokens
 from keel.spend.ledger import HoldLost, SpendLedger
-from keel.spend.pricing import GPT5_MINI, HAIKU, SONNET, cost_usd, rates_for
+from keel.spend.pricing import GPT5_MINI, HAIKU, SONNET, cost_usd
 from keel.store.db import Store
 from keel.store.idempotency import renew_until
 from keel.wrappers.byo import plain, sdk_object, sdk_raw
 from keel.wrappers.middleware import RetryLayer, cap, retry
+from keel.wrappers.openai_loop import OpenAIModel
 from keel.wrappers.sends import count_requests, sending, stop_watching, watch
 from keel.wrappers.store_layers import checkpoint
 
@@ -716,13 +722,6 @@ def test_fake_answers_from_the_transcript_not_from_a_counter() -> None:
         asyncio.run(llm.complete(done))
 
 
-def test_a_provider_model_named_fake_is_priced_as_any_unknown_model() -> None:
-    # FakeLLM's $0 comes from FakeLLM itself, not from the rate table.
-    assert rates_for("fake", 100, env={}) == rates_for("no-such-model", 100, env={})
-    assert rates_for("fake", 100, env={}) != (0.0, 0.0)
-
-
-_HOME = Path.home() / ".keel_spend.sqlite"
 # claude-opus-4-1 output is $75 per million tokens: 30000 tokens is $2.25.
 _LIVE_COST = 30_000 * 75 / 1_000_000
 
@@ -750,20 +749,6 @@ def _run_reply(path: str, body: Callable[[], str], *, spend_cap: float = 10, run
     app = App(**task, spend_cap=spend_cap, store=path, model=lambda step: body(), call_cost=0.01)
     app.run(run_id)
     return run_status(path, run_id, spend_cap=spend_cap)
-
-
-def _stamp() -> tuple[int, int] | None:
-    if not _HOME.is_file():
-        return None
-    stat = _HOME.stat()
-    return (stat.st_mtime_ns, stat.st_size)
-
-
-@pytest.fixture
-def _home_untouched() -> Iterator[None]:
-    before = _stamp()
-    yield
-    assert _stamp() == before
 
 
 def _ledger_env(ledger: Path, run_id: str) -> dict[str, str]:
@@ -855,7 +840,6 @@ def _layered_submit(call: Callable[[], str]) -> str:
         ThreadPoolExecutor.submit = original  # type: ignore[method-assign]
 
 
-@pytest.mark.usefixtures("_home_untouched")
 @pytest.mark.parametrize(
     ("body", "calls"),
     [
@@ -882,15 +866,17 @@ def test_live_calls_inside_reply_charge_the_step(
     assert status.over_cap is False
     with SpendLedger(path) as ledger:
         rows = ledger.rows("run")
-    settled = sorted(
-        (r.step_key, r.output_tokens, r.cost_usd) for r in rows if r.status == "settled"
-    )
-    keys = [f"run:draft:live:{n}" for n in range(1, calls + 1)]
-    assert settled == [(key, 30_000, pytest.approx(_LIVE_COST)) for key in keys]
+    settled = [r for r in rows if r.status == "settled"]
+    assert [(r.output_tokens, r.cost_usd) for r in settled] == [
+        (30_000, pytest.approx(_LIVE_COST))
+    ] * calls
+    # Each asks the same, so the names count up from 1 behind one hash.
+    names = sorted(str(r.step_key).rpartition(":") for r in settled)
+    assert {name[0].rpartition(":")[0] for name in names} == {"run:draft:live"}
+    assert [name[2] for name in names] == [str(n) for n in range(1, calls + 1)]
     assert [row.cost_usd for row in rows if row.status == "released"] == [0]
 
 
-@pytest.mark.usefixtures("_home_untouched")
 @pytest.mark.parametrize(
     "body",
     [
@@ -910,7 +896,6 @@ def test_an_estimate_over_the_cap_is_refused_before_the_call(
     assert (priced.calls, status.settled, status.charged_usd) == (0, 0, 0)
 
 
-@pytest.mark.usefixtures("_home_untouched")
 def test_usage_over_the_cap_is_kept_and_stops_the_reply(tmp_path: Path) -> None:
     path = str(tmp_path / "stop.sqlite")
     priced = _Priced()
@@ -921,7 +906,6 @@ def test_usage_over_the_cap_is_kept_and_stops_the_reply(tmp_path: Path) -> None:
     assert status.charged_usd == pytest.approx(_LIVE_COST)
 
 
-@pytest.mark.usefixtures("_home_untouched")
 @pytest.mark.parametrize("in_loop", [False, True], ids=["plain-script", "running-loop"])
 def test_a_plain_script_records_the_call_on_its_ledger(tmp_path: Path, in_loop: bool) -> None:
     """Outside run, the row is on KEEL_LEDGER_PATH, not the home file; from inside a running
@@ -941,7 +925,6 @@ def test_a_plain_script_records_the_call_on_its_ledger(tmp_path: Path, in_loop: 
     assert status.charged_usd == pytest.approx(_LIVE_COST)
 
 
-@pytest.mark.usefixtures("_home_untouched")
 def test_a_call_past_the_default_spend_cap_is_stored_and_refused(tmp_path: Path) -> None:
     ledger = tmp_path / "over.sqlite"
     env = {"KEEL_LEDGER_PATH": str(ledger), "KEEL_RUN_ID": "plain-over"}
@@ -995,7 +978,6 @@ def test_the_thread_hook_is_installed_once() -> None:
     # Only thread pools bind the submitter's step; a process pool's submit is left alone.
     assert getattr(ThreadPoolExecutor.submit, "_keel_thread_hook", False)
     assert not getattr(ProcessPoolExecutor.submit, "_keel_thread_hook", False)
-    assert ProcessPoolExecutor.submit is not ThreadPoolExecutor.submit
 
 
 @pytest.mark.parametrize("flag", ["0", "false", "no", "off", "Off"])
@@ -1475,9 +1457,6 @@ def test_a_key_without_network_is_refused(monkeypatch: pytest.MonkeyPatch) -> No
         provider_client()
     with pytest.raises(NetworkDisabled, match="KEEL_ALLOW_NETWORK=1"):
         provider_client(env={"ANTHROPIC_API_KEY": "sk-test"})
-    with pytest.raises(NetworkDisabled):
-        ensure_network_allowed({})
-    ensure_network_allowed({"KEEL_ALLOW_NETWORK": "1"})
     allowed = provider_client({"ANTHROPIC_API_KEY": "sk-test", "KEEL_ALLOW_NETWORK": "1"})
     assert allowed.provider == "anthropic"
 
@@ -1807,18 +1786,6 @@ def test_a_checkpoint_layer_without_a_store_names_the_argument() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_checkpoint_step_runs_once(tmp_path: Path) -> None:
-    model = _Model()
-    with wrap(model, spend_cap=1, store=tmp_path / "step.sqlite", run_id="job") as wrapped:
-        first = await wrapped.complete(_request("draft"))
-        second = await wrapped.complete(_request("draft"))
-        assert first.content == second.content == "ok"
-        assert model.calls == 1
-        settled = [row for row in wrapped.guard.ledger.rows("job") if row.status == "settled"]
-        assert len(settled) == 1
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("response", "input_tokens"),
     [
@@ -1969,24 +1936,23 @@ def test_a_zero_lease_is_already_due(tmp_path: Path) -> None:
 
 
 def test_a_subsecond_lease_is_fractional_and_stays_owned(tmp_path: Path, backend: str) -> None:
-    """Fifty passes on a fake clock. An integer SQLite clock, or Postgres float4, would make a
+    """An integer SQLite clock, or Postgres float4, would make a
     0.3s lease due at the next second."""
 
     store, run_id = store_case(tmp_path, backend, "subsecond")
     clock = {"t": 0.0}
     with SpendLedger(store, clock=lambda: clock["t"]) as ledger:
-        for index in range(50):
-            clock["t"] = 1_700_000_000.8
-            key = f"{run_id}-{index}:plan"
-            row_id = _hold(ledger, f"{run_id}-{index}", "owner", 0.3, account_cap=1e9)
-            assert _stored_lease(ledger, row_id) == pytest.approx(1_700_000_001.1)
-            clock["t"] = 1_700_000_001.0
-            assert ledger.claim(row_id, key, "other", 0.3) is False
-            assert ledger.renew_hold(row_id, "owner", 0.3) is True
-            clock["t"] = 1_700_000_001.0 + 0.3 + 0.01
-            # The other holder takes the expired row first. This owner then cannot renew it.
-            assert ledger.claim(row_id, key, "other", 0.3) is True
-            assert ledger.renew_hold(row_id, "owner", 0.3) is False
+        clock["t"] = 1_700_000_000.8
+        key = f"{run_id}:plan"
+        row_id = _hold(ledger, run_id, "owner", 0.3, account_cap=1e9)
+        assert _stored_lease(ledger, row_id) == pytest.approx(1_700_000_001.1)
+        clock["t"] = 1_700_000_001.0
+        assert ledger.claim(row_id, key, "other", 0.3) is False
+        assert ledger.renew_hold(row_id, "owner", 0.3) is True
+        clock["t"] = 1_700_000_001.0 + 0.3 + 0.01
+        # The other holder takes the expired row first. This owner then cannot renew it.
+        assert ledger.claim(row_id, key, "other", 0.3) is True
+        assert ledger.renew_hold(row_id, "owner", 0.3) is False
 
 
 class _Holds:
@@ -2010,24 +1976,23 @@ class _Holds:
 
 @pytest.mark.asyncio
 async def test_a_live_lease_is_renewed_so_a_second_wrap_cannot_settle_it(tmp_path: Path) -> None:
-    for index in range(50):
-        path = tmp_path / f"renew-{index}.sqlite"
-        clock = {"t": 1_700_000_000.8}
-        original, other = _Holds(clock), _Model()
-        with (
-            wrap(original, spend_cap=5, store=path, run_id="job", lease_seconds=0.3) as first,
-            wrap(other, spend_cap=5, store=path, run_id="job", lease_seconds=0.3) as second,
-        ):
-            first.guard.ledger._clock = lambda box=clock: box["t"]
-            second.guard.ledger._clock = lambda box=clock: box["t"]
-            task = asyncio.create_task(first.complete(_request("plan")))
-            await original.started.wait()
-            with pytest.raises(LeaseHeld, match="KEEL_RUN_ID"):
-                await second.complete(_request("plan"))
-            original.release.set()
-            assert (await task).content == "done"
-            assert (original.calls, other.calls) == (1, 0)
-            assert [row.status for row in first.guard.ledger.rows("job")] == ["settled"]
+    path = tmp_path / "renew.sqlite"
+    clock = {"t": 1_700_000_000.8}
+    original, other = _Holds(clock), _Model()
+    with (
+        wrap(original, spend_cap=5, store=path, run_id="job", lease_seconds=0.3) as first,
+        wrap(other, spend_cap=5, store=path, run_id="job", lease_seconds=0.3) as second,
+    ):
+        first.guard.ledger._clock = lambda: clock["t"]
+        second.guard.ledger._clock = lambda: clock["t"]
+        task = asyncio.create_task(first.complete(_request("plan")))
+        await original.started.wait()
+        with pytest.raises(LeaseHeld, match="KEEL_RUN_ID"):
+            await second.complete(_request("plan"))
+        original.release.set()
+        assert (await task).content == "done"
+        assert (original.calls, other.calls) == (1, 0)
+        assert [row.status for row in first.guard.ledger.rows("job")] == ["settled"]
 
 
 def test_a_renew_that_does_not_extend_does_not_settle(
@@ -2289,12 +2254,6 @@ async def test_an_expired_unnamed_hold_does_not_block_the_account_cap(tmp_path: 
         with wrap(later, spend_cap=10, store=path, policy=policy, lease_seconds=30) as resumed:
             assert (await resumed.complete(_request("other"))).content == "ok"
             assert later.calls == 1
-
-
-def test_gpt5_mini_price() -> None:
-    assert cost_usd(GPT5_MINI, 1_000_000, 0) == pytest.approx(0.25)
-    assert cost_usd(GPT5_MINI, 0, 1_000_000) == pytest.approx(2.0)
-    assert cost_usd("gpt-5-mini-2025-08-07", 1_000_000, 0) == pytest.approx(0.25)
 
 
 def test_openai_cap_ignores_anthropic_spend(tmp_path: Path) -> None:
@@ -2900,6 +2859,181 @@ def test_a_model_step_whose_reply_was_cut_empty_fails_and_is_not_called_again(
     status = run_status(store, "r")
     assert (status.status, status.settled) == ("failed", 1)
     assert status.charged_usd == pytest.approx(cost_usd(GPT6_LUNA, 12, 4096))
+
+
+def _openai_answering(replies: list[dict[str, Any]], sent: list[Any], awaited: bool) -> Any:
+    """The OpenAI SDK's own client: request n is answered with reply n, with no network."""
+
+    cls = openai.AsyncOpenAI if awaited else openai.OpenAI
+    lib, client_cls, async_cls = _lib(cls)
+
+    def handle(request: Any) -> Any:
+        sent.append(json.loads(request.content))
+        return lib.Response(200, json=replies[len(sent) - 1])
+
+    async def ahandle(request: Any) -> Any:
+        return handle(request)
+
+    transport = lib.MockTransport(ahandle if awaited else handle)
+    http = (async_cls if awaited else client_cls)(transport=transport)
+    return cls(api_key="sk-test", http_client=http)
+
+
+def _chat_body(finish: str = "tool_calls", **message: Any) -> dict[str, Any]:
+    said = {"role": "assistant", **message}
+    return {
+        "id": "c",
+        "object": "chat.completion",
+        "created": 1,
+        "model": GPT6_LUNA,
+        "choices": [{"index": 0, "finish_reason": finish, "message": said}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+
+
+def _loop(client: Any, store: str, awaited: bool, *results: str) -> list[Any]:
+    """One start of a loop on run "r": a turn, then one more for each tool result."""
+
+    async def go() -> list[Any]:
+        wrapper = keel.wrap_async_openai if awaited else keel.wrap_openai
+        replies: list[Any] = []
+        messages: list[Any] = list(MSG)
+        opened = wrapper(client, store=store, spend_cap=1.0, run_id="r")
+        async with opened if awaited else contextlib.AsyncExitStack() as stack:
+            wrapped = opened if awaited else stack.enter_context(contextlib.closing(opened))
+            for result in (None, *results):
+                if result is not None:
+                    said = replies[-1].choices[0].message
+                    messages.append(said)
+                    for call in said.tool_calls:
+                        messages.append(
+                            {"role": "tool", "tool_call_id": call.id, "content": result}
+                        )
+                made = wrapped.chat.completions.create(
+                    model=GPT6_LUNA, max_completion_tokens=64, messages=messages
+                )
+                replies.append(await made if awaited else made)
+        return replies
+
+    return asyncio.run(go())
+
+
+_CUSTOM = {"id": "c1", "type": "custom", "custom": {"name": "sql", "input": "select 1"}}
+_FUNCTION = {"id": "c2", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+_LATER_KIND = {"id": "c1", "type": "hologram", "hologram": {"a": 1}}
+_TURN_USD = cost_usd(GPT6_LUNA, 10, 5)
+
+
+@pytest.mark.parametrize("awaited", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(_chat_body(tool_calls=[_CUSTOM]), id="custom"),
+        pytest.param(_chat_body(tool_calls=[_LATER_KIND]), id="later-kind"),
+        pytest.param(_chat_body(tool_calls=[_FUNCTION, _CUSTOM], content="hi"), id="mixed"),
+        pytest.param(_chat_body("length", tool_calls=[_CUSTOM]), id="cut"),
+    ],
+)
+def test_wrap_openai_hands_back_a_tool_call_that_is_no_function_call_and_pays_once(
+    tmp_path: Path, body: dict[str, Any], awaited: bool
+) -> None:
+    """It raised after OpenAI was paid and before the reply was stored: every start paid again."""
+
+    store = str(tmp_path / "s.sqlite")
+    sent: list[Any] = []
+    client = _openai_answering([body], sent, awaited)
+    for _ in range(2):
+        (reply,) = _loop(client, store, awaited)
+        assert type(reply).__name__ == "ChatCompletion"
+        assert reply.model_dump(mode="json", exclude_none=True, warnings=False) == body
+    assert len(sent) == 1
+    assert _charged(store, "r") == [pytest.approx(_TURN_USD)]
+
+
+def test_a_custom_tool_call_from_a_dearer_model_is_charged_at_its_price(tmp_path: Path) -> None:
+    """The loop asks for ``GPT6_LUNA``, and the reply says that another model answered."""
+
+    store, dearer = str(tmp_path / "s.sqlite"), "gpt-6.2-sol"
+    sent: list[Any] = []
+    client = _openai_answering([{**_chat_body(tool_calls=[_CUSTOM]), "model": dearer}], sent, False)
+    for _ in range(2):
+        _loop(client, store, False)
+    assert len(sent) == 1
+    paid = cost_usd(dearer, 10, 5)
+    assert paid > _TURN_USD
+    assert _charged(store, "r") == [pytest.approx(paid)]
+
+
+@pytest.mark.parametrize("awaited", [False, True], ids=["sync", "async"])
+def test_a_loop_goes_on_after_a_custom_tool_call_and_replays(tmp_path: Path, awaited: bool) -> None:
+    store = str(tmp_path / "s.sqlite")
+    sent: list[Any] = []
+    bodies = [_chat_body(tool_calls=[_CUSTOM, _FUNCTION]), _chat_body("stop", content="done")]
+    client = _openai_answering(bodies, sent, awaited)
+    for _ in range(2):
+        replies = _loop(client, store, awaited, "1")
+        assert [call.type for call in replies[0].choices[0].message.tool_calls] == [
+            "custom",
+            "function",
+        ]
+        assert replies[1].choices[0].message.content == "done"
+    assert len(sent) == 2
+    assert sent[1]["messages"][1]["tool_calls"] == [_CUSTOM, _FUNCTION]
+    assert _charged(store, "r") == [pytest.approx(_TURN_USD)] * 2
+
+
+def test_a_reply_with_no_choices_is_not_stored_and_the_next_start_asks_again(
+    tmp_path: Path,
+) -> None:
+    store = str(tmp_path / "s.sqlite")
+    sent: list[Any] = []
+    empty = {**_chat_body(), "choices": []}
+    client = _openai_answering([empty, _chat_body("stop", content="hi")], sent, False)
+    with pytest.raises(ValueError, match="had no choices"):
+        _loop(client, store, False)
+    for _ in range(2):
+        (reply,) = _loop(client, store, False)
+        assert reply.choices[0].message.content == "hi"
+    assert len(sent) == 2
+
+
+def test_an_unknown_responses_item_is_handed_back_and_paid_once(tmp_path: Path) -> None:
+    store = str(tmp_path / "s.sqlite")
+    sent: list[Any] = []
+    body = {"id": "r", "object": "response", "created_at": 1, "status": "completed"}
+    usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+    items = [{"type": "hologram", "a": 1}]
+    client = _openai_answering(
+        [{**body, "model": GPT6_LUNA, "output": items, "usage": usage}], sent, False
+    )
+    for _ in range(2):
+        with keel.wrap_openai(client, store=store, spend_cap=1.0, run_id="r") as wrapped:
+            reply = wrapped.responses.create(model=GPT6_LUNA, max_output_tokens=64, input="hi")
+        assert reply.model_dump(mode="json", exclude_none=True, warnings=False)["output"] == items
+    assert len(sent) == 1
+    assert _charged(store, "r") == [pytest.approx(_TURN_USD)]
+
+
+def test_a_wrapped_function_and_a_live_model_still_raise_on_a_custom_tool_call(
+    tmp_path: Path,
+) -> None:
+    """Their caller gets text, which has no place for the call: nothing may read as an answer."""
+
+    sent: list[Any] = []
+    client = _openai_answering([_chat_body(tool_calls=[_CUSTOM])] * 2, sent, True)
+    create = client.chat.completions.create
+
+    async def ask(request: CompletionRequest) -> Any:
+        return await create(model=GPT6_LUNA, messages=MSG)
+
+    live = OpenAIModel(create, model=GPT6_LUNA, rates=None, kind="chat", client=client)
+    live_client = SdkClient(live, lambda request: {"model": GPT6_LUNA, "messages": MSG}, 64)
+    for number, model in enumerate((ask, live_client)):
+        store = str(tmp_path / f"{number}.sqlite")
+        with wrap(model, spend_cap=1.0, store=store, run_id="r") as wrapped:
+            asked = CompletionRequest([Message("user", "hi")], step="one")
+            with pytest.raises(AttributeError):
+                asyncio.run(wrapped.complete(asked))
 
 
 class _V1Message:

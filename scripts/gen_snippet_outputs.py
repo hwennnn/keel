@@ -3,7 +3,8 @@
 The website includes ``docs/snippets/<name>.py`` as code and
 ``docs/snippets/<name>.out`` as that code's output. A snippet that prints a
 line ``::part <part>`` also gets ``<name>.<part>.out``: what it printed from
-that line to the next marker or ``::end``. Marker lines are left out of every file. Run
+that line to the next marker or ``::end``. When every line is in a part, there is no
+``<name>.out``. Marker lines are left out of every file. Run
 ``python -m scripts.gen_snippet_outputs [NAME ...]`` from the repo root after changing
 a snippet or a text one prints. It runs a few snippets at a time, and leaves a file alone
 when only a clock time or a request id in it would change, so what ``git status`` shows
@@ -28,13 +29,7 @@ SNIPPETS = ROOT / "docs" / "snippets"
 # Each snippet is a process that mostly waits: on a lease, a server, or its own children.
 WORKERS = 6
 
-_FIRST_AGENT = (str(SNIPPETS / "first_agent.py"),)
 _EMAIL = ("-m", "examples.email_agent")
-_APPROVE_NOTE = (
-    *("-m", "keel", "runs", "approve", "note-1", "send_ok"),
-    *("--request", "{request of note-1 in my-agent.sqlite}"),
-    *("--by", "dana", "--store", "my-agent.sqlite"),
-)
 
 # Shell commands the pages show: output name, then the commands after `python`, run in order
 # in one directory. The output is the last command's; the earlier ones prepare the store.
@@ -57,8 +52,6 @@ COMMANDS: dict[str, tuple[tuple[str, ...], ...]] = {
         (str(SNIPPETS / "pending.py"),),
         ("-m", "keel", "runs", "show", "email-pat", "--store", "pending.sqlite"),
     ),
-    "first-agent-approve": (_FIRST_AGENT, _APPROVE_NOTE),
-    "first-agent-again": (_FIRST_AGENT, _APPROVE_NOTE, _FIRST_AGENT),
 }
 
 # Outputs that need an optional agent SDK: output name, then the module that must import.
@@ -128,35 +121,13 @@ def names() -> list[str]:
     return [*(path.stem for path in snippets()), *COMMANDS]
 
 
-# An argument written ``{request of RUN in STORE}`` is the id of the request RUN waits on, as
-# ``keel runs show`` prints it, read when the command runs: a decision must name it.
-_REQUEST_OF = re.compile(r"^\{request of (\S+) in (\S+)\}$")
-
-
-def filled(args: tuple[str, ...], workdir: Path) -> list[str]:
-    """``args`` with each ``{request of RUN in STORE}`` replaced by that request's id."""
-
-    out = []
-    for arg in args:
-        found = _REQUEST_OF.match(arg)
-        if found is not None:
-            code = (
-                "import sys; from keel import pending_approvals; "
-                "print(pending_approvals(sys.argv[1], sys.argv[2])[0]['request'])"
-            )
-            asked = run(["-c", code, found.group(2), found.group(1)], workdir)
-            arg = asked.stdout.strip()
-        out.append(arg)
-    return out
-
-
 def output(name: str) -> subprocess.CompletedProcess[str]:
     """The process that produced the output ``name``, run in a fresh directory."""
 
     commands = COMMANDS.get(name) or ((str(SNIPPETS / f"{name}.py"),),)
     with tempfile.TemporaryDirectory() as tmp:
         for args in commands:
-            done = run(filled(args, Path(tmp)), Path(tmp))
+            done = run(list(args), Path(tmp))
             if done.returncode:
                 break
     return done
@@ -183,15 +154,18 @@ def files(name: str, stdout: str) -> dict[str, str]:
     whole: list[str] = []
     parts: dict[str, list[str]] = {}
     current: list[str] | None = None
+    outside = False
     for line in stdout.splitlines(keepends=True):
         marker = _PART.match(line.rstrip("\n"))
         if marker:
             current = parts.setdefault(marker.group(1), []) if marker.group(1) else None
             continue
         whole.append(line)
-        if current is not None:
+        if current is None:
+            outside = True
+        else:
             current.append(line)
-    found = {f"{name}.out": "".join(whole)}
+    found = {f"{name}.out": "".join(whole)} if outside else {}
     found.update({f"{name}.{part}.out": "".join(lines) for part, lines in parts.items()})
     return found
 

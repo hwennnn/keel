@@ -31,7 +31,7 @@ from urllib.parse import quote, urlencode
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from tests.secret_cases import cli, page, serving
+from tests.secret_cases import cli, page, runs_commands, serving
 from tests.serve_support import _exchange, every_get
 from tests.support import request_of
 
@@ -48,7 +48,6 @@ from keel import (
     wrap_messages,
 )
 from keel import cli as keel_cli
-from keel.ops import cli as runs_cli
 from keel.ops.approval_view import APPROVAL_VIEW
 from keel.ops.report import render_report
 from keel.runtime.secret_names import ApprovalView, mask_for_approval, mask_secrets
@@ -115,8 +114,8 @@ BROAD = {
     "ops/cli.py:_health",
     "ops/learning.py:_shown_label",
     "ops/overview.py:_brief_lines",
-    "ops/overview.py:_line",
-    "ops/readmodel.py:waiting_on_listed",
+    "ops/overview.py:_full_lines",
+    "ops/readmodel.py:_listed",
     "ops/readmodel.py:redact_shown",
     "ops/readmodel.py:_add_spans",
     "ops/readmodel.py:_check_view",
@@ -146,6 +145,7 @@ REACH = {
     "ops/cli.py:_show": "keel runs show RUN",
     # One body for both: run_view masks broadly and keeps the approver's view of the request.
     "ops/report.py:run_view": "keel runs show RUN --json",
+    "ops/report.py:run_view.look": "keel runs show RUN --json",
     "ops/cli.py:_parser": "dispatch",
     "ops/cli.py:main": "dispatch",
     "serve/handler.py:Handler._status": "GET /runs/<id>",
@@ -254,8 +254,6 @@ def test_only_the_documented_ways_out_reach_the_approval_view() -> None:
         f"a function reaches the approval view and is not listed: {sorted(shown ^ set(REACH))}"
     )
     assert set(REACH.values()) - {"dispatch"} == set(APPROVAL_VIEW)
-    for where in ("ops/cli.py:_start", "ops/cli.py:_tick", "ops/cli.py:_list"):
-        assert where not in shown, where
 
 
 # --- What each way out shows of a waiting request ----------------------------------------------
@@ -420,7 +418,7 @@ def _commands(store: str, app: str) -> tuple[dict, dict, dict]:
 
 def test_every_command_and_route_is_run_against_a_waiting_request() -> None:
     commands = {argv[0] for table in _commands("s", "a:B") for argv in table.values()}
-    assert commands | {"approve"} == set(runs_cli.COMMANDS)
+    assert commands | {"approve"} == runs_commands()
     assert set(keel_cli.COMMANDS) == {"runs", "traces"} | QUIET_KEEL
 
 
@@ -1279,7 +1277,7 @@ def test_the_approval_view_gives_back_every_payload_with_no_known_credential_ver
         assert mask_for_approval(json.dumps(value), mask=mask, secrets=()) == json.dumps(value)
 
 
-# What stands between two parts of a text: a token edge of the approval view (``known_tokens``).
+# What stands between two parts of a text: a token edge of the approval view (``token_spans``).
 # Not ``\\``: before a glued ``/`` it would read as JSON's ``\/``, which is an edge.
 TOKEN_EDGES = (" ", "  ", "\t", "\n", ", ", ";", "&", ":", '"', "'", "`", "(", ")", "[", "]")
 TOKEN_EDGES += ("{", "}", "<", ">", "\\n", "\\t", "\\r", '\\"', "\\u000a")

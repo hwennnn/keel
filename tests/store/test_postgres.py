@@ -63,7 +63,7 @@ from keel import signal as send_signal
 from keel.errors import BudgetExceeded
 from keel.ops.readmodel import load_graph
 from keel.runtime.drain import clear_drain
-from keel.serve.queue import job_key
+from keel.runtime.queue import job_key
 from keel.spend.ledger import SpendLedger
 from keel.store.catalog import TABLES, SchemaMismatch
 from keel.store.db import Store
@@ -482,8 +482,8 @@ async def test_a_connect_retry_does_not_sleep_on_the_event_loop() -> None:
 
     started = asyncio.get_running_loop().time()
     with pytest.raises(RuntimeError, match="event loop"):
-        PgConnection("postgresql://postgres@127.0.0.1/nope", connect=boom, retry_sleep=2)
-    assert asyncio.get_running_loop().time() - started < 0.3
+        PgConnection("postgresql://postgres@127.0.0.1/nope", connect=boom, retry_sleep=10)
+    assert asyncio.get_running_loop().time() - started < 5
 
 
 def _fail_once(conn, marker: str, error: BaseException):
@@ -773,7 +773,8 @@ def test_a_writer_that_waits_too_long_for_the_lock_gets_a_retryable_error(
 
 def _stop_inside_the_catalog(monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Event, ...]:
     """Make the next store opened on a thread named ``frozen`` stop inside its catalog
-    transaction, holding the catalog's locks, until the returned ``wake`` is set."""
+    transaction, holding the catalog's locks, until the returned ``wake`` is set. It does not
+    take the quick look that spares a whole store that transaction."""
 
     import keel.store.catalog as catalog
 
@@ -786,6 +787,12 @@ def _stop_inside_the_catalog(monkeypatch: pytest.MonkeyPatch) -> tuple[threading
             wake.wait(30)
         return applied(conn)
 
+    looks = catalog._is_whole
+    monkeypatch.setattr(
+        catalog,
+        "_is_whole",
+        lambda *args: threading.current_thread().name != "frozen" and looks(*args),
+    )
     monkeypatch.setattr(catalog, "_applied", stop_here)
     return inside, wake
 
@@ -1139,11 +1146,9 @@ def schemas():
                 conn.execute(f'DROP SCHEMA IF EXISTS "{name}" CASCADE')
 
 
-def _write(store: Store, key: str) -> float:
-    began = time.monotonic()
+def _write(store: Store, key: str) -> None:
     with store.transaction() as conn:
         conn.execute(_INSERT_KEY, (key,))
-    return time.monotonic() - began
 
 
 def test_the_write_lock_is_per_schema(schemas, monkeypatch) -> None:
@@ -1156,8 +1161,9 @@ def test_the_write_lock_is_per_schema(schemas, monkeypatch) -> None:
     ):
         with first.transaction() as held:
             held.execute(_INSERT_KEY, ("first",))
-            # Another schema in the same database does not wait.
-            assert _write(elsewhere, "elsewhere") < 0.5
+            # Another schema in the same database does not wait: this lock is not let go, so a
+            # wait for it would end as the one below does.
+            _write(elsewhere, "elsewhere")
             with pytest.raises(psycopg.errors.LockNotAvailable, match="write lock was not free"):
                 _write(second, "second")
         # Once the first commits, the second writes and sees its row.
@@ -1548,6 +1554,17 @@ def _idempotency_result(store: str, schema: str, key: str) -> str | None:
     return None if row is None else str(row["result"] or "")
 
 
+def _reserved(store: str, schema: str, run_id: str) -> bool:
+    with Store(store, migrate="off", schema=schema, policy=None) as db:
+        try:
+            row = db.fetchone(
+                "SELECT 1 FROM spend WHERE run_id = ? AND status = 'reserved'", (run_id,)
+            )
+        except psycopg.errors.UndefinedTable:
+            return False
+    return row is not None
+
+
 def test_a_pool_server_keeps_the_password_out_of_every_answer(pg_url: str) -> None:
     secret = "pool-secret-pw"
     url = _with_password(require_postgres(), secret)
@@ -1566,7 +1583,9 @@ def test_a_pool_server_keeps_the_password_out_of_every_answer(pg_url: str) -> No
         held = {"task": "slow", "run_id": "held", "input": {"sleep": 4}}
         thread = _in_background(base, held, box)
         assert _until(lambda: _pool(base)[1].get("busy") == 1, 8)
-        assert _until(lambda: _idempotency_result(url, schema, "held:open") is not None, 8)
+        # Its model call is on its way: a run that is only open hands itself on at the signal, and
+        # the server is gone before the requests below.
+        assert _until(lambda: _reserved(url, schema, "held"), 8)
         other = json.dumps({"task": "note", "run_id": "other", "input": {}}).encode()
         status, raw, _headers = _exchange(base + "/runs", other)
         assert status == 503

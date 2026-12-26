@@ -80,7 +80,6 @@ class Claim:
     token: str
     result: Any = None
     took_over: bool = False
-    fence: int = 0
 
 
 class Idempotency:
@@ -94,6 +93,25 @@ class Idempotency:
     def __init__(self, store: Store, guard: WriteGuard | None = None) -> None:
         self.store = store
         self._guard = guard
+
+    def beside(self) -> "Idempotency":
+        """The same claims for a thread of Keel's own (``Store.beside``)."""
+
+        beside = self.store.beside()
+        return self if beside is self.store else Idempotency(beside, self._guard)
+
+    def renew_beside(self, key: str, token: str, lease: timedelta) -> bool:
+        """``renew`` while the caller's code runs (``Store.beside``). A store there that has no
+        such key raises: it says nothing of who holds the lease."""
+
+        beside = self.beside()
+        if beside.renew(key, token, lease):
+            return True
+        if beside is not self:
+            found = "SELECT 1 FROM idempotency WHERE key = ?"
+            if beside.store.fetchone(found, (key,)) is None:
+                raise self.store.no_such_lease(f"step {key}")
+        return False
 
     def _where(self) -> tuple[str, tuple[object, ...]]:
         if self._guard is None:
@@ -134,13 +152,6 @@ class Idempotency:
 
         with self.store.transaction() as conn:
             return self.once_in(conn, key, fn)
-
-    @rerun
-    def keep(self, key: str, value: dict[str, Any]) -> OnceResult:
-        """``once`` for a value the caller has already, which a lost connection does not cost."""
-
-        with self.store.transaction() as conn:
-            return self.once_in(conn, key, lambda conn: value)
 
     def once_in(self, conn: Conn, key: str, fn: Callable[[Any], dict[str, Any]]) -> OnceResult:
         """``once`` in the transaction open on ``conn``."""
@@ -186,7 +197,7 @@ class Idempotency:
             if row is None:
                 token = _token(1)
                 self._insert(conn, (key, token, "in_progress", None, (now + lease).isoformat()))
-                return Claim(owner=True, completed=False, token=token, fence=1)
+                return Claim(owner=True, completed=False, token=token)
             if row["status"] == "completed":
                 return Claim(
                     owner=False,
@@ -208,7 +219,7 @@ class Idempotency:
             if cursor.rowcount != 1:
                 self._refuse_if_guarded(conn)
                 return Claim(owner=False, completed=False, token="")
-            return Claim(owner=True, completed=False, token=token, took_over=True, fence=fence)
+            return Claim(owner=True, completed=False, token=token, took_over=True)
 
     @rerun
     def renew(self, key: str, token: str, lease: timedelta) -> bool:
@@ -354,14 +365,12 @@ def renew_until(
             wait = next_renewal(held_until, interval)
 
 
-def _token(fence: int = 0) -> str:
+def _token(fence: int) -> str:
     # Minted where the step runs, never in Temporal workflow code, where replay would mint a
     # different token than history. The fence is the integer prefix, and ``finish`` matches
     # the whole token, so owner and fence are one predicate; a bare-hex token without a fence
     # still matches exactly.
-    if fence:
-        return f"{int(fence)}:{uuid.uuid4().hex}"
-    return uuid.uuid4().hex
+    return f"{int(fence)}:{uuid.uuid4().hex}"
 
 
 def _fence_of(token: str | None) -> int:

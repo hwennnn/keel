@@ -7,12 +7,9 @@ database; the runtime writes the row once the step has a result.
 """
 
 import argparse
-import asyncio
 import json
-import os
 import sys
-from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -84,12 +81,7 @@ class TraceLog:
                 (parent_id, span_id),
             ).fetchone()
             if existing is None:
-                ordinal = int(
-                    conn.execute(
-                        "SELECT COALESCE(MAX(ordinal), -1) + 1 AS n FROM spans WHERE trace_id = ?",
-                        (trace_id,),
-                    ).fetchall()[0]["n"]
-                )
+                ordinal = self._next_ordinal(conn, trace_id)
                 conn.execute(
                     "INSERT INTO spans("
                     "span_id, trace_id, parent_id, kind, name, status, detail, ordinal, "
@@ -132,52 +124,19 @@ class TraceLog:
         parent_id: str,
         kind: str,
         name: str,
-        detail: str = "",
-    ) -> Span:
+    ) -> None:
         """Mark ``span_id`` started. A second open keeps the original start."""
 
         now = _unix_nano(self.store.clock())
         with self.store.transaction() as conn:
-            # One statement for a new span, which is every try's first open: the ordinal is
-            # read in the insert, and a span already there is left as it is.
-            inserted = conn.execute(
-                "INSERT OR IGNORE INTO spans("
-                "span_id, trace_id, parent_id, kind, name, status, detail, ordinal, "
-                "started_ns, ended_ns"
-                ") SELECT ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(ordinal), -1) + 1, ?, NULL "
-                "FROM spans WHERE trace_id = ?",
-                (span_id, trace_id, parent_id, kind, name, "running", detail, now, trace_id),
-            )
-            existing = conn.execute(
-                "SELECT ordinal, started_ns, ended_ns, detail FROM spans WHERE span_id = ?",
-                (span_id,),
-            ).fetchone()
-            if existing is None:  # pragma: no cover - the insert or the row before it is there
-                raise RuntimeError(f"span {span_id} was neither inserted nor found")
-            if inserted.rowcount == 1:
-                return self._span_from(
-                    span_id,
-                    trace_id,
-                    parent_id,
-                    kind,
-                    name,
-                    "running",
-                    detail,
-                    int(existing["ordinal"]),
-                    now,
-                    None,
-                )
-            ordinal = int(existing["ordinal"])
-            started = int(existing["started_ns"])
-            ended = None if existing["ended_ns"] is None else int(existing["ended_ns"])
-            kept = existing["detail"] if existing["detail"] else detail
-            if not existing["detail"] and detail:
-                conn.execute(
-                    "UPDATE spans SET detail = ? WHERE span_id = ?",
-                    (detail, span_id),
-                )
-            return self._span_from(
-                span_id, trace_id, parent_id, kind, name, "running", kept, ordinal, started, ended
+            self.begin(
+                conn,
+                trace_id=trace_id,
+                span_id=span_id,
+                parent_id=parent_id,
+                kind=kind,
+                name=name,
+                started_ns=now,
             )
 
     def begin(
@@ -189,11 +148,13 @@ class TraceLog:
         parent_id: str,
         kind: str,
         name: str,
+        started_ns: int | None = None,
     ) -> None:
-        """``open`` in ``conn``, a transaction the caller holds, and without reading back.
+        """``open`` in ``conn``, a transaction the caller holds.
 
         One statement: a step opens its first try's span in the transaction that read whether
-        the step was already done, so timing a step from its start costs one insert.
+        the step was already done, so timing a step from its start costs one insert. The ordinal
+        is read in the insert, and a span already there is left as it is.
         """
 
         conn.execute(
@@ -210,7 +171,7 @@ class TraceLog:
                 name,
                 "running",
                 "",
-                _unix_nano(self.store.clock()),
+                _unix_nano(self.store.clock()) if started_ns is None else started_ns,
                 trace_id,
             ),
         )
@@ -221,137 +182,46 @@ class TraceLog:
         *,
         trace_id: str,
         span_id: str,
-        parent_id: str = "",
         status: str = "ok",
-        detail: str = "",
         move_parents: bool = True,
-    ) -> Span:
+    ) -> None:
         """Set ``ended_ns``, moving an already-ended parent forward to cover it.
 
-        A cancel passes ``move_parents=False`` so finished ancestors keep their end.
+        A cancel passes ``move_parents=False`` so finished ancestors keep their end. A span
+        that is not there, since its run was pruned meanwhile, stays gone.
         """
 
         now = _unix_nano(self.store.clock())
         with self.store.transaction() as conn:
             existing = conn.execute(
-                "SELECT ordinal, trace_id, parent_id, kind, name, detail, started_ns "
-                "FROM spans WHERE span_id = ?",
-                (span_id,),
+                "SELECT parent_id, started_ns FROM spans WHERE span_id = ?", (span_id,)
             ).fetchone()
             if existing is None:
-                ordinal = self._next_ordinal(conn, trace_id)
-                ended = now
-                conn.execute(
-                    "INSERT INTO spans("
-                    "span_id, trace_id, parent_id, kind, name, status, detail, ordinal, "
-                    "started_ns, ended_ns"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        span_id,
-                        trace_id,
-                        parent_id,
-                        "span",
-                        span_id,
-                        status,
-                        detail,
-                        ordinal,
-                        now,
-                        ended,
-                    ),
-                )
-                if move_parents:
-                    self._extend_ancestors(conn, parent_id, ended)
-                return self._span_from(
-                    span_id,
-                    trace_id,
-                    parent_id,
-                    "span",
-                    span_id,
-                    status,
-                    detail,
-                    ordinal,
-                    now,
-                    ended,
-                )
-            ordinal = int(existing["ordinal"])
-            started = int(existing["started_ns"])
-            ended = max(started + 1, now)
+                return
+            ended = max(int(existing["started_ns"]) + 1, now)
             child_end = conn.execute(
                 "SELECT MAX(ended_ns) AS n FROM spans WHERE parent_id = ?",
                 (span_id,),
             ).fetchall()[0]["n"]
             if child_end is not None:
                 ended = max(ended, int(child_end))
-            stored_detail = detail if detail else existing["detail"]
             conn.execute(
-                "UPDATE spans SET status = ?, detail = ?, started_ns = ?, ended_ns = ? "
-                "WHERE span_id = ?",
-                (status, stored_detail, started, ended, span_id),
+                "UPDATE spans SET status = ?, ended_ns = ? WHERE span_id = ?",
+                (status, ended, span_id),
             )
-            # The stored parent is the ancestry. A close argument cannot retarget it.
-            parent = existing["parent_id"]
             if move_parents:
-                self._extend_ancestors(conn, parent, ended)
-            return self._span_from(
-                span_id,
-                existing["trace_id"],
-                parent,
-                existing["kind"],
-                existing["name"],
-                status,
-                stored_detail,
-                ordinal,
-                started,
-                ended,
-            )
+                self._extend_ancestors(conn, existing["parent_id"], ended)
 
     def open_spans(self, trace_id: str) -> list[Span]:
         """Spans that have a start and no end."""
 
         return [span for span in self.spans(trace_id) if span.ended_ns is None]
 
-    @contextmanager
-    def span(
-        self,
-        *,
-        trace_id: str,
-        span_id: str,
-        parent_id: str,
-        kind: str,
-        name: str,
-        detail: str = "",
-    ) -> Iterator[None]:
-        """Open a span for the block and close it when the block ends.
-
-        A child ``os.fork`` made inside the block leaves the span to the parent: it closes
-        nothing, and an error it raises comes out as it is.
-        """
-
-        self.open(
-            trace_id=trace_id,
-            span_id=span_id,
-            parent_id=parent_id,
-            kind=kind,
-            name=name,
-            detail=detail,
-        )
-        pid = os.getpid()
-        try:
-            yield
-        except BaseException as err:
-            if os.getpid() == pid:
-                status = "cancelled" if _is_cancel(err) else "error"
-                self.close(trace_id=trace_id, span_id=span_id, status=status, detail=detail)
-            raise
-        else:
-            if os.getpid() == pid:
-                self.close(trace_id=trace_id, span_id=span_id, status="ok", detail=detail)
-
     def cancel_run(self, trace_id: str) -> None:
         """Close still-open spans as ``cancelled``; ended spans keep their status and end.
 
-        A tool activity can still be inside its ``span`` block when the workflow records the
-        cancel, so its row ends here while this worker is alive.
+        A tool activity can still be running when the workflow records the cancel, so its row
+        ends here while this worker is alive.
         """
 
         for span in self.open_spans(trace_id):
@@ -403,32 +273,6 @@ class TraceLog:
                     (ended, parent_id),
                 )
             parent_id = str(up) if up else ""
-
-    def _span_from(
-        self,
-        span_id: str,
-        trace_id: str,
-        parent_id: str,
-        kind: str,
-        name: str,
-        status: str,
-        detail: str,
-        ordinal: int,
-        started: int,
-        ended: int | None,
-    ) -> Span:
-        return Span(
-            span_id,
-            trace_id,
-            parent_id,
-            kind,
-            name,
-            status,
-            detail,
-            ordinal,
-            started,
-            ended,
-        )
 
     def spans(self, trace_id: str) -> list[Span]:
         """Every span in ``trace_id``, in the order they were first written."""
@@ -614,21 +458,6 @@ def _try_line(number: int, body: dict[str, Any]) -> str:
         for row_id in body.get("estimate_rows") or ():
             line += f" spend:{row_id}"
     return line
-
-
-def _is_cancel(err: BaseException) -> bool:
-    """True for ``CancelledError`` or an error caused by one, as a wrapped activity failure is."""
-
-    current: BaseException | None = err
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        cancelled = isinstance(current, asyncio.CancelledError)
-        if cancelled or type(current).__name__ == "CancelledError":
-            return True
-        cause = current.__cause__
-        current = cause if isinstance(cause, BaseException) else None
-    return False
 
 
 def _unix_nano(moment: datetime) -> int:

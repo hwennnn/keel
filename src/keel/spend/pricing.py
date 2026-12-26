@@ -22,7 +22,8 @@ input token. A cache write costs a multiple of the input price: 1.25 for Anthrop
 and 2 for its 1-hour cache, 1.25 for OpenAI's 30-minute and 2.5 for its 12-hour cache on the
 models that charge for writes. An Anthropic reply that says how many tokens it wrote without
 saying for how long is billed at the 1-hour rate; an OpenAI one at the 30-minute rate, the
-default, since only the Responses API writes for 12 hours and it says so.
+default, since only the Responses API writes for 12 hours and it says so. An agent SDK may drop
+that from the reply; its adapter then reads the lifetime from the request.
 
 One rule says which ids have a price (``table_id``): an id the table lists, or one the
 table lists followed by a snapshot date or ``latest`` (``claude-sonnet-4-5-20250929``,
@@ -255,20 +256,24 @@ def rates_for(
     input_tokens: int,
     env: Mapping[str, str] | None = None,
 ) -> tuple[float, float]:
-    """Input and output dollars per million tokens for this request."""
+    """Input and output dollars per million tokens for this request.
 
-    if env is not None:
-        raw_in = env.get("KEEL_PRICE_IN_PER_MTOK", "").strip()
-        raw_out = env.get("KEEL_PRICE_OUT_PER_MTOK", "").strip()
-        if raw_in or raw_out:
-            if not raw_in or not raw_out:
-                raise UnknownPrice(
-                    "Set both KEEL_PRICE_IN_PER_MTOK and KEEL_PRICE_OUT_PER_MTOK, or neither."
-                )
-            return (
-                _env_rate("KEEL_PRICE_IN_PER_MTOK", raw_in),
-                _env_rate("KEEL_PRICE_OUT_PER_MTOK", raw_out),
+    ``env`` defaults to ``os.environ``, as in ``require_price``: a price that lets a call pass
+    there is the price it is charged at.
+    """
+
+    source = os.environ if env is None else env
+    raw_in = source.get("KEEL_PRICE_IN_PER_MTOK", "").strip()
+    raw_out = source.get("KEEL_PRICE_OUT_PER_MTOK", "").strip()
+    if raw_in or raw_out:
+        if not raw_in or not raw_out:
+            raise UnknownPrice(
+                "Set both KEEL_PRICE_IN_PER_MTOK and KEEL_PRICE_OUT_PER_MTOK, or neither."
             )
+        return (
+            _env_rate("KEEL_PRICE_IN_PER_MTOK", raw_in),
+            _env_rate("KEEL_PRICE_OUT_PER_MTOK", raw_out),
+        )
     listed = table_id(model)
     if listed is None:
         return _UNKNOWN

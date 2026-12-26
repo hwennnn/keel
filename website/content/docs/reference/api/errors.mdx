@@ -97,6 +97,9 @@ Some subclasses also derive from a builtin (`RuntimeError`, `ValueError`,
 another attempt can end differently with nothing changed (another worker held the step, or
 the call never left the process). A subclass inherits its parent's answer.
 
+An error of a process pool's worker reaches the caller with its type, text and attributes.
+An attribute that cannot be sent, or a provider's error that holds its request, is None.
+
 ### `MissingExtra`
 
 ```python
@@ -176,6 +179,9 @@ class RetryRefused(KeelError, RuntimeError)
 ```
 
 The run cannot be retried from that step. Nothing was changed.
+
+`only` is set when a retry that names these steps too is accepted: the calls of a wrapped
+loop that came after the reply to replace.
 
 ### `RunCancelled`
 

@@ -351,8 +351,9 @@ branch and tag.
 5. Create the GitHub release for `vX.Y.Z`. Paste the CHANGELOG entry as
    its notes.
 
-6. Add `X.Y.Z` to `RELEASED` in `tests/upgrade/test_store_upgrade.py`, in the
-   next pull request, so every later version is tested on the stores it wrote.
+6. Add `X.Y.Z` to `RELEASED` in `tests/upgrade/test_store_upgrade.py` and to the
+   versions in `.github/workflows/upgrade.yml`, in the next pull request, so every
+   later version is tested on the stores it wrote.
 
 A version on PyPI cannot be uploaded again. If item 4 finds a fault, fix it
 and release the next patch.

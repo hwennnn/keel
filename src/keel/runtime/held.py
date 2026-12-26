@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from keel.errors import LeaseHeld
+from keel.errors import LeaseHeld, is_key
 from keel.store.db import Store
 
 
@@ -29,7 +29,7 @@ def explain_lease(
     """
 
     key = str(held)
-    if not key or " " in key or held.key is not None:
+    if held.key is not None or not is_key(key):
         return
     try:
         expires = _expiry(store, key)
@@ -66,12 +66,6 @@ def held_step(key: str, expires: datetime | None, lease_seconds: float) -> Lease
     return held
 
 
-def moment(raw: object) -> datetime | None:
-    """A stored lease expiry as a UTC ``datetime``, or None when it cannot be read."""
-
-    return _moment(raw)
-
-
 def _message(key: str, expires: datetime | None, lease_seconds: float, then: str) -> str:
     if expires is None:
         until = (
@@ -98,7 +92,7 @@ def _expiry(store: Store, key: str) -> datetime | None:
         "SELECT lease_expires_at FROM idempotency WHERE key = ? AND status = 'in_progress'",
         (key,),
     )
-    found = _moment(row["lease_expires_at"]) if row is not None else None
+    found = moment(row["lease_expires_at"]) if row is not None else None
     if found is not None:
         return found
     row = store.fetchone(
@@ -106,10 +100,10 @@ def _expiry(store: Store, key: str) -> datetime | None:
         "AND lease_expires_at IS NOT NULL ORDER BY id DESC",
         (key,),
     )
-    return _moment(row["lease_expires_at"]) if row is not None else None
+    return moment(row["lease_expires_at"]) if row is not None else None
 
 
-def _moment(raw: object) -> datetime | None:
+def moment(raw: object) -> datetime | None:
     """A stored lease expiry: ISO text on a step claim, epoch seconds on a spend row."""
 
     if raw is None or raw == "":

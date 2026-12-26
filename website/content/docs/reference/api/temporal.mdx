@@ -59,9 +59,10 @@ An approve or deny for the approval step `step`, recorded with `by`.
 `request` is required, by keyword: the id of the request the person saw
 (`waiting_on.request`, `keel.pending_approvals`), as `keel.approve(request=...)`
 takes it. Building a `Decision` without it, or with an empty one, raises `TypeError`,
-so code written for a Keel that did not need it fails where it builds the decision. A
-decision whose request was asked again since is refused by the run; the workflow logs it
-and lists it in its `refused_decisions` query.
+so code written for a Keel that did not need it fails where it builds the decision. An
+empty `step` or `by` raises `ValueError`: a signal gets no answer, so the sender would
+not learn that the run refused it. A decision whose request was asked again since is refused
+by the run; the workflow logs it and lists it in its `refused_decisions` query.
 
 ### `Delivery`
 
@@ -155,13 +156,24 @@ The `signal`, `approve` and `deny` signals store the same rows as
 because it can never apply is logged and dropped. A write that fails because the store is
 away is retried with backoff for as long as it takes: a store that is away for a minute
 loses no approval and no cancel. Any other failed write is retried `DELIVERY_TRIES`
-times, moved behind the other deliveries, and dropped after `DEFER_LIMIT` rounds.
+times, moved behind the other deliveries together with the later ones for the same step
+or request, and logged and dropped after `DEFER_LIMIT` rounds. `refused_decisions`
+lists each decision that was refused or dropped.
+
+A `deny` that was refused or dropped, for any reason, holds back every later `approve`
+of the request it named: the workflow refuses that approve. One that named no request holds
+back every approve of its step, and one that named no step either, every approve of the
+run. This needs every worker of the task queue on a Keel that does it: one on 0.4.2 or
+earlier lets the approve pass. The run waits on for a deny it can store. Someone who still
+wants to approve stores that outside the workflow (CLI, HTTP or Python) and sends
+`resume`.
 
 An `approve` or `deny` must name the request its person read
 (`Decision.request`); one without it is refused and dropped, also one sent before the run
 reached its step, since no request existed then for anyone to read. One whose id is not
 asked yet is kept, up to `KEPT_LIMIT` of them, and delivered when an attempt returns
-waiting on the step, where it is refused unless that step asks the same request.
+waiting on the step, where it is refused unless that step asks the same request. A kept
+one whose write fails is tried again like any other.
 `resume` only wakes the run, for a decision stored elsewhere (CLI or HTTP).
 Cancelling the workflow stores the runtime's cancel mark, so a running attempt stops at
 its next step boundary.

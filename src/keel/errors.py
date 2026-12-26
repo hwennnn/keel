@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import copy
+import importlib
+import pickle
+import sys
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
@@ -17,9 +21,132 @@ class KeelError(Exception):
     ``retryable`` says whether Temporal may retry an attempt that raised it: true only where
     another attempt can end differently with nothing changed (another worker held the step, or
     the call never left the process). A subclass inherits its parent's answer.
+
+    An error of a process pool's worker reaches the caller with its type, text and attributes.
+    An attribute that cannot be sent, or a provider's error that holds its request, is None.
     """
 
     retryable: bool = False
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Not ``(type(self), self.args)``, as exceptions do: ``args`` is the text, and the
+        # constructor of most subclasses takes a run id and a step.
+        args = self.args if all(map(_travels, self.args)) else (str(self),)
+        state = {
+            name: value if _travels(value) else None
+            for name, value in _fields(self).items()
+            if name not in _STAYS
+        }
+        return _sent, (_class_names(type(self)), args, state, str(self))
+
+    def __copy__(self) -> Any:
+        return _made(type(self), self.args, _fields(self))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+        fields = {name: _deep(value, memo) for name, value in _fields(self).items()}
+        return _made(type(self), tuple(_deep(arg, memo) for arg in self.args), fields)
+
+
+# Attributes that mean something in the process that raised the error only. ``_keel_refused``
+# is the call a cap refused, known by the open store it was made on.
+_STAYS = frozenset({"_keel_refused"})
+# What the builtin bases keep outside ``__dict__``. ``AttributeError.obj`` is left out: it is
+# the client the caller asked.
+_BUILTIN_FIELDS = ("msg", "name", "path", "errno", "strerror", "filename", "filename2")
+
+
+def _fields(err: BaseException) -> dict[str, Any]:
+    fields = dict(vars(err))
+    if isinstance(err, ImportError | AttributeError | OSError):
+        for name in _BUILTIN_FIELDS:
+            value = getattr(err, name, None)
+            if value is not None:
+                fields.setdefault(name, value)
+    return fields
+
+
+def _is_data(value: object) -> bool:
+    if isinstance(value, list | tuple | set | frozenset):
+        return all(map(_is_data, value))
+    if isinstance(value, dict):
+        return all(map(_is_data, value)) and all(map(_is_data, value.values()))
+    return value is None or isinstance(value, str | bytes | int | float | datetime)
+
+
+def _travels(value: object) -> bool:
+    """Whether another process can read ``value`` back, and may: a provider's error holds its
+    request, and the request the API key."""
+
+    try:
+        if isinstance(value, BaseException) and not isinstance(value, KeelError):
+            if not _is_data([*value.args, *vars(value).values()]):
+                return False
+        # Read back too: an SDK's error is often written well and then not made again.
+        pickle.loads(pickle.dumps(value))
+    except Exception:
+        return False
+    return True
+
+
+def _deep(value: Any, memo: dict[int, Any]) -> Any:
+    try:
+        return copy.deepcopy(value, memo)
+    except Exception:
+        return value  # A client or a lock: the copy shares it.
+
+
+def _class_names(cls: type) -> list[tuple[str, str]]:
+    """Where ``cls`` is found by name, then each error it extends, for a reader that cannot
+    import the first. A store's error is shown as ``StoreUnavailable``, so not by that name."""
+
+    names = []
+    for kind in cls.__mro__:
+        if not issubclass(kind, KeelError):
+            continue
+        module = kind.__module__
+        found = vars(sys.modules[module]) if module in sys.modules else {}
+        name = next((name for name, value in found.items() if value is kind), kind.__qualname__)
+        if _class_at(module, name) is kind:
+            names.append((module, name))
+    return names
+
+
+def _class_at(module: str, name: str) -> Any:
+    try:
+        found: Any = importlib.import_module(module)
+        for part in name.split("."):
+            found = getattr(found, part)
+    except Exception:
+        return None
+    return found
+
+
+def _sent(
+    names: list[tuple[str, str]], args: tuple[Any, ...], fields: dict[str, Any], text: str
+) -> Any:
+    """The error ``KeelError.__reduce__`` wrote, made without its constructor."""
+
+    kinds = (_class_at(module, name) for module, name in names)
+    kind = next((kind for kind in kinds if kind is not None), KeelError)
+    err = _made(kind, args, fields)
+    try:
+        same = str(err) == text
+    except Exception:
+        same = False
+    if not same:
+        err.args = (text,)
+    return err
+
+
+def _made(kind: Any, args: tuple[Any, ...], fields: dict[str, Any]) -> Any:
+    err = kind.__new__(kind)
+    err.args = args
+    for name, value in fields.items():
+        if name in _BUILTIN_FIELDS and isinstance(err, ImportError | AttributeError | OSError):
+            setattr(err, name, value)
+        else:
+            vars(err)[name] = value
+    return err
 
 
 def install_hint(extra: str) -> str:
@@ -29,6 +156,13 @@ def install_hint(extra: str) -> str:
         f'pip install "keel-runtime[{extra}]", or from a checkout of the repo: '
         f'pip install ".[{extra}]"'
     )
+
+
+def is_key(text: str) -> bool:
+    """True when an error's ``text`` is the key it lost or found held, ``{run id}:{step}``, and
+    not a sentence: a run id and a step name can hold a space, but none follows the ``:``."""
+
+    return ":" in text and ": " not in text
 
 
 class LeaseHeld(KeelError):
@@ -45,6 +179,8 @@ class LeaseHeld(KeelError):
     key: str | None = None
     expires_at: datetime | None = None
     retryable = True
+    # The run whose call Keel found held (``keel.spend.caps.refused_for``), or None.
+    _keel_refused: Any = None
 
 
 class Fenced(KeelError):
@@ -66,7 +202,7 @@ class Fenced(KeelError):
     retryable = True
 
     def __str__(self) -> str:
-        if len(self.args) != 1 or not isinstance(self.args[0], str) or " " in self.args[0]:
+        if len(self.args) != 1 or not isinstance(self.args[0], str) or not is_key(self.args[0]):
             return super().__str__()
         return (
             f"{self.args[0]}: another worker now owns this step or run, so this worker stopped "
@@ -194,7 +330,13 @@ class PermissionDenied(KeelError):
 
 
 class RetryRefused(KeelError, RuntimeError):
-    """The run cannot be retried from that step. Nothing was changed."""
+    """The run cannot be retried from that step. Nothing was changed.
+
+    ``only`` is set when a retry that names these steps too is accepted: the calls of a wrapped
+    loop that came after the reply to replace.
+    """
+
+    only: tuple[str, ...] = ()
 
 
 class RunPruned(KeelError, ValueError):
@@ -279,9 +421,6 @@ class StaleApproval(ApprovalRefused):
         self.request = request
         self.current = current
         super().__init__(message)
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (type(self), (self.run_id, self.step, self.request, self.current, str(self)))
 
 
 class ReplayMissing(KeelError, LookupError):
@@ -430,6 +569,24 @@ class BudgetExceeded(KeelError, RuntimeError):
     every field but ``window`` is None when the raise did not give it.
     """
 
+    # None as well on one a tool replays, which stored the error's JSON fields only.
+    provider_error: BaseException | None = None
+    # The run whose call Keel refused (``keel.spend.caps.refused_for``). None for an error the
+    # user's own code made, and for a stored one raised again.
+    _keel_refused: Any = None
+    # What the run's own calls held when Keel refused this one: ``(step key, dollars)`` each.
+    _keel_held: tuple[tuple[str, float], ...] = ()
+    # True when code inside a tool or a ``run()`` step gave the cap that refused it, and that cap
+    # is lower than the run's.
+    _keel_own: bool = False
+    # True for the refusal of ``tick``'s own check (``StillOverCap``). It is never the reason a
+    # run stopped: the refusal that is stored already stays.
+    _keel_gate: bool = False
+    # True when the spend that was too much is in a second database (``Policy.ledger``).
+    _keel_apart: bool = False
+    # Set on one a tool replays as its stored outcome: why it stands, and what to do.
+    _keel_kept: str = ""
+
     def __init__(
         self,
         message: str,
@@ -452,6 +609,24 @@ class BudgetExceeded(KeelError, RuntimeError):
         self.amount = amount
         self.limit = limit
         super().__init__(message)
+
+    def _reason(self) -> str:
+        """The message, and for a stored refusal why it stands: what a run's status says."""
+
+        return f"{self}. {self._keel_kept}" if self._keel_kept else str(self)
+
+    def _stop(self) -> dict[str, Any] | None:
+        """``refusal`` and what else ``tick`` has to know, for the run's failed mark."""
+
+        refused = self.refusal()
+        if refused is None:
+            return None
+        return {
+            **refused,
+            "held": self._keel_held,
+            "own": self._keel_own,
+            "apart": self._keel_apart,
+        }
 
     def refusal(self) -> dict[str, Any] | None:
         """``{kind, window, spent, amount, limit}`` as a run's failed mark stores them, or
@@ -758,19 +933,30 @@ class ApprovedForOtherArguments(StepMismatch):
     between starts: they were read fresh (the time, a database, a list fetched again) instead
     of from a stored step, or new code was deployed while the run waited. A call that differs
     only in a default, or in the earlier steps' outputs a tool step reads, is asked again
-    instead (``check_asked_arguments``).
+    instead (``check_asked_arguments``). ``hidden`` names the values the approver was told of
+    and not shown, when only one of those can have changed.
     """
 
-    def __init__(self, run_id: str, name: str) -> None:
+    def __init__(self, run_id: str, name: str, hidden: Sequence[str] = ()) -> None:
         self.run_id = run_id
         self.step = name
         self.billed = False
+        self.hidden = tuple(hidden)
+        why = (
+            "The arguments the approver saw are in the run report. Keep a call's arguments the "
+            "same from one start to the next, or start a new run."
+        )
+        if hidden:
+            why = (
+                f"What the approver was shown is the same, so a hidden value changed: "
+                f"{'; '.join(hidden)}. If it is new on each start (a default_factory, a rotated "
+                "token), pass a fixed value or leave it out of the tool's arguments, or start a "
+                "new run."
+            )
         KeelError.__init__(
             self,
             f"run {run_id} approval {name} was asked for this call with other arguments, and "
-            "the decision stands for those. The call was not run. The arguments the approver "
-            "saw are in the run report. Keep a call's arguments the same from one start to the "
-            "next, or start a new run.",
+            f"the decision stands for those. The call was not run. {why}",
         )
 
 

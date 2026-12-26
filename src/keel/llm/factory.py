@@ -12,16 +12,21 @@ from collections.abc import Mapping
 from keel._aio import run_sync
 from keel._money import usd
 from keel.errors import BudgetExceeded
+from keel.llm.live_replies import live_reply
 from keel.llm.provider import NetworkDisabled, build_provider_client, network_allowed
-from keel.llm.step_bind import LiveStep, born_step, current, from_submit
+from keel.llm.step_bind import LiveStep, born_step, current, from_submit, live_calls_load
 from keel.llm.types import CompletionRequest, LLMClient, Message
 from keel.policy import Policy
+from keel.runtime.permissions import resolve_tenant_cap
 from keel.runtime.status import run_status
+from keel.runtime.tool_run import ToolRun, paying_run, paying_since, stopping
 from keel.spend.caps import (
     APP_CAP_NAMES,
     ENV_CAP_NAMES,
     bind_tenant_cap,
+    bound_tenant_cap,
     naming_caps,
+    refused_for,
     reset_tenant_cap,
 )
 from keel.spend.guard import (
@@ -33,7 +38,7 @@ from keel.spend.guard import (
 )
 from keel.spend.ledger import SpendLedger
 from keel.wrappers.middleware import CapLayer, WrappedModel, retry, wrap_model, wrap_step
-from keel.wrappers.store_layers import checkpoint, trace
+from keel.wrappers.store_layers import LEASE_SECONDS, checkpoint, trace
 
 
 def _step_for_this_process(step: LiveStep | None) -> LiveStep | None:
@@ -61,11 +66,17 @@ def live_complete(
 ) -> str:
     """Call the provider through the spend cap.
 
-    Inside a ``run()`` step the call is reserved on that step's store against ``Task.spend_cap``
-    and settled at the provider's usage, not the flat ``call_cost``. Outside a step it is
-    reserved on ``KEEL_LEDGER_PATH`` (default ``keel_spend.sqlite`` in the
-    working directory) under ``KEEL_RUN_ID`` or ``live``. ``keel.llm.step_bind`` says which
-    step a call on another thread charges.
+    Inside a ``run()`` step, a model step or a tool's function, the call is reserved on that
+    step's store against ``Task.spend_cap`` and settled at the provider's usage, not the flat
+    ``call_cost``. A tool's function that runs again makes its calls again, and each is charged.
+    So is each call in a step's ``when=``, ``until=`` or ``shows=``, in ``approval_when=``, and in
+    the ``with`` block of a wrapped loop and its tools, which holds it to the block's cap. A
+    loop opened inside a tool, or one of those functions, pays for its own calls. A model step
+    pays for every call made inside it, also in a loop or a tool.
+    Outside a run it is reserved on ``KEEL_LEDGER_PATH`` (default ``keel_spend.sqlite`` in the
+    working directory) under ``KEEL_RUN_ID`` or ``live``. So is a call inside a ``durable_tool``
+    with ``cost=``: the run is charged that tool's price, or what it notes with
+    ``note_tool_cost``. ``keel.llm.step_bind`` says which step a call on another thread charges.
 
     Raises:
         BudgetExceeded: Recorded usage is over ``KEEL_SPEND_CAP``.
@@ -92,6 +103,16 @@ def live_complete(
         )
     model = client if client is not None else _gated_client(source)
     if step is None:
+        paying = paying_run()
+    elif step.tool:
+        paying = paying_since(step.place, step.store, step.run_id)
+    else:
+        # A model step keeps the reply to each of its calls and gives it to a later start, so it
+        # pays for each one, also in a loop or a tool inside it.
+        paying = None
+    if paying is not None:
+        return _in_loop(model, prompt, *paying)
+    if step is None:
         # A writer policy verifies and does not create. The first plain-script
         # call creates a missing catalog, then the cap wrapper verifies it. An older
         # catalog is left for keel migrate.
@@ -99,13 +120,9 @@ def live_complete(
         run_id = source.get("KEEL_RUN_ID", "").strip() or "live"
         SpendLedger(path, policy=None).close()
         with _with_cap(model, source, run_id) as wrapped:
-            text = run_sync(_complete_text(wrapped, prompt, None))
+            text = run_sync(_complete_text(wrapped, prompt))
         _stop_if_over(path, run_id, env_spend_cap(source))
         return text
-    with step.lock:
-        step.calls += 1
-        call_number = step.calls
-        step.used = True
     # A run with spend_cap=None has no cap of its own, which the step holds as inf. The call
     # uses the step's open store and ledger rather than opening connections of its own.
     wrapped = wrap_step(
@@ -126,11 +143,42 @@ def live_complete(
     tenant_token = bind_tenant_cap(tenant_id, tenant_cap)
     try:
         with wrapped, naming_caps(APP_CAP_NAMES):
-            text = run_sync(_complete_text(wrapped, prompt, f"{step.step_name}:live:{call_number}"))
+            text = live_reply(step, wrapped, model, [Message(role="user", content=prompt)])
     finally:
         reset_tenant_cap(tenant_token)
     _stop_if_over(step.store, step.run_id, step.spend_cap, step.ledger)
     return text
+
+
+def _in_loop(model: LLMClient, prompt: str, run: ToolRun, cap: float) -> str:
+    """One call charged to the wrapped loop, or the lone ``durable_tool``, around it.
+
+    It has no step, so a later start makes it again: it is no turn of the loop, and never the
+    reply a turn replays.
+    """
+
+    tenant, given = run.scope.tenant_id, bound_tenant_cap()
+    # A tool has bound its tenant's cap already; the block's own code has not.
+    bound = None
+    if tenant and (given is None or given[0] != tenant):
+        bound = bind_tenant_cap(tenant, resolve_tenant_cap(run.scope.policy, tenant))
+    try:
+        wrapped = wrap_step(
+            model,
+            spend_cap=cap,
+            store=run.store,
+            policy=run.scope.policy,
+            run_id=run.run_id,
+            lease_seconds=LEASE_SECONDS if run.lease is None else run.lease,
+            schema=run.schema,
+        )
+        with wrapped, stopping(run.store, run.run_id):
+            text = run_sync(_complete_text(wrapped, prompt))
+            _stop_if_over(run.store, run.run_id, cap)
+        return text
+    finally:
+        if bound is not None:
+            reset_tenant_cap(bound)
 
 
 def provider_client(env: Mapping[str, str] | None = None) -> LLMClient:
@@ -166,20 +214,18 @@ def _stop_if_over(store: str, run_id: str, cap: float, ledger: SpendLedger | Non
 
     charged = ledger.total(run_id) if ledger is not None else run_status(store, run_id).charged_usd
     if charged > cap and not math.isclose(charged, cap):
-        raise BudgetExceeded(
+        over = BudgetExceeded(
             f"run {run_id} spend {usd(charged)} exceeds the cap {usd(cap)}",
             kind="run",
             spent=charged,
             limit=float(cap),
         )
+        raise refused_for(over, store, None if ledger is None else ledger.schema, run_id)
 
 
-async def _complete_text(client: LLMClient, prompt: str, step: str | None) -> str:
+async def _complete_text(client: LLMClient, prompt: str) -> str:
     completion = await client.complete(
-        CompletionRequest(
-            messages=[Message(role="user", content=prompt)],
-            step=step,
-        )
+        CompletionRequest(messages=[Message(role="user", content=prompt)])
     )
     return str(completion.content)
 
@@ -213,3 +259,6 @@ def _with_cap(client: LLMClient, source: Mapping[str, str], run_id: str) -> Wrap
         policy=policy,
         run_id=run_id,
     )
+
+
+live_calls_load()

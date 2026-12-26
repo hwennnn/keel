@@ -19,11 +19,11 @@ from keel._clock import utcnow
 from keel._money import usd
 from keel._printed import one_line
 from keel.api import SpendMeasure
-from keel.ops.approval import cut_note
+from keel.ops.approval import cut_note, hidden_note
 from keel.ops.approval_view import masked_note
 from keel.ops.overview import RunLine
-from keel.ops.readmodel import RunGraph, redact_shown
-from keel.ops.report import RunReport, full_stop, render_report, was_words
+from keel.ops.readmodel import RunGraph
+from keel.ops.report import RunReport, also_words, full_stop, render_report, was_words
 from keel.runtime.secret_names import ApprovalView
 from keel.runtime.status import child_runs_words
 from keel.serve.ui.detail import Body, _pre, render_panels
@@ -36,14 +36,13 @@ from keel.serve.ui.trace import (
     LIVE,
     build_trace,
     not_a_step,
-    step_rows,
     step_title,
     stored_decisions,
 )
 from keel.serve.ui.waterfall import render_trace
 from keel.spend.caps import cap_window
 
-__all__ = ["RunPage", "render_page", "run_actions", "step_rows"]
+__all__ = ["RunPage", "render_page", "run_actions"]
 
 
 @dataclass(frozen=True)
@@ -63,6 +62,7 @@ def render_page(
     *,
     missing: bool = False,
     pruned: datetime | None = None,
+    queued: str = "",
     report: RunReport | None = None,
     tenant: str = "",
     task: str = "",
@@ -80,7 +80,8 @@ def render_page(
 
     Each run in the list opens ``/ui/runs/<id>``, and the pager keeps the selected run and
     moves the list by ``?offset=``. ``missing`` is a run the store does not hold, and
-    ``pruned`` is when it was pruned. ``report`` is the run's ``run_report``: with it the page
+    ``pruned`` is when it was pruned. ``queued`` says that the run is in the queue, and why it
+    waits when the store failed under it. ``report`` is the run's ``run_report``: with it the page
     shows the trace, the events, approvals, refusals, operator actions and the report
     text; without it, the stored blocks and the spend. ``opened`` is when the run first
     started. ``tenant_spend`` and ``tenant_cap`` are what the run's tenant has spent across
@@ -102,7 +103,7 @@ def render_page(
     values: dict[str, Any] = {}
     payload = "null"
     if graph is not None:
-        payload = json.dumps(redact_shown(graph.as_dict())).replace("<", "\\u003c")
+        payload = json.dumps(_redact(graph.as_dict())).replace("<", "\\u003c")
         if not missing:
             values = _run_main(
                 graph,
@@ -129,6 +130,7 @@ def render_page(
         pager=_pager(runs, run_id),
         missing=missing,
         pruned=pruned,
+        queued=queued,
         graph=graph,
         **values,
     )
@@ -382,9 +384,9 @@ _RETRY_ASK = (
     "calls included. What happened so far, with the error, stays on record under Events."
 )
 _RETRY_ASK_LOOP = (
-    "Run this run again from {step}? That call and every model turn after it are made again "
-    "the next time the run's program starts it. Later tool calls keep their results. What "
-    "happened so far, with the error, stays on record under Events."
+    "Run this run again from {step}? That call is made again the next time the run's "
+    "program starts it, and both calls count toward its cap. What happened so far, with the "
+    "error, stays on record under Events."
 )
 
 
@@ -479,6 +481,8 @@ def call_line(asked: Mapping[str, Any], limit: int | None = None) -> dict[str, s
         "shows": shows,
         # A value too long to show whole is named before anything clipped (``cut_note``).
         "cut": cut_note(asked),
+        # Then where a value's own type keeps it back (``hidden_note``).
+        "hidden": hidden_note(asked),
         # And how many values the approval view hid, by argument (``masked_note``).
         "masked": masked_note(asked),
     }
@@ -809,7 +813,7 @@ def _audit(report: RunReport) -> list[tuple[datetime | None, str, str, str]]:
             continue
         action = str(value.get("action"))
         step = f" {value.get('step')}" if value.get("step") else ""
-        did = _ACTION_WORDS.get(action, action) + step
+        did = _ACTION_WORDS.get(action, action) + step + also_words(value)
         before = was_words(value.get("was"))
         if before:
             # A retry dropped the failed step's rows: its event kept why the run had stopped.

@@ -18,15 +18,16 @@ from collections.abc import Collection, Mapping, Sequence
 from contextvars import Token
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Protocol, TypeAlias, cast
+from typing import Any, TypeAlias, cast
 
-from keel._aio import caller_loop, is_async, not_awaited, run_sync
+from keel._aio import caller_loop, is_async, not_awaited
 from keel._checks import as_dollars, check_lease, dollars, signature_of
 from keel._money import usd
 from keel.api import JSON, ReplyFn, RunResult, Step, StepInput, Stored, Tool
 from keel.errors import AsyncFunctionError, BudgetExceeded, Fenced, LeaseHeld
+from keel.llm.live_replies import live_reply
 from keel.llm.step_bind import CLIENT_REPLY, LiveStep, current
-from keel.llm.types import CompletionRequest, Message, ModelClient
+from keel.llm.types import Message, ModelClient
 from keel.ops.actions import consume_retry
 from keel.policy import ACCESS, Policy, unsafe_tenant_id
 from keel.runtime.cap_gate import check_cap_moved
@@ -60,7 +61,6 @@ from keel.runtime.permissions import (
     resolve_tenant_cap,
     system_id,
 )
-from keel.runtime.status import run_status
 from keel.runtime.steps import Replay, Start, abandoned_run, run_span, run_steps
 from keel.runtime.tool_step import Retry
 from keel.runtime.waits import check_wait_step
@@ -71,6 +71,7 @@ from keel.spend.caps import (
     holding_account_cap,
     naming_caps,
     no_window,
+    refused_for,
     reset_tenant_cap,
     tightest,
 )
@@ -80,19 +81,13 @@ from keel.store.db import Store, open_mode
 from keel.store.dialect import is_postgres, refuse_keyword_dsn
 from keel.store.forks import working
 from keel.store.names import resolve_schema
-from keel.store.patience import rerun
+from keel.store.patience import CallersTransaction, rerun
 from keel.store.traces import TraceLog
 from keel.telemetry import hooks as telemetry
 from keel.wrappers.middleware import wrap_step
 
 # The systems a run may touch: a set, list or tuple of system ids, or one comma-separated string.
 ToolAllow: TypeAlias = Collection[str]
-
-
-class PromptModel(Protocol):
-    """A sync client for ``RunConfig.llm``: a prompt in, the reply text out."""
-
-    def complete(self, prompt: str, /) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -156,13 +151,12 @@ class RunConfig:
     """The resolved settings one attempt runs with; ``App`` builds it from public arguments.
 
     ``reply`` is the run's model step function (a client already wrapped in the step cap) and
-    ``model`` its name; ``models`` holds the models a ``Step(model=...)`` may name. ``llm`` is a
-    sync client each ``current_model().complete`` reserves for, and ``provider`` the label
-    written on spend rows. ``task.spend_cap`` caps this run and ``account_cap`` is the
-    operator's cap across runs. ``run_cap`` and ``operator_cap`` are what every model call
-    is held to. ``run_cap`` is the smaller of ``task.spend_cap`` and the policy's, where None
-    means no cap from that source. ``operator_cap`` is ``account_cap_for``'s, read when an
-    attempt starts: the environment and the server that starts a run can each give one.
+    ``model`` its name; ``models`` holds the models a ``Step(model=...)`` may name, and ``provider``
+    is the label written on spend rows. ``task.spend_cap`` caps this run and ``account_cap`` is the
+    operator's cap across runs. ``run_cap`` and ``operator_cap`` are what every model call is held
+    to. ``run_cap`` is the smaller of ``task.spend_cap`` and the policy's, where None means no cap
+    from that source. ``operator_cap`` is ``account_cap_for``'s, read when an attempt starts: the
+    environment and the server that starts a run can each give one.
     """
 
     task: Task
@@ -186,7 +180,6 @@ class RunConfig:
         default=None, hash=False, compare=False, repr=False
     )
     parent_run_id: str | None = None
-    llm: PromptModel | None = None
     models: Mapping[str, AnyModel] = field(default_factory=dict, hash=False, compare=False)
     # The model of each step that passes ``Step(model=...)``, by step name.
     step_models: Mapping[str, StepModel] = field(init=False, hash=False, compare=False)
@@ -403,10 +396,6 @@ def _capped_client(model: ModelClient, inp: StepInput) -> str:
             "a model client passed to run() is capped only inside a model step. "
             "The call was not made."
         )
-    with step.lock:
-        step.calls += 1
-        call_number = step.calls
-        step.used = True
     # A wrapper for this one call, on the step's open store and ledger: a client passed to many
     # runs keeps no connection between them, and a call opens none of its own.
     ledger = step.ledger
@@ -422,44 +411,33 @@ def _capped_client(model: ModelClient, inp: StepInput) -> str:
         account_cap=as_dollars(step.account_cap),
     )
 
-    async def _text() -> str:
-        completion = await wrapped.complete(
-            CompletionRequest(
-                messages=[Message(role=m["role"], content=m["content"]) for m in inp.messages()],
-                step=f"{step.step_name}:live:{call_number}",
-            )
-        )
-        return str(completion.content)
-
+    asked = [Message(role=each["role"], content=each["content"]) for each in inp.messages()]
     # The cap layer puts its policy on a ledger it is handed; the step's ledger keeps its own.
     held = ledger.policy if ledger is not None else None
     try:
         with wrapped:
-            text = run_sync(_text())
+            text = live_reply(step, wrapped, model, asked)
     finally:
         if ledger is not None:
             ledger.policy = held
     charged = _charged(step)
     if charged > step.spend_cap and not math.isclose(charged, step.spend_cap):
-        raise BudgetExceeded(
+        over = BudgetExceeded(
             f"run {step.run_id} spend {usd(charged)} exceeds spend_cap {usd(step.spend_cap)}",
             kind="run",
             spent=charged,
             limit=float(step.spend_cap),
         )
+        schema = None if step.ledger is None else step.ledger.schema
+        raise refused_for(over, step.store, schema, step.run_id)
     return text
 
 
 def _charged(step: LiveStep) -> float:
-    """The run's reserved plus settled spend, read on the step's ledger when it has one.
+    """The run's reserved plus settled spend, read on the step's ledger."""
 
-    ``run_status`` reads the same figure (it matches ``SpendLedger.total``) but opens a store.
-    """
-
-    if step.ledger is not None:
-        return step.ledger.total(step.run_id)
-    status = run_status(step.store, step.run_id, schema=step.schema)
-    return status.charged_usd
+    assert step.ledger is not None  # A ``run()`` model step always passes one.
+    return step.ledger.total(step.run_id)
 
 
 def _smaller(cap: float | None, other: float | None) -> float | None:
@@ -706,8 +684,8 @@ def run(
     without it ``policy.tools`` is the list, and with neither ``tool_allow`` is the whole list,
     so omitting it denies every declared system.
 
-    ``thread_hook=False`` stops a thread that a model function starts from
-    inheriting the model step, as ``KEEL_THREAD_HOOK=0`` does for the whole process.
+    ``thread_hook=False`` stops a thread that a model function or a tool starts from
+    inheriting the step, as ``KEEL_THREAD_HOOK=0`` does for the whole process.
     """
 
     app = App(
@@ -797,8 +775,6 @@ def _mark_tenant(store: Store, tenant: str, run_id: str) -> None:
         mark_tenant(conn, tenant, run_id, store.clock().isoformat())
 
 
-# A child forked during the attempt gets no store of the parent's back (``keel.store.forks``).
-@working()
 def _refuse_async(app: RunConfig) -> None:
     """Raise ``AsyncFunctionError`` for the first ``async def`` function ``run()`` would call
     and not await: a model function, a tool's function or ``reconcile``, or a step's ``when``.
@@ -818,6 +794,8 @@ def _refuse_async(app: RunConfig) -> None:
             raise AsyncFunctionError(not_awaited(what))
 
 
+# A child forked during the attempt gets no store of the parent's back (``keel.store.forks``).
+@working()
 def _execute(app: RunConfig, run_id: str, given: Stored) -> RunResult:
     """Run ``app`` once in process; a second call with the same id replays checkpoints."""
 
@@ -885,6 +863,7 @@ def _execute(app: RunConfig, run_id: str, given: Stored) -> RunResult:
             connection=app.connection,
             policy=app.policy,
         )
+        ledger.renew_over(store)
 
         stored = stored_task(store, run_id)
         # open_attempt reopens a done run whose newest step list has a step left: this start
@@ -974,7 +953,10 @@ def _attempt(app: RunConfig, store: Store, ledger: SpendLedger, start: Start) ->
         raise
     except Exception as exc:
         if not start.replay.done and not store.forked():
-            _record_error(app, store, run_id, exc)
+            # The caller's transaction is still open on the connection they gave.
+            left_open = isinstance(exc, CallersTransaction)
+            with store.lending():
+                _record_error(app, store.beside() if left_open else store, run_id, exc)
         raise
     return replace(result, charged_usd=ledger.total(run_id))
 

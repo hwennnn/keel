@@ -17,51 +17,33 @@ from typing import Any
 
 from keel.ops.approval import ASKED_AGAIN
 from keel.ops.readmodel import RunGraph
-from keel.ops.report import RunReport, was_words
+from keel.ops.report import RunReport, also_words, was_words
 from keel.serve.ui.parts import _parse
 
 # Run statuses whose page keeps checking for changes.
 LIVE = ("running", "waiting", "queued")
 
 _STEP_WORDS = {
-    "done": "done",
     "error": "failed",
     "denied": "refused",
-    "skipped": "skipped",
     "pending": "waiting",
     "signaled": "done",
     "timed_out": "timed out",
-    "removed": "removed",
-    "started": "started",
 }
 _STEP_TONE = {
-    "done": "done",
-    "error": "error",
-    "denied": "denied",
-    "pending": "pending",
     "signaled": "done",
-    "timed_out": "timed_out",
 }
 # A try's outcome, as the tree says it.
 _TRY_WORDS = {
-    "done": "done",
-    "reconciled": "reconciled",
     "error": "failed",
     "check_failed": "check failed",
-    "skipped": "skipped",
     "unrecorded": "no outcome",
 }
 _TRY_TONE = {
-    "done": "done",
-    "reconciled": "reconciled",
-    "error": "error",
     "check_failed": "error",
-    "skipped": "skipped",
     "unrecorded": "pending",
 }
 _CAUSE_WORDS = {
-    "first": "first",
-    "retry": "retry",
     "run_again": "run again",
     "retry_from": "after a retry from",
     "lost_call": "lost call",
@@ -103,7 +85,7 @@ def step_rows(
     took from then to its end. A try with only its end has the step take
     the time from the run's previous recorded moment (the run opening, another step's try, a
     replay, an approval) to its last try. An approval or a wait took the time from
-    when the run reached it to its decision. ``measured`` says which. ``cost`` is what its
+    when the run reached it to its decision. ``cost`` is what its
     tries were charged and ``tries`` how many there were. ``replayed`` is True when a later
     start of a step list read the step from the store and then went on to run another step: a
     start that only read the run and waited again, as every start of a waiting run does,
@@ -129,26 +111,18 @@ def step_rows(
             marks.append((at, name))
         if suffix == "replay" and at is not None:
             replays[name] = min(at, replays.get(name, at))
-    decided: dict[str, datetime] = {}
     for event in report["events"]:
         at = _parse(event["at"])
-        if at is None:
-            continue
-        marks.append((at, ""))
-        value = event["value"] if isinstance(event["value"], dict) else {}
-        if event["field"] == "approval" and value.get("step"):
-            decided[str(value["step"])] = _parse(value.get("at")) or at
-    for step in report["steps"]:
-        for item in step.get("attempts") or []:
-            at = _parse(item.get("at"))
-            if at is not None:
-                marks.append((at, str(step["name"])))
+        if at is not None:
+            marks.append((at, ""))
+    decided = _decisions(report)
     worked = [
         (at, str(step["name"]))
         for step in report["steps"]
         for at in (_parse(item.get("at")) for item in step.get("attempts") or [])
         if at is not None
     ]
+    marks.extend(worked)
     rows = []
     for step in report["steps"]:
         name = str(step["name"])
@@ -159,10 +133,8 @@ def step_rows(
         ends = [at for at in (_parse(item.get("at")) for item in tries) if at is not None]
         began = _parse(tries[0].get("started_at")) if tries else None
         took: float | None = None
-        measured = False
         if ends and began is not None:
             took = max(0.0, (ends[-1] - began).total_seconds())
-            measured = True
         elif ends:
             before = [at for at, owner in marks if owner != name and at <= ends[0]]
             if before:
@@ -171,15 +143,12 @@ def step_rows(
             reached = _parse(step.get("at"))
             if reached is not None and name in decided:
                 took = max(0.0, (decided[name] - reached).total_seconds())
-                measured = True
         rows.append(
             {
                 "name": name,
                 "kind": str(step.get("kind") or ""),
-                "label": _kind_label(step),
                 "status": str(step.get("status") or "started"),
                 "took": took,
-                "measured": measured,
                 "cost": float(sum(float(item.get("charge_usd") or 0.0) for item in tries)),
                 "tries": len(tries),
                 "replayed": name in replays
@@ -188,16 +157,6 @@ def step_rows(
             }
         )
     return rows
-
-
-def _kind_label(step: Mapping[str, object]) -> str:
-    kind = step.get("kind")
-    if kind in ("approval", "wait"):
-        return str(kind)
-    if kind == "model":
-        model = step.get("model")
-        return "model" if model in (None, "scripted") else f"model {model}"
-    return f"tool {step.get('tool') or ''}".strip()
 
 
 # Names a wrapped loop gives its steps.
@@ -258,12 +217,7 @@ def step_title(name: str, kind: str, *, loop: bool) -> tuple[str, str]:
 def node_id(name: str, used: set[str]) -> str:
     """A fragment-safe id for a step named ``name``, unique among ``used``."""
 
-    base = "n-" + (re.sub(r"[^A-Za-z0-9_-]+", "-", name).strip("-") or "step")
-    found, n = base, 2
-    while found in used:
-        found, n = f"{base}-{n}", n + 1
-    used.add(found)
-    return found
+    return _unique("n-" + (re.sub(r"[^A-Za-z0-9_-]+", "-", name).strip("-") or "step"), used)
 
 
 def _unique(found: str, used: set[str]) -> str:
@@ -493,8 +447,8 @@ def build_trace(
         if name in again_asked:
             marks.append("asked again")
         word, tone = _step_word(row), _STEP_TONE.get(row["status"], row["status"])
-        if kind == "approval":
-            word, tone = _approval_word(row["status"]), _approval_tone(row["status"])
+        if kind == "approval" and row["status"] == "done":
+            word = tone = "approved"
         if name in taken:
             word = tone = "approved" if taken[name]["decision"] == "approve" else "denied"
             marks.append("not started since")
@@ -578,8 +532,8 @@ def build_trace(
     steps.extend(_before_retries(report, used, loop))
     again: list[datetime] = []
     if loop:
-        _mark_loop_replays(report, steps, decided)
         again = later_starts(report, steps, decided)
+        _mark_loop_replays(steps, again)
 
     starts = [_parse(node["start"]) for node in steps if node["start"]]
     ends = [_parse(node["end"]) for node in steps if node["end"]]
@@ -687,18 +641,6 @@ def _before_retries(report: RunReport, used: set[str], loop: bool) -> list[dict[
     return found
 
 
-def _approval_word(status: str) -> str:
-    return {"done": "approved", "denied": "denied", "pending": "waiting"}.get(
-        status, _STEP_WORDS.get(status, status)
-    )
-
-
-def _approval_tone(status: str) -> str:
-    return {"done": "approved", "denied": "denied", "pending": "pending"}.get(
-        status, _STEP_TONE.get(status, status)
-    )
-
-
 def _total(nodes: Sequence[Mapping[str, Any]], field: str) -> int | None:
     found = [int(node[field]) for node in nodes if node["depth"] == 1 and node[field] is not None]
     return sum(found) if found else None
@@ -733,12 +675,9 @@ def later_starts(
     return found
 
 
-def _mark_loop_replays(
-    report: RunReport, steps: list[dict[str, Any]], decided: Mapping[str, datetime]
-) -> None:
+def _mark_loop_replays(steps: list[dict[str, Any]], starts: Sequence[datetime]) -> None:
     """Mark each step a later start of a wrapped loop read back from the store."""
 
-    starts = later_starts(report, steps, decided)
     if not starts:
         return
     for node in steps:
@@ -765,6 +704,7 @@ def _markers(report: RunReport, opened: datetime | None) -> list[dict[str, str]]
         if event["field"] == "operator_action":
             action = str(value.get("action") or "")
             step = f" {value.get('step')}" if value.get("step") else ""
+            step += also_words(value)
             label = f"{value.get('by')}: {action}{step}"
             # A retry dropped the failed step's rows: its event kept why the run had stopped.
             before = was_words(value.get("was"))

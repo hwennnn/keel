@@ -11,6 +11,7 @@ is not created in the repo. ``PYTHONUSERBASE`` stays on the real user
 base so a subprocess can still import the tools installed there.
 """
 
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -27,35 +28,26 @@ class _BlockedClient:
 _SESSION_DB_PREFIX = "keel_test_"
 
 
-def reset_shared_postgres_spend(dsn: str | None = None) -> None:
+def reset_shared_postgres_spend() -> None:
     """Delete spend rows in the database this test session created.
 
     The account cap sums every non-released row in that database, so a
-    charge left by one test would refuse a later one. Only the
-    ``keel`` schema's ``spend`` table is
-    cleared, and only in a database named ``keel_test_*``.
+    charge left by one test would refuse a later one. Only ``keel.spend`` is cleared, and only
+    in a database named ``keel_test_*``.
     """
 
-    if dsn is None:
-        dsn = os.environ.get("KEEL_TEST_POSTGRES", "").strip()
+    dsn = os.environ.get("KEEL_TEST_POSTGRES", "").strip()
     if not dsn:
         return
     import psycopg
-    from psycopg import sql
 
     with psycopg.connect(dsn, autocommit=True, connect_timeout=2) as conn:
         (name,) = conn.execute("SELECT current_database()").fetchone()
         if not str(name).startswith(_SESSION_DB_PREFIX):
             raise RuntimeError(f"refusing to clear spend in {name!r}: not a session test database")
-        tables = conn.execute(
-            """
-            SELECT table_name FROM information_schema.tables
-            WHERE table_type = 'BASE TABLE' AND table_schema = 'keel'
-              AND right(table_name, 5) = 'spend'
-            """
-        ).fetchall()
-        for (table,) in tables:
-            conn.execute(sql.SQL("DELETE FROM keel.{}").format(sql.Identifier(table)))
+        (table,) = conn.execute("SELECT to_regclass('keel.spend')").fetchone()
+        if table is not None:
+            conn.execute("DELETE FROM keel.spend")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -182,6 +174,59 @@ def _queue_claims_released():
         _hold_claims(None)
 
 
+_loops: list[asyncio.BaseEventLoop] = []
+_make_loop = asyncio.BaseEventLoop.__init__
+
+
+def _noted_loop(self: asyncio.BaseEventLoop, *args, **kwargs) -> None:
+    _make_loop(self, *args, **kwargs)
+    _loops.append(self)
+
+
+asyncio.BaseEventLoop.__init__ = _noted_loop  # type: ignore[method-assign]
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_teardown(item: pytest.Item) -> None:
+    """Fail the test that left an event loop open. Without this the warning comes when the loop
+    is collected, and fails whichever later test runs then."""
+
+    left = [loop for loop in _loops if not loop.is_closed()]
+    _loops.clear()
+    if left:
+        for loop in left:
+            if not loop.is_running():
+                loop.close()
+        pytest.fail(f"{item.name} left {len(left)} event loop(s) open: use asyncio.run()")
+
+
+@pytest.fixture(autouse=True)
+def _provider_clients_closed(monkeypatch: pytest.MonkeyPatch):
+    """Close the SDK clients Keel built in the test. The SDK closes one that was dropped open
+    when it is collected, which fails whichever later test runs then: Temporal, for one, refuses
+    it while it evicts a workflow."""
+
+    from keel.llm import factory
+
+    build, made = factory.build_provider_client, []
+
+    def noted(*args, **kwargs):
+        client = build(*args, **kwargs)
+        model = client._model
+        made.append(model.client if hasattr(model, "client") else model._client)
+        return client
+
+    monkeypatch.setattr(factory, "build_provider_client", noted)
+    yield
+    if made:
+
+        async def close() -> None:
+            for sdk_client in made:
+                await sdk_client.close()
+
+        asyncio.run(close())
+
+
 @pytest.fixture(autouse=True)
 def _no_http(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx, "AsyncClient", _BlockedClient)
@@ -196,6 +241,27 @@ def pytest_report_header(config) -> str:
     return f"stores: {stores}, shard: {os.environ.get('KEEL_TEST_SHARD', '').strip() or 'all'}"
 
 
+def _shard() -> str:
+    return os.environ.get("KEEL_TEST_SHARD", "").strip()
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Do not even open the test files another shard runs."""
+
+    if not _shard():
+        return None
+    from tests.shards import is_test_file, own_files
+
+    if not is_test_file(collection_path):
+        return None
+    file = collection_path.relative_to(config.rootpath).as_posix()
+    return (
+        True
+        if collection_path.is_file() and file not in own_files(_shard(), tuple(config.args))
+        else None
+    )
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Keep the tests of ``KEEL_TEST_SHARD`` only, when it is set: ci.yml splits the suite.
@@ -203,16 +269,27 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     The variable is taken away: a test that runs pytest on one test must get that test.
     """
 
-    shard = os.environ.pop("KEEL_TEST_SHARD", "").strip()
+    shard = _shard()
+    os.environ.pop("KEEL_TEST_SHARD", None)
     if not shard:
         return
-    from tests.support import in_shard
+    from tests.shards import in_order, own_files, split
 
-    kept = set(in_shard([item.nodeid for item in items], shard))
-    config.hook.pytest_deselected(
-        items=[item for place, item in enumerate(items) if place not in kept]
-    )
-    items[:] = [item for place, item in enumerate(items) if place in kept]
+    by_file: dict[str, list[pytest.Item]] = {}
+    for item in items:
+        by_file.setdefault(item.nodeid.partition("::")[0], []).append(item)
+    own = own_files(shard, tuple(config.args))
+    kept, dropped = [], []
+    for file, mine in by_file.items():
+        if file not in own:  # pytest opens a file named on its command line all the same
+            dropped += mine
+            continue
+        part, parts = own[file]
+        for item, runs_in in zip(mine, split(file, [i.nodeid for i in mine], parts), strict=True):
+            (kept if runs_in == part else dropped).append(item)
+    config.hook.pytest_deselected(items=dropped)
+    workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
+    items[:] = [kept[place] for place in in_order([item.nodeid for item in kept], workers)]
 
 
 @pytest.fixture(autouse=True)

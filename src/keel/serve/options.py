@@ -1,4 +1,4 @@
-"""Read and check what ``keel serve`` is given: the app spec, host and token, worker, lease and
+"""Read and check what ``keel serve`` is given: host and token, worker, lease and
 queue values, and the store URL; and print to stderr without the store password.
 """
 
@@ -61,18 +61,24 @@ def print_stderr(
     print(cleaned, file=sys.stderr, flush=True)
 
 
-def log_internal(exc: BaseException, store: str, tenant: str | None = None) -> None:
+def log_internal(
+    exc: BaseException, store: str, tenant: str | None = None, *, run_id: str | None = None
+) -> None:
     """Log a handler failure. The HTTP body stays a generic 500.
+
+    ``run_id`` is the run whose task raised ``exc``, if one did. The run stores only the class,
+    so the headline names the run whose words these are.
 
     The headline and the traceback lose the credentials ``tenant``'s runs resolved in this
     process. With no ``tenant``, where the failing run's tenant is not known, they lose every
     tenant's: the log is the operator's, and no tenant reads it back.
     """
 
+    of = "" if run_id is None else f"run {run_id}: "
     log_store_error(
         exc,
         store,
-        f"keel serve: InternalError {type(exc).__name__}: {exc}",
+        f"keel serve: {of}InternalError {type(exc).__name__}: {exc}",
         tenant,
     )
 
@@ -102,11 +108,6 @@ def resolve_host(explicit: str | None) -> str:
 
 def is_loopback(host: str) -> bool:
     return host in _LOOPBACK or host.lower() == "localhost"
-
-
-def require_token(host: str, token: str | None) -> None:
-    if token is None and not is_loopback(host):
-        raise ServeError(1, "a non-loopback host requires a token")
 
 
 _HOST_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\Z")
@@ -165,7 +166,8 @@ def require_public(host: str, token: str | None, allowed_hosts: Iterable[str]) -
     hint = "--allowed-host for each Host name or address clients will send"
     if token is None and not named:
         raise ServeError(1, f"a non-loopback host requires a token, and {hint}")
-    require_token(host, token)
+    if token is None:
+        raise ServeError(1, "a non-loopback host requires a token")
     if not named:
         raise ServeError(1, f"a non-loopback host requires {hint}")
 
@@ -218,58 +220,50 @@ def _checked(value: str) -> str:
     return value
 
 
-def workers_value(value: object) -> int:
-    """An integer from 1 to 256. A string must be an ASCII decimal of at most 3 digits."""
+def _whole(value: object, name: str, high: int) -> int:
+    """An integer from 1 to ``high``. A string must be an ASCII decimal no longer than it."""
 
-    if isinstance(value, bool) or value is None:
-        raise ValueError("workers must be an integer from 1 to 256")
+    message = f"{name} must be an integer from 1 to {high}"
+    if isinstance(value, bool):
+        raise ValueError(message)
     if isinstance(value, str):
-        if not (value.isascii() and value.isdecimal() and len(value) <= 3):
-            raise ValueError("workers must be an integer from 1 to 256")
+        if not (value.isascii() and value.isdecimal() and len(value) <= len(str(high))):
+            raise ValueError(message)
         value = int(value)
-    if isinstance(value, int) and 1 <= value <= 256:
+    if isinstance(value, int) and 1 <= value <= high:
         return value
-    raise ValueError("workers must be an integer from 1 to 256")
+    raise ValueError(message)
 
 
-_LEASE_TEXT = re.compile(r"[0-9]+(\.[0-9]+)?\Z")
+_SECONDS_TEXT = re.compile(r"[0-9]+(\.[0-9]+)?\Z")
+
+
+def _seconds(value: object, name: str, low: float) -> float:
+    """Seconds from ``low`` to 3600; a string must be an ASCII float literal."""
+
+    message = f"{name} must be a finite number from {low} to 3600"
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError(message)
+    if isinstance(value, str) and _SECONDS_TEXT.fullmatch(value) is None:
+        raise ValueError(message)
+    number = float(value)
+    if not math.isfinite(number) or number < low or number > 3600:
+        raise ValueError(message)
+    return number
+
+
+def workers_value(value: object) -> int:
+    return _whole(value, "workers", 256)
 
 
 def lease_value(value: object) -> float:
-    """Seconds from 2 to 3600; a string must be an ASCII float literal."""
-
-    if isinstance(value, bool) or value is None:
-        raise ValueError("lease-seconds must be a finite number from 2 to 3600")
-    if isinstance(value, str):
-        if _LEASE_TEXT.fullmatch(value) is None:
-            raise ValueError("lease-seconds must be a finite number from 2 to 3600")
-        number = float(value)
-    elif isinstance(value, (int, float)):
-        number = float(value)
-    else:
-        raise ValueError("lease-seconds must be a finite number from 2 to 3600")
-    if not math.isfinite(number) or number < 2 or number > 3600:
-        raise ValueError("lease-seconds must be a finite number from 2 to 3600")
-    return number
+    return _seconds(value, "lease-seconds", 2)
 
 
 def request_seconds_value(value: object) -> float:
-    """Seconds from 0.1 to 3600 a client has to send one whole request."""
+    """How long a client has to send one whole request."""
 
-    message = "request-seconds must be a finite number from 0.1 to 3600"
-    if isinstance(value, bool) or value is None:
-        raise ValueError(message)
-    if isinstance(value, str):
-        if _LEASE_TEXT.fullmatch(value) is None:
-            raise ValueError(message)
-        number = float(value)
-    elif isinstance(value, (int, float)):
-        number = float(value)
-    else:
-        raise ValueError(message)
-    if not math.isfinite(number) or number < 0.1 or number > 3600:
-        raise ValueError(message)
-    return number
+    return _seconds(value, "request-seconds", 0.1)
 
 
 def max_requests_value(value: object, workers: int) -> int:
@@ -279,23 +273,15 @@ def max_requests_value(value: object, workers: int) -> int:
     ``--queue`` each run holds its request's thread and reads must still get one.
     """
 
-    message = "max-requests must be an integer from 1 to 4096"
     if value is None:
         return max(32, workers + 8)
-    if isinstance(value, bool):
-        raise ValueError(message)
-    if isinstance(value, str):
-        if not (value.isascii() and value.isdecimal() and len(value) <= 4):
-            raise ValueError(message)
-        value = int(value)
-    if isinstance(value, int) and 1 <= value <= 4096:
-        if value < workers + 2:
-            raise ValueError(
-                f"max-requests ({value}) must be at least workers plus 2 ({workers + 2}): "
-                "without --queue each run holds a connection, and reads still need one"
-            )
-        return value
-    raise ValueError(message)
+    count = _whole(value, "max-requests", 4096)
+    if count < workers + 2:
+        raise ValueError(
+            f"max-requests ({count}) must be at least workers plus 2 ({workers + 2}): "
+            "without --queue each run holds a connection, and reads still need one"
+        )
+    return count
 
 
 def queue_flag(value: object) -> bool:
@@ -305,18 +291,7 @@ def queue_flag(value: object) -> bool:
 
 
 def queue_size_value(value: object) -> int:
-    """An integer from 1 to 10000. A string must be an ASCII decimal of at most 5 digits."""
-
-    message = "queue-size must be an integer from 1 to 10000"
-    if isinstance(value, bool) or value is None:
-        raise ValueError(message)
-    if isinstance(value, str):
-        if not (value.isascii() and value.isdecimal() and len(value) <= 5):
-            raise ValueError(message)
-        value = int(value)
-    if isinstance(value, int) and 1 <= value <= 10000:
-        return value
-    raise ValueError(message)
+    return _whole(value, "queue-size", 10000)
 
 
 def accept_store(store: str) -> str:

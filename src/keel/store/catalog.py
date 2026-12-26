@@ -23,10 +23,11 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from keel.errors import NoCatalog as NoCatalog
 from keel.errors import SchemaMismatch as SchemaMismatch
+from keel.errors import StoreUnavailable
 from keel.store.dialect import units_sql, utc_day
 from keel.store.names import check_ident, quote_ident
 from keel.store.patience import busy_wait_ms
-from keel.store.types import Conn, Cursor, Params, RawConn
+from keel.store.types import Conn, Cursor, Params, RawConn, Row
 
 # The catalog lock's first key. The write lock in ``pgconn`` has another.
 _SCHEMA_LOCK_NS = 841394003
@@ -42,6 +43,8 @@ class CatalogConn(Conn, Protocol):
     """A Postgres connection that can open the transaction a catalog check or upgrade runs in."""
 
     def begin_catalog(self, schema_lock: tuple[int, int]) -> None: ...
+
+    def look(self, schema_lock: tuple[int, int], statement: str) -> list[Row]: ...
 
     def execute_unlocked(self, statement: str, params: Params = (), /) -> Cursor: ...
 
@@ -546,7 +549,6 @@ def migrate_conn(
     mode: str,
     postgres: bool,
     schema: str = "keel",
-    clock: Callable[[], datetime] | None = None,
 ) -> Changes:
     """Apply or check the catalog on an open connection, and return what it changed.
 
@@ -556,8 +558,7 @@ def migrate_conn(
     does. ``create`` and ``init`` create the catalog in a store that has none, and add the
     spend totals (``totals_ddl``) to one without them, ``init`` only as the store's
     owner. ``existing`` is ``init`` for a call that has nothing to do in a new store: one with
-    no catalog raises ``NoCatalog`` and is left as it is. ``clock`` is accepted for callers
-    that pass the store clock; nothing reads it.
+    no catalog raises ``NoCatalog`` and is left as it is.
 
     Raises:
         SchemaMismatch: The store records a catalog version other than this one; in
@@ -565,7 +566,6 @@ def migrate_conn(
             index.
     """
 
-    del clock
     changes = Changes()
     if mode == "off":
         return changes
@@ -579,17 +579,11 @@ def migrate_conn(
     repair = mode == "create"
     # Other processes wait on the BEGIN IMMEDIATE itself. Exclusive locking mode is not used:
     # it would stay on the connection Store keeps open.
-    thread_lock = None if postgres else SQLITE_MIGRATE
-    if thread_lock is not None:
-        thread_lock.acquire()
-    try:
-        if postgres:
-            _create_postgres(conn, schema, changes, repair=repair, new=mode != "existing")
-        else:
+    if postgres:
+        _create_postgres(conn, schema, changes, repair=repair, new=mode != "existing")
+    else:
+        with SQLITE_MIGRATE:
             _create_sqlite(conn, changes, repair=repair, new=mode != "existing")
-    finally:
-        if thread_lock is not None:
-            thread_lock.release()
     return changes
 
 
@@ -615,6 +609,8 @@ def _create_sqlite(conn: Conn, changes: Changes, *, repair: bool, new: bool) -> 
 def _create_postgres(conn: Conn, schema: str, changes: Changes, *, repair: bool, new: bool) -> None:
     if not isinstance(conn, CatalogConn):
         raise TypeError("a Postgres catalog is applied on a keel.store.pgconn.PgConnection")
+    if not repair and _is_whole(conn, schema):
+        return
     built = _build_indexes_first(conn, schema) if repair else []
     # One transaction holds the schema lock and the store's write lock, as on SQLite: every
     # Keel writer waits for the whole change, a failure leaves nothing half made, and both
@@ -637,6 +633,89 @@ def _create_postgres(conn: Conn, schema: str, changes: Changes, *, repair: bool,
         raise
     conn.execute("COMMIT")
     changes.indexes[:0] = built
+
+
+# The parts of the catalog in one Postgres schema, a line for each, as one hash: tables, columns,
+# indexes, constraints, and triggers with the function behind them. The schema's name is taken
+# out, and so are the constraints Postgres 18 lists for NOT NULL, which the columns' lines say. It
+# reads Postgres's own tables only, which every role may.
+# Neither this nor the locked check sees a rule on a table, the collation of a column, or the
+# owner and the volatility of the trigger's function. Keel sets none of them.
+_SHAPE_SQL = f"""
+WITH mine AS (
+    SELECT c.oid, c.relname, quote_ident(n.nspname) || '.' AS prefix,
+        concat_ws(' ', c.relkind, c.relpersistence, c.relrowsecurity) AS kind
+    FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE n.nspname = ? AND c.relname IN
+        ({", ".join(f"'{name}'" for name in ("schema_migrations", *TABLES, TOTALS_TABLE))})
+), part(line) AS (
+    SELECT concat_ws(' ', relname, kind) FROM mine
+    UNION ALL
+    SELECT concat_ws(' ', m.relname, a.attname, format_type(a.atttypid, a.atttypmod),
+        a.attnotnull, a.attidentity, a.attgenerated, pg_get_expr(d.adbin, d.adrelid))
+    FROM mine AS m JOIN pg_attribute AS a ON a.attrelid = m.oid
+    LEFT JOIN pg_attrdef AS d ON d.adrelid = m.oid AND d.adnum = a.attnum
+    WHERE a.attnum > 0 AND NOT a.attisdropped
+    UNION ALL
+    SELECT concat_ws(' ', replace(pg_get_indexdef(i.indexrelid), m.prefix, ''),
+        i.indisvalid AND i.indisready)
+    FROM mine AS m JOIN pg_index AS i ON i.indrelid = m.oid
+    UNION ALL
+    SELECT concat_ws(' ', m.relname, k.conname, pg_get_constraintdef(k.oid))
+    FROM mine AS m JOIN pg_constraint AS k ON k.conrelid = m.oid WHERE k.contype <> 'n'
+    UNION ALL
+    SELECT concat_ws(' ', replace(pg_get_triggerdef(t.oid), m.prefix, ''), t.tgenabled,
+        p.prosecdef, p.proconfig, p.prosrc)
+    FROM mine AS m JOIN pg_trigger AS t ON t.tgrelid = m.oid
+    JOIN pg_proc AS p ON p.oid = t.tgfoid WHERE NOT t.tgisinternal
+)
+SELECT encode(sha256(convert_to(
+    string_agg(line, chr(10) ORDER BY line COLLATE "C"), 'UTF8')), 'hex')
+FROM part
+"""
+# What it answers for the catalog of this version with its totals. A test makes a new store and
+# compares, so a change to either shows there and prints the new value.
+_SHAPE = "f776efee1a51f4d6b2ce57ca3a31ac189a706b11a31ab866c31598316d60d9f6"
+
+
+def _is_whole(conn: CatalogConn, schema: str) -> bool:
+    """True when this Postgres store has the catalog of this version, asked in one round trip.
+
+    A worker opens a store for every tool call, and nearly every open finds it so. The check
+    that can change the store holds its write lock for a dozen round trips, and every other
+    writer waits for them; this takes only a share of the schema lock, which writers never hold.
+    False for anything else, which that check then settles or refuses as if this had not been
+    asked: a part that is missing, changed or not Keel's, another version, a store this role may
+    not read, and a table another session keeps locked. It waits for an upgrade that is running.
+    """
+
+    return _looked(conn, schema) == [(LATEST, True, _SHAPE)]
+
+
+def has_other_parts(conn: CatalogConn, schema: str) -> bool:
+    """True when the tables of an up-to-date store are not as this version makes them, such as
+    with an index of the operator's own, so every open takes the locked check."""
+
+    try:
+        found = _looked(conn, schema)
+    except StoreUnavailable:
+        return False
+    return bool(found) and found != [(LATEST, True, _SHAPE)]
+
+
+def _looked(conn: CatalogConn, schema: str) -> list[tuple[Any, Any, Any]]:
+    """Each recorded version, whether no prefixed catalog is beside it, and the shape. Nothing
+    when it could not be read."""
+
+    quoted = quote_ident(schema, "schema")
+    shape = _SHAPE_SQL.replace("?", f"'{check_ident(schema, 'schema')}'")
+    rows = conn.look(
+        schema_lock_args(schema),
+        "SELECT version, applied_at, "
+        f"to_regclass('{quoted}.keel_schema_migrations') IS NULL AS alone, ({shape}) AS shape "
+        f"FROM {quoted}.schema_migrations",
+    )
+    return [(row["version"], row["alone"], row["shape"]) for row in rows]
 
 
 def _apply(

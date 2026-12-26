@@ -26,8 +26,6 @@ from keel.errors import NotGuarded, TimeoutRequired, WrapError
 from keel.wrappers.byo import check_no_stream, refuse_stream, retry_count, sent_request
 from keel.wrappers.middleware import call_attempts
 
-__all__ = ["NotGuarded", "TimeoutRequired"]
-
 # Resources that cost nothing and send no model turn: read from the client as they are.
 FREE = frozenset({"models"})
 MESSAGES_GUARDED = "messages.create, with_options and copy, and passes messages.count_tokens on"
@@ -203,9 +201,11 @@ class _View:
         return self.with_options(**options)
 
     def __getattr__(self, name: str) -> Any:
-        if name in FREE:
-            return getattr(self._parent, name)
-        raise absent(self._wrapper, name, self._guarded)
+        # ``copy.copy`` asks a view that has no attributes yet.
+        held = self.__dict__
+        if name in FREE and "_parent" in held:
+            return getattr(held["_parent"], name)
+        raise absent(held.get("_wrapper", "wrap"), name, self._guarded)
 
 
 class MessagesView(_View):
@@ -263,10 +263,13 @@ class Resource:
         raise refuse_stream(self._wrapper, f"{self._path}.stream()")
 
     def __getattr__(self, name: str) -> Any:
-        read = self.__dict__.get("_passed", {}).get(name)
+        # ``copy.copy`` asks a resource that has no attributes yet.
+        held = self.__dict__
+        read = held.get("_passed", {}).get(name)
         if read is not None:
             return read()
-        raise absent(self._wrapper, f"{self._path}.{name}", self._guarded)
+        path = f"{held.get('_path', '')}.{name}"
+        raise absent(held.get("_wrapper", "wrap"), path, held.get("_guarded", ""))
 
 
 class OpenAIView(_View):

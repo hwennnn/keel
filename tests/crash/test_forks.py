@@ -226,6 +226,182 @@ def test_a_child_forked_in_a_run_leaves_the_parents_run_alone(
     ], done.stderr
 
 
+# ENTRY names the function of the run that forks. The child returns, raises or exits there, and one
+# that does not exit goes on through the same code as the parent, as after a library forks.
+_RETURNS_SCRIPT = """
+import asyncio
+from keel import App, Step, Tool, run
+from keel.spend.ledger import SpendLedger
+
+STORE, RUN, ENTRY, LOG = sys.argv[1:5]
+seen = {}
+
+def note(what):
+    with open(LOG, "a") as log:
+        log.write(("parent " if os.getpid() == PARENT else "child ") + what + "\\n")
+
+def say(text):
+    print(seen["kind"] + " child:", text, flush=True)
+
+def fork(where):
+    if where != ENTRY.removeprefix("App.").removeprefix("async_") or "before" in seen:
+        return
+    seen["before"] = snapshot(STORE, RUN)
+    for kind in ("exit", "return", "raise"):
+        seen["kind"] = kind
+        pid = os.fork()
+        if pid == 0:
+            if ENTRY == "App.async_run":
+                # The steps run on a pool thread, and a child that leaves them there waits for
+                # the pool's next job, as in any Python program.
+                threading.Timer(1.5, os._exit, (0,)).start()
+            signal.alarm(40)
+            if kind == "exit":
+                os._exit(0)
+            if kind == "raise":
+                raise ChildFailed("the child's own work failed")
+            return
+        os.waitpid(pid, 0)
+    seen["after"] = snapshot(STORE, RUN)
+
+def first():
+    fork("run")
+    return "first"
+
+def when(prior):
+    fork("when")
+    return True
+
+def reconcile():
+    fork("reconcile")
+
+def approval_when():
+    fork("approval_when")
+    return False
+
+def second():
+    note("second")
+    return "second"
+
+def model(step):
+    note("model")
+    fork("model")
+    return "text"
+
+task = dict(
+    name="t", goal="g", store=STORE, model=model, call_cost=0.1, spend_cap=5.0,
+    steps=(Step("first", tool="first", system="a", access="write", when=when),
+           Step("second", tool="second", system="a", access="write"), Step("text")),
+    tools=(Tool("first", first, reconcile=reconcile, approval="ok", approval_when=approval_when),
+           Tool("second", second)),
+    tool_allow=["a"],
+)
+try:
+    if ENTRY == "App.run":
+        got = App(**task).run(RUN)
+    elif ENTRY == "App.async_run":
+        got = asyncio.run(App(**task).async_run(RUN))
+    else:
+        got = run(run_id=RUN, **task)
+except BaseException as exc:
+    if os.getpid() == PARENT:
+        raise
+    say("ended by " + type(exc).__name__)
+    os._exit(0)
+if os.getpid() != PARENT:
+    say("finished the run: " + got.status)
+    os._exit(0)
+print("parent:", got.status, flush=True)
+print("child wrote nothing:", seen["before"] == seen["after"], flush=True)
+ledger = SpendLedger(STORE, policy=None)
+print("rows:", [(r.status, r.cost_usd) for r in ledger.rows(RUN)], flush=True)
+ledger.close()
+print("sent:", open(LOG).read().splitlines(), flush=True)
+"""
+
+
+@needs_fork
+@pytest.mark.parametrize(
+    "entry",
+    ["run", "App.run", "App.async_run", "when", "reconcile", "approval_when", "model"],
+)
+def test_a_child_that_leaves_a_function_of_the_run_does_not_finish_the_run(
+    tmp_path: Path, backend: str, entry: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "fork-returns")
+
+    done = _run_script(_RETURNS_SCRIPT, store, run_id, entry, str(tmp_path / "sent"))
+
+    ends = ["return child: ended by ForkedStore", "raise child: ended by ChildFailed"]
+    assert done.stdout.splitlines() == [
+        *([] if entry == "App.async_run" else ends),
+        "parent: done",
+        "child wrote nothing: True",
+        "rows: [('settled', 0.1)]",
+        "sent: ['parent second', 'parent model']",
+    ], done.stderr
+
+
+_POOL_SCRIPT = """
+import multiprocessing
+from types import SimpleNamespace
+from keel import Step, Tool, durable_tool, run, wrap_messages
+
+STORE, RUN, ENTRY = sys.argv[1:4]
+at = {"store": STORE, "run_id": RUN} if ENTRY == "pinned" else {}
+
+def square(n):
+    return [n * n, os.getpid() != PARENT]
+
+def call(n):
+    # A name for each item: every child counts a tool's calls from where the parent was.
+    return durable_tool(square, name=f"square-{n}", **at)(n)
+
+def spread():
+    if ENTRY != "block":
+        # The parent used the run's store before the fork. A block keeps it open, and then its
+        # children cannot use the run's tools.
+        call(9)
+    with multiprocessing.get_context("fork").Pool(2) as pool:
+        return pool.map(call, range(4))
+
+if ENTRY == "run":
+    got = run(
+        name="t", goal="g", store=STORE, run_id=RUN, tool_allow=["a"],
+        steps=(Step("spread", tool="spread", system="a"),), tools=(Tool("spread", spread),),
+    ).outputs["spread"]["value"]
+elif ENTRY == "block":
+    client = SimpleNamespace()
+    client.messages = client
+    with wrap_messages(client, store=STORE, spend_cap=5.0, run_id=RUN):
+        got = spread()
+else:
+    got = spread()
+print("parent:", got, flush=True)
+db = Store(STORE, policy=None)
+rows = db.fetchall("SELECT key FROM idempotency WHERE key LIKE ? AND status = 'completed'",
+                   (RUN + ":%square-%",))
+print("stored:", len(rows) - (ENTRY != "block"), flush=True)
+db.close()
+"""
+
+
+@needs_fork
+@pytest.mark.parametrize("entry", ["run", "block", "pinned"])
+def test_a_pool_of_forked_children_may_call_the_runs_tools(
+    tmp_path: Path, backend: str, entry: str
+) -> None:
+    # On purpose: each child opens a store of its own, and the parent takes their results.
+    store, run_id = store_case(tmp_path, backend, "fork-pool")
+
+    done = _run_script(_POOL_SCRIPT, store, run_id, entry)
+
+    assert done.stdout.splitlines() == [
+        "parent: [[0, True], [1, True], [4, True], [9, True]]",
+        "stored: 4",
+    ], done.stderr
+
+
 _WRAPPED_SCRIPT = """
 import asyncio
 from keel.llm.types import Completion, CompletionRequest, Message
@@ -286,42 +462,6 @@ def test_a_child_forked_in_a_wrapped_model_call_raises_its_own_error(
     ], done.stderr
 
 
-_SPAN_SCRIPT = """
-from keel.store.traces import TraceLog
-
-STORE, RUN = sys.argv[1:3]
-db = Store(STORE, policy=None)
-traces = TraceLog(db)
-try:
-    with traces.span(trace_id=RUN, span_id=RUN + ":s", parent_id="", kind="tool", name="s"):
-        pid = os.fork()
-        if pid == 0:
-            raise ChildFailed("the child's own work failed")
-        os.waitpid(pid, 0)
-        print("open after the child:", [s.span_id for s in traces.open_spans(RUN)], flush=True)
-except BaseException as exc:
-    in_child(exc, type(exc).__name__)
-print("parent:", [(s.span_id, s.status) for s in traces.spans(RUN)], flush=True)
-db.close()
-"""
-
-
-@needs_fork
-def test_a_child_forked_in_a_trace_span_leaves_the_span_to_the_parent(
-    tmp_path: Path, backend: str
-) -> None:
-    # A span block is no Keel work in flight; the child must not close the parent's span.
-    store, run_id = store_case(tmp_path, backend, "fork-span")
-
-    done = _run_script(_SPAN_SCRIPT, store, run_id)
-
-    assert done.stdout.splitlines() == [
-        "child: ChildFailed",
-        f"open after the child: ['{run_id}:s']",
-        f"parent: [('{run_id}:s', 'ok')]",
-    ], done.stderr
-
-
 _HELD_RUN_LOCK_SCRIPT = """
 from types import SimpleNamespace
 from keel import durable_tool, wrap_messages
@@ -371,7 +511,7 @@ print("parent:", got, flush=True)
 _QUEUED_SCRIPT = """
 from keel import Step, Tool, run
 from keel.serve.app import Service
-from keel.serve.queue import enqueue, queued
+from keel.runtime.queue import enqueue, queued
 
 STORE, RUN, LOCK = sys.argv[1:4]
 grab, grabbed, let_go = threading.Event(), threading.Event(), threading.Event()
@@ -429,7 +569,7 @@ service = Service(STORE, tasks={"notify": notify}, queue=True)
 if LOCK != "none":
     threading.Thread(target=holder, daemon=True).start()
 enqueue(STORE, task="notify", run_id=RUN, data={}, limit=10)
-(job,) = queued(STORE)
+(job,) = [each for each in queued(STORE) if each.run_id == RUN]
 assert service._acquire_slot() and service._try_lock(RUN)
 try:
     service._run_job(job)
@@ -465,6 +605,233 @@ def test_a_child_forked_in_a_queued_task_neither_fails_the_run_nor_finishes_the_
     ], done.stderr
     assert "failed" not in lines[3], lines
     assert lines[4] == "job left: []", lines
+
+
+# A task of a ``keel serve`` with no queue forks. HOW says what the child does there. The parent
+# waits until the child has ended, so what the child sent on their connection comes first.
+_SERVED_SCRIPT = """
+import http.client, json, time
+from keel import Step, Tool, run
+from keel.serve.app import Service
+
+STORE, RUN, HOW = sys.argv[1:4]
+seen = {}
+
+def fork():
+    seen["before"] = snapshot(STORE, RUN)
+    pid = os.fork()
+    if pid:
+        seen["code"] = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        seen["after"] = snapshot(STORE, RUN)
+        return
+    signal.alarm(20)
+    if HOW == "raises":
+        raise ChildFailed("the child's own")
+    if HOW == "exits":
+        sys.exit(7)
+
+def send():
+    if HOW == "in a tool":
+        fork()
+    return {"sent": True}
+
+def notify(call):
+    result = run(
+        name="notify",
+        goal="Tell the team",
+        steps=(Step("send", tool="send", system="chat"),),
+        tools=(Tool("send", send),),
+        store=call.store,
+        model=lambda step: "unused",
+        run_id=call.run_id,
+        tool_allow={"chat"},
+    )
+    if HOW != "in a tool":
+        fork()
+    return result
+
+service = Service(STORE, tasks={"notify": notify}, token="t")
+threading.Thread(target=service.serve_forever, daemon=True).start()
+while service.httpd is None:
+    time.sleep(0.01)
+client = http.client.HTTPConnection(*service.httpd.server_address[:2], timeout=60)
+body = json.dumps({"task": "notify", "run_id": RUN, "input": {}})
+sent = {"Authorization": "Bearer t", "Content-Type": "application/json"}
+for ask in ("first", "same connection"):
+    client.request("POST" if ask == "first" else "GET", "/runs" if ask == "first" else "/pool",
+                   body if ask == "first" else None, sent)
+    reply = client.getresponse()
+    got = json.loads(reply.read())
+    print(ask, reply.status, got.get("status", ""), flush=True)
+print("child ended with", seen["code"], flush=True)
+print("child wrote nothing:", seen["before"] == seen["after"], flush=True)
+os._exit(0)
+"""
+
+
+@needs_fork
+@pytest.mark.parametrize(
+    ("how", "code", "said"),
+    [
+        ("in a tool", 1, "raised ForkedStore"),
+        ("returns", 1, "returned"),
+        ("raises", 1, "raised ChildFailed"),
+        ("exits", 7, ""),
+    ],
+)
+def test_a_child_forked_in_a_served_task_leaves_the_reply_to_its_parent(
+    tmp_path: Path, backend: str, how: str, code: int, said: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "fork-serve")
+
+    done = _run_script(_SERVED_SCRIPT, store, run_id, how)
+
+    assert done.stdout.splitlines() == [
+        "first 200 done",
+        "same connection 200 ",
+        f"child ended with {code}",
+        "child wrote nothing: True",
+    ], done.stderr
+    ended = [line for line in done.stderr.splitlines() if "forked inside a task" in line]
+    assert [said in line for line in ended] == [True] * bool(said), done.stderr
+
+
+# ``tick`` starts two ready runs, and the first one's task forks. HOW says what the child does
+# there; FROM is "ready" for two runs that wait on a signal, "queued" for two whose queue server
+# is gone, "capped" for two that a spend cap stopped and that now fit.
+_TICKED_SCRIPT = """
+from keel import Step, Tool, run, signal as answer
+from keel.errors import BudgetExceeded, LeaseHeld
+from keel.ops.tick import tick
+from keel.runtime import queue
+from keel.runtime.queue import enqueue
+
+STORE, SCHEMA, RUN, FROM, HOW, LOG = sys.argv[1:7]
+SCHEMA = SCHEMA or None
+FIRST, SECOND = RUN + "-1", RUN + "-2"
+seen = {}
+cap = 1.0
+forks = False
+queue.UNSERVED_SECONDS = -1
+
+def rows():
+    db = Store(STORE, policy=None, schema=SCHEMA)
+    try:
+        return [
+            [tuple(row[i] for i in range(len(row))) for row in db.fetchall(sql, params)]
+            for sql, params in [
+                ("SELECT key, token, status, result FROM idempotency WHERE key LIKE ? "
+                 "ORDER BY key", ("%" + RUN + "%",)),
+                ("SELECT event_id, field, value FROM events WHERE entity LIKE ? ORDER BY seq",
+                 (RUN + "%",)),
+                ("SELECT id, status, cost_usd, step_key FROM spend WHERE run_id LIKE ? "
+                 "ORDER BY id", (RUN + "%",)),
+            ]
+        ]
+    finally:
+        db.close()
+
+def fork():
+    global forks
+    forks = False
+    seen["before"] = rows()
+    pid = os.fork()
+    if pid:
+        os.waitpid(pid, 0)
+        seen["after"] = rows()
+        return
+    if HOW == "raises":
+        raise ChildFailed("the child's own")
+    if HOW == "held":
+        raise LeaseHeld("the child's own")
+    if HOW == "over cap":
+        raise BudgetExceeded("the child's own")
+
+def send():
+    if forks and HOW == "in a tool":
+        fork()
+    with open(LOG, "a") as log:
+        log.write(f"{'parent' if os.getpid() == PARENT else 'child'} sent\\n")
+    return {"sent": True}
+
+def notify(call):
+    result = run(
+        name="notify",
+        goal="Tell the team",
+        steps=(
+            *([Step("ok", wait=True)] if FROM == "ready" else []),
+            *([Step("think")] if FROM == "capped" else []),
+            Step("send", tool="send", system="chat"),
+        ),
+        tools=(Tool("send", send),),
+        store=call.store,
+        schema=SCHEMA,
+        model=lambda step: "thought",
+        run_id=call.run_id,
+        spend_cap=cap,
+        call_cost=2.0 if FROM == "capped" else 0.01,
+        tool_allow={"chat"},
+    )
+    if forks:
+        fork()
+    return result
+
+TASKS = {"notify": notify}
+Store(STORE, schema=SCHEMA).close()
+for each in (FIRST, SECOND):
+    if FROM == "queued":
+        enqueue(STORE, task="notify", run_id=each, data={}, limit=10, schema=SCHEMA)
+        continue
+    try:
+        notify(type("Call", (), {"store": STORE, "run_id": each})())
+    except BudgetExceeded:
+        pass
+    if FROM == "ready":
+        answer(STORE, each, "ok", {}, schema=SCHEMA)
+cap, forks = 5.0, True
+try:
+    ticked = tick(TASKS, STORE, schema=SCHEMA)
+except BaseException as exc:
+    in_child(exc, f"{type(exc).__name__} context={type(exc.__context__).__name__}")
+if os.getpid() != PARENT:
+    print("child: went on with", [(one.outcome, one.detail) for one in ticked], flush=True)
+    os._exit(0)
+print("parent:", [(one.run_id == FIRST, one.outcome) for one in ticked], flush=True)
+print("child wrote nothing:", seen["before"] == seen["after"], flush=True)
+print("log:", open(LOG).read().split("\\n")[:-1], flush=True)
+"""
+
+
+@needs_fork
+@pytest.mark.parametrize("ready", ["ready", "queued", "capped"])
+@pytest.mark.parametrize(
+    ("how", "child"),
+    [
+        ("in a tool", "ForkedStore"),
+        ("returns", "ForkedStore"),
+        ("raises", "ChildFailed"),
+        ("held", "LeaseHeld"),
+        ("over cap", "BudgetExceeded"),
+    ],
+)
+def test_a_child_forked_in_a_task_does_not_go_on_as_a_second_tick(
+    tmp_path: Path, layout: tuple[str, str | None], ready: str, how: str, child: str
+) -> None:
+    # A schema of its own: tick starts every ready run it finds, also what another test left.
+    store, schema = layout
+
+    done = _run_script(
+        _TICKED_SCRIPT, store, schema or "", "fork-tick", ready, how, str(tmp_path / "log")
+    )
+
+    # The child of a tool returns from that one call. It never makes the other run's.
+    sent = ["child sent"] * (how == "in a tool") + ["parent sent", "parent sent"]
+    assert done.stdout.splitlines() == [
+        f"child: {child} context=NoneType",
+        "parent: [(True, 'done'), (False, 'done')]",
+        "child wrote nothing: True",
+        f"log: {sent}",
+    ], done.stderr
 
 
 @needs_fork
@@ -602,6 +969,100 @@ def test_a_child_uses_a_store_it_copied_only_when_the_parent_was_quiet(
     expected += ["parent store: 1", "parent ledger: []"]
     expected += ["parent session kept: True"] if postgres else []
     assert done.stdout.splitlines() == expected, done.stderr
+
+
+_COUNT_SCRIPT = """
+from types import SimpleNamespace
+from keel import Step, Tool, durable_tool, run, wrap_messages
+from keel.errors import ForkedStore
+
+STORE, RUN, ENTRY, MODE = sys.argv[1:5]
+db = Store(STORE, policy=None)
+db.fetchone("SELECT 1 AS one")
+
+def read(store):
+    try:
+        return str(store.fetchone("SELECT 1 AS one")["one"])
+    except ForkedStore:
+        return "ForkedStore"
+
+def fork(child):
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(20)
+        child()
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+def child():
+    own = Store(STORE, policy=None)
+    print("child:", read(own), flush=True)
+
+    def grandchild(when):
+        print(f"grandchild, {when}: child's store {read(own)}, first store {read(db)}", flush=True)
+
+    fork(lambda: grandchild("child idle"))
+    body = lambda: fork(lambda: grandchild("child in a tool"))
+    durable_tool(body, store=STORE, run_id=RUN + "-child", name="t")()
+    # The child's own work is over, so the count is back to none.
+    fork(lambda: grandchild("child idle again"))
+
+def body():
+    if MODE == "raises":
+        raise RuntimeError("the body failed")
+    fork(child)
+    return "ok"
+
+try:
+    if ENTRY == "run":
+        run(name="t", goal="g", store=STORE, run_id=RUN, tool_allow=["a"],
+            steps=(Step("s", tool="s", system="a"),), tools=(Tool("s", body),))
+    elif ENTRY == "tool":
+        durable_tool(body, store=STORE, run_id=RUN, name="t")()
+    else:
+        client = SimpleNamespace()
+        client.messages = client
+        with wrap_messages(client, store=STORE, spend_cap=5.0, run_id=RUN):
+            body()
+except Exception as exc:
+    print("raised:", type(exc).__name__, flush=True)
+fork(lambda: print("child after:", read(db), flush=True))
+print("parent:", read(db), flush=True)
+db.close()
+"""
+
+
+@needs_fork
+@pytest.mark.parametrize("entry", ["run", "tool", "block"])
+def test_a_child_forks_with_its_own_work_counted_and_not_its_parents(
+    tmp_path: Path, backend: str, entry: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, f"count-{entry}")
+
+    done = _run_script(_COUNT_SCRIPT, store, run_id, entry, "forks")
+
+    assert done.stdout.splitlines() == [
+        "child: 1",
+        "grandchild, child idle: child's store 1, first store ForkedStore",
+        "grandchild, child in a tool: child's store ForkedStore, first store ForkedStore",
+        "grandchild, child idle again: child's store 1, first store ForkedStore",
+        "child after: 1",
+        "parent: 1",
+    ], done.stderr
+
+
+@needs_fork
+@pytest.mark.parametrize("entry", ["run", "tool", "block"])
+def test_work_that_raised_is_over_for_the_next_fork(
+    tmp_path: Path, backend: str, entry: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, f"raised-{entry}")
+
+    done = _run_script(_COUNT_SCRIPT, store, run_id, entry, "raises")
+
+    printed = done.stdout.splitlines()
+    assert printed[0].startswith("raised: "), done.stderr
+    assert printed[1:] == ["child after: 1", "parent: 1"], done.stderr
 
 
 _SQLITE_FORK_SCRIPT = """
@@ -744,9 +1205,15 @@ kind, store = sys.argv[1], sys.argv[2]
 common = dict(name="t", goal="g", store=store, run_id="r-1", tool_allow={"crm"})
 if kind == "client":
     run(steps=(Step("draft"),), model=FakeLLM([ScriptedTurn("text")]), **common)
-elif kind == "tools":
+elif kind in ("tools", "live-tools", "tools-then-live"):
+    if kind == "live-tools":
+        import keel.llm.factory
     read = Step("read", tool="read", system="crm")
     run(steps=(read,), tools=(Tool("read", lambda: 1),), **common)
+    if kind == "tools-then-live":
+        import keel.llm.factory
+elif kind == "live":
+    import keel.llm.factory
 elif kind == "function":
     run(steps=(Step("draft"),), model=lambda step: "text", **common)
 print(",".join(
@@ -767,6 +1234,17 @@ print(",".join(
         pytest.param("import", "", id="import"),
         pytest.param("client", "", id="client"),
         pytest.param("tools", "", id="tools"),
+        pytest.param("live", "", id="live-complete-loaded"),
+        pytest.param(
+            "live-tools",
+            "Thread.__init__,Thread._bootstrap_inner,ThreadPoolExecutor.submit",
+            id="tools-with-live-complete-loaded",
+        ),
+        pytest.param(
+            "tools-then-live",
+            "Thread.__init__,Thread._bootstrap_inner,ThreadPoolExecutor.submit",
+            id="live-complete-loaded-after-a-tool",
+        ),
         pytest.param(
             "function",
             "Thread.__init__,Thread._bootstrap_inner,ThreadPoolExecutor.submit",

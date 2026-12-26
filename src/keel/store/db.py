@@ -8,15 +8,16 @@ Postgres database share committed rows. The tables come from ``store/catalog.py`
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from keel._clock import utcnow
+from keel.errors import StoreUnavailable
 from keel.policy import Policy
-from keel.store.catalog import Changes, SchemaMismatch, migrate_conn
+from keel.store.catalog import Changes, NoCatalog, migrate_conn
 from keel.store.dialect import is_postgres, redact_dsn, refuse_keyword_dsn
 from keel.store.forks import StoreLock, keep_copied, refuse_fork_locked
 from keel.store.names import (
@@ -25,8 +26,9 @@ from keel.store.names import (
     connect_sqlite,
     reopen_sqlite,
     resolve_schema,
-    rollback,
+    sqlite_file,
     take_connection,
+    write_transaction,
 )
 from keel.store.owned import OwnsConnection
 from keel.store.patience import busy_wait_ms
@@ -35,6 +37,9 @@ from keel.store.types import Conn, Params, Row
 if TYPE_CHECKING:
     # psycopg is an optional extra, so the Postgres module is imported only when a URL asks.
     from keel.store.pgconn import PgConnection
+
+# Seconds the end of a step waits for a renewal still on its way.
+_LAST_RENEWAL = 1.0
 
 
 class Store(OwnsConnection):
@@ -71,6 +76,12 @@ class Store(OwnsConnection):
         self.policy = policy
         self._conn: SqliteConnection | PgConnection
         self.schema: str | None
+        # ``beside``, once it was asked for, the steps that may ask, and whether ``close`` ran.
+        self._beside: Store | None = None
+        self._beside_users = 0
+        self._users_lock = threading.Lock()
+        self._beside_lock = threading.Lock()
+        self._closed = False
         # What the last catalog step changed in the store, for ``keel migrate`` to print.
         self.catalog_changes = Changes()
         if policy is not None:
@@ -88,9 +99,7 @@ class Store(OwnsConnection):
                 migrate=migrate,
                 schema=resolve_schema(schema),
                 connection=connection,
-                owned=owned,
                 factory=factory,
-                clock=self.clock,
             )
             self.schema = self._conn.schema
             self.catalog_changes = self._conn.catalog_changes
@@ -98,28 +107,16 @@ class Store(OwnsConnection):
             if owned:
                 self._lock.reopen_with(self._reopen)
             return
-        # verify and off must not create a missing file. create still does.
-        # An injected connection already exists, so it is not checked here.
-        if (
-            connection is None
-            and migrate in {"verify", "off"}
-            and raw != ":memory:"
-            and not Path(raw).is_file()
-        ):
-            if policy is not None:
-                raise SchemaMismatch(
-                    f"store {raw} does not exist. With a policy, Keel does not create stores: "
-                    f"run keel migrate --store {raw} once as the migrator."
-                )
-            raise SchemaMismatch(f"database file does not exist: {raw}")
         refuse_keyword_dsn(raw)
+        # An injected connection already exists, so its file is not checked here.
+        if connection is None:
+            refuse_missing(raw, migrate, policy)
         self.path = raw
         refuse_fork_locked(raw)
         # Held while the catalog is read or created, so a fork meanwhile refuses this file in
         # the child (``keel.store.forks``).
         with self._lock:
             if connection is None:
-                _create_private(self.path)
                 connection = connect_sqlite(self.path)
             try:
                 self._conn = bind_sqlite(connection, owned=owned)
@@ -163,19 +160,117 @@ class Store(OwnsConnection):
             mode=mode,
             postgres=is_postgres(str(self.path)),
             schema=self.schema or "keel",
-            clock=self.clock,
         )
 
     def __repr__(self) -> str:
         return f"Store({redact_dsn(self.path)!r})"
 
-    def __enter__(self) -> Store:
-        return self
+    def beside(self) -> Store:
+        """The store for a write Keel makes while the caller's code runs, as a renewal is.
 
-    def __exit__(self, *exc: object) -> None:
-        self.close()
+        It is this one, unless this one is on a Postgres connection the caller gave. Then it is
+        a store on a connection of Keel's own, opened by ``path`` when first asked for inside
+        ``lending`` and closed at its end. When that cannot be opened this raises, and does not
+        go back to the caller's connection (``keel.store.pgconn.open_beside``).
+        """
+
+        handed = self._conn
+        if isinstance(handed, SqliteConnection) or not handed.handed:
+            return self
+        from keel.store.pgconn import open_beside
+
+        with self._beside_lock:
+            if self._closed or not self._beside_users:
+                raise RuntimeError("the store is closed, or the step that asks is over")
+            if self._beside is None:
+                own = open_beside(handed, self.path)
+                if self._closed or not self._beside_users:
+                    # The server was away until after the step.
+                    own.close()
+                    raise RuntimeError("the step that asks is over")
+                self._beside = Store(
+                    self.path,
+                    self.clock,
+                    migrate="off",
+                    schema=self.schema,
+                    connection=own,
+                    policy=self.policy,
+                )
+            return self._beside
+
+    @contextmanager
+    def lending(self) -> Iterator[None]:
+        """Let ``beside`` be asked for in this block, and close what it opened at the end.
+
+        Steps that run at once share one. A database has few sessions, and the run itself opens
+        one by the URL between two steps, so none is kept for the next step.
+        """
+
+        with self._users_lock:
+            self._beside_users += 1
+        try:
+            yield
+        finally:
+            # In a child forked inside the block both are the parent's.
+            if not self.forked():
+                with self._users_lock:
+                    self._beside_users -= 1
+                self._return_beside()
+
+    def _return_beside(self) -> None:
+        """Close ``beside`` unless a step uses it. A renewal still waiting for the server keeps
+        it until the next step's end, or this store's: the step waits no longer than
+        ``_LAST_RENEWAL``."""
+
+        if self._beside is None and not self._beside_lock.locked():
+            return
+        if not self._beside_lock.acquire(timeout=_LAST_RENEWAL):
+            return
+        try:
+            beside = self._beside
+            if beside is None or self._beside_users:
+                return
+            with beside._lock.within(_LAST_RENEWAL) as quiet:
+                if quiet and not isinstance(beside._conn, SqliteConnection):
+                    beside._conn.shut()
+            if quiet:
+                self._beside = None
+                beside.close()
+        finally:
+            self._beside_lock.release()
+
+    def no_such_lease(self, what: str) -> StoreUnavailable:
+        """The error for a renewal over ``beside`` that found no row of ``what``. A warning says
+        so once: the URL may lead to a copy of the database, which calls itself the same."""
+
+        if not isinstance(self._conn, SqliteConnection):
+            self._conn.tell(
+                "no such lease",
+                "Keel found no lease of %s at %s, where it renews leases while your code runs. "
+                "Unless the step was reset or cancelled meanwhile, that is not the database of "
+                "the connection you gave Keel, but perhaps a copy of it, and a step that takes "
+                "longer than its lease may be started again elsewhere. Check the store's URL.",
+                what,
+                redact_dsn(self.path),
+            )
+        return StoreUnavailable(f"no lease of {what} at {redact_dsn(self.path)}")
+
+    def require_free(self) -> None:
+        """Raise ``CallersTransaction`` when the caller left a transaction open on the Postgres
+        connection they gave."""
+
+        if not isinstance(self._conn, SqliteConnection) and self._conn.handed:
+            with self._lock:
+                self._conn.require_free()
 
     def _close_connection(self) -> None:
+        # An open still waiting for its server sees this, and keeps nothing.
+        self._closed = True
+        if self._beside_lock.acquire(timeout=_LAST_RENEWAL):
+            beside, self._beside = self._beside, None
+            self._beside_lock.release()
+            if beside is not None:
+                beside.close()
         with self._lock:
             self._owns_open = False
             self._conn.close()
@@ -194,16 +289,8 @@ class Store(OwnsConnection):
 
         if self.policy is not None:
             self.policy.require_write()
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield self._conn
-                # A SQLite COMMIT that fails, behind a reader past the busy timeout, leaves the
-                # transaction open with the file's write lock, so it is rolled back too.
-                self._conn.execute("COMMIT")
-            except BaseException:
-                rollback(self._conn)
-                raise
+        with self._lock, write_transaction(self._conn):
+            yield self._conn
 
     def fetchone(self, sql: str, params: Params = ()) -> Row | None:
         """One row from a read. This does not take a write lock."""
@@ -246,21 +333,16 @@ def open_mode(policy: Policy | None) -> str:
     return "off"
 
 
-def _create_private(path: str) -> None:
-    """Create the SQLite file for its owner only (``0600``) when it does not exist yet.
+def refuse_missing(path: str, migrate: str, policy: Policy | None) -> None:
+    """Raise ``NoCatalog`` for a SQLite file that is not there when ``migrate`` only looks at
+    the store: ``verify`` and ``off`` must not create it."""
 
-    The store holds every step's input and result unmasked, and ``sqlite3.connect`` would
-    create it with the process umask, world-readable by default. SQLite gives its journal
-    the mode of the database file. A file that exists keeps its mode: it may be shared with
-    a group on purpose.
-    """
-
-    if path == ":memory:" or path.startswith("file:"):
+    file, _ = sqlite_file(path)
+    if migrate not in {"verify", "off"} or file is None or os.path.isfile(file):
         return
-    try:
-        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    except FileExistsError:
-        pass
-    except OSError:
-        # ``sqlite3.connect`` says why the file cannot be created.
-        pass
+    if policy is not None:
+        raise NoCatalog(
+            f"store {path} does not exist. With a policy, Keel does not create stores: "
+            f"run keel migrate --store {path} once as the migrator."
+        )
+    raise NoCatalog(f"database file does not exist: {path}")

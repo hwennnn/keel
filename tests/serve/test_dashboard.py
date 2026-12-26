@@ -49,9 +49,10 @@ from keel.runtime.status import run_status
 from keel.runtime.tasks import Call
 from keel.runtime.tool_step import Retry
 from keel.serve.page import render_overview, render_runs
-from keel.serve.ui.run import RunPage, _href, render_page, run_actions, step_rows
-from keel.serve.ui.trace import build_trace, step_title
-from keel.serve.ui.waterfall import Axis, render_trace, took
+from keel.serve.ui.parts import took
+from keel.serve.ui.run import RunPage, _href, render_page, run_actions
+from keel.serve.ui.trace import build_trace, step_rows, step_title
+from keel.serve.ui.waterfall import Axis, render_trace
 from keel.spend.ledger import SpendLedger
 from keel.store.db import Store
 from keel.store.idempotency import Idempotency
@@ -821,7 +822,8 @@ def test_a_label_from_the_page_shows_on_its_step(traced: tuple[str, str]) -> Non
         )
     assert "data-verb='label' data-verdict='hit'>" in _panel(page, "n-run")  # the run's own
     # The page posts what the API takes.
-    assert _label(base, {"by": "sam", "verdict": "miss", "step": "draft", "note": "too short"})
+    sent = {"by": "sam", "verdict": "miss", "step": "draft", "note": "too short"}
+    assert _label(base, sent) == 200
     page = _fetch(base, "/ui/runs/trace-1")[1]
     assert "<span class='mk mk-miss'>miss</span>" in _row(page, "n-draft")
     draft = _panel(page, "n-draft")
@@ -1113,7 +1115,7 @@ def test_a_very_long_run_id_is_cut_in_a_table_and_whole_in_its_title() -> None:
     # Latest runs sits in a narrow card: there the id column shrinks to what the others leave.
     assert "table.latest td.keep { width: 100%; max-width: 0; overflow: hidden;" in css
     assert "table.latest td.keep b { max-width: 100%; }" in css
-    for made in (render_runs(Scan(lines, 1)), render_overview(Scan(lines, 1), [])):
+    for made in (render_runs(Scan(lines)), render_overview(Scan(lines), [])):
         assert f"title='{long}'><b>{long}</b></a>" in made
 
 
@@ -1121,11 +1123,11 @@ def test_a_run_no_address_can_name_is_listed_without_a_link() -> None:
     # ``/ui/runs/..`` is the page above to a browser, so a link to it would open the wrong page.
     lines = [RunLine(run_id="..", status="waiting"), RunLine(run_id=".", status="done")]
     lines.append(RunLine(run_id="...", status="done"))
-    overview = render_overview(Scan(lines, 3), [])
+    overview = render_overview(Scan(lines), [])
     assert "href='/ui/runs/..'" not in overview and "href='/ui/runs/.'" not in overview
     assert "<b title='No browser can open this run." in overview and "<b>..</b>" not in overview
     assert "href='/ui/runs/...' title='...'><b>...</b></a>" in overview
-    listed = render_runs(Scan(lines, 3))
+    listed = render_runs(Scan(lines))
     assert "href='/ui/runs/..'" not in listed and "href='/ui/runs/...' title='...'" in listed
     # The list beside a run's page opens a run by its button.
     beside = render_page(RunPage(tuple(lines), 3, 0), None)
@@ -1144,7 +1146,7 @@ def test_the_run_list_pages_and_keeps_its_filters() -> None:
         )
         for index in range(7)
     )
-    found = Scan(lines, 7)
+    found = Scan(lines)
     first = render_runs(found, tenant="a b", limit=2, now=now)
     assert re.findall(r"/ui/runs/(r-\d+)'", first) == ["r-01", "r-03"]
     assert "showing 1–2 of 3 matching runs" in first
@@ -1153,7 +1155,6 @@ def test_the_run_list_pages_and_keeps_its_filters() -> None:
     last = render_runs(found, tenant="a b", limit=2, offset=2, now=now)
     assert re.findall(r"/ui/runs/(r-\d+)'", last) == ["r-05"]
     assert "<a href='/ui/runs?tenant=a+b'>Previous</a>" in last and "Next</a>" not in last
-    assert "reading the newest 7" in render_overview(Scan(lines, 9), [], now=now)
     assert [line.run_id for line in filter_runs(lines, tenant="c", query="R-04")] == ["r-04"]
 
 
@@ -1164,7 +1165,7 @@ def test_a_paused_run_is_counted_once_in_the_status_tiles() -> None:
         RunLine(run_id="r-2", tenant="c", status="waiting", paused="paused by ops", last=now),
         RunLine(run_id="r-3", tenant="c", status="done", last=now),
     )
-    page = render_overview(Scan(lines, 3), [], now=now)
+    page = render_overview(Scan(lines), [], now=now)
     tiles = re.findall(_TILES, page)
     # Paused is not a status: each paused run stays in its own status's tile, once.
     assert sum(int(count) for count, _word in tiles) == 3
@@ -1587,7 +1588,9 @@ def test_retry_from_asks_first_and_the_failure_stays_on_record(
     assert events[-1]["value"]["was"]["step"] == "tool:send:0"
 
     # A loop limit names no step: the record says what stopped the run.
-    assert _act(base, "email-quin", "retry", by="Dana (ops)", step="1")[0] == 200
+    code, refused = _act(base, "email-quin", "retry", by="Dana (ops)", step="1")
+    assert code == 409 and "came after the reply this retry replaces" in str(refused)
+    assert _act(base, "email-quin", "retry", by="Dana (ops)", step="3")[0] == 200
     limited = _banners(_fetch(base, "/ui/runs/email-quin")[1])
     assert "Until then the run had failed with LoopLimit: run email-quin has called" in limited
 
@@ -1912,9 +1915,7 @@ def test_an_empty_store_has_pages_too(tmp_path: Path) -> None:
 def test_the_scan_reads_spend_waits_and_problems(seeded: tuple[str, str]) -> None:
     with open_readonly(seeded[1]) as reader:
         found = scan(reader)
-        capped = scan(reader, limit=4)
-    assert (found.total, len(found.runs)) == (16, 16)
-    assert (capped.total, len(capped.runs)) == (16, 4)
+    assert len(found.runs) == 16
     by_id = {line.run_id: line for line in found.runs}
     pilot = by_id["email-jon"]
     waits = (pilot.status, pilot.waiting_step, pilot.waiting_kind)
@@ -1992,7 +1993,6 @@ def test_a_step_took_the_time_since_the_runs_previous_recorded_moment() -> None:
     assert rows["read"]["took"] == pytest.approx(1.0)
     assert rows["draft"]["took"] == pytest.approx(3.0)
     assert rows["draft"]["cost"] == pytest.approx(0.03) and rows["draft"]["tries"] == 2
-    assert rows["draft"]["label"] == "model m-1"
     assert rows["ok"]["took"] == pytest.approx(3600.0)
     assert rows["later"]["took"] is None and rows["later"]["status"] == "started"
     assert not any(row["replayed"] for row in rows.values())

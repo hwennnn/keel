@@ -10,17 +10,15 @@ waits out its lease, then supersedes it under the same step key, so a step is ch
 from __future__ import annotations
 
 import contextlib
-import itertools
 import math
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from keel._aio import awaited
-from keel.api import ReplyText, Step, StepInput
+from keel.api import Step, StepInput
 from keel.errors import BudgetExceeded, Fenced, LeaseHeld, StoreUnavailable
 from keel.llm.step_bind import CLIENT_REPLY, LiveStep, current_late_try, late_recorder
 from keel.llm.step_bind import bind as bind_live
@@ -39,12 +37,10 @@ from keel.store.traces import TraceLog
 from keel.store.types import Conn
 
 if TYPE_CHECKING:
-    from keel.runtime.run import PromptModel, RunConfig
+    from keel.runtime.run import RunConfig
 
 
 T = TypeVar("T")
-
-_MODEL: ContextVar[_StepModel | None] = ContextVar("keel_run_model", default=None)
 
 
 class RunCrash(BaseException):
@@ -52,21 +48,6 @@ class RunCrash(BaseException):
 
     A ``BaseException``, so the runner neither releases the row nor marks the run finished.
     """
-
-
-def current_model() -> _StepModel:
-    """Return the current model step's client, where each ``complete`` reserves ``call_cost``.
-
-    Set only inside a model step run with an ``llm``; a reply that never calls it
-    still reserves once around the whole step. Raises ``RuntimeError`` outside such a step.
-    """
-
-    client = _MODEL.get()
-    if client is None:
-        raise RuntimeError(
-            "current_model() is only available inside a model step whose config has an llm"
-        )
-    return client
 
 
 def run_model_step(
@@ -79,8 +60,6 @@ def run_model_step(
     step: Step,
     inp: StepInput,
 ) -> OnceResult:
-    if app.llm is not None:
-        return _metered_model_step(app, app.llm, ledger, traces, idem, run_id, key, step, inp)
     guard = done_guard(run_id)
     try:
         row_id, claimed, cost, token = _reserve(app, ledger, run_id, key, step, guard)
@@ -95,7 +74,7 @@ def run_model_step(
         return OnceResult(value=stored, replayed=True)
     if claimed:
         row_id, cost, token = _supersede(app, ledger, run_id, key, step, row_id, token, guard)
-    if _dying(step.name, "before_reply", False):
+    if _dying(step.name, "before_reply"):
         raise RunCrash("before_reply")
     text, settled_live = _reply_held(
         app, ledger, traces, idem, run_id, key, step, row_id, token, cost, inp
@@ -103,12 +82,12 @@ def run_model_step(
     # The live calls settled real usage, so the flat estimate is not the charge.
     charge = None if settled_live else cost
     result = _store_and_settle(
-        app, ledger, traces, idem, run_id, key, step, row_id, token, charge, str(text)
+        app, ledger, traces, idem, run_id, key, step, row_id, token, charge, text
     )
     _stop_past_grace(run_id)
-    if _dying(step.name, "after_settle", False):
+    if _dying(step.name, "after_settle"):
         raise RunCrash("after_settle")
-    if _dying(step.name, "settle_raises", False):
+    if _dying(step.name, "settle_raises"):
         raise RuntimeError("settle")
     return result
 
@@ -133,7 +112,7 @@ def _store_and_settle(
     and raises ``Fenced``. A call whose reply the run's fence refuses is billed the same way.
     """
 
-    if _dying(step.name, "before_settle", False):
+    if _dying(step.name, "before_settle"):
         raise RunCrash("before_settle")
     kept: list[OnceResult] = []
 
@@ -271,144 +250,9 @@ def _reply_held(
         except BaseException:
             _release(ledger, row_id, token)
             raise
-        text = _clean_reply(app, text)
-        return text, live.used
+        return _clean_reply(app, text), live.used
     finally:
         reset_live(live_token)
-
-
-def _metered_model_step(
-    app: RunConfig,
-    llm: PromptModel,
-    ledger: SpendLedger,
-    traces: TraceLog,
-    idem: Idempotency,
-    run_id: str,
-    key: str,
-    step: Step,
-    inp: StepInput,
-) -> OnceResult:
-    """Reserve once per ``current_model().complete`` rather than once around ``reply``.
-
-    The settle crash seams fire on the first complete, before the step is checkpointed.
-    """
-
-    client = _StepModel(app, llm, ledger, traces, run_id, key, step, idem)
-    token = _MODEL.set(client)
-    try:
-        if _dying(step.name, "before_reply", False):
-            raise RunCrash("before_reply")
-        text = _clean_reply(app, _reply(app, step, inp))
-    finally:
-        _MODEL.reset(token)
-    return idem.keep(key, _reply_checkpoint(text))
-
-
-class _StepModel:
-    """The client ``current_model()`` returns; built on the step's thread.
-
-    It keeps that start's fence, so a call from a thread, a pool or an event loop the step
-    started renews the run's open mark and reserves under the done fence as the step would.
-    Each call is checkpointed under ``{step}:call:{n}`` as it is settled, so a resume replays
-    the calls already made.
-    """
-
-    def __init__(
-        self,
-        app: RunConfig,
-        llm: PromptModel,
-        ledger: SpendLedger,
-        traces: TraceLog,
-        run_id: str,
-        step_key: str,
-        step: Step,
-        idem: Idempotency,
-    ) -> None:
-        self._app = app
-        self._idem = idem
-        self._llm = llm
-        self._ledger = ledger
-        self._traces = traces
-        self._run_id = run_id
-        self._step_key = step_key
-        self._step = step
-        self._fence = fence_for(run_id)
-        self._guard = done_guard(run_id)
-        self._calls = itertools.count(1)
-        self._lock = threading.Lock()
-
-    def complete(self, prompt: str = "") -> str:
-        with self._lock:
-            n = next(self._calls)
-        app, ledger, run_id, step = self._app, self._ledger, self._run_id, self._step
-        call_key = f"{self._step_key}:call:{n}"
-        stored = _replay_stored(self._idem, ledger, run_id, call_key)
-        if stored is None:
-            try:
-                row_id, claimed, cost, token = _reserve(
-                    app, ledger, run_id, call_key, step, self._guard
-                )
-            except (LeaseHeld, BudgetExceeded):
-                # Another worker stored the call after the check above: replay it.
-                stored = _replay_stored(self._idem, ledger, run_id, call_key)
-                if stored is None:
-                    raise
-            else:
-                fresh = None if claimed else (row_id, token)
-                stored = _replay_stored(self._idem, ledger, run_id, call_key, fresh=fresh)
-        if stored is not None:
-            return str(stored.get("text") or "")
-        if claimed:
-            row_id, cost, token = _supersede(
-                app, ledger, run_id, call_key, step, row_id, token, self._guard
-            )
-        try:
-            text = _call(
-                app,
-                ledger,
-                row_id,
-                token,
-                lambda: self._llm.complete(prompt),
-                run_id=run_id,
-                fence=self._fence,
-                db=self._traces.store,
-            )
-        except HoldLost:
-            _fenced(self._traces, run_id, self._step_key, step)
-            raise Fenced(self._step_key) from None
-        except BaseException:
-            _release(ledger, row_id, token)
-            raise
-        full = str(_clean_reply(app, str(text)))
-        _store_and_settle(
-            app,
-            ledger,
-            self._traces,
-            self._idem,
-            run_id,
-            call_key,
-            step,
-            row_id,
-            token,
-            cost,
-            full,
-        )
-        if n == 1 and _dying(step.name, "settle_raises", False):
-            raise RuntimeError("settle")
-        if n == 1 and _dying(step.name, "after_settle", False):
-            raise RunCrash("after_settle")
-        _stop_past_grace(run_id)
-        return full
-
-
-def _reply_checkpoint(text: Any) -> dict[str, Any]:
-    """Keep the replay flag when ``reply`` passes a ``ReplyText`` through."""
-
-    body: dict[str, Any] = {"text": str(text)}
-    if isinstance(text, ReplyText):
-        if text.replayed_without_text:
-            body["replayed_without_text"] = True
-    return body
 
 
 def _heartbeat_now() -> float:
@@ -424,11 +268,11 @@ def _heartbeat_wait(stop: threading.Event, seconds: float) -> bool:
 
 
 def _renew_open_mark(db: Store, run_id: str, owner: str, fence: int, lease_seconds: float) -> None:
-    """Extend the open mark on the run's open store, swallowing errors so only the spend renew
-    decides lease loss."""
+    """Extend the open mark on the run's open store (``Store.beside``), swallowing errors so
+    only the spend renew decides lease loss."""
 
     try:
-        renew_open_in(db, run_id, owner=owner, fence=fence, lease_seconds=lease_seconds)
+        renew_open_in(db.beside(), run_id, owner=owner, fence=fence, lease_seconds=lease_seconds)
     except Exception:
         return
 
@@ -462,20 +306,14 @@ def _mark_draining_once(
         return
 
 
-def _clean_reply(app: RunConfig, text: Any) -> Any:
+def _clean_reply(app: RunConfig, text: Any) -> str:
     """A model reply as it is stored, replayed and passed to later steps.
 
     The tenant's secrets and the provider keys are redacted by value, with no pattern: the
-    reply is data the task asked for. A reply that holds none comes back as it was, so a
-    ``ReplyText`` keeps its flags.
+    reply is data the task asked for.
     """
 
-    said = str(text)
-    clean = scrub_result(said, known_secrets(app.task.tenant_id))
-    if clean == said:
-        return text
-    if isinstance(text, ReplyText):
-        return ReplyText(clean, replayed_without_text=text.replayed_without_text)
+    clean: str = scrub_result(str(text), known_secrets(app.task.tenant_id))
     return clean
 
 
@@ -507,6 +345,8 @@ def _call(
     The hold is renewed with every other hold of ``ledger`` in one statement a beat
     (``SpendLedger.holding``), on a thread of its own: the hold decides whether the call is
     lost, so neither the open mark nor a parallel call's hold may hold it up past its lease.
+    On a connection the caller gave, both go over one of Keel's own (``Store.beside``), and the
+    hold may wait there for the open mark, which is one beat.
     The heartbeat waits for the lock at most one beat. A zero lease, the reclaim seam, is
     renewed by the heartbeat.
     """
@@ -547,7 +387,7 @@ def _call(
             if _heartbeat_wait(stop, min(0.05, interval)):
                 return
 
-    with ledger.holding(row_id, token, app.lease_seconds) as lost:
+    with db.lending(), ledger.holding(row_id, token, app.lease_seconds) as lost:
         thread = threading.Thread(target=beat, args=(lost,), daemon=True)
         thread.start()
         try:
@@ -639,8 +479,8 @@ def _crash_at(point: str | None, step: str | None = None) -> Iterator[None]:
         _crash = previous
 
 
-def _dying(step_name: str, point: str, reused: bool) -> bool:
-    if reused or _crash is None or _crash[0] != point:
+def _dying(step_name: str, point: str) -> bool:
+    if _crash is None or _crash[0] != point:
         return False
     return _crash[1] is None or _crash[1] == step_name
 

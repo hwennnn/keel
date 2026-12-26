@@ -34,7 +34,8 @@ from keel.errors import ReplayMissing, UnknownRun, UnknownStep
 from keel.llm.fake import FakeLLM
 from keel.llm.types import Completion, CompletionRequest
 from keel.ops.actions import open_existing
-from keel.ops.overview import run_lines
+from keel.ops.overview import brief_lines
+from keel.ops.readmodel import stored_rows
 from keel.ops.report import run_report
 from keel.policy import Policy
 from keel.runtime.control import (
@@ -50,7 +51,7 @@ from keel.runtime.run import run as run_task
 from keel.runtime.secret_names import mask_secrets
 from keel.runtime.tool_step import current_step_key
 from keel.runtime.waits import store_signal
-from keel.store.dialect import KEY_STARTS, missing_relation, prefix_range, store_path
+from keel.store.dialect import KEY_STARTS, prefix_range, store_path
 from keel.store.events import Event, EventLog
 from keel.store.probe import Tables, shares_tables
 from keel.store.readonly import ReadStore, open_readonly
@@ -204,7 +205,7 @@ def list_runs(
     name = either(name, task, "name", "task")
     with open_readonly(store, schema=schema) as reader:
         marked = latest_labels(reader)
-        lines = run_lines(reader)
+        lines = brief_lines(reader)
     rows: list[RunRow] = []
     for line in lines:
         given = [_shown_label(item) for item in marked.get(line.run_id, {}).values()]
@@ -234,14 +235,9 @@ def list_runs(
 def latest_labels(reader: ReadStore) -> dict[str, dict[str | None, Label]]:
     """Every run's latest label per step (None is the run itself), oldest first."""
 
-    try:
-        events = reader.fetchall(
-            "SELECT entity, value FROM events WHERE field = 'label' ORDER BY seq", ()
-        )
-    except Exception as err:
-        if not missing_relation(err):
-            raise
-        events = []
+    events = stored_rows(
+        reader, "SELECT entity, value FROM events WHERE field = 'label' ORDER BY seq"
+    )
     latest: dict[str, dict[str | None, Label]] = {}
     for row in events:
         body = json_or_raw(row["value"])
@@ -320,15 +316,11 @@ def recording(
     run = check_run_id(run_id)
     head = run + ":"
     with open_readonly(store, schema=schema) as reader:
-        try:
-            rows = reader.fetchall(
-                f"SELECT key, status, result FROM idempotency WHERE {KEY_STARTS}",
-                prefix_range(head),
-            )
-        except Exception as err:
-            if not missing_relation(err):
-                raise
-            rows = []
+        rows = stored_rows(
+            reader,
+            f"SELECT key, status, result FROM idempotency WHERE {KEY_STARTS}",
+            prefix_range(head),
+        )
 
     outputs: dict[str, Any] = {}
     signals: dict[str, Any] = {}
@@ -625,14 +617,6 @@ def _unrecorded_live(rec: Recording, target: str, tool: Tool) -> Tool:
 
 def _events(store: str | os.PathLike[str], run: str, schema: str | None) -> list[Row]:
     with open_readonly(store, schema=schema) as reader:
-        try:
-            return list(
-                reader.fetchall(
-                    "SELECT field, value FROM events WHERE entity = ? ORDER BY seq",
-                    (run,),
-                )
-            )
-        except Exception as err:
-            if missing_relation(err):
-                return []
-            raise
+        return stored_rows(
+            reader, "SELECT field, value FROM events WHERE entity = ? ORDER BY seq", (run,)
+        )

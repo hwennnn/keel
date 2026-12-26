@@ -259,10 +259,11 @@ Wrap `client` so each Chat or Responses turn is a durable, capped step.
 `spend_cap`, `rates`, `after_turn`, `lease_seconds`, `tenant_id`, `policy`,
 `credentials`, `task`, `input`, `max_turns`, `max_tool_calls` and `max_repeats`
 mean what they do in `wrap_messages`. `create` returns the SDK's own
-`ChatCompletion` or `Response`, live and on a replay; from a client that is not the
-SDK's, such as `FakeOpenAI`, a `keel.llm.types.Reply` with the same fields a loop
-reads and `model_dump()`. A model with no price raises `UnknownPrice` unless
-`rates` is given. `FakeOpenAI` is a scripted client for offline use.
+`ChatCompletion` or `Response`, live and on a replay, with every tool call in it,
+`custom` ones too; from a client that is not the SDK's, such as `FakeOpenAI`, a
+`keel.llm.types.Reply` with the same fields a loop reads and `model_dump()`. A model
+with no price raises `UnknownPrice` unless `rates` is given. `FakeOpenAI` is a
+scripted client for offline use.
 
 `model` is the model of a call that names none; None is `gpt-6-luna`. It was
 `gpt-5-mini` in 0.1, and a turn stored then is replayed as it was. A Chat Completions

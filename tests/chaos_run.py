@@ -149,8 +149,8 @@ def _install_signal_mode() -> None:
     install_term_stop()
     real = model_step._dying
 
-    def wrapped(step, point, reused) -> bool:
-        if not real(step, point, reused):
+    def wrapped(step, point) -> bool:
+        if not real(step, point):
             return False
         if _park(point):
             return False
@@ -615,7 +615,7 @@ def drive(
 
     ``term`` sends SIGTERM and then SIGKILL if the grace expires. A clean
     drain (exit 76) is resumed at once. A kill that leaves the lease
-    (exit 137) waits it out. Exit 143 is a SIGTERM the worker ignored.
+    (exit 137, or -9 when ``term`` killed it) waits it out.
     """
 
     directory = root / run_id
@@ -630,7 +630,7 @@ def drive(
             code, stdout, stderr = execute_stale(store, run_id, effects, calls, crash)
             # The takeover already resumed past this point. A fenced owner
             # (exit 2) must not be asked to crash here again.
-            if "park " in stderr or code in {1, 2, 76, 137, 143}:
+            if "park " in stderr or code in {1, 2, 76, 137}:
                 fired = True
         elif term and not fired:
             code, stdout, stderr = execute_term(store, run_id, effects, calls, crash)
@@ -645,15 +645,11 @@ def drive(
                 raced = True
                 _race(store, run_id, effects, calls, seed)
             continue
-        if code == 137:
+        if code in {137, -9}:
             fired = True
             expire_leases(store, run_id)
             continue
         if code == 76:
-            fired = True
-            continue
-        if code == 143:
-            # SIGTERM with no drain handler. Resume now, and the live lease fails the run.
             fired = True
             continue
         if code == 75:
@@ -757,7 +753,7 @@ def check_finished(
     drawn = graph.nodes[0].status if graph.nodes else ""
     if word != "done" or drawn != word:
         raise AssertionError(f"dashboard {drawn} operator {word}")
-    shown = _cli_status(["show", run_id, "--store", store, "--json"], run_id, runs_main)
+    shown = _cli_status(["show", run_id, "--store", store, "--json"], runs_main)
     if shown != word:
         raise AssertionError(f"status show {shown} dashboard {word}")
     return status.settled_usd - late_usd
@@ -789,7 +785,7 @@ def _stale_row(point: str | None) -> tuple[str, str] | None:
     return _MODEL_ROW if point is not None and point.endswith("_before_settle") else None
 
 
-def _cli_status(argv: list[str], run_id: str, runs_main) -> str:
+def _cli_status(argv: list[str], runs_main) -> str:
     import io
     import json
     from contextlib import redirect_stdout
@@ -800,11 +796,6 @@ def _cli_status(argv: list[str], run_id: str, runs_main) -> str:
     if code != 0:
         raise AssertionError(buf.getvalue())
     body = json.loads(buf.getvalue())
-    if "runs" in body:
-        rows = [row for row in body["runs"] if row["run_id"] == run_id]
-        if len(rows) != 1:
-            raise AssertionError(body)
-        return str(rows[0]["status"])
     return str(body["status"])
 
 
@@ -915,9 +906,20 @@ def _step_run_pass(
 
 
 def suite(
-    store: str, root: Path, seeds: int, *, backend: str, term: bool = False, stale: bool = False
+    store: str,
+    root: Path,
+    seeds: int,
+    *,
+    backend: str,
+    term: bool = False,
+    stale: bool = False,
+    part: int = 0,
+    parts: int = 1,
 ) -> None:
     """Run a clean pass, then ``seeds`` crash plans. The message names the seed.
+
+    ``part`` of ``parts`` takes every ``parts``-th seed, so that tests can share them out, and
+    the first part has the runs of a step.
 
     ``term`` is SIGTERM, then SIGKILL if the worker is still in the call
     when the grace ends.
@@ -939,7 +941,7 @@ def suite(
         store, clean_id, root / clean_id / "effects", text, no_crash_usd=CLEAN_USD
     )
     _progress(clean_id)
-    for seed in range(seeds):
+    for seed in range(part, seeds, parts):
         point = point_for(seed)
         race = race_for(seed, point)
         one = run_id(f"s{seed}")
@@ -958,6 +960,8 @@ def suite(
         except Exception as exc:
             raise AssertionError(f"seed {seed} point {point} race {race}: {exc}") from exc
         _progress(f"seed {seed} point {point}")
+    if part > 0:
+        return
     clean_steps = run_id("steps-clean")
     clean_text = _step_run_pass(root, store, clean_steps, point=None, term=False, stale=False)
     check_step_run(store, clean_steps, root / clean_steps / "effects", clean_text)

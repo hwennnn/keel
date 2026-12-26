@@ -13,11 +13,13 @@ import functools
 import inspect
 import json
 import logging
+import math
 import os
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextvars import ContextVar
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
@@ -54,7 +56,16 @@ from keel.errors import (
     WaitTimedOut,
     not_undone,
 )
-from keel.llm.step_bind import LateTry, bind_late_try, reset_late_try
+from keel.llm.step_bind import (
+    LateTry,
+    LiveStep,
+    bind_late_try,
+    current_late_try,
+    live_calls_loaded,
+    reset_late_try,
+)
+from keel.llm.step_bind import bind as bind_live
+from keel.llm.step_bind import reset as reset_live
 from keel.ops.actions import RETRY_STARTED, decision_stands
 from keel.ops.approval import ask_approval, record_decision, tool_call_asked
 from keel.ops.pause import paused_reason
@@ -97,9 +108,10 @@ from keel.runtime.permissions import (
 )
 from keel.runtime.task_steps import spend_owner, step_names
 from keel.runtime.tool_hold import retry_clock
-from keel.runtime.tool_run import RunScope, ToolRun, tool_run
+from keel.runtime.tool_run import RunScope, ToolRun, paying_place, tool_run
 from keel.runtime.tool_step import Retry, calling, current_step_key, in_tool_step
 from keel.runtime.waits import request_id, step_wait
+from keel.spend.caps import bound_tenant_cap, inner_cap
 from keel.spend.ledger import (
     HOLD_PROVIDER,
     HoldLost,
@@ -120,7 +132,7 @@ from keel.store.idempotency import (
     completed_result,
     renewing,
 )
-from keel.store.patience import rerun
+from keel.store.patience import CallersTransaction, rerun
 from keel.store.traces import TraceLog
 from keel.store.types import Conn
 from keel.telemetry import hooks as telemetry
@@ -152,14 +164,6 @@ class _Claimed:
         ).fetchone()
         if row is None:
             raise Fenced(self.key)
-
-    @rerun
-    def drop(self, store: Store) -> None:
-        with store.transaction() as conn:
-            conn.execute(
-                "DELETE FROM idempotency WHERE key = ? AND token = ? AND status = 'in_progress'",
-                (self.key, self.token),
-            )
 
 
 class _HeldCheckFailed(CheckFailed):
@@ -222,7 +226,7 @@ def run_steps(app: RunConfig, store: Store, ledger: SpendLedger, start: Start) -
             break
         try:
             if step.when is not None and not _wanted(
-                app, store, traces, tries, run_id, step, step.when, outputs, start.input
+                app, store, traces, tries, run_id, step, step.when, outputs, start.input, ledger
             ):
                 skipped.append(step.name)
                 continue
@@ -289,7 +293,7 @@ def run_steps(app: RunConfig, store: Store, ledger: SpendLedger, start: Start) -
                     _forget_passes(store, run_id, closing, failed.claimed)
                 _record_check_failure(store, run_id, failed_checks, failed.claimed)
             finally:
-                failed.claimed.drop(store)
+                _drop_claim(idem, failed.claimed.key, failed.claimed.token)
             if step.name not in closing:
                 break
             continue
@@ -463,14 +467,21 @@ def _wait_step(
     given: Mapping[str, Any],
     tenant: str = "",
     behind: Sequence[str] = (),
+    *,
+    charging: _Charging,
 ) -> tuple[Stored, bool]:
     until = step.until
+
+    def asked(fn: ToolFn) -> Any:
+        with charging():
+            return _invoke(fn, {}, prior, given)
+
     call = None
     if step.approval and step.shows is not None:
         from keel.ops.approval import check_asked_arguments, shows_call
 
         shows = step.shows
-        value = shows if isinstance(shows, Mapping) else _invoke(shows, {}, prior, given)
+        value = shows if isinstance(shows, Mapping) else asked(shows)
         call = shows_call(value, tenant, f"step {step.name} shows")
         # What the approver is shown is part of the request: when it changed, ask again.
         # Not once it is approved and all the work behind it is finished: a no could stop
@@ -486,7 +497,7 @@ def _wait_step(
         approval=step.approval,
         call=call,
         # Asked only by the start that opens the wait: the deadline is then on its row.
-        until=None if until is None else lambda: _invoke(until, {}, prior, given),
+        until=None if until is None else lambda: asked(until),
     )
     if outcome == "elapsed":
         return {"timed_out": True}, replayed
@@ -689,6 +700,7 @@ def _wanted(
     when: WhenFn,
     prior: Mapping[str, Stored],
     given: Mapping[str, Any],
+    ledger: SpendLedger,
 ) -> bool:
     """Whether ``step`` runs: what its ``when`` answered the first time the run reached it.
 
@@ -702,7 +714,9 @@ def _wanted(
         if _reached(store, run_id, step):
             return True
         try:
-            said = _invoke(when, {}, json.loads(json.dumps(dict(prior), default=str)), given)
+            before = json.loads(json.dumps(dict(prior), default=str))
+            with _charging(app, store, ledger, run_id, step):
+                said = _invoke(when, {}, before, given)
             if not isinstance(said, bool):
                 raise TypeError(
                     f"step {step.name} when must return True or False, not {type(said).__name__}"
@@ -711,7 +725,9 @@ def _wanted(
             if store.forked():
                 # A child os.fork made inside ``when``: the step and its trace are the parent's.
                 raise
-            _err(traces, run_id, when_key(run_id, step.name), step, _error_name(app, exc))
+            _span_ended(
+                traces, run_id, when_key(run_id, step.name), step, "error", _error_name(app, exc)
+            )
             tries.when_raised(step, _error_detail(app, exc))
             raise
         now = store.clock().isoformat()
@@ -777,9 +793,11 @@ def _step(
 ) -> tuple[Stored, bool]:
     """Run or replay one step; ``keep=False`` leaves a check's pass out of the store."""
 
+    charging = functools.partial(_charging, app, store, ledger, run_id, step)
     if step.wait or step.approval:
+        behind = _work_behind(app, step)
         return _wait_step(
-            store, run_id, step, prior, given, app.task.tenant_id, _work_behind(app, step)
+            store, run_id, step, prior, given, app.task.tenant_id, behind, charging=charging
         )
     key = f"{run_id}:{step.name}"
     # A recorded denial stays denied even if a later allow list would permit the step.
@@ -793,14 +811,16 @@ def _step(
     if done is not None:
         if step.tool is None:
             settle_orphan(ledger, run_id, key)
-        _ok(traces, run_id, f"{key}:replay", step)
+        _span_ended(traces, run_id, f"{key}:replay", step)
         tries.recover(step, key)
         telemetry.event("step.replayed", run_id=run_id, step=step, app=app)
         return done, True
 
     if step.tool is not None and not step.check:
         # Asked before the first try, outside the retries: a person decides once.
-        _tool_approval(store, run_id, step, tools[step.tool], prior, given, app.task.tenant_id)
+        _tool_approval(
+            store, run_id, step, tools[step.tool], prior, given, app.task.tenant_id, charging
+        )
 
     def attempt(
         span_id: str, number: int, found: list[bool], warned: list[str]
@@ -813,10 +833,11 @@ def _step(
 
             def reconciled() -> None:
                 found.append(True)
-                _ok(traces, run_id, f"{key}:reconciled", step)
+                _span_ended(traces, run_id, f"{key}:reconciled", step)
 
             result = _tool_step(
                 app,
+                ledger,
                 idem,
                 tools[step.tool],
                 step,
@@ -830,7 +851,7 @@ def _step(
                 keep=keep or not step.check,
                 run_id=run_id,
             )
-        _ok(traces, run_id, span_id, step)
+        _span_ended(traces, run_id, span_id, step)
         return result.value, result.replayed
 
     retry = step.retry
@@ -866,7 +887,7 @@ def _step(
             if store.forked():
                 # A child os.fork made inside the step: the step and the run are the parent's.
                 raise
-            _err(traces, run_id, span_id, step, "CheckFailed")
+            _span_ended(traces, run_id, span_id, step, "error", "CheckFailed")
             tries.record(step, cause, "check_failed", reasons=list(failed.reasons))
             # Stored under the claim (``_Claimed.require``): a start that lost it raises
             # ``Fenced`` there, since the start that took the check over read it later.
@@ -876,10 +897,17 @@ def _step(
             # that process's: an error written over it after it finished would read as a
             # failed step.
             raise
+        except CallersTransaction as exc:
+            # Nothing can be stored on the run's own connection now, and no try could be either.
+            if not store.forked():
+                with store.lending():
+                    beside = TraceLog(store.beside())
+                    _span_ended(beside, run_id, span_id, step, "error", _error_name(app, exc))
+            raise
         except Exception as exc:
             if store.forked():
                 raise
-            _err(traces, run_id, span_id, step, _error_name(app, exc))
+            _span_ended(traces, run_id, span_id, step, "error", _error_name(app, exc))
             tries.record(step, cause, "error", **_error_detail(app, exc))
             if isinstance(exc, _NEVER_RETRIED):
                 raise
@@ -887,7 +915,7 @@ def _step(
             if done is not None:
                 if step.tool is None:
                     settle_orphan(ledger, run_id, key)
-                _ok(traces, run_id, f"{key}:replay", step)
+                _span_ended(traces, run_id, f"{key}:replay", step)
                 return done, False
             if retry is None or number >= retry.max_attempts or not retry.retries(exc):
                 if step.check and not isinstance(exc, KeelError):
@@ -896,7 +924,7 @@ def _step(
                     # so it cannot land over a pass another start stored meanwhile.
                     claim = idem.claim(key, timedelta(seconds=app.lease_seconds))
                     if claim.completed:
-                        _ok(traces, run_id, f"{key}:replay", step)
+                        _span_ended(traces, run_id, f"{key}:replay", step)
                         stored: Stored = claim.result
                         return stored, False
                     if not claim.owner:
@@ -930,6 +958,7 @@ def _tool_approval(
     prior: Mapping[str, Stored],
     given: Mapping[str, Any],
     tenant: str,
+    charging: _Charging,
 ) -> None:
     """Return once a person approved this tool step; else leave the run waiting, or denied.
 
@@ -946,7 +975,8 @@ def _tool_approval(
     if not name:
         return
     if tool.approval_when is not None:
-        needed = _invoke(tool.approval_when, step.args, prior, given)
+        with charging():
+            needed = _invoke(tool.approval_when, step.args, prior, given)
         if not isinstance(needed, bool):
             raise TypeError(
                 f"Tool {tool.name!r} approval_when returned {type(needed).__name__}, not a "
@@ -967,21 +997,73 @@ def _tool_approval(
     ask_approval(store, run_id, step_approval_label(name, tool.name, step.name), asked)
 
 
+def _bind_live(
+    app: RunConfig, store: Store, ledger: SpendLedger, run_id: str, name: str
+) -> Token[LiveStep | None]:
+    """Charge a ``live_complete`` in the function that runs next to this run, under ``name``.
+
+    Give the token to ``reset_live``.
+    """
+
+    step = LiveStep(
+        store=app.store,
+        run_id=run_id,
+        step_name=name,
+        spend_cap=math.inf if app.run_cap is None else app.run_cap,
+        lease_seconds=app.lease_seconds,
+        account_cap=app.operator_cap,
+        schema=app.schema,
+        policy=app.policy,
+        tenant_cap=bound_tenant_cap(),
+        db=store,
+        ledger=ledger,
+        inherit=app.thread_hook,
+        fence=fence_for(run_id),
+        late_try=current_late_try(),
+        tool=True,
+        place=paying_place(),
+    )
+    return bind_live(step, install=live_calls_loaded())
+
+
+_Charging = Callable[[], AbstractContextManager[None]]
+
+
+@contextmanager
+def _charging(
+    app: RunConfig, store: Store, ledger: SpendLedger, run_id: str, step: Step
+) -> Iterator[None]:
+    """While the step's ``when``, ``until``, ``shows`` or ``approval_when`` runs, a
+    ``live_complete`` in it is charged to this run.
+
+    Its name is not one of the model step's own calls, ``{step}:live:{n}``: those replay, and
+    the model step would get the answer to another question.
+    """
+
+    name = when_key(run_id, step.name).removeprefix(f"{run_id}:")
+    live = _bind_live(app, store, ledger, run_id, name)
+    try:
+        yield
+    finally:
+        reset_live(live)
+
+
 def _tool_step(
     app: RunConfig,
+    ledger: SpendLedger,
     idem: Idempotency,
     tool: Tool,
     step: Step,
     prior: Mapping[str, Stored],
     key: str,
-    reconciled: Callable[[], None] | None = None,
+    reconciled: Callable[[], None],
     *,
-    warned: list[str] | None = None,
-    check_run: str | None = None,
-    attempt: int = 1,
-    given: Mapping[str, Any] = MappingProxyType({}),
-    keep: bool = True,
-    run_id: str = "",
+    warned: list[str],
+    check_run: str | None,
+    attempt: int,
+    given: Mapping[str, Any],
+    keep: bool,
+    run_id: str,
 ) -> OnceResult:
     """Run one tool outside the write transaction, under a committed claim.
 
@@ -995,8 +1077,9 @@ def _tool_step(
 
     ``warned`` gets what the stored form lost, in words (``json_form``), once it is stored.
 
-    With ``run_id``, a ``durable_tool`` the function calls takes this step's store, run,
-    tenant, policy and credentials, and is keyed under the step's key (``_inner_run``).
+    A ``durable_tool`` the function calls takes this step's store, run,
+    tenant, policy and credentials, and is keyed under the step's key (``_inner_run``). A
+    ``live_complete`` it calls is charged to this run too (``LiveStep``).
     """
 
     claim = idem.claim(key, timedelta(seconds=app.lease_seconds))
@@ -1012,10 +1095,12 @@ def _tool_step(
     replaced: BaseException | None = None
     scope = tool_credential.set((app.credentials, app.task.tenant_id, system_id(step.system), seen))
     inner = tool_run.set(_inner_run(app, run_id, key))
+    live = _bind_live(app, idem.store, ledger, run_id, step.name)
     try:
         with (
+            idem.store.lending(),
             renewing(
-                lambda: idem.renew(key, claim.token, lease),
+                lambda: idem.renew_beside(key, claim.token, lease),
                 interval,
                 name="keel-tool-lease",
                 lease=app.lease_seconds,
@@ -1027,9 +1112,14 @@ def _tool_step(
                 if lost.is_set() or not idem.renew(key, claim.token, lease):
                     raise Fenced(key)
 
-            value, found, warning = _call_tool(
-                tool, step, (prior, given), seen, check_run, still_held
-            )
+            try:
+                value, found, warning = _call_tool(
+                    tool, step, (prior, given), seen, check_run, still_held
+                )
+            except Exception as failed:
+                _refuse_left_open(idem, step, failed)
+                raise
+            _refuse_left_open(idem, step)
     except CheckFailed as failed:
         # The claim stays until the failure is stored (``_HeldCheckFailed``).
         raise _HeldCheckFailed(failed, _Claimed(key, claim.token)) from None
@@ -1040,7 +1130,8 @@ def _tool_step(
         try:
             # In a child os.fork made inside the tool the claim is the parent's.
             if not idem.store.forked():
-                _drop_claim(idem, key, claim.token)
+                with idem.store.lending():
+                    _drop_claim(_usable(idem), key, claim.token)
         except Exception as dropped:
             if replaced is exc:
                 raise
@@ -1048,6 +1139,7 @@ def _tool_step(
         if replaced is exc:
             raise
     finally:
+        reset_live(live)
         tool_run.reset(inner)
         tool_credential.reset(scope)
     if replaced is not None:
@@ -1067,13 +1159,12 @@ def _tool_step(
     except BaseException:
         _drop_claim(idem, key, claim.token)
         raise
-    if found is not None and reconciled is not None:
+    if found is not None:
         reconciled()
     if warning is not None:
         warning = store_text(warning, seen, MESSAGE_LIMIT)
         _log.warning("run %s: the result of step %s: %s", run_id, step.name, warning)
-        if warned is not None:
-            warned.append(warning)
+        warned.append(warning)
     return OnceResult(value=value, replayed=False)
 
 
@@ -1096,7 +1187,7 @@ def _inner_run(app: RunConfig, run_id: str, key: str) -> ToolRun | None:
     connection is the only way into this one.
     """
 
-    if not run_id or app.connection is not None:
+    if app.connection is not None:
         return None
     return ToolRun(
         os.fspath(app.store),
@@ -1162,6 +1253,33 @@ def _stored_form(raw: object, step: str) -> tuple[Stored, str | None]:
         ) from exc
 
 
+def _refuse_left_open(idem: Idempotency, step: Step, failed: Exception | None = None) -> None:
+    """Raise when the step's tool ended inside a transaction it began on the connection given to
+    the run: nothing can be stored there without storing the tool's rows with it."""
+
+    if idem.store.forked():
+        return
+    try:
+        idem.store.require_free()
+    except CallersTransaction:
+        raise CallersTransaction(
+            f"the tool of step {step.name!r} ran and left a transaction open on the connection "
+            "you gave Keel. Keel's own COMMIT would store your rows with it, so the step's "
+            "result is not stored, and the next start runs the tool again. End the transaction "
+            "inside the tool, or give Keel a connection of its own."
+        ) from failed
+
+
+def _usable(idem: Idempotency) -> Idempotency:
+    """``idem``, or the one beside it while the caller's transaction is open on its connection."""
+
+    try:
+        idem.store.require_free()
+    except CallersTransaction:
+        return idem.beside()
+    return idem
+
+
 @rerun
 def _drop_claim(idem: Idempotency, key: str, token: str) -> None:
     with idem.store.transaction() as conn:
@@ -1204,7 +1322,7 @@ def _boundary_stop(app: RunConfig, run_id: str, *, replay: Replay | None = None)
         return None
     if draining() and not replaying:
         if grace_expired():
-            _mark_queued(app.store, run_id, **control_kwargs(app))
+            mark_queued(app.store, run_id, **control_kwargs(app))
         else:
             _hand_off(app.store, run_id, **control_kwargs(app))
     return "interrupted"
@@ -1246,19 +1364,9 @@ def _boundary_marks(app: RunConfig, run_id: str) -> tuple[bool, int | None, bool
 
 def _on_drained(app: RunConfig, run_id: str, drained: Drained) -> None:
     if drained.abandon or grace_expired():
-        _mark_queued(app.store, run_id, **control_kwargs(app))
+        mark_queued(app.store, run_id, **control_kwargs(app))
         return
     _hand_off(app.store, run_id, **control_kwargs(app))
-
-
-def _mark_queued(
-    store_path: str,
-    run_id: str,
-    *,
-    schema: str | None = None,
-    policy: Policy | None = None,
-) -> None:
-    mark_queued(store_path, run_id, schema=schema, policy=policy)
 
 
 @rerun
@@ -1274,7 +1382,7 @@ def _hand_off(
     Holds go only where token and fence both match.
     """
 
-    _mark_queued(store_path, run_id, schema=schema, policy=policy)
+    mark_queued(store_path, run_id, schema=schema, policy=policy)
     with open_store(store_path, schema=schema, policy=policy) as db:
         with db.transaction() as conn:
             for token, fence in held_holds(store_path, run_id):
@@ -1333,21 +1441,24 @@ def run_span(
     )
 
 
-def _ok(traces: TraceLog, run_id: str, span_id: str, step: Step) -> None:
+def _span_ended(
+    traces: TraceLog, run_id: str, span_id: str, step: Step, status: str = "ok", detail: str = ""
+) -> None:
     traces.record(
         trace_id=run_id,
         span_id=span_id,
         parent_id=f"{run_id}:run",
-        kind="model" if step.tool is None else "tool",
+        kind=_kind(step),
         name=step.tool or step.name,
-        status="ok",
+        status=status,
+        detail=detail,
     )
 
 
 def _open(traces: TraceLog, run_id: str, span_id: str, step: Step) -> None:
     """Open the span of a try before its work, so the span starts when the try did.
 
-    ``_ok`` or ``_err`` closes it. A span another start already wrote keeps its start.
+    ``_span_ended`` closes it. A span another start already wrote keeps its start.
     """
 
     traces.open(
@@ -1356,18 +1467,6 @@ def _open(traces: TraceLog, run_id: str, span_id: str, step: Step) -> None:
         parent_id=f"{run_id}:run",
         kind="model" if step.tool is None else "tool",
         name=step.tool or step.name,
-    )
-
-
-def _err(traces: TraceLog, run_id: str, span_id: str, step: Step, detail: str) -> None:
-    traces.record(
-        trace_id=run_id,
-        span_id=span_id,
-        parent_id=f"{run_id}:run",
-        kind=_kind(step),
-        name=step.tool or step.name,
-        status="error",
-        detail=detail,
     )
 
 
@@ -1472,9 +1571,11 @@ def _stopped_at(
     """
 
     exc.add_note(f"Keel: step {step.name!r} of run {run_id!r} raised this error.")
+    if isinstance(exc, BudgetExceeded):
+        inner_cap(exc, app.run_cap)
     if not isinstance(exc, _NOT_A_FAILURE):
         detail = _error_detail(app, exc)
-        refused = exc.refusal() if isinstance(exc, BudgetExceeded) else None
+        refused = exc._stop() if isinstance(exc, BudgetExceeded) else None
         _mark_step_failed(
             app, run_id, step, detail["error"], detail["message"], failed_checks, cap=refused
         )
@@ -1670,7 +1771,7 @@ class _Tries:
         ``paid`` holds the step keys settled before the try: a reply one of them paid for was
         written by the model the task named then, whatever it names for the step now. The
         step's own row under ``key`` was reserved with that name; a client's calls are billed
-        under ``{key}:live:{n}`` with its provider id, which is not the name.
+        under ``{key}:live:...`` with its provider id, which is not the name.
         """
 
         if step.tool is not None or step.wait or step.approval:
@@ -2105,7 +2206,7 @@ class _Tries:
 def _charged_to(row_key: str, key: str) -> bool:
     """True when a spend row under ``row_key`` paid for a reply of the step whose key is ``key``.
 
-    A client bills each call it makes inside the step under ``{key}:live:{n}``. A key with a
+    A client bills each call it makes inside the step under ``{key}:live:...``. A key with a
     ``#`` tail paid for no reply this step returns: a retry renames a charge it sent back to
     ``...#retried-{id}``, and a provider's bill for a failed call is ``...#billed``.
     """
@@ -2122,7 +2223,8 @@ def _error_detail(app: RunConfig, exc: BaseException) -> dict[str, Any]:
     text nor what went wrong.
     """
 
-    message = store_text(str(exc), known_secrets(app.task.tenant_id), MESSAGE_LIMIT)
+    text = exc._reason() if isinstance(exc, BudgetExceeded) else str(exc)
+    message = store_text(text, known_secrets(app.task.tenant_id), MESSAGE_LIMIT)
     detail: dict[str, Any] = {"error": _error_name(app, exc), "message": message[:MESSAGE_LIMIT]}
     if isinstance(exc, BudgetExceeded) and exc.provider_error is not None:
         said = store_text(str(exc.provider_error), known_secrets(app.task.tenant_id), MESSAGE_LIMIT)

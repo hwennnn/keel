@@ -2,33 +2,30 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextvars
+import copy
 import functools
 import hashlib
 import inspect
 import re
-import threading
-from collections.abc import Callable, Coroutine, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
-from typing import Any, NoReturn, TypeVar
+from typing import Any, NoReturn
 
-from keel.errors import MissingExtra
+from keel.errors import MissingExtra, StreamRefused
 from keel.llm.types import CompletionRequest
 from keel.runtime.tool_step import durable_tool
 from keel.spend.guard import estimate_input_tokens
-from keel.spend.pricing import UnknownPrice
+from keel.spend.pricing import OPENAI_WRITES, UnknownPrice, cache_factors
 from keel.wrappers.byo import (
-    StreamRefused,
     check_no_stream,
     cost_fields,
     named_model,
+    own_containers,
     payload_tokens,
     sent_request,
 )
-
-T = TypeVar("T")
 
 # The id the SDK gave the tool call that is running, set by the SDK's tool object around the
 # call. Only a ``guarded_tool`` reads it, so a ``durable_tool`` called inside one is not
@@ -65,6 +62,20 @@ def refuse_stream(adapter: str, instead: str) -> StreamRefused:
     return StreamRefused(f"keel.integrations.{adapter} {STREAM_LIMIT} {instead}")
 
 
+def own_message(message: Any) -> Any:
+    """A copy of an SDK's message with lists and dicts of its own (``own_containers``).
+
+    The turn is hashed first and sent once Keel has its reservation, and again when a try fails.
+    A history that is edited in between would have the reply to one request stored under another.
+    """
+
+    own = copy.copy(message)
+    fields = vars(own)
+    for name, value in fields.items():
+        fields[name] = own_containers(value)
+    return own
+
+
 def as_sent(request: CompletionRequest, settings: Mapping[str, Any]) -> CompletionRequest:
     """``request`` with what ``settings`` do to its cost: the settings the SDK sends beside the
     messages, under the provider's own names, with any ``extra_body`` laid over them.
@@ -83,6 +94,33 @@ def as_sent(request: CompletionRequest, settings: Mapping[str, Any]) -> Completi
         )
     model = named_model(sent, request.model or "")
     return replace(request, model=model, max_output_tokens=max(limits) or None, **fields)
+
+
+def long_cache(model: str) -> str:
+    """The lifetime a request names for the dearer of the two caches ``model`` is billed for:
+    OpenAI's ``"12h"``, or Anthropic's ``"1h"``, which an unlisted model is priced by."""
+
+    return "12h" if (cache_factors(model) or ())[:2] == OPENAI_WRITES else "1h"
+
+
+# Where a request says how long its cache is kept, each as ``{"ttl": ...}``.
+_CACHE_FIELDS = ("prompt_cache_options", "prompt_cache_breakpoint", "cache_control")
+
+
+def asks_cache(sent: object, ttl: str) -> bool:
+    """Whether what the request carries asks anywhere for a cache kept for ``ttl``.
+
+    The SDKs drop from a reply which cache its tokens were written to. The request still says
+    it, on the whole request or on one content block.
+    """
+
+    if isinstance(sent, Mapping):
+        return any(
+            (name in _CACHE_FIELDS and isinstance(value, Mapping) and value.get("ttl") == ttl)
+            or asks_cache(value, ttl)
+            for name, value in sent.items()
+        )
+    return isinstance(sent, (list, tuple)) and any(asks_cache(item, ttl) for item in sent)
 
 
 def missing(error: ModuleNotFoundError, package: str, extra: str, what: str) -> NoReturn:
@@ -148,27 +186,3 @@ def guard(
         return step(*args, **kwargs)
 
     return call
-
-
-def wait(coro: Coroutine[Any, Any, T]) -> T:
-    """Run ``coro`` to its result from sync code, on a new thread when a loop runs here."""
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    box: dict[str, Any] = {}
-    context = contextvars.copy_context()
-
-    def work() -> None:
-        try:
-            box["value"] = context.run(asyncio.run, coro)
-        except BaseException as exc:
-            box["error"] = exc
-
-    thread = threading.Thread(target=work, name="keel-integration-call")
-    thread.start()
-    thread.join()
-    if "error" in box:
-        raise box["error"]
-    return box["value"]  # type: ignore[no-any-return]

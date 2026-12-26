@@ -124,7 +124,9 @@ def attempt_in_a_process(store: str, run_id: str, folder: str, look_hangs: bool)
         said = str(outcome.status)
     except ApplicationError as failed:
         said = str(failed.type)
-    (at / "outcome").write_text(said)
+    # Renamed into place, so whoever sees the file sees all of it.
+    (at / "said").write_text(said)
+    (at / "said").rename(at / "outcome")
     # A look that hangs would hold the exit of the process.
     os._exit(0)
 

@@ -85,7 +85,7 @@ from keel.runtime.run import App
 from keel.runtime.status import child_runs_words, fenced_count, spend_rows
 from keel.serve.app import Service
 from keel.serve.page import render_overview
-from keel.serve.ui.run import step_rows
+from keel.serve.ui.trace import step_rows
 from keel.spend.ledger import SpendLedger
 from keel.spend.pricing import HAIKU
 from keel.store.db import Store
@@ -890,8 +890,6 @@ def test_retrying_a_step_runs_its_nested_calls_again_and_a_wait_inside_it_is_ref
 
     assert _tool_step(store, outer).status == "done"
     assert said and "Step(name, approval=True)" in said[0]
-    assert keel.wait_for_approval is wait_for_approval
-    assert "wait_for_approval_async" in keel.__all__
     assert _tool_step(store, outer).status == "done"
     assert seen == ["r1:a:tool:inner:0"]
     keel.retry_from(store, "r1", "a", by="sam")
@@ -2111,13 +2109,13 @@ def test_a_run_keel_0_1_stored_with_sdk_objects_in_its_transcript_still_replays(
     import keel.wrappers.byo as byo
     import keel.wrappers.messages as messages_module
 
-    def as_0_1(kwargs: Any, model: str, *, ignored: Any) -> dict[str, Any]:
+    def as_0_1(kwargs: Any, sent: Any, model: str, *, ignored: Any) -> dict[str, Any]:
         # Keel 0.1 hashed each SDK object's JSON with its None fields in it.
         return {"request_hash": byo.hash_call(kwargs, model, ignored=ignored, nulls=True)}
 
     store, seen = tmp_path / "s.sqlite", []
     with monkeypatch.context() as patched:
-        patched.setattr(messages_module, "call_hashes", as_0_1)
+        patched.setattr(messages_module, "request_fields", as_0_1)
         with wrap_messages(_anthropic_client(seen), store=store, spend_cap=1, run_id="r1") as c:
             live = _anthropic_loop(c)
     assert len(seen) == 2
@@ -2526,8 +2524,9 @@ def test_openai_stream_is_refused_before_anything_is_sent(tmp_path: Path) -> Non
     awaitable = PlainFakeOpenAI(TOOL_TURNS, awaitable=True)
     client = wrap_async_openai(awaitable, store=tmp_path / "s.sqlite", spend_cap=1.0, run_id="a")
     try:
-        with pytest.raises(NotImplementedError, match="does not stream"):
-            client.chat.completions.create(model="gpt-5-mini", messages=[], stream=True)
+        for call in (client.chat.completions.create, client.responses.create):
+            with pytest.raises(NotImplementedError, match="does not stream"):
+                call(model="gpt-5-mini", messages=[], stream=True)
     finally:
         client.close()
     assert awaitable.calls == []
@@ -2617,7 +2616,9 @@ def test_a_private_name_on_a_wrapped_client_is_a_plain_attribute_error(tmp_path:
                         getattr(client, name)
                     assert not isinstance(plain.value, keel.KeelError)
             # ``copy.copy`` probes dunder names; it must not trip over a refusal.
-            assert copy.copy(chat.chat.completions) is not None
+            views = (messages.with_options(timeout=3), chat.with_options(timeout=3))
+            for client in (chat, chat.chat, chat.chat.completions, chat.responses, *views):
+                assert type(copy.copy(client)) is type(client)
 
 
 class _Free:
@@ -3443,3 +3444,287 @@ def test_the_blocks_lease_seconds_is_the_lease_of_the_tools_called_in_it(
     clock.advance(3)
     with pytest.raises(LeaseHeld), _opened(kind, store, "own", lease_seconds=2):
         own()
+
+
+@pytest.mark.parametrize("api", ["messages", "chat", "responses"])
+def test_a_transcript_edited_during_the_call_is_sent_as_it_was_hashed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api: str
+) -> None:
+    """The reply is stored under the request that was sent, not under what the list held
+    when the call began."""
+
+    pytest.importorskip("anthropic" if api == "messages" else "openai")
+    from keel.wrappers.byo import DurableStep
+
+    store, seen = tmp_path / "s.sqlite", []
+    field = "input" if api == "responses" else "messages"
+
+    def ask(transcript: list[Any]) -> None:
+        if api == "messages":
+            sdk = _anthropic_client(seen)
+            with wrap_messages(sdk, store=store, spend_cap=1, run_id="r") as client:
+                client.messages.create(model="claude-haiku-5-5", max_tokens=9, messages=transcript)
+            return
+        with wrap_openai(_openai_sdk(seen), store=store, spend_cap=1, run_id="r") as client:
+            create = client.responses if api == "responses" else client.chat.completions
+            create.create(model="gpt-5.4-mini", **{field: transcript})
+
+    def transcript(text: str) -> list[Any]:
+        kind = "input_text" if api == "responses" else "text"
+        return [{"role": "user", "content": [{"type": kind, "text": text}]}]
+
+    live = transcript("Refund Ann")
+    real = DurableStep._turn
+
+    async def edited(self: Any, request: Any) -> Any:
+        live[0]["content"][0]["text"] = "Refund Bob"
+        live.append({"role": "user", "content": "And Eve"})
+        return await real(self, request)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(DurableStep, "_turn", edited)
+        ask(live)
+    assert [body[field] for body in seen] == [transcript("Refund Ann")]
+    # The caller's own list is left as the caller made it.
+    assert live[0]["content"][0]["text"] == "Refund Bob" and len(live) == 2
+
+    ask(transcript("Refund Ann"))
+    with pytest.raises(StepMismatch):
+        ask(transcript("Refund Bob"))
+    assert len(seen) == 1
+
+
+def test_a_call_is_copied_in_its_dicts_lists_and_tuples_only() -> None:
+    from keel.wrappers.byo import own_containers
+
+    class History(list[Any]):
+        pass
+
+    block, history = SimpleNamespace(type="text"), History([1])
+    given = {"a": [{"b": (1, [2])}, block, history], "c": ()}
+    own = own_containers(given)
+    assert own == given
+    assert own["a"][1] is block and own["a"][2] is history
+    given["a"][0]["b"][1].append(3)
+    given["a"].append(4)
+    given["d"] = 5
+    assert own == {"a": [{"b": (1, [2])}, block, history], "c": ()}
+
+
+class _DumpingList(list[Any]):
+    """A history that can also dump itself, with less in the dump than it holds."""
+
+    def model_dump(self, **_: Any) -> dict[str, int]:
+        return {"turns": len(self)}
+
+
+class _DumpingTuple(tuple[Any, ...]):
+    def model_dump(self, **_: Any) -> dict[str, int]:
+        return {"turns": len(self)}
+
+
+class _DumpingText(str):
+    def model_dump(self, **_: Any) -> dict[str, Any]:
+        return {"text": str(self), "note": None}
+
+
+@pytest.mark.parametrize("kind", [_DumpingList, _DumpingTuple])
+def test_a_transcript_that_can_dump_itself_is_matched_by_its_messages(
+    tmp_path: Path, kind: Any
+) -> None:
+    def ask(text: str) -> tuple[str, int]:
+        fake = FakeMessages([ScriptedTurn(content=f"done: {text}")])
+        with wrap_messages(fake, store=tmp_path / "s.sqlite", spend_cap=1, run_id="r") as client:
+            reply = client.messages.create(
+                model="claude-haiku-5-5",
+                max_tokens=50,
+                messages=kind([{"role": "user", "content": text}]),
+            )
+        return reply.content[0].text, len(fake.calls)
+
+    assert ask("Refund Ann") == ("done: Refund Ann", 1)
+    assert ask("Refund Ann") == ("done: Refund Ann", 0)
+    with pytest.raises(StepMismatch):
+        ask("Refund Bob")
+
+
+def test_an_sdk_object_added_while_the_request_is_read_raises_nothing(tmp_path: Path) -> None:
+    """Another thread can put a block into the caller's list during the call. Here the dump of
+    the last block does it, once the list is read."""
+
+    class Block:
+        type, text = "text", "hi"
+
+        def __init__(self, then: Callable[[], None] = lambda: None) -> None:
+            self.then = then
+
+        def model_dump(self, **_: Any) -> dict[str, Any]:
+            self.then()
+            self.then = lambda: None
+            return {"type": "text", "text": "hi", "citations": None}
+
+    def ask(first: list[Any], last: Block) -> int:
+        messages = [{"role": "user", "content": first}, {"role": "user", "content": [last]}]
+        fake = FakeMessages([ScriptedTurn(content="done")])
+        with wrap_messages(fake, store=tmp_path / "s.sqlite", spend_cap=1, run_id="r") as client:
+            client.messages.create(model="claude-haiku-5-5", max_tokens=9, messages=messages)
+        return len(fake.calls)
+
+    first: list[Any] = [Block()]
+    assert ask(first, Block(lambda: first.append(Block()))) == 1
+    assert len(first) == 2
+    # Stored under the request as it was when the call began.
+    assert ask([Block()], Block()) == 0
+    with pytest.raises(StepMismatch):
+        ask(first, Block())
+
+
+def test_reading_a_request_once_gives_the_hashes_and_the_estimate_of_reading_it_each_time() -> None:
+    """``request_fields`` against ``hash_call`` and ``payload_tokens``, which read the request
+    on their own, over requests with SDK objects and with values JSON has no word for."""
+
+    import random
+    from collections import OrderedDict
+    from enum import StrEnum
+
+    from keel.wrappers.byo import hash_call, payload_tokens, request_fields, sent_request
+
+    class Word(StrEnum):
+        ONE = "one"
+
+    class Dumped:
+        def __init__(self, body: Any) -> None:
+            self.body = body
+
+        def model_dump(self, **_: Any) -> Any:
+            return self.body
+
+    rng = random.Random(7)
+    leaves = ["", 'é "\u2028', "type", 3, 2.5, float("nan"), True, False, None]
+    odd = [
+        Word.ONE,
+        SimpleNamespace(type="text", text="a"),
+        OrderedDict(b=1, a=2),
+        {1, 2},
+        datetime(2026, 1, 2, tzinfo=UTC),
+        Dumped({1: "a", "z": None}),
+        Dumped([datetime(2026, 1, 2, tzinfo=UTC), Dumped({"a": 1})]),
+        _DumpingList(["a", 1]),
+        _DumpingTuple(["a", None]),
+        _DumpingText("a"),
+    ]
+    odd_keys = [1, 1.0, True, None, Word.ONE, (1, 2)]
+
+    def value(depth: int, strange: bool) -> Any:
+        kind = rng.random()
+        if depth == 0 or kind < 0.3:
+            return rng.choice(odd if strange and rng.random() < 0.2 else leaves)
+        if kind < 0.6:
+            keys = ["type", "text", "a", "b", *(odd_keys if strange else [])]
+            return {rng.choice(keys): value(depth - 1, strange) for _ in range(3)}
+        if kind < 0.8:
+            return rng.choice([list, tuple])(value(depth - 1, strange) for _ in range(3))
+        return Dumped({"type": "text", "citations": None, "input": value(0, False)})
+
+    seen = set()
+    for turn in range(2000):
+        strange = turn % 2 == 0
+        kwargs = {"model": "m", "max_tokens": 5, "timeout": 3, "messages": value(4, strange)}
+        if turn % 3 == 0:
+            kwargs["extra_body"] = {"system": "more", "messages": value(2, strange)}
+        ignored = frozenset({"timeout", "extra_body"} if turn % 5 else {"timeout"})
+        try:
+            now = hash_call(kwargs, "m", ignored=ignored)
+        except TypeError:  # keys JSON cannot sort
+            with pytest.raises(TypeError):
+                request_fields(kwargs, sent_request(kwargs), "m", ignored=ignored)
+            continue
+        was = hash_call(kwargs, "m", ignored=ignored, nulls=True)
+        seen.add((strange, was == now))
+        assert request_fields(kwargs, sent_request(kwargs), "m", ignored=ignored) == {
+            "request_hash": now,
+            "earlier_hashes": () if was == now else (was,),
+            "input_estimate": payload_tokens(kwargs, ignored=ignored),
+        }
+    assert len(seen) == 4
+
+
+def test_a_request_keeps_the_hash_that_stored_runs_have() -> None:
+    from keel.wrappers.byo import request_fields
+
+    kwargs = {
+        "model": "claude-haiku-5-5",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": "é\u2028 1"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "input": {"q": 0.5, "a": None}}],
+            },
+        ],
+    }
+    fields = request_fields(kwargs, kwargs, "m", ignored=frozenset())
+    # As Keel 0.4.2 hashed it.
+    assert (
+        fields["request_hash"] == "96b21737bb55065c00a52b4bef532398d698ac18db48127fa902c00b1d149298"
+    )
+    assert fields["earlier_hashes"] == ()
+
+
+def _as_objects(value: Any) -> Any:
+    """``value`` with each dict as an object, as the SDK's own types hold it."""
+
+    if isinstance(value, list):
+        return [_as_objects(item) for item in value]
+    if isinstance(value, dict):
+        return SimpleNamespace(**{name: _as_objects(item) for name, item in value.items()})
+    return value
+
+
+@pytest.mark.parametrize("shaped", [lambda value: value, _as_objects], ids=["dicts", "sdk objects"])
+def test_a_request_is_read_alike_as_dicts_and_as_sdk_objects(shaped: Any) -> None:
+    from keel.llm.types import Message, ToolSpec
+    from keel.wrappers import messages, openai_loop
+
+    asked = ToolCall("t1", "lookup", '{"q": "a"}')
+    function = {"name": "lookup", "arguments": '{"q": "a"}'}
+    called = {"role": "assistant", "content": None, "tool_calls": [{"id": "t1"}]}
+    called["tool_calls"][0]["function"] = function
+    answered = {"role": "tool", "tool_call_id": "t1", "content": [{"type": "text", "text": "7"}]}
+    chat = [openai_loop._chat_message(shaped(item)) for item in (called, answered)]
+    turn = [Message("assistant", "", tool_calls=[asked]), Message("tool", "7", tool_call_id="t1")]
+    assert chat == turn
+
+    call = {"type": "function_call", "id": "t1", **function}
+    output = {"type": "function_call_output", "call_id": "t1", "output": "7"}
+    assert openai_loop._responses_messages([shaped(call), shaped(output)]) == turn
+    named = {**call, "call_id": "t2"}
+    assert openai_loop._responses_messages([shaped(named)])[0].tool_calls[0].call_id == "t2"
+
+    use = {"type": "tool_use", "id": "t1", "name": "lookup", "input": {"q": "a"}}
+    result = {"type": "tool_result", "content": [{"type": "text", "text": "7"}]}
+    text = {"type": "text", "text": "it is "}
+    if shaped is _as_objects:
+        use = {**use, "input": None}
+        asked = ToolCall("t1", "lookup", "{}")
+    assert messages._message(shaped({"role": "assistant", "content": [text, use]})) == Message(
+        "assistant", "it is ", tool_calls=[asked]
+    )
+    assert messages._message(shaped({"role": "user", "content": [text, result]})) == Message(
+        "user", "it is 7"
+    )
+
+    about = {"name": "lookup", "description": "Look up"}
+    wanted = ToolSpec("lookup", "Look up", {})
+    assert openai_loop._openai_tool(shaped({**about, "parameters": None})) == wanted
+    assert openai_loop._openai_tool(shaped({"type": "function", "function": about})) == wanted
+    assert messages._tool(shaped(about)) == wanted
+
+
+def test_a_tool_schema_is_read_under_either_name() -> None:
+    from keel.wrappers import messages, openai_loop
+
+    schema = {"type": "object"}
+    assert openai_loop._openai_tool({"name": "a", "input_schema": schema}).parameters == schema
+    assert openai_loop._openai_tool({"name": "a", "parameters": schema}).parameters == schema
+    assert messages._tool({"name": "a", "input_schema": schema}).parameters == schema

@@ -22,7 +22,8 @@ from typing import Any
 
 import pytest
 from scripts.gen_api_mdx import API_DIR, INTEGRATIONS, INTEGRATIONS_GUIDE, INTEGRATIONS_PAGE
-from tests.support import request_of, wait_until
+from tests.chaos_run import expire_leases
+from tests.support import request_of, store_case, wait_until
 
 from keel import (
     ApprovalDenied,
@@ -30,6 +31,7 @@ from keel import (
     PermissionDenied,
     RunSuspended,
     StepMismatch,
+    StreamRefused,
     approve,
     deny,
     durable_tool,
@@ -41,7 +43,6 @@ from keel import (
 )
 from keel.ops.report import _flat, _turn_result
 from keel.spend.pricing import UnknownPrice
-from keel.wrappers.byo import StreamRefused
 
 _ROOT = Path(__file__).resolve().parents[2]
 SDKS = ["pydantic_ai", "langgraph", "openai_agents"]
@@ -301,7 +302,6 @@ class _PydanticAI:
             store=self.store,
             run_id=run_id,
             policy=policy,
-            lease_seconds=0.2,
         )
         try:
             with model:
@@ -318,8 +318,7 @@ class _PydanticAI:
 
     def process(self, *extra: str, crash: str = "") -> subprocess.CompletedProcess[str]:
         env = {**_env(self.ex.CRASH_ENV, crash), "PYDANTIC_AI_NO_BANNER": "1"}
-        argv = ["-m", self.module, "--dir", str(self.root), "--run-id", RUN, "--lease-seconds", "1"]
-        return _run([*argv, *extra], env)
+        return _run(["-m", self.module, "--dir", str(self.root), "--run-id", RUN, *extra], env)
 
 
 class _LangGraph:
@@ -373,8 +372,7 @@ class _LangGraph:
         argv = ["-W", "ignore", "-m", self.module, "--dir", str(self.root), "--run-id", RUN]
         if "--approve" not in extra:
             argv.append("--once")
-        argv += ["--lease-seconds", "0.5", *extra]
-        return _run(argv, _env(self.ex.CRASH_ENV, crash))
+        return _run([*argv, *extra], _env(self.ex.CRASH_ENV, crash))
 
 
 class _OpenAIAgents:
@@ -425,7 +423,7 @@ class _OpenAIAgents:
         return [row["tool"] for row in self.world.rows("calls") if "tool" in row]
 
     def process(self, *extra: str, crash: str = "") -> subprocess.CompletedProcess[str]:
-        env = {**_env(self.ex.KILL_AFTER_SEND, crash), "KEEL_EMAIL_LEASE": "0.5"}
+        env = _env(self.ex.KILL_AFTER_SEND, crash)
         return _run(["-m", self.module, "--dir", str(self.root), "--run-id", RUN, *extra], env)
 
 
@@ -797,13 +795,9 @@ def test_a_kill_after_the_send_then_a_restart_sends_one_email_and_repeats_nothin
     assert d.models() == d.models_once[: 3 if crash else 2]
     assert run_status(d.store, RUN).status == "running"
 
-    # The dead process's hold on its step runs out after the lease. Until then a start waits.
-    deadline = time.monotonic() + 30
-    while True:
-        again = d.process()
-        if "LeaseHeld" not in again.stdout + again.stderr or time.monotonic() > deadline:
-            break
-        time.sleep(0.2)
+    # The dead process's hold on its step lasts as long as its lease, which the test ends here.
+    expire_leases(d.store, RUN)
+    again = d.process()
     assert again.returncode == 0, again.stdout + again.stderr
     assert d.answer in again.stdout
     assert len(d.world.rows("outbox")) == 1
@@ -1034,7 +1028,7 @@ def test_a_crash_between_model_turns_replays_the_finished_ones(tmp_path: Path) -
     assert crashed.returncode == 70, crashed.stderr
     before = d.world.calls()
     assert sorted(before) == ["company_news", "model:0", "past_threads", "read_contact"]
-    time.sleep(0.7)
+    expire_leases(d.store, RUN)
     assert d.process().stdout.strip() == f"waiting {d.wait}"
     assert d.world.calls() == [*before, "model:1"]
 
@@ -1091,12 +1085,11 @@ def _two_lookups(d: Any, saver: Any, *, crash: bool, by_call_id: bool, async_too
         run_id="r",
         spend_cap=1.0,
         priced_as="claude-haiku-5-5",
-        lease_seconds=0.2,
     )
     tool = (
-        guarded_tool(lookup_async if async_tool else lookup, name="lookup", lease_seconds=0.2)
+        guarded_tool(lookup_async if async_tool else lookup, name="lookup")
         if by_call_id
-        else durable_tool(lookup, store=d.store, run_id="r", lease_seconds=0.2)
+        else durable_tool(lookup, store=d.store, run_id="r")
     )
     return create_agent(model, [tool], checkpointer=saver), model
 
@@ -1116,7 +1109,7 @@ def test_a_langgraph_checkpoint_resume_works_with_a_guarded_tool(
     agent, model = _two_lookups(d, saver, crash=True, by_call_id=by_call_id)
     with pytest.raises(_Crash), model:
         agent.invoke({"messages": [("user", "go")]}, _THREAD)
-    time.sleep(0.4)
+    expire_leases(d.store, "r")
     agent, model = _two_lookups(d, saver, crash=False, by_call_id=by_call_id)
     calls = ["model:0", "lookup:a", "model:1", "lookup:b"]
     if not by_call_id:
@@ -1281,6 +1274,228 @@ def test_checked_counts_reads_an_sdk_s_cache_split() -> None:
     assert (plain.priced_usd, plain.usage_problem, plain.input_tokens) == (None, None, 10)
     missing = checked_counts(Completion("ok"), "claude-sonnet-4-5", replied=True)
     assert (missing.usage_problem, missing.input_tokens) == (None, None)
+
+
+def _openai_client(api: str, used: dict[str, int], details: dict[str, Any]) -> Any:
+    """The real ``AsyncOpenAI``, its every request answered with this usage by a function."""
+
+    import openai
+
+    http = openai.DefaultAsyncHttpxClient
+    lib = importlib.import_module(http.__mro__[1].__module__.split(".")[0])
+    into, out = used["input"], used["output"]
+    total = {"total_tokens": into + out}
+    chat = {
+        "id": "c",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-6-luna",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "hello"},
+            }
+        ],
+        "usage": {
+            "prompt_tokens": into,
+            "completion_tokens": out,
+            "prompt_tokens_details": details,
+            **total,
+        },
+    }
+    said = {"type": "output_text", "text": "hello", "annotations": []}
+    message = {"type": "message", "id": "m", "role": "assistant", "status": "completed"}
+    responses = {
+        "id": "r",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-6-luna",
+        "status": "completed",
+        "output": [{**message, "content": [said]}],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {
+            "input_tokens": into,
+            "output_tokens": out,
+            "input_tokens_details": details,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            **total,
+        },
+    }
+    body = chat if api == "chat" else responses
+    return openai.AsyncOpenAI(
+        api_key="k",
+        max_retries=0,
+        http_client=http(transport=lib.MockTransport(lambda _: lib.Response(200, json=body))),
+    )
+
+
+def _agents_model(api: str, used: dict[str, int], details: dict[str, Any]) -> Any:
+    """The Agents SDK's own ``gpt-6-luna`` for ``api``, answered with this usage by a function."""
+
+    pytest.importorskip("agents")
+    from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
+    from agents.models.openai_responses import OpenAIResponsesModel
+
+    client = _openai_client(api, used, details)
+    made = OpenAIChatCompletionsModel if api == "chat" else OpenAIResponsesModel
+    return made(model="gpt-6-luna", openai_client=client)
+
+
+_WRITTEN = {"cached_tokens": 0, "cache_write_tokens": 100_000}
+
+
+@pytest.mark.parametrize(
+    ("api", "details", "owed"),
+    [
+        ("chat", {}, 0.010005),
+        ("chat", {"cached_tokens": 100_000}, 0.001005),
+        ("chat", _WRITTEN, 0.012505),
+        ("responses", {"cached_tokens": 100_000}, 0.001005),
+        ("responses", _WRITTEN, 0.012505),
+        (
+            "responses",
+            {
+                **_WRITTEN,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 0, "ttl_12h_tokens": 100_000},
+            },
+            0.025005,
+        ),
+    ],
+    ids=["plain", "read", "write", "responses-read", "responses-write", "responses-12-hours"],
+)
+def test_an_agents_sdk_turn_is_charged_the_cache_prices(
+    tmp_path: Path, api: str, details: dict[str, Any], owed: float
+) -> None:
+    # 100,000 input tokens of gpt-6-luna at $0.10 a million: reads at $0.01, writes at $0.125
+    # for 30 minutes and $0.25 for 12 hours.
+    inner = _agents_model(api, {"input": 100_000, "output": 10}, details)
+    from agents import Agent, set_tracing_disabled
+
+    from keel.integrations.openai_agents import guarded_model, run_agent
+
+    set_tracing_disabled(True)
+    store = str(tmp_path / "k.sqlite")
+    with guarded_model(inner, store=store, run_id="r", spend_cap=1.0) as model:
+        asyncio.run(run_agent(Agent(name="a", model=model), "hi"))
+    assert run_status(store, "r").settled_usd == pytest.approx(owed)
+
+
+_HALF_DAY = {"ttl": "12h"}
+
+
+@pytest.mark.parametrize(
+    ("api", "settings", "owed"),
+    [
+        ("chat", {}, 0.012505),
+        ("responses", {}, 0.012505),
+        ("responses", {"openai_prompt_cache_options": {"ttl": "30m"}}, 0.012505),
+        ("responses", {"openai_prompt_cache_options": _HALF_DAY}, 0.025005),
+        ("responses", {"openai_prompt_cache_options": {**_HALF_DAY, "mode": "explicit"}}, 0.025005),
+        ("responses", {"extra_body": {"prompt_cache_options": _HALF_DAY}}, 0.025005),
+        ("responses", {"cache": "12h"}, 0.025005),
+        # Pydantic AI asks OpenAI for its 30-minute cache here: it has none for 1 hour.
+        ("responses", {"cache": "1h"}, 0.012505),
+    ],
+)
+def test_a_pydantic_ai_turn_pays_for_the_openai_cache_it_asked_for(
+    tmp_path: Path, api: str, settings: dict[str, Any], owed: float
+) -> None:
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai import Agent
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    from keel.integrations.pydantic_ai import guarded_model
+
+    # 100,000 tokens of gpt-6-luna written to a cache: $0.125 a million for 30 minutes, $0.25
+    # for 12 hours. Pydantic AI drops the reply's own split.
+    twelve = owed > 0.02
+    split = {"ttl_30m_tokens": 0 if twelve else 100_000, "ttl_12h_tokens": 100_000 * twelve}
+    details = {**_WRITTEN, "cache_write_tokens_details": split}
+    client = _openai_client(api, {"input": 100_000, "output": 10}, details)
+    made = OpenAIChatModel if api == "chat" else OpenAIResponsesModel
+    inner = made("gpt-6-luna", provider=OpenAIProvider(openai_client=client))
+    store = str(tmp_path / "k.sqlite")
+    with guarded_model(inner, store=store, run_id="r", spend_cap=1.0) as model:
+        asyncio.run(Agent(model).run("hi", model_settings=settings))
+    assert run_status(store, "r").settled_usd == pytest.approx(owed)
+
+
+@pytest.mark.parametrize(("ttl", "owed"), [("5m", 0.375), ("1h", 0.6)])
+def test_a_pydantic_ai_turn_pays_for_the_claude_cache_it_asked_a_gateway_for(
+    tmp_path: Path, ttl: str, owed: float
+) -> None:
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import CachePoint
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    from keel.integrations.pydantic_ai import guarded_model
+
+    # Claude behind an OpenAI-shaped gateway: $3.75 a million for 5 minutes, $6 for 1 hour.
+    client = _openai_client("chat", {"input": 100_000, "output": 10}, _WRITTEN)
+    inner = OpenAIChatModel("anthropic/claude", provider=OpenAIProvider(openai_client=client))
+    store = str(tmp_path / "k.sqlite")
+    with guarded_model(
+        inner, store=store, run_id="r", spend_cap=9.0, priced_as="claude-sonnet-4-5"
+    ) as model:
+        asyncio.run(Agent(model).run(["hi", CachePoint(ttl=ttl)]))
+    assert run_status(store, "r").settled_usd == pytest.approx(owed + 0.00015)
+
+
+_LONG_BLOCK = {
+    "type": "text",
+    "text": "hi",
+    "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "12h"},
+}
+
+
+@pytest.mark.parametrize(
+    ("priced_as", "name", "content", "options", "owed"),
+    [
+        ("gpt-6-luna", "cache_creation", "hi", {}, 0.012505),
+        ("gpt-6-luna", "flex_cache_creation", "hi", {}, 0.012505),
+        ("gpt-6-luna", "cache_creation", "hi", {"prompt_cache_options": _HALF_DAY}, 0.025005),
+        ("gpt-6-luna", "cache_creation", [_LONG_BLOCK], {}, 0.025005),
+        ("gpt-6-luna", "flex_cache_read", "hi", {}, 0.001005),
+        # A Claude reply that does not split its writes stays at the 1-hour rate.
+        ("claude-sonnet-4-5", "cache_creation", "hi", {}, 0.60015),
+    ],
+    ids=["30-minutes", "flex", "12-hours", "12-hour-block", "flex-read", "claude"],
+)
+def test_a_langgraph_turn_pays_for_the_openai_cache_it_asked_for(
+    tmp_path: Path, priced_as: str, name: str, content: Any, options: dict[str, Any], owed: float
+) -> None:
+    d = _sdk("langgraph", tmp_path)
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from keel.integrations.langgraph import guarded_model
+
+    # What ``ChatOpenAI`` makes of a reply that wrote 100,000 tokens: one count, not split by
+    # how long they are kept, under the service tier's name when the reply names a tier.
+    usage = {
+        "input_tokens": 100_000,
+        "output_tokens": 10,
+        "total_tokens": 100_010,
+        "input_token_details": {name: 100_000},
+    }
+    reply = AIMessage(content="Hi.", usage_metadata=usage)
+    with guarded_model(
+        d.ex.ScriptedChat(systems=d.world, turns=[reply, reply]),
+        store=d.store,
+        run_id="r",
+        spend_cap=9.0,
+        priced_as=priced_as,
+    ) as model:
+        model.invoke([HumanMessage(content)], **options)
+        assert run_status(d.store, "r").settled_usd == pytest.approx(owed)
+        later = [HumanMessage(content), reply, HumanMessage("more")]
+        asyncio.run(model.ainvoke(later, **options))
+    assert run_status(d.store, "r").settled_usd == pytest.approx(2 * owed)
 
 
 def test_the_guide_shows_the_offline_fake_the_example_and_its_crash_tests_use(
@@ -1458,3 +1673,106 @@ def test_an_error_a_guarded_tool_raises_ends_the_run_and_a_retry_runs_it_again(
         asyncio.run(Runner.run(agent, "go"))
     assert isinstance(raised.value.__cause__, ConnectionError)
     assert run_status(other, "r").status == "failed"
+
+
+class _Failed(Exception):
+    status_code = 500
+
+
+def _langgraph_turn(store: str, run_id: str, reply: Any, block: bool) -> tuple[Any, Any]:
+    pytest.importorskip("langchain")
+    from langchain.agents import create_agent
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    from keel.integrations.langgraph import guarded_model
+
+    class Chat(BaseChatModel):
+        model_name: str = "claude-haiku-5-5"
+
+        @property
+        def _llm_type(self) -> str:
+            return "fake"
+
+        def _generate(self, messages: Any, *_args: Any, **_kwargs: Any) -> ChatResult:
+            used = {"input_tokens": 5, "output_tokens": 5, "total_tokens": 10}
+            said = AIMessage(reply(messages[0].text), usage_metadata=used)
+            return ChatResult(generations=[ChatGeneration(message=said)])
+
+    def ask(message: Any) -> str:
+        with guarded_model(Chat(), store=store, run_id=run_id, spend_cap=1.0) as model:
+            return create_agent(model, []).invoke({"messages": [message]})["messages"][-1].text
+
+    def message(text: str) -> Any:
+        return HumanMessage([{"type": "text", "text": text}] if block else text)
+
+    def edit(message: Any, text: str) -> None:
+        if block:
+            message.content[0]["text"] = text
+        else:
+            message.content = text
+
+    return ask, (message, edit)
+
+
+def _pydantic_ai_turn(store: str, run_id: str, reply: Any, block: bool) -> tuple[Any, Any]:
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.usage import RequestUsage
+
+    from keel.integrations.pydantic_ai import guarded_model
+
+    def answer(messages: Any, _info: Any) -> ModelResponse:
+        asked = messages[0].parts[0].content
+        said = reply(asked[0] if block else asked)
+        return ModelResponse([TextPart(said)], usage=RequestUsage(input_tokens=5, output_tokens=5))
+
+    def ask(message: Any) -> str:
+        with guarded_model(
+            FunctionModel(answer),
+            store=store,
+            run_id=run_id,
+            spend_cap=1.0,
+            priced_as="claude-haiku-5-5",
+        ) as model:
+            # ``asyncio.run`` closes its loop; ``run_sync`` leaves one open.
+            return asyncio.run(Agent(model).run("go", message_history=[message])).output
+
+    def message(text: str) -> Any:
+        return ModelRequest([UserPromptPart([text] if block else text)])
+
+    def edit(message: Any, text: str) -> None:
+        if block:
+            message.parts[0].content[0] = text
+        else:
+            message.parts[0].content = text
+
+    return ask, (message, edit)
+
+
+@pytest.mark.parametrize("block", [False, True], ids=["text", "blocks"])
+@pytest.mark.parametrize("turn", [_langgraph_turn, _pydantic_ai_turn], ids=SDKS[1::-1])
+def test_a_history_edited_during_a_turn_does_not_change_what_is_sent_again(
+    tmp_path: Path, backend: str, turn: Any, block: bool
+) -> None:
+    """Keel's second try sends the request the turn is stored for, not the edited one."""
+
+    sent: list[str] = []
+
+    def reply(asked: str) -> str:
+        sent.append(asked)
+        if len(sent) == 1:
+            edit(history, "pay invoice 2")
+            raise _Failed("try 1")
+        return f"paid: {asked}"
+
+    ask, (message, edit) = turn(*store_case(tmp_path, backend, "edited"), reply, block)
+    history = message("pay invoice 1")
+    assert ask(history) == "paid: pay invoice 1"
+    assert sent == ["pay invoice 1"] * 2
+    # A restart asks for the first request and gets the reply to it.
+    assert ask(message("pay invoice 1")) == "paid: pay invoice 1"
+    assert len(sent) == 2

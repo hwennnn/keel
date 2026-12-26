@@ -114,7 +114,7 @@ def canonical(
     hash covers and what the store keeps, and every way out masks it for display.
     """
 
-    def inner(item: object, at: str, name: object = None) -> Any:
+    def inner(item: object, at: str) -> Any:
         return canonical(item, strict=strict, where=at, depth=depth + 1)
 
     if value is None or isinstance(value, bool | int | str):
@@ -129,10 +129,10 @@ def canonical(
         value = vars(value)
     if isinstance(value, Mapping):
         if all(isinstance(key, str) for key in value):
-            return {key: inner(item, f"{where}.{key}", key) for key, item in value.items()}
+            return {key: inner(item, f"{where}.{key}") for key, item in value.items()}
         pairs = [
-            [inner(key, f"{where} key"), inner(item, f"{where}[{key!r}]", key)]
-            for key, item in value.items()
+            [inner(key, f"{where} key"), inner(item, where + at_key(n))]
+            for n, (key, item) in enumerate(value.items(), 1)
         ]
         return {"$map": sorted(pairs, key=_order)}
     if isinstance(value, list | tuple):
@@ -142,7 +142,7 @@ def canonical(
         return {"$set": sorted(items, key=_order)}
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         fields = {
-            field.name: inner(getattr(value, field.name), f"{where}.{field.name}", field.name)
+            field.name: inner(getattr(value, field.name), f"{where}.{field.name}")
             for field in dataclasses.fields(value)
         }
         return {"$type": _type_name(value), "fields": fields}
@@ -162,6 +162,13 @@ def canonical(
     if isinstance(value, bytes | bytearray | memoryview):
         return {"$type": "bytes", "base64": base64.b64encode(bytes(value)).decode("ascii")}
     return _loose(value, strict, where)
+
+
+def at_key(number: int) -> str:
+    """The place of a dict's entry, for a message: its number, since a key can be a secret, or
+    an object whose text prints one."""
+
+    return f", key {number}"
 
 
 def approval_form(
@@ -198,14 +205,18 @@ def exact_arguments(named: Mapping[str, Any], tool: str) -> dict[str, Any]:
             for name, value in named.items()
         }
     except NotCanonical as exc:
-        raise TypeError(
-            f"tool {tool!r} asks for an approval, but its argument {exc.where} is a "
-            f"{exc.type_name}, which Keel cannot write in one exact form: two different "
-            "values could look the same to the approver, so the approval could not be bound "
-            "to the values it was shown. Pass JSON values, or dataclasses, pydantic models, "
-            "enums, dates, Decimal or UUID values, which Keel writes field by field."
-        ) from None
+        raise no_exact_form(exc, tool) from None
     return found
+
+
+def no_exact_form(exc: NotCanonical, tool: str) -> TypeError:
+    return TypeError(
+        f"tool {tool!r} asks for an approval, but its argument {exc.where} is a "
+        f"{exc.type_name}, which Keel cannot write in one exact form: two different "
+        "values could look the same to the approver, so the approval could not be bound "
+        "to the values it was shown. Pass JSON values, or dataclasses, pydantic models, "
+        "enums, dates, Decimal or UUID values, which Keel writes field by field."
+    )
 
 
 def digest(form: object) -> str:
@@ -226,12 +237,6 @@ def arguments_digest(bound: Bound | None, args: tuple[Any, ...], kwargs: Mapping
     if bound is not None:
         return digest({"bound": canonical(bound.given(), strict=False)})
     return digest({"raw": canonical({"args": list(args), "kwargs": dict(kwargs)}, strict=False)})
-
-
-def approval_digest(form: Mapping[str, Any]) -> str:
-    """The hash an approval is bound to: its ``approval_form``."""
-
-    return digest({"approval": dict(form)})
 
 
 def repeat_digest(bound: Bound | None, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> str:

@@ -20,10 +20,11 @@ import os
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 from typing import ParamSpec, TypeVar
 
-from keel.errors import StoreUnavailable
+from keel.errors import KeelError, StoreUnavailable
 from keel.store.renewal import lock_busy, lock_deadline, lock_wait_until
 
 _T = TypeVar("_T")
@@ -33,21 +34,28 @@ STORE_WAIT_SECONDS = 30.0
 STORE_WAIT_ENV = "KEEL_STORE_WAIT_SECONDS"
 _FIRST_PAUSE = 0.05
 _LONGEST_PAUSE = 1.0
+_opens_wait: ContextVar[bool] = ContextVar("keel_opens_wait", default=False)
 
 
-def store_wait() -> float:
-    """Seconds a store call waits for a store that is away: ``KEEL_STORE_WAIT_SECONDS``."""
+def env_seconds(name: str, default: float) -> float:
+    """Seconds from the environment variable ``name``, ``default`` when it is unset."""
 
-    raw = os.environ.get(STORE_WAIT_ENV, "").strip()
+    raw = os.environ.get(name, "").strip()
     if not raw:
-        return STORE_WAIT_SECONDS
+        return default
     try:
         value = float(raw)
     except ValueError:
         value = -1.0
     if value < 0 or not math.isfinite(value):
-        raise ValueError(f"{STORE_WAIT_ENV} must be zero or more seconds. Got {raw!r}.")
+        raise ValueError(f"{name} must be zero or more seconds. Got {raw!r}.")
     return value
+
+
+def store_wait() -> float:
+    """Seconds a store call waits for a store that is away: ``KEEL_STORE_WAIT_SECONDS``."""
+
+    return env_seconds(STORE_WAIT_ENV, STORE_WAIT_SECONDS)
 
 
 def busy_wait_ms(longest: int) -> int:
@@ -58,6 +66,11 @@ def busy_wait_ms(longest: int) -> int:
     return min(longest, max(1000, int(store_wait() * 1000)))
 
 
+class CallersTransaction(KeelError, RuntimeError):
+    """A write was refused: the connection the caller gave Keel is inside a transaction of
+    theirs, which Keel's own ``COMMIT`` would end."""
+
+
 class WriteLost(StoreUnavailable):
     """``StoreUnavailable`` for a transaction whose connection was lost before it was stored.
     Nothing of it was written, so Keel runs a write of its own again (``rerun``)."""
@@ -66,6 +79,24 @@ class WriteLost(StoreUnavailable):
     lost_at = 0.0
     # Set once the time to run the write again is over.
     final = False
+
+
+@contextmanager
+def opens_wait() -> Iterator[None]:
+    """A store opened in the block waits for a server that is away as a write does, if this
+    process has reached that server before. A call in the middle of a run opens stores of its
+    own, and the outage is the same one. The first open of a process fails at once: its URL may
+    be wrong."""
+
+    token = _opens_wait.set(True)
+    try:
+        yield
+    finally:
+        _opens_wait.reset(token)
+
+
+def opening_waits() -> bool:
+    return _opens_wait.get()
 
 
 @contextmanager
@@ -127,10 +158,8 @@ def _not_back(err: BaseException) -> bool:
     """True when a write that is run again could not open its connection: the server it
     lost is not back yet. Only a Postgres store has a server to lose."""
 
-    try:
-        from keel.store.pgconn import connection_lost
-    except ImportError:
-        return False
+    from keel.store.pgconn import connection_lost
+
     return connection_lost(err)
 
 

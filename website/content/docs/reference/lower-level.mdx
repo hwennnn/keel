@@ -24,6 +24,13 @@ The examples are regions of [docs/snippets/sdk_tour.py](https://github.com/hwenn
 
 `Policy.from_file` and `Policy.from_env` load caps, grants, the role and the migrate modes ([Configuration](/docs/reference/configuration)). `Store(path, ...)` opens a store; with `connection=`, `Store.close` leaves your connection open. The catalog is the store's tables, indexes and schema version, as the [store schema](/docs/reference/schema) lists them.
 
+On a Postgres connection you give Keel, in `Store`, `SpendLedger` or `run`, each side ends only its own transactions:
+
+- **Before a Keel call that writes, end your transaction, and that of any other `Store` or `SpendLedger` on the connection.** Inside one, the call raises `RuntimeError` and stores nothing. A tool that leaves its transaction open fails its step: the result is not stored, and the next start runs the tool again.
+- **Inside a tool or a model function the connection is yours.** Keel renews the step's lease meanwhile over a connection of its own, which it opens by the store's URL, so that URL must reach the same database. It opens one when a step outlasts a third of its lease, and closes it when the step ends: count two sessions for a run, yours and that one. If the server refuses the URL, `run` raises before the first step. If Keel cannot open that connection later, or it reaches another database, a warning says so and the lease is not renewed: another start can take the step over once it ends. A warning also says when Keel cannot check that the database is the same.
+- **While Keel writes, use the connection from no other thread.** Keel cannot see a transaction that another thread begins there at the same moment, and its `COMMIT` would store it.
+- **Run one run at a time on a connection.** Each run changes the session's search path and idle limit, and puts them back when it ends, also under another run that is still working there. That one's tool may have run and its result not be stored.
+
 | Role | When the store opens | May reserve spend |
 | --- | --- | --- |
 | `reader` (also `Policy.dashboard()`) | `off`: does not look at the catalog. | No |
@@ -60,10 +67,10 @@ On Postgres, `keel grants` prints the `GRANT` statements for each role. See [Run
 - Renews leases from daemon threads while steps are in flight.
 - Makes no network call unless you pass a live client as `model=` and set `KEEL_ALLOW_NETWORK=1`.
 - Installs no signal handler. Only `keel serve` and `keel temporal worker` handle `SIGTERM` and `SIGINT`.
-- **Threads.** Only when a model step's `model=` is a function of yours, Keel wraps `threading.Thread.__init__`, `threading.Thread._bootstrap_inner` and `concurrent.futures.ThreadPoolExecutor.submit` for the rest of the process, so a `live_complete(prompt)` call on a thread your function starts is charged to its step.
+- **Threads.** Only when a model step's `model=` is a function of yours, or a tool step runs in a process that has imported `keel.llm.factory` or imports it later, Keel wraps `threading.Thread.__init__`, `threading.Thread._bootstrap_inner` and `concurrent.futures.ThreadPoolExecutor.submit` for the rest of the process, so a `live_complete(prompt)` call on a thread your function starts is charged to its step. A thread a tool started before the process first imported `keel.llm.factory` is not: a call on it goes to `KEEL_LEDGER_PATH`. Import `live_complete` at the top of the module, or before the tool starts its threads.
 
   Each wrapper calls the function it replaced. `thread_hook=False` on `run()` or `App`, or `KEEL_THREAD_HOOK=0`, turns the inheriting off; such a call then raises `RuntimeError`.
-- **Forks.** A child of `os.fork` never sends anything on a connection it copied. Forked while no Keel call is in flight, each copied store opens a new connection on first use. Forked during Keel work, such as inside a tool, every copied store raises `ForkedStore` in the child. The child's own error reaches it as it was raised, and the step, its spend row and its result stay the parent's.
+- **Forks.** A child of `os.fork` never sends anything on a connection it copied. Forked while no Keel call is in flight, each copied store opens a new connection on first use. Forked during Keel work, such as inside a tool or while another thread is in `run()`, every copied store raises `ForkedStore` in the child. The child's own error reaches it as it was raised, and the step, its spend row and its result stay the parent's. Under `tick` and a `keel serve --queue` worker, such a child starts no other run and takes no job off the queue. In a plain `keel serve`, a child that comes back from the task is ended there, with exit code 1 and a line on stderr, so only the parent answers the client.
 
   On SQLite, fork only while no Keel call is in flight, or use `multiprocessing`'s `spawn` or `forkserver`.
 

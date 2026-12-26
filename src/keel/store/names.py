@@ -6,11 +6,15 @@ unless ``schema=`` names another; a SQLite store is the whole file.
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from functools import cache
 from typing import Any
+from urllib.parse import parse_qs, unquote_to_bytes
 
 from keel.errors import StoreUnavailable
 from keel.store.patience import STORE_WAIT_ENV, Patience, busy_wait_ms
@@ -132,9 +136,85 @@ def worded(store: str, err: sqlite3.OperationalError) -> sqlite3.OperationalErro
     return err if words is None else SqliteRefused(store, words, err)
 
 
-def connect_sqlite(path: str) -> sqlite3.Connection:
-    """Open the file as every store connection of Keel's is opened."""
+@cache
+def _reads_uris() -> bool:
+    """Whether this SQLite reads a ``file:`` name as a URI. A build that does not makes a file
+    of that very name."""
 
+    conn = sqlite3.connect(":memory:")
+    try:
+        return any(row[0].startswith("USE_URI") for row in conn.execute("PRAGMA compile_options"))
+    finally:
+        conn.close()
+
+
+def sqlite_file(path: str) -> tuple[str | None, bool]:
+    """The file SQLite opens for ``path``, and whether Keel may create a missing one first.
+
+    The file is None for a database in memory. A ``file:`` URI Keel may create is a plain one:
+    this host's, with no ``vfs`` and no ``mode`` but ``rwc``. SQLite refuses most others.
+    """
+
+    if path == ":memory:":
+        return None, False
+    if not path.startswith("file:") or not _reads_uris():
+        return named_file(path), True
+    name, _, query = path.removeprefix("file:").partition("#")[0].partition("?")
+    host = ""
+    if name.startswith("//"):
+        host, _, rest = name[2:].partition("/")
+        name = "/" + rest
+    raw = unquote_to_bytes(name)
+    name = named_file(os.fsdecode(raw))
+    given = parse_qs(query, keep_blank_values=True)
+    modes = set(given.get("mode", ["rwc"]))
+    if modes == {"memory"} or name in {"", ":memory:"}:
+        return None, False
+    plain = host in {"", "localhost"} and "vfs" not in given and modes == {"rwc"}
+    return name, plain and _is_utf8(raw)
+
+
+def named_file(file: str) -> str:
+    """``file``, or ``ValueError`` for a name no file can have."""
+
+    if "\0" in file:
+        raise ValueError("the store's file name holds a null character. Nothing was created.")
+    return file
+
+
+def _is_utf8(name: bytes) -> bool:
+    try:
+        name.decode()
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _create_private(path: str) -> None:
+    """Create the SQLite file for its owner only (``0600``) when it does not exist yet.
+
+    The store holds every step's input and result unmasked, and ``sqlite3.connect`` would
+    create it with the process umask, world-readable by default. SQLite gives its journal
+    the mode of the database file, and a WAL file and its index too. A file that exists keeps
+    its mode: it may be shared with a group on purpose.
+    """
+
+    file, creates = sqlite_file(path)
+    if file is None or not creates:
+        return
+    try:
+        # SQLite follows a link to a missing file and creates that; ``O_EXCL`` alone would not.
+        os.close(os.open(os.path.realpath(file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except OSError:
+        # The file is there, or ``sqlite3.connect`` says why it cannot be created.
+        pass
+
+
+def connect_sqlite(path: str) -> sqlite3.Connection:
+    """Open the file as every store connection of Keel's is opened. A missing one is created
+    for its owner only."""
+
+    _create_private(path)
     try:
         return sqlite3.connect(path, check_same_thread=False, isolation_level=None)
     except sqlite3.OperationalError as err:
@@ -196,12 +276,6 @@ class SqliteConnection:
         finally:
             self._raw.execute(f"PRAGMA busy_timeout = {int(before)}")
 
-    def executemany(self, sql: str, params: Iterable[Params]) -> Cursor:
-        return self._raw.executemany(sql, params)
-
-    def executescript(self, sql: str) -> Cursor:
-        return self._raw.executescript(sql)
-
     def close(self) -> None:
         if self._owned:
             self._raw.close()
@@ -209,6 +283,22 @@ class SqliteConnection:
     # Every other attribute is the raw connection's own, whatever its type.
     def __getattr__(self, name: str) -> Any:
         return getattr(self._raw, name)
+
+
+@contextmanager
+def write_transaction(conn: Conn) -> Iterator[None]:
+    """The block as one ``BEGIN IMMEDIATE`` transaction on ``conn``, stored when it ends or
+    returns and rolled back when it raises. The caller holds the connection's lock."""
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        # A SQLite COMMIT that fails, behind a reader past the busy timeout, leaves the
+        # transaction open with the file's write lock, so it is rolled back too.
+        conn.execute("COMMIT")
+    except BaseException:
+        rollback(conn)
+        raise
 
 
 def rollback(conn: Conn) -> None:

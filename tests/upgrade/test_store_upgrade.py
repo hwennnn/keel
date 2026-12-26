@@ -23,7 +23,7 @@ from typing import NamedTuple
 
 import pytest
 from tests.store.test_taken_over_worker import _run_out
-from tests.support import at_catalog, store_rows
+from tests.support import at_catalog, store_case, store_rows
 from tests.upgrade.scenario import CALL_COST
 
 from keel import __version__
@@ -38,7 +38,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 _SCENARIO = Path(__file__).with_name("scenario.py")
 
 # Every version on PyPI. The release checklist adds each one here once it is released.
-RELEASED = ("0.1.0", "0.1.1", "0.2.0", "0.3.0")
+RELEASED = ("0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2")
 
 
 def _from_0_1(version: str) -> bool:
@@ -141,10 +141,16 @@ def released(tmp_path_factory: pytest.TempPathFactory):
             venv = tmp_path_factory.mktemp("released") / version
             python = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
             wanted = f"keel-runtime[postgres,openai]=={version}"
-            for command in (
+            commands = [
                 [sys.executable, "-m", "venv", venv],
                 [python, "-m", "pip", "install", "-q", "--disable-pip-version-check", wanted],
-            ):
+            ]
+            if uv := shutil.which("uv"):  # the same, in a second instead of ten
+                commands = [
+                    [uv, "venv", "-q", "--python", sys.executable, venv],
+                    [uv, "pip", "install", "-q", "--python", python, wanted],
+                ]
+            for command in commands:
                 ran = subprocess.run(
                     list(map(str, command)), env=_env(), capture_output=True, text=True, timeout=300
                 )
@@ -245,6 +251,16 @@ def old_0_1(old: Case) -> Case:
     if not _from_0_1(old.version):
         pytest.skip(f"{old.version} does here what this checkout does")
     return old
+
+
+def test_each_upgrade_test_runs_in_the_job_of_one_version() -> None:
+    """upgrade.yml picks a job's tests by the version in their names."""
+
+    collect = [sys.executable, *"-m pytest --collect-only -q -m upgrade tests/upgrade".split()]
+    found = subprocess.run(collect, cwd=_ROOT, capture_output=True, text=True, timeout=60).stdout
+    tests = [line for line in found.splitlines() if "::" in line]
+    assert len(tests) > 100
+    assert [test for test in tests if sum(version in test for version in RELEASED) != 1] == []
 
 
 @_needs_pypi
@@ -603,6 +619,206 @@ def test_the_old_version_goes_on_in_an_upgraded_store_and_its_spend_counts(
     assert keel.act("read", old) == old.read
     assert keel.act("spend", old)["later"]["status"] == "done"
     assert _holds_an_account_cap(old) == pytest.approx(before + 2 * CALL_COST)
+
+
+_CUSTOM_CALL = """
+import json, sys
+import openai
+from openai import _base_client
+from keel import wrap_openai
+
+sent = []
+call = {"id": "c1", "type": "custom", "custom": {"name": "sql", "input": "select 1"}}
+message = {"role": "assistant", "content": "Let me look.", "tool_calls": [call]}
+body = {
+    "id": "c", "object": "chat.completion", "created": 1, "model": "gpt-5-mini",
+    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": message}],
+    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+}
+lib = getattr(_base_client, "httpx2", None) or _base_client.httpx
+def answer(request):
+    sent.append(1)
+    return lib.Response(200, json=body)
+client = openai.OpenAI(
+    api_key="sk-test", http_client=lib.Client(transport=lib.MockTransport(answer))
+)
+asked = [{"role": "user", "content": "hi"}]
+with wrap_openai(client, store=sys.argv[1], spend_cap=1.0, run_id="r") as wrapped:
+    reply = wrapped.chat.completions.create(model="gpt-5-mini", messages=asked)
+same = reply.model_dump(mode="json", exclude_none=True, warnings=False) == body
+print(json.dumps({"as sent": same, "calls": len(sent)}))
+"""
+
+
+@_needs_pypi
+@pytest.mark.parametrize("version", ["0.2.0", "0.3.0", "0.4.0"])
+def test_after_a_rollback_a_custom_tool_call_is_replayed_as_openai_sent_it(
+    version: str, released, tmp_path: Path
+) -> None:
+    """Those versions raise on such a reply when it is new. One this version stored they read."""
+
+    store = str(tmp_path / "s.sqlite")
+    found = []
+    for keel in (CHECKOUT, released(version)):
+        ran = keel.run("-c", _CUSTOM_CALL, store)
+        assert ran.returncode == 0, ran.stderr
+        found.append(json.loads(ran.stdout))
+    assert found == [{"as sent": True, "calls": 1}, {"as sent": True, "calls": 0}]
+
+
+# Asks the questions it is given in one model step and prints the replies, or dies after them.
+_LIVE_CALLS = """
+import json, os, sys
+from keel import FakeLLM, Step, run, run_status
+from keel.llm.factory import live_complete
+from keel.llm.types import Completion
+
+store, schema, dies, *questions = sys.argv[1:]
+got = []
+
+class Client(FakeLLM):
+    sent = 0
+    async def complete(self, request):
+        self.sent += 1
+        text = "re " + request.messages[-1].content
+        return Completion(content=text, priced_usd=0.01, price_measured=True)
+
+client = Client([], call_cost=0.01)
+
+def model(step):
+    got.extend(live_complete(each, client=client) for each in questions)
+    if dies == "dies":
+        os._exit(9)
+    return "ok"
+
+given = dict(store=store, schema=schema or None)
+done = run(name="t", goal="g", steps=[Step("ask")], run_id="r", model=model, spend_cap=1.0,
+           lease_seconds=0.5, **given)
+charged = run_status(store, "r", schema=schema or None).charged_usd
+print(json.dumps([done.status, got, client.sent, round(charged, 6)]))
+"""
+
+
+@_needs_pypi
+@pytest.mark.parametrize("version", ["0.4.2"])
+@pytest.mark.parametrize("way", ["upgrade", "rollback"])
+def test_a_model_step_left_halfway_asks_again_on_the_other_version(
+    way: str, version: str, layout: tuple[str, str | None], released
+) -> None:
+    """That version kept a live reply under its number, with nothing that says what it answers.
+    Neither gives the other's replies to a call: each question is asked once more, and right."""
+
+    order = [released(version), CHECKOUT]
+    if way == "rollback":
+        order.reverse()
+    store, schema = layout
+    given = ("-c", _LIVE_CALLS, store, schema or "")
+    died = order[0].run(*given, "dies", "a", "b", "c")
+    assert died.returncode == 9, died.stderr
+    time.sleep(0.7)
+    ran = order[1].run(*given, "ends", "c", "a", "b")
+    assert ran.returncode == 0, ran.stderr
+    assert json.loads(ran.stdout) == ["done", ["re c", "re a", "re b"], 3, 0.06]
+
+
+# A wrapped loop of N turns whose replies differ, a retry of it, or both, and what the run reads.
+_RETRIED_LOOP = """
+import json, sys
+from types import SimpleNamespace as NS
+from keel import KeelError, durable_tool, retry_from, run_status, wrap_openai
+
+store, run_id, tag, *steps = sys.argv[1:]
+turns, sent, ran = 3, [], []
+
+def create(**_kwargs):
+    sent.append(1)
+    message = NS(role="assistant", content=f"{tag}{len(sent)}", tool_calls=None)
+    usage = NS(prompt_tokens=1000, completion_tokens=1000)
+    choice = NS(message=message, finish_reason="stop")
+    return NS(id="c", choices=[choice], usage=usage, model="gpt-6-luna")
+
+def start():
+    said, got = [{"role": "user", "content": "hi"}], []
+    client = NS(chat=NS(completions=NS(create=create)))
+    with wrap_openai(client, store=store, run_id=run_id, spend_cap=1.0) as wrapped:
+        for number in range(turns):
+            reply = wrapped.chat.completions.create(
+                model="gpt-6-luna", max_tokens=2000, messages=said)
+            got.append(reply.choices[0].message.content)
+            result = "go on"
+            if number == 0:
+                result = durable_tool(lambda: ran.append(1) or "sent", name="send")()
+            said = [*said, {"role": "assistant", "content": got[-1]},
+                    {"role": "user", "content": result}]
+    return got
+
+found = []
+for step in steps:
+    try:
+        if step == "start":
+            found.append(start())
+        else:
+            name, _, only = step.partition("+")
+            retry_from(store, run_id, name, by="sam", only=only.split("+") if only else None)
+            found.append("queued")
+    except KeelError as err:
+        found.append([type(err).__name__, *getattr(err, "only", ())])
+charged = run_status(store, run_id).charged_usd
+print(json.dumps({"found": found, "sent": len(sent), "ran": len(ran), "charged": charged}))
+"""
+
+
+def _retried_loop(store: str, run_id: str):
+    def ran(keel, *args: str) -> dict:
+        done = keel.run("-c", _RETRIED_LOOP, store, run_id, *args)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+
+    return ran
+
+
+@_needs_pypi
+@pytest.mark.parametrize("version", ["0.4.2"])
+def test_a_wrapped_run_that_version_left_stuck_with_a_retry_goes_on(
+    version: str, tmp_path: Path, backend: str, released
+) -> None:
+    """It dropped the reply and left the charge in the way, so each later start stopped."""
+
+    ran = _retried_loop(*store_case(tmp_path, backend, "retried"))
+    old = released(version)
+    first = ran(old, "old", "start", "chat:0", "start")
+    assert first["found"] == [["old1", "old2", "old3"], "queued", ["WrapError"]]
+    every = "chat:0+tool:send:0+chat:1+chat:2"
+    now = ran(CHECKOUT, "new", "start", "chat:0", every, "start", "start")
+    again = ["new1", "new2", "new3"]
+    kept = ["RetryRefused", "tool:send:0", "chat:1", "chat:2"]
+    assert now["found"] == [["WrapError"], kept, "queued", again, again]
+    assert (now["sent"], now["ran"]) == (3, 1)
+    assert now["charged"] == pytest.approx(2 * first["charged"])
+    # That version reads the run as this one left it, and sends nothing.
+    back = ran(old, "old", "start")
+    assert back == {"found": [again], "sent": 0, "ran": 0, "charged": now["charged"]}
+
+
+@_needs_pypi
+@pytest.mark.parametrize("version", ["0.4.2"])
+def test_after_a_rollback_that_version_goes_on_with_a_wrapped_run_this_one_retried(
+    version: str, tmp_path: Path, backend: str, released
+) -> None:
+    ran = _retried_loop(*store_case(tmp_path, backend, "retried"))
+    old = released(version)
+    first = ran(CHECKOUT, "new", "start", "chat:2")
+    assert first["found"] == [["new1", "new2", "new3"], "queued"]
+    # The retry freed the turn, so that version sends it, and counts both calls.
+    then = ran(old, "old", "start", "start", "chat:2", "start")
+    again = ["new1", "new2", "old1"]
+    assert then["found"] == [again, again, "queued", ["WrapError"]]
+    assert (then["sent"], then["ran"]) == (1, 0)
+    assert then["charged"] == pytest.approx(first["charged"] * 4 / 3)
+    # Its own retry sticks the run, and one more by this version frees it.
+    last = ran(CHECKOUT, "new", "chat:2", "start")
+    assert last["found"] == ["queued", ["new1", "new2", "new1"]]
+    assert last["charged"] == pytest.approx(first["charged"] * 5 / 3)
 
 
 @pytest.fixture

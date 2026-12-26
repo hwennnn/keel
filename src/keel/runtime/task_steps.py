@@ -33,18 +33,13 @@ def step_rows(conn: Query, run: str, name: str) -> list[str]:
         key = run + ":" + name + ":" + tail
         if conn.execute("SELECT 1 FROM idempotency WHERE key = ?", (key,)).fetchone():
             keys.append(key)
-    # The stored reply of each call a model client made inside the step.
-    live = run + ":" + name + ":live:"
-    found = conn.execute(
-        f"SELECT key FROM idempotency WHERE {KEY_STARTS}", prefix_range(live)
-    ).fetchall()
-    keys.extend(str(row["key"]) for row in found)
-    # Each ``durable_tool`` call the step's function made, with its attempts and denial rows.
-    nested = run + ":" + name + ":tool:"
-    found = conn.execute(
-        f"SELECT key FROM idempotency WHERE {KEY_STARTS}", prefix_range(nested)
-    ).fetchall()
-    keys.extend(str(row["key"]) for row in found)
+    # The stored reply of each call a model client made inside the step, then each
+    # ``durable_tool`` call the step's function made, with its attempts and denial rows.
+    for tail in (":live:", ":tool:"):
+        found = conn.execute(
+            f"SELECT key FROM idempotency WHERE {KEY_STARTS}", prefix_range(run + ":" + name + tail)
+        ).fetchall()
+        keys.extend(str(row["key"]) for row in found)
     keys.extend(_named_rows(conn, run, "wait", wait_name, name))
     keys.extend(_named_rows(conn, run, "signal", signal_name, name))
     return keys
@@ -114,7 +109,7 @@ def _named_by_rows(conn: Query, run: str) -> dict[str, None]:
 
     head = run + ":"
     found: dict[str, None] = {}
-    for _seq, field, _id, value in _events(conn, run):
+    for field, value in _events(conn, run):
         if field in _WORK_EVENTS:
             for name in _named_steps(value):
                 found[name] = None
@@ -158,33 +153,17 @@ def has_work(conn: Query, run: str, name: str, known: Sequence[str] = ()) -> boo
     """
 
     waits = _stored_waits(conn, run)
-    return _has_rows(
-        conn,
-        run,
-        name,
-        step_names(conn, run, [*known, name]),
-        counts=lambda key: _wait_work(conn, run, key, waits) == name,
-    )
-
-
-def _has_rows(
-    conn: Query, run: str, name: str, names: AbstractSet[str], counts: Callable[[str], bool]
-) -> bool:
-    """True when the run stored a row for step ``name``, of the wait and signal rows only
-    those whose key ``counts`` accepts. ``names`` are the known step names."""
-
     key = _key(run, name)
     if conn.execute("SELECT 1 FROM idempotency WHERE key = ?", (key,)).fetchone() is not None:
         return True
     for row in step_rows(conn, run, name):
         named = wait_name(run, row) is not None or signal_name(run, row) is not None
-        if not named or counts(row):
+        if not named or _wait_work(conn, run, row, waits) == name:
             return True
-    if _spend_keys(conn, run, name, names):
+    if _spend_keys(conn, run, name, step_names(conn, run, [*known, name])):
         return True
     return any(
-        field in _WORK_EVENTS and name in _named_steps(value)
-        for _seq, field, _id, value in _events(conn, run)
+        field in _WORK_EVENTS and name in _named_steps(value) for field, value in _events(conn, run)
     )
 
 
@@ -268,36 +247,36 @@ def _key(run: str, step: str) -> str:
     return f"{run}:{step}"
 
 
-def _spend_keys(conn: Query, run: str, name: str, names: AbstractSet[str]) -> list[tuple[int, str]]:
-    """``(id, step_key)`` of the spend rows charged to step ``name``.
+def _spend_keys(conn: Query, run: str, name: str, names: AbstractSet[str]) -> list[str]:
+    """The keys of the spend rows charged to step ``name``.
 
-    A client bills each call under ``{run}:{name}:live:{n}``, and a retry renames a charge to
+    A client bills each call under ``{run}:{name}:live:...``, and a retry renames a charge to
     ``{run}:{name}#retried-{id}``. A row under the prefix that ``spend_owner`` gives to a longer
     name in ``names`` is that step's.
     """
 
     head = _key(run, name)
     rows = conn.execute(
-        "SELECT id, step_key FROM spend WHERE run_id = ? AND (step_key = ? "
+        "SELECT step_key FROM spend WHERE run_id = ? AND (step_key = ? "
         "OR substr(step_key, 1, ?) = ? OR substr(step_key, 1, ?) = ?)",
         (run, head, len(head) + 1, head + ":", len(head) + 1, head + "#"),
     ).fetchall()
     return [
-        (int(row["id"]), str(row["step_key"]))
+        str(row["step_key"])
         for row in rows
         if spend_owner(str(row["step_key"])[len(run) + 1 :], names) == name
     ]
 
 
-def _events(conn: Query, run: str) -> list[tuple[int, str, str, dict[str, Any]]]:
-    """``(seq, field, event_id, value)`` of each of the run's events whose value is an object."""
+def _events(conn: Query, run: str) -> list[tuple[str, dict[str, Any]]]:
+    """``(field, value)`` of each of the run's events whose value is an object."""
 
     rows = conn.execute(
-        "SELECT seq, field, event_id, value FROM events WHERE entity = ? ORDER BY seq", (run,)
+        "SELECT field, value FROM events WHERE entity = ? ORDER BY seq", (run,)
     ).fetchall()
     found = []
     for row in rows:
         value = body(row["value"])
         if value is not None:
-            found.append((int(row["seq"]), str(row["field"]), str(row["event_id"]), value))
+            found.append((str(row["field"]), value))
     return found

@@ -168,8 +168,9 @@ or has finished (`LeaseHeld` or `Fenced`) is `skipped`, and a run that raises
 anything else is `error` and does not stop the others. A run a Temporal workflow
 drives is `skipped` too, and `detail` says to send the workflow its `resume`
 signal: its worker starts every attempt, and a start here would leave the workflow
-`RUNNING`. A store that does not exist
-yet has no ready runs. Each store read is stamped with the time, for `keel runs
+`RUNNING`. A child process that a task forks and that leaves the task gets its own
+error, or `ForkedStore` when it has none: it starts no other run. A store that does not
+exist yet has no ready runs. Each store read is stamped with the time, for `keel runs
 health` and the dashboard to tell a stalled `tick`.
 
 ### `Ticked`

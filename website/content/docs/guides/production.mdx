@@ -27,7 +27,7 @@ The **store** is where Keel records every run: its steps, its spend and its appr
 Two things hold for both:
 
 - **Your code is not given `KEEL_STORE`.** The `keel` commands read it. `run()`, `App`, the wrappers and `guarded_model` take `store=`, so pass it yourself, such as `store=os.environ["KEEL_STORE"]`.
-- **A `run()` or `App` with a `policy=` does not create a store.** Run `keel migrate --store agent.sqlite` once, before the first worker starts. Until then a start raises `SchemaMismatch`, and `POST /runs` answers `503`. Without `policy=` the first start creates a SQLite store, also with `KEEL_POLICY` set.
+- **A `run()` or `App` with a `policy=` does not create a store.** Run `keel migrate --store agent.sqlite` once, before the first worker starts. Until then a start raises `NoCatalog` (a `SchemaMismatch`), and `POST /runs` answers `503`. Without `policy=` the first start creates a SQLite store, also with `KEEL_POLICY` set.
 
 ### Set up Postgres
 
@@ -62,6 +62,8 @@ What to know before you size it:
 
 - **A pooler in front of Postgres must keep sessions** (PgBouncer `pool_mode = session`). The timeouts are in [Configuration](/docs/reference/configuration).
 - **Writes to one store take turns.** Each write takes one lock for the whole schema, for one short transaction: a claim, a reservation or a stored step, not the model call or the tool call between them. A writer that waits longer than `KEEL_PG_LOCK_WAIT_SECONDS` (20) gets `StoreUnavailable`, which is also the driver's `LockNotAvailable`. Two schemas in one database do not wait for each other.
+- **An index of your own on a Keel table makes each opening of the store slower.** Keel opens the store for each `durable_tool` call. It needs one quick question when the tables are as Keel makes them, and takes the write lock for a full check when they have an index or a column more. `keel migrate --mode verify` says so when that is the case.
+- **On 0.4.1 and earlier, keep Postgres's default isolation, `read committed`.** With another `default_transaction_isolation`, calls that start at the same moment can pass a spend cap together. To see yours, run `SHOW default_transaction_isolation` through the workers' own store URL, in their environment. If it is another, add `?options=-c%20default_transaction_isolation%3Dread%5C%20committed` to the store URL of every worker (`&` for `?` if it has a query) and restart them all. On a connection you hand to Keel, `SET` it first. Later versions ask for it themselves; the caps hold once the last older worker is gone.
 - **A restart or a failover of a few seconds costs a run nothing.** A write whose connection is lost, before, during or after its `COMMIT`, opens a new one and asks the server whether the transaction landed. One that did is done. One that did not is made again from its start, so it decides on what is in the store by then. If a standby answers instead, or the server had crashed, it cannot say what became of the last commit: the write raises `StoreUnavailable`, which says that the outcome is not known, and the next start goes on from what that server holds. With several hosts in the URL, add `target_session_attrs=read-write`, so that Keel connects to the server that takes writes. Keel keeps asking for up to `KEEL_STORE_WAIT_SECONDS` (30), so a tool that finished during the outage still has its result stored, and the tool is not called twice. Past that the step fails with [`StoreUnavailable`](/docs/reference/troubleshooting#the-store) and the next start asks the tool's `reconcile` first, as after a crash.
 - **Your own SQL in a Keel transaction is not made again.** When the connection is lost inside a `Store.transaction()` block or an `Idempotency.once` callback, `StoreUnavailable` is raised, every later statement in the block raises it too, and nothing of the block is stored, unless the error says that the outcome is not known. Run the block again yourself. A lone statement outside a transaction may be sent twice, so do not put a `SELECT` with effects, such as one that calls a function that writes, there. `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` raise `ValueError` on Postgres: a failed statement is already undone on its own.
 - **Keel has no connection pool.** A run opens its connections when it starts and closes them when that start ends, so the connections in use follow the runs executing at once: on Temporal, up to the worker's `max_concurrent_activities`, 100 by default. On Postgres 16 a process had about 5 connections open for each run in progress and 1 for each tool call in flight: 6 for one run with one call, 50 for five runs with five calls each. Past the server's limit a run stops with `too many clients already`. Keel publishes no throughput figure. Watch `pg_stat_activity` under your own load before you set `max_connections` and the worker's limit.
@@ -117,6 +119,13 @@ This is one run from start to done, with the email agent's table. The run stops 
 <include cwd lang="text" meta='title="From a checkout, with docs/snippets on PYTHONPATH"'>../docs/snippets/production_tasks.tick.out</include>
 
 A wrapped or SDK run takes its spend cap from your code on each start. `tick` skips it while it is still over that cap, and prints why. When the code's cap was raised, the run goes on, and `tick`'s line says so: "goes on under a run cap of $0.10, raised from the $0.06 it was stopped under".
+
+**After a cap stop, `tick` waits until the call can fit.** It adds up what is spent, what the refused call asks for and what the tools around that call hold while they run. If that is over the cap, it prints `skipped` with the reason, and runs none of your tools. So no tool repeats anything while there is no room, however often `tick` runs.
+
+- **When there is room, a tool that the cap stopped runs again from its first line.** The calls inside it that finished replay. Give the tool a `reconcile`, which Keel asks first, or put what must not happen twice in a `durable_tool` of its own.
+- **Some caps `tick` cannot see:** one that code inside a tool sets and that is lower than the run's, such as the `spend_cap=` of a tool inside another tool, or a block that opens inside a tool. Raise the cap, then start the run yourself. The reason says so.
+- **`tick` also waits for a call that is still held.** When a cap refuses one of several calls side by side, another one can be cancelled in the middle and keep its hold until its lease ends. `tick` prints `skipped` until then. If you start the run yourself in that time, you get `LeaseHeld`: start it again after the lease.
+- **A start by hand always runs,** whether the call fits or not.
 
 ## Know that tick runs
 
@@ -227,7 +236,7 @@ Every way out masks secrets on display, but anyone who reads the database reads 
 So:
 
 - Give only the workers and the operators who need it access to the database, its backups and its replicas. The `reader` role still reads every value.
-- A new SQLite store file is created for its owner only (mode `0600`), so another user on the host cannot read it. Keel does not change a file that exists: check an older store with `ls -l`, and `chmod 600` it unless a group shares it on purpose.
+- A new SQLite store file is created for its owner only (mode `0600`), so another user on the host cannot read it, and SQLite gives the `-journal`, `-wal` and `-shm` files beside it the same mode. If another user reads a new store, such as a dashboard or a second worker, create it first and give the group access: `chmod 660` on the file, in a folder the group may write to. Keel does not change a file that exists: check an older store with `ls -l`, and `chmod 600` it unless a group shares it on purpose. Up to 0.4.0, a store first created by `wrap()` or a spend ledger got the umask's mode.
 - Encrypt it at rest: an encrypted volume for a SQLite file, your provider's storage encryption for Postgres.
 - Prune finished runs on a schedule, so old secrets do not stay: `keel runs prune --older-than 30d` from cron. On Postgres run it with the migrator's URL: the writer may not delete from most tables.
 
@@ -237,7 +246,7 @@ What is masked, and by which rule, is in [SECURITY.md](https://github.com/hwennn
 
 Keel has no backup or restore command. The store is one SQLite file or one Postgres schema, so your own tools back it up.
 
-- **SQLite:** copy the store with SQLite itself, which is safe while workers write: `sqlite3 -cmd ".timeout 10000" agent.sqlite "VACUUM INTO 'backup.sqlite'"`. The timeout makes it wait for a worker's write instead of stopping with `database is locked`, and `backup.sqlite` must not exist yet. Check the exit code: on an error there is no usable copy. Do not copy the file with `cp` while a worker has it open.
+- **SQLite:** copy the store with SQLite itself, which is safe while workers write: `sqlite3 -cmd ".timeout 10000" agent.sqlite "VACUUM INTO 'backup.sqlite'"`. The timeout makes it wait for a worker's write instead of stopping with `database is locked`, and `backup.sqlite` must not exist yet. Check the exit code: on an error there is no usable copy. The copy holds all the store does, and SQLite creates it with your shell's umask, not the store's mode: run `umask 077` first, so that only you can read it. Do not copy the file with `cp` while a worker has it open.
 - **`agent.sqlite` and `agent.sqlite-journal` belong together.** The journal is there while a worker writes, and stays when the worker is killed in a commit. The next command or start uses it to undo the half-written commit, and then deletes it. So never delete it, and when you move or copy a store that no process has open, take both files. A copy without its journal can be damaged, and nothing says so.
 - **To restore a SQLite store,** stop every process that uses it, and move the old `agent.sqlite` away together with its `-journal`. Then put the backup in place. An old journal left beside a restored file would be written into it. For a file in WAL mode, the same holds for `-wal` and `-shm`.
 - **Postgres:** `pg_dump --schema keel`, or your base backups.
@@ -251,6 +260,8 @@ A store records the catalog version (the version of its table layout) that creat
 - **0.2.0 adds the table `spend_total` to it,** and on SQLite a helper table, `spend_total_replaced`. SQLite adds both on open. On Postgres run `keel migrate` as the owner, then `keel grants --apply`. Until then caps are right but slower.
 - **0.3.0 changes nothing in the store.** [Upgrade](/docs/guides/upgrade#from-02-to-03) lists what it changes in your code.
 - **0.4.0 changes nothing in the store.** [Upgrade](/docs/guides/upgrade#from-03-to-04) lists what it changes in your code.
+- **0.4.1 changes nothing in the store.** Stop every 0.4.0 worker before you start it: [Upgrade](/docs/guides/upgrade#from-040-to-041) says why.
+- **0.4.2 changes nothing in the store.** [Upgrade](/docs/guides/upgrade#from-041-to-042) lists what to check.
 - **From 0.1.x, read [Upgrade](/docs/guides/upgrade#from-01-to-02) first.** The account cap now holds model calls, and a few kinds of unfinished run need care before you upgrade.
 - **A release that changes the catalog must convert the older store,** and its changelog will say what to run. No release has needed to, so there is no converter today. [Compatibility](/docs/reference/compatibility#your-store) has the whole rule and its exceptions.
 - **An older Keel refuses a newer catalog** with `SchemaMismatch` and changes nothing.

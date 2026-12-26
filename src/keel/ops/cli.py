@@ -25,19 +25,26 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from keel._checks import as_dollars
-from keel._cli import STORE_ENV, add_store, need_store
+from keel._cli import STORE_ENV, add_store, cap_arg, need_store
 from keel._clock import utcnow
 from keel._money import usd
 from keel._printed import one_line, printable
 from keel.api import RunStatus
-from keel.errors import KeelError, MissingExtra, StoreUnavailable, UnknownRun, UnknownStore
+from keel.errors import (
+    KeelError,
+    MissingExtra,
+    RetryRefused,
+    StoreUnavailable,
+    UnknownRun,
+    UnknownStore,
+)
 from keel.ops.actions import cancel_run, retry_from
 from keel.ops.approval import (
     PendingApproval,
     approve,
     cut_note,
     deny,
+    hidden_note,
     pending_approvals,
     waiting_requests_masked,
 )
@@ -45,7 +52,7 @@ from keel.ops.approval_view import masked_note
 from keel.ops.health import check_health
 from keel.ops.holds import release_stuck_hold, void_billed_charge
 from keel.ops.learning import label, latest_labels
-from keel.ops.overview import RunLine, run_lines
+from keel.ops.overview import RunLine, brief_lines, detail, run_lines
 from keel.ops.pause import pause_run, resume_run
 from keel.ops.prune import PRUNABLE, parse_duration, prune_runs
 from keel.ops.report import RunView, render_report, run_report, run_view
@@ -147,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
         # ``start`` checks its run id itself, so a refusal there is scrubbed as its others are.
         if args.cmd != "start" and getattr(args, "run_id", None) is not None:
             args.run_id = check_run_id(args.run_id)
-        if args.cmd in _NEED_CATALOG and args.cmd != "tick":
+        if args.cmd in _NEED_CATALOG:
             _need_catalog(args)
         reply: Reply = args.handler(args)
     except _Fail as exc:
@@ -155,10 +162,8 @@ def main(argv: list[str] | None = None) -> int:
     except FileNotFoundError:
         # A keyword DSN given as the store is no SQLite file: its password is not printed.
         return _failed(args, "UnknownStore", f"no such store: {shown_store(str(args.store))}")
-    except MissingExtra:
-        raise  # ``keel`` prints the install line
-    except StoreUnavailable:
-        raise  # ``keel`` prints the store's line, as for any failure of the store
+    except (MissingExtra, StoreUnavailable):
+        raise  # ``keel`` prints the install line, or the store's as for any failure of it
     except (KeelError, ValueError) as exc:
         # A refusal (``ApprovalRefused``, ``CancelRefused``, ``SchemaMismatch`` ...) or a bad
         # value: its message, which says what was not done.
@@ -177,17 +182,15 @@ def main(argv: list[str] | None = None) -> int:
 
 # The commands that would otherwise say "nothing here" about a store nobody made: a
 # mistyped --schema or path then reads as an empty, healthy store, from cron for ever.
-_NEED_CATALOG = ("list", "due", "health", "tick", "approve", "deny")
+# ``tick`` is one too, and makes the check itself.
+_NEED_CATALOG = ("list", "due", "health", "approve", "deny")
 
 
 def _need_catalog(args: argparse.Namespace) -> None:
     """Refuse a store that is named and has no Keel tables. Only ``keel migrate`` and a
     run's first start create them."""
 
-    store = args.store
-    if store is None:
-        return
-    store = os.fspath(store)
+    store = os.fspath(args.store)
     made = "Check the name, or create the store first: keel migrate --store"
     if not is_postgres(store):
         if not os.path.isfile(store):
@@ -492,18 +495,6 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _cap_arg(text: str) -> float:
-    """``--spend-cap`` as ``keel serve`` reads it: a finite number of dollars, 0 or more."""
-
-    try:
-        value = float(text)
-    except ValueError:
-        value = math.nan
-    if as_dollars(value, zero_ok=True) is None:
-        raise argparse.ArgumentTypeError(f"cap must be a finite number >= 0, not {text!r}")
-    return value
-
-
 def _lease_arg(text: str) -> float:
     """``--lease-seconds``: a finite number of seconds above 0."""
 
@@ -525,7 +516,7 @@ def _app_arguments(command: argparse.ArgumentParser) -> None:
     )
     command.add_argument(
         "--spend-cap",
-        type=_cap_arg,
+        type=cap_arg,
         default=1.0,
         metavar="USD",
         help="The spend cap a task function gets in its Call. An App keeps its own. Default 1.",
@@ -552,31 +543,32 @@ def _list(args: argparse.Namespace) -> Reply:
         raise _Fail("limit must be zero or more", 2)
     with open_readonly(args.store, schema=args.schema) as reader:
         marked = latest_labels(reader) if args.label is not None else {}
-        lines = run_lines(reader)
-    matched = []
-    for line in lines:
-        if not line.status:
-            continue
-        if args.status == "paused":
-            if not line.paused:
-                continue
-        elif args.status and line.status != args.status:
-            continue
-        if args.tenant is not None and line.tenant != args.tenant:
-            continue
-        if args.task is not None and line.task != args.task:
-            continue
-        given = marked.get(line.run_id, {}).values()
-        if args.label is not None and all(item["verdict"] != args.label for item in given):
-            continue
-        if args.stopped_by_cap and not line.stopped_by_cap:
-            continue
-        matched.append(_listed(line))
-    total = len(matched)
-    omitted = 0
-    if args.limit is not None and total > args.limit:
-        omitted = total - args.limit
-        matched = matched[: args.limit]
+
+        def asked_for(line: RunLine) -> bool:
+            if not line.status:
+                return False
+            if args.status == "paused":
+                if not line.paused:
+                    return False
+            elif args.status and line.status != args.status:
+                return False
+            if args.tenant is not None and line.tenant != args.tenant:
+                return False
+            if args.task is not None and line.task != args.task:
+                return False
+            given = marked.get(line.run_id, {}).values()
+            if args.label is not None and all(item["verdict"] != args.label for item in given):
+                return False
+            return line.stopped_by_cap or not args.stopped_by_cap
+
+        # Every run is read in a few statements, and in full only the ones to print. A run that
+        # moved on in between is asked again. With nothing to leave out, all are read in full.
+        picks = (args.status, args.tenant, args.task, args.label, args.limit)
+        some = args.stopped_by_cap or any(pick is not None for pick in picks)
+        lines = [line for line in (brief_lines if some else run_lines)(reader) if asked_for(line)]
+        shown = lines if args.limit is None else lines[: args.limit]
+        matched = [_listed(line) for line in detail(reader, shown) if asked_for(line)]
+    total, omitted = len(lines), len(lines) - len(shown)
     # Masked broadly (``mask_secrets``): a pause reason is free text.
     matched = mask_secrets(matched)
     out = []
@@ -885,15 +877,26 @@ def _temporal_hint(args: argparse.Namespace, does: str) -> list[str]:
 
 
 def _retry(args: argparse.Namespace) -> Reply:
-    retry_from(
-        args.store,
-        args.run_id,
-        args.step,
-        by=args.by,
-        note=args.note,
-        only=args.only,
-        schema=args.schema,
-    )
+    try:
+        retry_from(
+            args.store,
+            args.run_id,
+            args.step,
+            by=args.by,
+            note=args.note,
+            only=args.only,
+            schema=args.schema,
+        )
+    except RetryRefused as refused:
+        where = _where(args)
+        if not refused.only or where is None:
+            raise
+        # The command in the message, with this command's store, ready to copy.
+        flags = f" --store {where.given}"
+        if where.schema:
+            flags += f" --schema {shlex.quote(str(where.schema))}"
+        said = str(refused).replace(" --only ", f"{flags} --only ", 1)
+        raise RetryRefused("\n".join(filter(None, (said, where.note)))) from None
     return Reply(
         [
             f"queued {args.run_id} from {args.step} by {args.by.strip()}",
@@ -1086,29 +1089,6 @@ def _due(args: argparse.Namespace) -> Reply:
     return Reply(list(due_waits(args.store, schema=args.schema)))
 
 
-COMMANDS = (
-    "list",
-    "show",
-    "signal",
-    "report",
-    "approve",
-    "deny",
-    "retry",
-    "label",
-    "due",
-    "pause",
-    "resume",
-    "cancel",
-    "prune",
-    "start",
-    "tick",
-    "health",
-    "release-hold",
-    "void-charge",
-)
-"""The ``runs`` subcommands, in help order."""
-
-
 def _total_text(body: dict[str, Any] | RunView, gap: str) -> str:
     """``total $X own, $Y with N child runs``, or nothing for a run with no child runs."""
 
@@ -1218,7 +1198,7 @@ def _approval_lines(
     for one in asked:
         if len(asked) > 1:
             lines.append(f"approval {one['step']} request {one['request']}")
-        for note in (cut_note(one), masked_note(one)):
+        for note in (cut_note(one), hidden_note(one), masked_note(one)):
             if note is not None:
                 lines.append(f"  {note}")
         if one["tool"] is not None:

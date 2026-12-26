@@ -21,6 +21,7 @@ import sys
 import traceback
 from collections.abc import Callable
 
+from keel import __version__
 from keel._cli import TEMPORAL_TASK_QUEUE, named_store
 from keel._printed import printable
 from keel.errors import MissingExtra, install_hint
@@ -123,18 +124,12 @@ def _parser() -> argparse.ArgumentParser:
         epilog="Run 'keel COMMAND --help' for a command's flags.",
     )
     parser.add_argument(
-        "--version", action="version", version=f"keel {_version()}", help="Print the version."
+        "--version", action="version", version=f"keel {__version__}", help="Print the version."
     )
     sub = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
     for name, (_, summary) in COMMANDS.items():
         sub.add_parser(name, help=summary, add_help=False)
     return parser
-
-
-def _version() -> str:
-    from keel import __version__
-
-    return __version__
 
 
 def main(argv: list[str] | None = None) -> int:

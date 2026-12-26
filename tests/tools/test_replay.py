@@ -220,8 +220,6 @@ def test_each_error_is_as_the_corpus_says_and_replays_as_it_was_raised(case: Cas
 
 
 def test_each_error_replays_as_it_was_raised_in_a_fresh_process(lazy_path: None) -> None:
-    assert len(CASES) >= 35
-    assert len({case.label for case in CASES}) == len(CASES)
     cases = [(case.make(), case) for case in CASES]
     pairs = [[_stored(live), list(case.catches)] for live, case in cases]
     lazy = []

@@ -427,6 +427,23 @@ def sqlite_refusal(shown: str, err: BaseException) -> str | None:
     return None
 
 
+def store_away(err: BaseException) -> bool:
+    """True for a failure of the store that may pass by itself: one that stayed away
+    (``StoreUnavailable``), or the driver's own class for a server or a file that could not
+    serve the call, such as no free connection, a serialization failure, a lost connection or
+    a file that cannot be opened. False for a statement the store does not know."""
+
+    if isinstance(err, StoreUnavailable):
+        return True
+    if isinstance(err, sqlite3.OperationalError):
+        return getattr(err, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR
+    try:
+        import psycopg
+    except ImportError:
+        return False
+    return isinstance(err, psycopg.OperationalError | psycopg.InterfaceError)
+
+
 def _sqlite_failure(store: str | None, err: BaseException) -> str | None:
     """One line for a SQLite file that cannot be used as a store, or None for another error."""
 
@@ -628,10 +645,8 @@ def _placeholders(sql: str) -> str:
 
 
 def _dollar_quote_at(sql: str, index: int) -> str | None:
-    """The ``$$`` or ``$tag$`` opener at ``index``, if one starts there."""
+    """The ``$$`` or ``$tag$`` opener that the ``$`` at ``index`` starts, if it starts one."""
 
-    if index >= len(sql) or sql[index] != "$":
-        return None
     end = index + 1
     if end < len(sql) and (sql[end].isalpha() or sql[end] == "_"):
         end += 1

@@ -288,18 +288,6 @@ def test_changing_a_result_changes_no_later_read(tmp_path: Path) -> None:
     assert kept == {"rows": [1]}
 
 
-def test_a_model_step_is_not_touched(tmp_path: Path) -> None:
-    done = run(
-        name="t",
-        goal="g",
-        steps=[Step("say")],
-        model=lambda _asked: "hi",
-        store=str(tmp_path / "m.sqlite"),
-        run_id="m",
-    )
-    assert done.outputs["say"]["text"] == "hi"
-
-
 def test_an_agent_sdks_tool_gives_the_model_one_text_on_every_start(tmp_path: Path) -> None:
     """The three adapters make their tools with ``guard``. An SDK writes the result into the
     next request, which a replayed turn is matched by, so it must not change between starts."""

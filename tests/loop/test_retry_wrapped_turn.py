@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import shlex
 import threading
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 from tests.serve_support import _bearer, _call, _start
@@ -73,6 +75,11 @@ class _Loop:
         self.sent = 0
         self.paid = 0
         self.tool = False
+        # The tool call takes the id of the reply that asked for it, as under an agent SDK.
+        self.by_id = False
+        self.cost: float | None = PAY
+        self.result: Callable[[int], str] = lambda _n: "paid"
+        self.go_on = "go on"
         self.answer: Callable[[int], str] = lambda n: f"a{n}"
         self.cap = 1.0
         self.policy: Policy | None = None
@@ -87,7 +94,7 @@ class _Loop:
 
     def _pay(self) -> str:
         self.paid += 1
-        return "paid"
+        return self.result(self.paid)
 
     def start(self) -> list[str]:
         common: dict[str, Any] = {
@@ -155,13 +162,19 @@ class _Loop:
         got = []
         for number in range(self.turns):
             got.append(ask(said, number))
-            result = durable_tool(self._pay, name="pay", cost=PAY)() if self.tool else "go on"
+            result = self._call(got[-1]) if self.tool else self.go_on
             said = [
                 *said,
                 {"role": "assistant", "content": got[-1]},
                 {"role": "user", "content": result},
             ]
         return got
+
+    def _call(self, reply: str) -> str:
+        named: dict[str, Any] = {"call_id": lambda: reply} if self.by_id else {}
+        if self.cost is not None:
+            named["cost"] = self.cost
+        return durable_tool(self._pay, name="pay", **named)()
 
     def charged(self) -> float:
         return run_status(self.store, self.run_id).charged_usd
@@ -219,54 +232,140 @@ def test_every_way_to_ask_for_a_retry_frees_the_turn(
     assert loop.charged() == pytest.approx(2 * ONE)
 
 
+def _refused(loop: _Loop, step: str, only: list[str] | None = None) -> RetryRefused:
+    """The refusal of a retry, which changes nothing: the run still replays."""
+
+    before = loop.sent, loop.paid, loop.charged(), run_status(loop.store, loop.run_id).status
+    with pytest.raises(RetryRefused) as refused:
+        retry_from(loop.store, loop.run_id, step, by="sam", only=only)
+    after = loop.sent, loop.paid, loop.charged(), run_status(loop.store, loop.run_id).status
+    assert after == before and "Nothing was changed" in str(refused.value)
+    return refused.value
+
+
 @pytest.mark.parametrize("kind", KINDS)
-def test_a_retry_from_an_earlier_turn_sends_the_later_ones_again_too(
+def test_an_earlier_turn_is_sent_again_only_with_all_that_came_after_it(
     tmp_path: Path, backend: str, kind: str
 ) -> None:
     store, run_id = store_case(tmp_path, backend, f"later-{kind}")
     loop = _Loop(kind, store, run_id, turns=3)
     assert loop.start() == ["a1", "a2", "a3"]
-    retry_from(store, run_id, FIRST[kind], by="sam")
+    refused = _refused(loop, FIRST[kind])
+    first, last = refused.only
+    if kind != "responses":  # Its later turns are named after what they ask.
+        assert (first, last) == (FIRST[kind][:-1] + "1", FIRST[kind][:-1] + "2")
+    assert "2 model turns came after the reply this retry replaces" in str(refused)
+    assert _refused(loop, FIRST[kind], [last]).only == (last, first)
+    assert loop.start() == ["a1", "a2", "a3"] and loop.sent == 3
+    # Every later turn answers the new history, so it asks another request and is not refused.
+    retry_from(store, run_id, FIRST[kind], by="sam", only=refused.only)
     assert loop.start() == loop.start() == ["a4", "a5", "a6"]
     assert loop.charged() == pytest.approx(6 * loop.one)
 
 
-def test_a_retry_keeps_the_earlier_turns_and_every_tool_result(tmp_path: Path) -> None:
-    loop = _Loop("chat", str(tmp_path / "s.sqlite"), "r", turns=3)
+@pytest.mark.parametrize("by_id", [False, True], ids=["by position", "by id"])
+def test_no_tool_acts_again_unless_the_retry_names_it(
+    tmp_path: Path, backend: str, by_id: bool
+) -> None:
+    """An agent SDK gives each reply's tool calls new ids, so a kept result would not be found."""
+
+    store, run_id = store_case(tmp_path, backend, f"tools-{by_id}")
+    loop = _Loop("chat", store, run_id, turns=3)
+    loop.tool, loop.by_id = True, by_id
+    loop.start()
+    assert loop.paid == 3
+    calls = ["tool:pay:id-a2", "tool:pay:id-a3"] if by_id else ["tool:pay:1", "tool:pay:2"]
+    refused = _refused(loop, "chat:1")
+    assert refused.only == (calls[0], "chat:2", calls[1])
+    assert "1 model turn and 2 tool calls came after" in str(refused)
+    assert _refused(loop, "chat:1", ["chat:2"]).only == ("chat:2", *calls)
+    # The last turn still has the call it asked for after it.
+    assert _refused(loop, "chat:2").only == (calls[1],)
+    retry_from(store, run_id, "chat:1", by="sam", only=refused.only)
+    assert loop.start() == loop.start() == ["a1", "a4", "a5"]
+    assert loop.paid == 5
+    assert loop.charged() == pytest.approx(5 * ONE + 5 * PAY)
+
+
+@pytest.mark.parametrize("cost", [None, PAY])
+def test_a_tool_retried_again_and_again_goes_on_with_the_turn_that_read_it(
+    tmp_path: Path, backend: str, cost: float | None
+) -> None:
+    store, run_id = store_case(tmp_path, backend, f"look-{cost}")
+    loop = _Loop("chat", store, run_id, turns=2)
+    loop.tool, loop.cost, loop.result = True, cost, lambda n: f"result {n}"
+    loop.start()
+    for sent in (3, 4, 5):
+        # The turn after the call read its old result: alone, the run stops there.
+        retry_from(store, run_id, "tool:pay:0", by="sam")
+        with pytest.raises(StepMismatch, match="chat:1"):
+            loop.start()
+        refused = _refused(loop, "chat:1")
+        assert set(refused.only) == {"tool:pay:0", "tool:pay:1"}
+        retry_from(store, run_id, "chat:1", by="sam", only=refused.only)
+        assert loop.start() == loop.start() == ["a1", f"a{sent}"]
+        assert loop.charged() == pytest.approx(sent * ONE + (cost or 0) * loop.paid)
+
+
+def _command(said: str) -> list[str]:
+    (line,) = (line for line in said.splitlines() if line.startswith("  keel runs retry "))
+    return shlex.split(line)[2:]
+
+
+def test_the_refusal_prints_a_command_that_can_be_copied(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = tmp_path / "my runs"
+    folder.mkdir()
+    loop = _Loop("chat", str(folder / "s.sqlite"), "run 7", turns=2)
     loop.tool = True
     loop.start()
-    retry_from(loop.store, "r", "chat:1", by="sam")
-    assert loop.start() == ["a1", "a4", "a5"]
-    assert loop.paid == 3
-    assert loop.charged() == pytest.approx(5 * ONE + 3 * PAY)
-    # A tool call runs again when it is the step named, with the turns that read its result.
-    # The turn before it is kept, though the retry above stored it later than the call.
-    retry_from(loop.store, "r", "chat:0", by="sam")
-    assert loop.start() == ["a6", "a7", "a8"]
-    retry_from(loop.store, "r", "tool:pay:1", by="sam")
-    assert loop.start() == ["a6", "a7", "a9"]
-    assert loop.paid == 4
-    assert loop.charged() == pytest.approx(9 * ONE + 4 * PAY)
+    assert runs_main(["retry", "run 7", "chat:0", "--by", "Dana O", "--store", loop.store]) == 1
+    said = capsys.readouterr().err
+    assert "1 model turn and 2 tool calls" in said and "new run id" in said
+    words = _command(said)
+    assert words[words.index("--store") + 1] == loop.store and "Dana O" in words
+    assert runs_main(words) == 0
+    assert loop.start() == ["a3", "a4"] and loop.paid == 4
 
 
-def test_only_keeps_the_later_turns(tmp_path: Path) -> None:
-    loop = _Loop("chat", str(tmp_path / "s.sqlite"), "r", turns=3)
-    loop.answer = lambda _n: "same"
+def test_the_refusal_prints_no_password(
+    tmp_path: Path, backend: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "secret")
+    if backend != "postgres":
+        pytest.skip("only a server's URL holds a password")
+    loop = _Loop("chat", store, run_id, turns=2)
     loop.start()
-    retry_from(loop.store, "r", "chat:0", by="sam", only=())
+    url = urlsplit(store)
+    given = urlunsplit(url._replace(netloc=f"{url.username}:hunter2@{url.netloc.split('@')[-1]}"))
+    assert runs_main(["retry", run_id, "chat:0", "--by", "sam", "--store", given]) == 1
+    said = capsys.readouterr().err
+    assert "hunter2" not in said and "PGPASSWORD" in said
+    assert runs_main(_command(said)) == 0
+
+
+def test_after_a_long_loop_the_refusal_counts_and_advises_a_new_run(tmp_path: Path) -> None:
+    loop = _Loop("chat", str(tmp_path / "s.sqlite"), "r", turns=20)
     loop.start()
-    assert loop.sent == 4
-    retry_from(loop.store, "r", "chat:0", by="sam", only=["chat:2"])
+    refused = _refused(loop, "chat:0")
+    said = str(refused)
+    assert "19 model turns came after" in said and "chat:12 and 7 more" in said
+    assert "keel runs retry" not in said and "Start the work under a new run id" in said
+    retry_from(loop.store, "r", "chat:0", by="sam", only=refused.only)
+    assert loop.start()[-1] == "a40"
+
+
+def test_the_retried_turn_can_ask_something_else(tmp_path: Path, backend: str) -> None:
+    store, run_id = store_case(tmp_path, backend, "changed")
+    loop = _Loop("chat", store, run_id, turns=2)
     loop.start()
-    assert loop.sent == 6
-    assert loop.charged() == pytest.approx(6 * ONE)
-    # A new reply that a kept turn does not follow stops the run; a retry of that turn goes on.
-    loop.answer = lambda n: f"a{n}"
-    retry_from(loop.store, "r", "chat:0", by="sam", only=())
+    loop.go_on = "go on, in French"
     with pytest.raises(StepMismatch, match="chat:1"):
         loop.start()
-    retry_from(loop.store, "r", "chat:1", by="sam")
-    assert loop.start() == ["a7", "a8", "a9"]
+    retry_from(store, run_id, "chat:1", by="sam")
+    assert loop.start() == loop.start() == ["a1", "a3"]
+    assert loop.charged() == pytest.approx(3 * ONE)
 
 
 def test_the_first_call_still_counts_toward_the_caps(tmp_path: Path) -> None:
@@ -282,18 +381,26 @@ def test_the_first_call_still_counts_toward_the_caps(tmp_path: Path) -> None:
     assert loop.start() == ["a2"]
 
 
-def test_a_run_an_earlier_retry_left_dead_can_be_retried(tmp_path: Path) -> None:
-    """Keel 0.4.0 dropped the reply and left the charge under the turn's own key."""
+@pytest.mark.parametrize("turns", [1, 3])
+def test_a_run_an_earlier_retry_left_dead_goes_on_after_one_retry(
+    tmp_path: Path, backend: str, turns: int
+) -> None:
+    """Keel 0.4.2 dropped the reply and left the charge under the turn's own key."""
 
-    loop = _Loop("chat", str(tmp_path / "s.sqlite"), "r")
+    store, run_id = store_case(tmp_path, backend, f"dead-{turns}")
+    loop = _Loop("chat", store, run_id, turns=turns)
     loop.start()
-    with Store(loop.store, policy=None) as db, db.transaction() as conn:
-        conn.execute("DELETE FROM idempotency WHERE key = 'r:chat:0'")
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run_id}:chat:0",))
     with pytest.raises(keel.WrapError, match="already charged"):
         loop.start()
-    retry_from(loop.store, "r", "chat:0", by="sam")
-    assert loop.start() == ["a2"]
-    assert loop.charged() == pytest.approx(2 * ONE)
+    only = None
+    if turns > 1:
+        only = _refused(loop, "chat:0").only
+        assert only == ("chat:1", "chat:2")
+    retry_from(store, run_id, "chat:0", by="sam", only=only)
+    assert loop.start() == [f"a{turns + 1 + n}" for n in range(turns)]
+    assert loop.charged() == pytest.approx(2 * turns * ONE)
 
 
 def test_a_retry_is_refused_while_a_call_of_the_run_is_in_flight(
@@ -329,7 +436,9 @@ def test_a_retry_is_refused_while_a_call_of_the_run_is_in_flight(
         answer.set()
         late.join(30)
     assert loop.start() == ["a1"] and loop.sent == 1
-    retry_from(store, run_id, "chat:0", by="sam")
+    # The other conversation's turn is stored by now, and it came after this one.
+    assert _refused(loop, "chat:0").only == ("chat:1",)
+    retry_from(store, run_id, "chat:0", by="sam", only=["chat:1"])
     assert loop.start() == ["a2"]
     assert loop.charged() == pytest.approx(3 * ONE)
 

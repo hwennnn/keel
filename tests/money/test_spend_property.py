@@ -370,12 +370,10 @@ def test_a_bill_settled_while_the_report_reads_is_in_its_total_and_tries_alike(
 
 
 _WRITER = """
-import sys, time
+import sys
 from tests.money.test_spend_property import _bill
 
-start = time.monotonic()
 _bill(sys.argv[1], sys.argv[2])
-print(time.monotonic() - start)
 """
 
 
@@ -385,18 +383,18 @@ def test_a_writer_in_another_process_commits_while_the_report_reads(
     """The report stops between two reads until a writer process has committed.
 
     A report that held SQLite's shared lock across its reads would keep that writer from
-    committing until the report ended, or past its busy timeout.
+    committing until the report ended, which waits for the writer: neither would go on.
     """
 
     store, run_id = store_case(tmp_path, backend, "other-process")
     assert _start(store, run_id, "draft_welcome") == "done"
     real = report_module._rows
-    took: list[float] = []
+    wrote: list[str] = []
 
     def read_then_wait(reader: Any, sql: str, params: Any) -> Any:
         found = real(reader, sql, params)
-        if "FROM events" in sql and not took:
-            done = subprocess.run(
+        if "FROM events" in sql and not wrote:
+            subprocess.run(
                 [sys.executable, "-c", _WRITER, store, run_id],
                 cwd=Path(__file__).parents[2],
                 capture_output=True,
@@ -404,13 +402,13 @@ def test_a_writer_in_another_process_commits_while_the_report_reads(
                 timeout=30,
                 check=True,
             )
-            took.append(float(done.stdout))
+            wrote.append(run_id)
         return found
 
     monkeypatch.setattr(report_module, "_rows", read_then_wait)
     report = run_report(store, run_id)
 
-    assert took[0] < 1.0
+    assert wrote == [run_id]
     seen = 0.26 if backend == "sqlite" else 0.01
     assert _tries_usd(report) == round(report["spend"]["settled_usd"], 6) == seen
 

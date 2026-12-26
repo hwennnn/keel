@@ -31,8 +31,9 @@ esac
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a bash script")
-@pytest.mark.parametrize("postgres", ["postgresql://example/db", ""], ids=["postgres", "blank"])
-@pytest.mark.parametrize("packaging", ["1", ""], ids=["packaging", "no-packaging"])
+@pytest.mark.parametrize(
+    ("postgres", "packaging"), [("postgresql://example/db", "1"), ("", "")], ids=["set", "blank"]
+)
 @pytest.mark.parametrize("uv", [True, False], ids=["uv", "pip"])
 def test_the_gate_reports_every_run(
     tmp_path: Path, postgres: str, packaging: str, uv: bool

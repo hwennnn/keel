@@ -1,14 +1,19 @@
 name: upgrade
 
 # Continues stores written by the released versions of Keel, installed from PyPI, with this
-# checkout's code: one job, a few minutes, on SQLite and Postgres. It runs only when the store,
-# the test or the dependencies change, so it has a workflow of its own: ci.yml's jobs share
-# one path list. The manual trigger is for the release checklist, docs/RELEASING.md.
+# checkout's code, on SQLite and Postgres: one job for each version, which writes its stores
+# once. It runs only when the store, what a stored step or approval is compared by, the test or
+# the dependencies change, so it has a workflow of its own: ci.yml's jobs share one path list.
+# The manual trigger is for the release checklist, docs/RELEASING.md.
 on:
   push:
     branches: [main]
     paths:
       - "src/keel/store/**"
+      - "src/keel/ops/approval.py"
+      - "src/keel/runtime/arguments.py"
+      - "src/keel/runtime/covered.py"
+      - "src/keel/runtime/tool_step.py"
       - "tests/upgrade/**"
       - "pyproject.toml"
       - ".github/workflows/upgrade.yml"
@@ -16,6 +21,10 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "src/keel/store/**"
+      - "src/keel/ops/approval.py"
+      - "src/keel/runtime/arguments.py"
+      - "src/keel/runtime/covered.py"
+      - "src/keel/runtime/tool_step.py"
       - "tests/upgrade/**"
       - "pyproject.toml"
       - ".github/workflows/upgrade.yml"
@@ -34,19 +43,22 @@ jobs:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2"]
     steps:
+      # In the background and in memory: it is up when the install is done, where a service
+      # container holds the job up for 13 seconds. One pull in 16 hangs for up to a minute, so a
+      # slow one is dropped and asked for again.
+      - name: Start Postgres
+        run: |
+          {
+            timeout 20 docker pull -q postgres:16 || timeout 20 docker pull -q postgres:16 || true
+            docker run -d --name pg -p 5432:5432 --tmpfs /var/lib/postgresql/data \
+              -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16 \
+              -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+          } > /tmp/pg.log 2>&1 &
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -58,9 +70,13 @@ jobs:
         run: |
           pip install uv
           uv pip install --system -e ".[dev,postgres,openai]"
-      # Each worker installs the released versions it needs, a few seconds each.
+      - name: Postgres is ready
+        run: |
+          timeout 90 sh -c 'until docker exec pg pg_isready -q -h 127.0.0.1; do sleep 0.3; done' \
+            2> /dev/null || { cat /tmp/pg.log; exit 1; }
+      # tests/docs holds that the list above is RELEASED, tests/upgrade that each test names one.
       - name: Test
-        run: pytest -n 4 --dist worksteal -m upgrade tests/upgrade
+        run: pytest -n 4 --dist worksteal -m upgrade -k "${{ matrix.version }}" tests/upgrade
         env:
           KEEL_TEST_UPGRADE: "1"
           KEEL_TEST_POSTGRES: postgresql://postgres@localhost:5432/postgres

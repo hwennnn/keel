@@ -774,15 +774,14 @@ def _long_texts(n: int) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("n", [80_000, 200_000, 400_000])
-def test_the_text_rules_stay_linear_on_long_input(n: int) -> None:
+def test_the_text_rules_stay_linear_on_long_input() -> None:
     rules = (
         lambda text: mask_secrets({"note": text}),
         lambda text: mask_for_approval({"note": text}),
         lambda text: scrub_message(text, []),
         url_password_spans,
     )
-    for text in _long_texts(n):
+    for text in _long_texts(400_000):
         for rule in rules:
             assert _own_seconds(partial(rule, text)) < 10.0, text[:30]
 

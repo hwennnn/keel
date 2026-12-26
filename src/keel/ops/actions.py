@@ -1,9 +1,9 @@
 """Operator actions that change a run, each recorded with who and when.
 
 ``retry_from`` drops the step's checkpoint, wait, signal, attempt, and denial rows and the
-run's failed and done marks, then stores ``{run}:retry_from``. A charge is never dropped: it
-is renamed, so the step is sent again as a new call and both count. Rows are matched by exact key
-shape (``keel.runtime.keys``), so step ``a`` never takes step ``abc``'s rows.
+run's failed and done marks, then stores ``{run}:retry_from``. A settled charge is renamed, so
+the step is called again and both calls count. Rows are matched by exact key shape
+(``keel.runtime.keys``), so step ``a`` never takes step ``abc``'s rows.
 
 An approval is asked again when work behind it will run, and only then. Each step a retry
 runs again loses the approval of its own tool call (``Tool(approval=)``) with that approval's
@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import uuid
 from collections.abc import Collection, Iterable
 from typing import Any, Final, Literal, TypedDict
@@ -46,8 +47,8 @@ from keel.runtime.control import (
 from keel.runtime.keys import (
     QUEUED_HEAD,
     body,
-    charged_name,
     check_run_id,
+    is_tool_call,
     wait_key,
     wait_name,
     when_key,
@@ -160,12 +161,6 @@ def retry_from(
     later step, tool bodies included, so give a tool step a ``reconcile`` when the external
     system cannot dedupe.
 
-    In a wrapped loop (``wrap_openai``, ``wrap_messages``, ``wrap``), ``step`` and every model
-    turn after it are sent again. They are new calls: what the earlier ones cost still counts
-    toward every cap. Later ``durable_tool`` calls keep their stored results. If the new reply
-    asks for one with other arguments, the run stops with ``StepMismatch``, and a retry of that
-    call makes it.
-
     ``only`` narrows that: ``step`` and the steps ``only`` names run again, every check
     after the earliest of them runs again, and the other steps keep their checkpoints.
     ``only=()`` reruns ``step`` and those checks. An approval step after the earliest of them
@@ -180,6 +175,13 @@ def retry_from(
     stored decision (a denied approval, a refused tool step, a wait that timed out) keeps that
     decision unless it is rerun, so ``only`` must name it.
 
+    In a wrapped loop (``wrap_openai``, ``wrap_messages``, ``wrap``, an agent SDK adapter)
+    ``step`` is a model turn or a ``durable_tool`` call. It is made again as a new call, and what
+    the first one cost still counts toward every cap. The other calls keep their results, but a
+    new reply replaces what every later call was made from. So a model turn that has later calls
+    is refused until ``only`` names them all: their turns are then sent and paid again, and their
+    tools run again.
+
     The ``operator_action`` event this appends keeps why the run had stopped, as ``was``:
     ``{status, step, error, message, at}``. The rows that said so are dropped here, so the event
     is where the report, the dashboard and ``keel runs report`` read the earlier failure.
@@ -187,9 +189,9 @@ def retry_from(
     Raises ``RetryRefused`` when the run is not stopped, has no such step, ``only`` leaves
     out the step whose denial or timeout stopped it, or ``only`` names an approval step that
     stands approved while keeping every finished step after it: a no could then stop nothing.
-    Also when a wrapped run still has a call in flight, or when a model call to run again was
-    charged in a second database (``Policy.ledger``), where a retry cannot free it. Nothing is
-    changed then.
+    Also when a call of a wrapped run is still in flight, when calls came after a model turn and
+    ``only`` does not name them (the error's ``only`` does), and when a model call to make again
+    was charged in a second database (``Policy.ledger``), where a retry cannot free it.
     """
 
     run = check_run_id(run_id)
@@ -232,27 +234,30 @@ def _mark_retry(
                         "the retry, or omit only= to run every later step again."
                     )
         asked_now = [] if others is None else _refuse_idle_approval(conn, run, {name, *others})
-        listed = stored_task(ConnReader(conn), run)["steps"]
-        if name not in listed and view_run(db, run, conn=conn).leased:
+        redone = _redone_now(conn, run, name, others)
+        # No step list: a wrapped loop, or tools with no ``run()``. No start reads what to drop.
+        loop = not stored_task(ConnReader(conn), run)["steps"]
+        if loop and view_run(db, run, conn=conn).leased:
             raise RetryRefused(
                 f"run {run} still has a call in flight, which would store its result after the "
                 "retry. Nothing was changed. Retry once it ends, or its lease runs out."
             )
-        redone = _redone_now(conn, run, name, others, listed)
-        _refuse_charged_elsewhere(conn, run, redone)
+        turns = _model_replies(conn, run)
+        _refuse_charged_elsewhere(conn, run, redone, turns)
+        if loop:
+            _refuse_kept_after_a_turn(conn, run, name, who, redone, turns)
         # Read before anything is dropped: these rows are what said why the run stopped.
         was = _stopped_as(conn, run, name, word or "")
         for approval in asked_now:
             _drop_step_rows(conn, run, approval)
-        for key in (f"{run}:failed", f"{run}:done", f"{run}:{name}"):
+        # ``consume_retry`` drops the other steps of a ``run()``. No start drops a tool call, or
+        # a turn of a wrapped loop.
+        now = (name, *(one for one in others or () if loop or is_tool_call(one)))
+        for key in (f"{run}:failed", f"{run}:done", *(f"{run}:{one}" for one in now)):
             conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
-        _drop_step_rows(conn, run, name)
-        if name not in listed:
-            # No start of a wrapped loop reads the mark's steps (``consume_retry`` does for a
-            # step list), so its steps are sent back here: rows dropped, charges kept.
-            for one in redone:
-                conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{run}:{one}",))
-                _drop_step_rows(conn, run, one)
+        for one in now:
+            _drop_step_rows(conn, run, one)
+            if loop:
                 _retire_charge(conn, run, one)
         # A tool step's own approval (``Tool(approval=)``) is named for the call, not the
         # step. The steps that run again lose it now, with any denial on it, so the next start
@@ -273,36 +278,8 @@ def _mark_retry(
             "VALUES (?, '', 'completed', ?, ?)",
             (key, json.dumps(mark), mark["at"]),
         )
-        append_action(db, run, "retry", who, note, name, conn=conn, was=was)
+        append_action(db, run, "retry", who, note, name, conn=conn, was=was, only=others)
     return mark
-
-
-def record_action(
-    store: str | os.PathLike[str],
-    run_id: str,
-    action: str,
-    *,
-    by: str,
-    note: str | None = None,
-    step: str | None = None,
-    schema: str | None = None,
-    conn: Conn | None = None,
-) -> None:
-    """Append one ``operator_action`` event for this run.
-
-    Pass ``conn`` to append inside the caller's transaction, so change and audit commit together.
-    """
-
-    with open_existing(store, schema) as db:
-        append_action(
-            db,
-            check_run_id(run_id),
-            action,
-            require_text(by, "by"),
-            note,
-            step,
-            conn=conn,
-        )
 
 
 @rerun
@@ -548,7 +525,7 @@ def _retire_charge(conn: Conn, run: str, name: str) -> None:
     key = f"{run}:{name}"
     live = f"{key}:live:"
     tools = f"{key}:tool:"
-    # A model client bills each call of the step under ``<key>:live:<n>``, and a priced
+    # A model client bills each call of the step under ``<key>:live:...``, and a priced
     # ``durable_tool`` the step's function called under ``<key>:tool:<name>:<n>``.
     conn.execute(
         "UPDATE spend SET step_key = step_key || '#retried-' || id "
@@ -672,40 +649,19 @@ def _stored_stops(conn: Conn, run: str) -> list[tuple[str, str]]:
     return stops
 
 
-def _redone_now(
-    conn: Conn, run: str, name: str, others: list[str] | None, listed: list[str]
-) -> set[str]:
-    """The steps a retry from ``name`` runs again: ``name`` and every later step of ``listed``,
-    the step list the run stored, or with ``only`` just ``name`` and ``others``.
-
-    A wrapped loop stores no list. There it is ``name`` and every model turn made after it,
-    since a turn answers the history before it. A later tool call keeps its stored result, so
-    no action is done twice.
-    """
+def _redone_now(conn: Conn, run: str, name: str, others: list[str] | None) -> set[str]:
+    """The steps a retry from ``name`` runs again, from the step list the run stored: ``name``
+    and every later step, or with ``only`` just ``name`` and ``others``."""
 
     if others is not None:
         return {name, *others}
-    if listed:
-        return {name, *listed[listed.index(name) :]} if name in listed else {name}
-    stored = "SELECT lease_expires_at AS at FROM idempotency WHERE key = ?"
-    row = _one(conn, stored, f"{run}:{name}")
-    if row is None:
-        return {name}
-    # When each was first paid for: a retried turn is stored again after what was kept.
-    first: dict[str, str] = {}
-    for paid in conn.execute(
-        "SELECT step_key, at FROM spend WHERE run_id = ? AND step_key IS NOT NULL ORDER BY id",
-        (run,),
-    ).fetchall():
-        first.setdefault(charged_name(str(paid["step_key"])[len(run) + 1 :]), str(paid["at"]))
-    since = first.get(name, str(row["at"]))
-    turns = _model_replies(conn, run)
-    return {name, *(turn for turn, (at, _charged) in turns.items() if first.get(turn, at) > since)}
+    listed = stored_task(ConnReader(conn), run)["steps"]
+    return {name, *listed[listed.index(name) :]} if name in listed else {name}
 
 
 def _model_replies(conn: Conn, run: str) -> dict[str, tuple[str, bool]]:
-    """Each model reply a client wrapper stored for the run: its key after ``{run}:``, to when
-    it was stored and whether a cap layer charged it (``owner_token``)."""
+    """Each model reply a client wrapper stored for the run, by its key after ``{run}:``: when it
+    was stored, and whether a cap layer charged it (``owner_token``)."""
 
     rows = conn.execute(
         "SELECT key, result, lease_expires_at FROM idempotency "
@@ -721,28 +677,96 @@ def _model_replies(conn: Conn, run: str) -> dict[str, tuple[str, bool]]:
     }
 
 
-def _refuse_charged_elsewhere(conn: Conn, run: str, steps: set[str]) -> None:
-    """Refuse a retry that would drop a paid reply and leave its charge standing.
+def _refuse_charged_elsewhere(
+    conn: Conn, run: str, redone: set[str], turns: dict[str, tuple[str, bool]]
+) -> None:
+    """Refuse a retry that would drop a paid reply whose charge is in a second database.
 
-    The charge is renamed as the reply goes (``_retire_charge``). With spend in a second
-    database it is not in this store, and the next start would find the step charged with no
-    reply and stop there for good.
+    The charge could not be renamed (``_retire_charge``), and the next start would find the call
+    charged with no reply, and stop there for good.
     """
 
-    for turn, (_at, charged) in _model_replies(conn, run).items():
-        if not charged or turn.partition(":live:")[0] not in steps:
+    for turn, (_at, charged) in turns.items():
+        if not charged or turn.partition(":live:")[0] not in redone:
             continue
-        paid = conn.execute(
-            "SELECT 1 FROM spend WHERE run_id = ? AND step_key = ? AND status = 'settled'",
-            (run, f"{run}:{turn}"),
-        ).fetchone()
-        if paid is None:
+        paid = "SELECT 1 FROM spend WHERE run_id = ? AND step_key = ?"
+        if conn.execute(paid, (run, f"{run}:{turn}")).fetchone() is None:
             raise RetryRefused(
                 f"run {run}: the charge of {turn} is not in this store, so a retry cannot free "
-                "it and the run would stop there on every start. Nothing was changed. Spend is "
-                f"in a second database (Policy.ledger). Retry a step that keeps {turn}, with "
-                "only= if it comes later, or start the work under a new run id."
+                "it and every later start would stop there. Nothing was changed. Spend is in a "
+                "second database (Policy.ledger). Start the work under a new run id."
             )
+
+
+# With more calls than this after a turn, the refusal names the first ones and counts the rest.
+_NAMED_CALLS = 12
+
+
+def _refuse_kept_after_a_turn(
+    conn: Conn,
+    run: str,
+    name: str,
+    who: str,
+    redone: set[str],
+    turns: dict[str, tuple[str, bool]],
+) -> None:
+    """Refuse to replace the reply of a model turn while calls that came after it are kept.
+
+    They were made from that reply. After another one, a kept turn stops the run with
+    ``StepMismatch``, and a tool acts a second time when its call gets a new id, as each agent
+    SDK gives it. A tool call that is not finished counts too: it may have acted.
+    """
+
+    since = [turns[one][0] for one in redone if one in turns]
+    for one in redone:
+        # A charge with no reply is what a retry by Keel 0.4.2 or older left of a turn.
+        if one not in turns and not is_tool_call(one) and (paid := _charged_at(conn, run, one)):
+            since.append(paid)
+    if not since:
+        return
+    # A run() that Keel 0.2.0 began stored no step list: the calls inside its steps go with them.
+    done = {one: at for one, (at, _charged) in turns.items() if ":live:" not in one}
+    for row in conn.execute(
+        f"SELECT key, lease_expires_at FROM idempotency WHERE {KEY_STARTS}",
+        prefix_range(f"{run}:"),
+    ).fetchall():
+        tail = str(row["key"])[len(run) + 1 :]
+        if tail.startswith("tool:") and is_tool_call(tail):
+            done[tail] = str(row["lease_expires_at"])
+    later = sorted((at, one) for one, at in done.items() if at >= min(since) and one not in redone)
+    if not later:
+        return
+    kept = [one for _at, one in later]
+    tools = sum(map(is_tool_call, kept))
+    counts = [(len(kept) - tools, "model turn"), (tools, "tool call")]
+    said = " and ".join(f"{n} {what}{'s' if n > 1 else ''}" for n, what in counts if n)
+    only = (*sorted(redone - {name}), *kept)
+    head = f"run {run}: {said} came after the reply this retry replaces. Nothing was changed. "
+    if len(kept) > _NAMED_CALLS:
+        shown = f"{', '.join(kept[:_NAMED_CALLS])} and {len(kept) - _NAMED_CALLS} more"
+        advice = (
+            "Start the work under a new run id, or retry a later turn. A retry with all of them "
+            f"in only= pays every model turn and runs every tool again: {shown}."
+        )
+    else:
+        words = ("keel", "runs", "retry", run, name, "--by", who, "--only", *only)
+        advice = (
+            "Start the work under a new run id, or name them all. Every model turn is then paid "
+            f"again, and every tool runs again:\n  {' '.join(map(shlex.quote, words))}"
+        )
+    refused = RetryRefused(head + advice)
+    refused.only = only
+    raise refused
+
+
+def _charged_at(conn: Conn, run: str, name: str) -> str | None:
+    """When the settled charge under step ``name``'s own key was made, or None."""
+
+    row = conn.execute(
+        "SELECT at FROM spend WHERE run_id = ? AND step_key = ? AND status = 'settled'",
+        (run, f"{run}:{name}"),
+    ).fetchone()
+    return None if row is None else str(row["at"])
 
 
 def _step_seen(conn: Conn, run: str, name: str) -> bool:
@@ -758,9 +782,7 @@ def _step_seen(conn: Conn, run: str, name: str) -> bool:
         return True
     if step_rows(conn, run, name):
         return True
-    # A charge with no reply: what a retry on Keel 0.4.0 left of a wrapped loop's turn.
-    paid = "SELECT 1 FROM spend WHERE run_id = ? AND step_key = ? AND status = 'settled'"
-    if conn.execute(paid, (run, exact)).fetchone() is not None:
+    if _charged_at(conn, run, name) is not None:
         return True
     waits = conn.execute(
         f"SELECT result FROM idempotency WHERE {KEY_STARTS}", prefix_range(f"{run}:wait:")
@@ -788,7 +810,11 @@ def append_action(
     *,
     conn: Conn | None = None,
     was: dict[str, Any] | None = None,
+    only: list[str] | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> None:
+    """Append the ``operator_action`` event; ``extra`` keys follow the ones each action has."""
+
     now = db.clock()
     body: dict[str, Any] = {
         "action": action,
@@ -800,6 +826,10 @@ def append_action(
     if was is not None:
         # A retry keeps why the run had stopped: the rows that said so are dropped with it.
         body["was"] = was
+    if only is not None:
+        # The steps it names besides ``step``: they run again, and their results are dropped.
+        body["only"] = only
+    body.update(extra or {})
     EventLog(db).append(
         Event(
             event_id=f"{run}:operator:{action}:{now.isoformat()}:{uuid.uuid4().hex[:8]}",

@@ -27,7 +27,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
-import json
 import logging
 import math
 import os
@@ -72,20 +71,21 @@ from keel.runtime.control import (
     refuse_new_dots,
     refuse_other_schema,
 )
-from keel.runtime.credentials import known_secrets
 from keel.runtime.held import held_step, moment
 from keel.runtime.keys import check_run_id
 from keel.runtime.loop_limits import NO_LIMITS, check_turn, loop_limits
 from keel.runtime.permissions import resolve_tenant_cap
-from keel.runtime.tool_run import RunScope, ToolRunScope, stopping
+from keel.runtime.tool_run import RunScope, ToolRunScope, old_stop, stopping
 from keel.spend.caps import (
     billed_past_cap,
     bind_tenant_cap,
     naming_caps,
     no_window,
+    refused_for,
     reset_tenant_cap,
 )
 from keel.spend.guard import (
+    LooseCall,
     SpendGuard,
     account_cap_for,
     estimate_input_tokens,
@@ -95,6 +95,7 @@ from keel.spend.ledger import (
     HoldLost,
     LateBill,
     ModelCall,
+    OldStop,
     SpendLedger,
     StepHeld,
     bill_late,
@@ -115,6 +116,7 @@ from keel.wrappers.store_layers import (
     StoredForAnotherRequest,
     TraceLayer,
     TurnHold,
+    _run_secrets,
     checkpoint,
     checkpoint_key,
     checkpoint_owner,
@@ -301,8 +303,19 @@ class CapLayer:
         return self.completions if self.completions is not None else self.store
 
     async def __call__(self, request: CompletionRequest, nxt: Next) -> Completion:
-        with naming_caps(self.cap_names, outer_wins=True):
-            return await self._charge(request, nxt)
+        try:
+            with naming_caps(self.cap_names, outer_wins=True):
+                return await self._charge(request, nxt)
+        except (BudgetExceeded, LeaseHeld) as refused:
+            if self.policy is not None and self.policy.ledger and refused._keel_refused is not None:
+                # The spend is in a second database, and the call was still this run's.
+                given = self.store
+                store = given.path if isinstance(given, SpendLedger) else given
+                schema = given.schema if isinstance(given, SpendLedger) else self.schema
+                refused_for(refused, store, schema, self.run_id or "")
+                if isinstance(refused, BudgetExceeded):
+                    refused._keel_apart = True
+            raise
 
     async def _charge(self, request: CompletionRequest, nxt: Next) -> Completion:
         if (
@@ -377,7 +390,9 @@ class CapLayer:
             return None
         if not isinstance(store, (str, os.PathLike, Store)):
             return None
-        return functools.partial(_note_failed_try, store, step_key, self.run_id or "")
+        return functools.partial(
+            _note_failed_try, store, step_key, self.run_id or "", schema=self.schema
+        )
 
     def _bill_stored(self, opened: _Opened, hold: _Hold, stored: Completion) -> None:
         """Bill the stored call once, as a replay of it does; a row lost meanwhile is left."""
@@ -408,13 +423,9 @@ class CapLayer:
         store = self._completions()
         if not hold.step_key or not isinstance(store, (str, os.PathLike, Store)) or store == "":
             return False
-        db = store if isinstance(store, Store) else open_store(store, schema=self.schema)
-        try:
+        with _opened_store(store, self.schema) as db:
             if checkpoint_owner(db, hold.step_key) != hold.token:
                 return False
-        finally:
-            if db is not store:
-                db.close()
         return opened.ledger.row_state(hold.row_id)[0] == "settled"
 
     def _lost_during_call(
@@ -440,7 +451,8 @@ class CapLayer:
         """Reserve the estimate, or return the stored completion of an already charged step."""
 
         ledger, run_id = opened.ledger, opened.run_id
-        provider, model_name = _names(opened.model, request)
+        provider = opened.model.provider
+        model_name = call_model(request, opened.model.model_name)
         if self.policy is not None:
             self.policy.require_model(provider=provider, model=model_name)
         estimate_in = estimate_input_tokens(request)
@@ -463,6 +475,7 @@ class CapLayer:
             ),
             "provider_cap": provider_cap,
             "guard": done_guard(run_id),
+            "old_stop": old_stop(str(ledger.path), run_id),
         }
         step_key = checkpoint_key(run_id, request)
         self._require_price(opened, model_name, step_key, getattr(request, "premium", ""))
@@ -474,17 +487,19 @@ class CapLayer:
                 run_id,
                 step_key,
                 self.limits,
-                lambda: _stored_completion(stored, step_key or "") is not None,
+                lambda: _stored_completion(stored, step_key or "", schema=self.schema) is not None,
             )
         token = None
         alive = None
         if step_key is None:
             self._record_cap(run_id, charge["spend_cap"])
-            alive = _LooseCall()
+            alive = LooseCall()
             row_id = ledger.reserve_within(**charge, keep_alive=alive)
         else:
             if ledger.step_charged(run_id, step_key):
-                return _already_charged(self._completions(), run_id, step_key, request)
+                return _already_charged(
+                    self._completions(), run_id, step_key, request, schema=self.schema
+                )
             self._record_cap(run_id, charge["spend_cap"])
             token = uuid.uuid4().hex
             try:
@@ -499,7 +514,9 @@ class CapLayer:
                 # A settled step (late bills included) is charged; a live hold that raced in
                 # after the lookup is not, and the caller retries after its lease.
                 if ledger.step_charged(run_id, step_key):
-                    return _already_charged(self._completions(), run_id, step_key, request)
+                    return _already_charged(
+                        self._completions(), run_id, step_key, request, schema=self.schema
+                    )
                 raise _live_hold(ledger, run_id, step_key, self.lease_seconds) from None
         return _Hold(
             row_id,
@@ -529,7 +546,7 @@ class CapLayer:
             opened.model.require_price(model_name, premium)
         except UnknownPrice:
             if step_key is not None and (
-                _stored_completion(self._completions(), step_key) is not None
+                _stored_completion(self._completions(), step_key, schema=self.schema) is not None
                 or opened.ledger.step_charged(opened.run_id, step_key)
             ):
                 return
@@ -590,7 +607,7 @@ class CapLayer:
         # settles at that call's usage, and this call is billed on a row of its own.
         stored = None
         if superseded.get() and hold.step_key:
-            stored = _stored_checkpoint(self._completions(), hold.step_key)
+            stored = _stored_checkpoint(self._completions(), hold.step_key, schema=self.schema)
         try:
             _settle(
                 opened.ledger,
@@ -684,6 +701,7 @@ class _Charge(TypedDict):
     cost_usd: float
     provider_cap: float | None
     guard: WriteGuard | None
+    old_stop: OldStop | None
 
 
 @dataclass(frozen=True)
@@ -708,10 +726,6 @@ class _Hold:
         return _usage(
             completion, self.model_name, self.estimate_in, self.estimate_out, self.estimate_usd
         )
-
-
-class _LooseCall:
-    """The token a loose call holds for as long as it runs (``SpendLedger.keep_loose``)."""
 
 
 @contextmanager
@@ -750,7 +764,6 @@ class RetryLayer:
         # Lazy so workflow replay, which loads ``keel``, never imports the HTTP stack.
         from keel.llm.retry import charge_known, classify_failure
 
-        last: BaseException | None = None
         pid = os.getpid()
         attempts = call_attempts.get() or self.policy.max_attempts
         # The waits between tries stop at ``total_seconds``: past it the last error is raised.
@@ -769,7 +782,6 @@ class RetryLayer:
                     # A child os.fork made during the call: the call is the parent's to bill
                     # and retry, and the child gets its own error as it raised it.
                     raise
-                last = exc
                 noter = _failed_try.get()
                 if noter is not None:
                     noter(exc)
@@ -805,8 +817,6 @@ class RetryLayer:
                     self._clock.sleep(wait)
                 elif wait > 0:
                     await asyncio.sleep(wait)
-        if last is not None:
-            raise last
         raise WrapError("retry ended without a result or an error.")
 
 
@@ -1086,41 +1096,31 @@ def _wrap_model(
         )
     check_lease(lease_seconds)
     if middleware is None:
-        if spend_cap is REQUIRED:
+        layers: list[Middleware] = [retry()]
+        if spend_cap is not None or store is not None:
+            layers.extend([checkpoint(), trace()])
+    else:
+        layers = list(middleware)
+    has_cap = any(isinstance(layer, CapLayer) for layer in layers)
+    if spend_cap is None:
+        if has_cap:
+            raise WrapError(
+                "spend_cap=None turns the cap off, but the middleware list includes cap. "
+                "Remove middleware.cap(), or pass a number of dollars."
+            )
+        _log_cap_off()
+    elif spend_cap is REQUIRED:
+        if not has_cap:
             raise WrapError(
                 "a spend cap is required. Pass spend_cap= as a number of dollars, "
                 "include middleware.cap() in the list, or pass spend_cap=None to omit the cap. "
                 "spend_cap=None logs that the cap is off. keel.wrap cannot omit it."
             )
-        if spend_cap is None:
-            _log_cap_off()
-            layers: list[Middleware] = [retry()]
-            if store is not None:
-                layers.extend([checkpoint(), trace()])
-        else:
-            layers = [CapLayer(_check_spend_cap(spend_cap)), retry(), checkpoint(), trace()]
     else:
-        layers = list(middleware)
-        has_cap = any(isinstance(layer, CapLayer) for layer in layers)
-        if spend_cap is None:
-            if has_cap:
-                raise WrapError(
-                    "spend_cap=None turns the cap off, but the middleware list includes cap. "
-                    "Remove middleware.cap(), or pass a number of dollars."
-                )
-            _log_cap_off()
-        elif spend_cap is REQUIRED:
-            if not has_cap:
-                raise WrapError(
-                    "a spend cap is required. Pass spend_cap= as a number of dollars, "
-                    "include middleware.cap() in the list, or pass spend_cap=None to omit the cap. "
-                    "spend_cap=None logs that the cap is off. keel.wrap cannot omit it."
-                )
-        else:
-            amount = _check_spend_cap(spend_cap)
-            spend_cap = amount
-            if not has_cap:
-                layers.insert(0, CapLayer(amount))
+        amount = _check_spend_cap(spend_cap)
+        spend_cap = amount
+        if not has_cap:
+            layers.insert(0, CapLayer(amount))
     numeric_cap = None if spend_cap is None or spend_cap is REQUIRED else spend_cap
     for layer in layers:
         bind = getattr(layer, "bind", None)
@@ -1473,12 +1473,6 @@ def _bind_layer(layer: Middleware, nxt: Next) -> Next:
     return call
 
 
-def _names(model: _Adapted, request: CompletionRequest) -> tuple[str, str]:
-    provider = model.provider
-    fallback = model.model_name
-    return provider, call_model(request, fallback)
-
-
 def _text_attr(model: object, name: str) -> str | None:
     value = getattr(model, name, None)
     if isinstance(value, str) and value.strip():
@@ -1639,7 +1633,8 @@ def _live_hold(ledger: SpendLedger, run_id: str, step_key: str, lease_seconds: f
         expires = None if held is None else moment(held.lease_expires_at)
     except Exception:
         expires = None
-    return held_step(step_key, expires, lease_seconds)
+    error = held_step(step_key, expires, lease_seconds)
+    return refused_for(error, ledger.path, ledger.schema, run_id)
 
 
 def _already_charged(
@@ -1647,11 +1642,13 @@ def _already_charged(
     run_id: str,
     step_key: str,
     request: CompletionRequest,
+    *,
+    schema: str | None,
 ) -> Completion:
     """Return the stored completion, or raise: a new call on a billed step has nowhere honest
     to be charged, and a completion stored for another request raises ``StepMismatch``."""
 
-    found = _stored_checkpoint(store, step_key)
+    found = _stored_checkpoint(store, step_key, schema=schema)
     if found is not None:
         saved, stored_hash = found
         if not same_request(stored_hash, request):
@@ -1664,14 +1661,30 @@ def _already_charged(
 
 
 def _stored_completion(
-    store: str | os.PathLike[str] | Store | SpendLedger | None, key: str
+    store: str | os.PathLike[str] | Store | SpendLedger | None, key: str, *, schema: str | None
 ) -> Completion | None:
-    found = _stored_checkpoint(store, key)
+    found = _stored_checkpoint(store, key, schema=schema)
     return None if found is None else found[0]
 
 
+@contextmanager
+def _opened_store(store: str | os.PathLike[str] | Store, schema: str | None) -> Iterator[Store]:
+    """``store`` itself, or the one at its path in ``schema``, which is closed at the end.
+
+    ``schema`` is the wrapper's: without it the default schema is read, and is created."""
+
+    if isinstance(store, Store):
+        yield store
+        return
+    db = open_store(store, schema=schema)
+    try:
+        yield db
+    finally:
+        db.close()
+
+
 def _stored_checkpoint(
-    store: str | os.PathLike[str] | Store | SpendLedger | None, key: str
+    store: str | os.PathLike[str] | Store | SpendLedger | None, key: str, *, schema: str | None
 ) -> tuple[Completion, str | None] | None:
     """The completion stored under ``key`` and the hash of the request it answered."""
 
@@ -1681,43 +1694,27 @@ def _stored_checkpoint(
         or store == ""
     ):
         return None
-    db = store if isinstance(store, Store) else open_store(store)
-    try:
+    with _opened_store(store, schema) as db:
         return read_checkpoint(db, key)
-    finally:
-        if db is not store:
-            db.close()
 
 
 def _note_failed_try(
-    store: str | os.PathLike[str] | Store, key: str, run_id: str, exc: BaseException
+    store: str | os.PathLike[str] | Store,
+    key: str,
+    run_id: str,
+    exc: BaseException,
+    *,
+    schema: str | None,
 ) -> None:
     """Keep a failed try of a model turn for its report, scrubbed with the secrets of the
     run's tenant. A store that cannot take it now is left as it is: the call's own error is
     what the caller must see."""
 
     try:
-        db = store if isinstance(store, Store) else open_store(store)
-        try:
-            tenant = _run_tenant(db, run_id)
-            note_failed_try(db, key, exc, known_secrets(tenant) if tenant else [])
-        finally:
-            if db is not store:
-                db.close()
+        with _opened_store(store, schema) as db:
+            note_failed_try(db, key, exc, _run_secrets(db, run_id))
     except Exception:
         return
-
-
-def _run_tenant(db: Store, run_id: str) -> str:
-    """The tenant ``run_id``'s task row names, or ``""``."""
-
-    row = db.fetchone("SELECT result FROM idempotency WHERE key = ?", (f"{run_id}:task",))
-    try:
-        body = json.loads(row["result"]) if row is not None and row["result"] else {}
-    except ValueError:
-        return ""
-    tenant = body.get("tenant") if isinstance(body, dict) else None
-    return tenant if isinstance(tenant, str) else ""
 
 
 def _release_if_reserved(ledger: SpendLedger, row_id: int, token: str | None) -> None:
@@ -1879,6 +1876,7 @@ def _reserve_or_reclaim(
     cost_usd: float,
     provider_cap: float | None,
     guard: WriteGuard | None,
+    old_stop: OldStop | None,
 ) -> int:
     """Reclaim a crashed hold once its lease expires (a live one raises), or insert one.
 
@@ -1896,6 +1894,7 @@ def _reserve_or_reclaim(
             spend_cap=spend_cap,
             run_id=run_id,
             call=ModelCall(provider, model, input_tokens, output_tokens, cost_usd, provider_cap),
+            old_stop=old_stop,
         ):
             return row_id
         raise _live_hold(ledger, run_id, step_key, lease_seconds)
@@ -1914,6 +1913,7 @@ def _reserve_or_reclaim(
         lease_seconds=lease_seconds,
         refuse_settled=True,
         guard=guard,
+        old_stop=old_stop,
     )
 
 

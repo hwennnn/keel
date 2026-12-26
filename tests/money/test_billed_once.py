@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import re
 import socket
 import sqlite3
 import threading
@@ -39,7 +40,7 @@ from tests.race import (
     raise_at,
     until,
 )
-from tests.support import empty_store, expire_spend, reserve_hold, store_case
+from tests.support import empty_store, expire_spend, reserve_hold, store_case, without_hash
 
 from keel import (
     App,
@@ -79,12 +80,11 @@ from keel.policy import Policy
 from keel.runtime import model_step, steps, tool_hold
 from keel.runtime.control import record_cap
 from keel.runtime.drain import Drained, clear_drain, grace_expired, request_drain
-from keel.runtime.model_step import RunCrash, _crash_at, current_model
+from keel.runtime.model_step import RunCrash, _crash_at
+from keel.runtime.queue import job_view
 from keel.runtime.run import RunConfig, Task
 from keel.runtime.tasks import Call
-from keel.runtime.tool_hold import settled
 from keel.serve.app import Service
-from keel.serve.queue import job_view
 from keel.spend import ledger as ledger_mod
 from keel.spend.caps import window_since
 from keel.spend.guard import SpendGuard
@@ -428,6 +428,30 @@ def test_a_run_keeps_a_billed_failure_past_its_cap_and_stops_at_the_cap(
     assert client.calls == 1
     status = run_status(store, run_id)
     assert (status.settled_usd, status.reserved_usd) == (pytest.approx(0.80), 0)
+
+
+def test_a_stored_refusal_for_a_billed_failure_is_raised_again_in_a_step(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "billed-again")
+    said = "the provider billed $9.00 for a failed call"
+    calls: list[int] = []
+
+    def refused() -> None:
+        calls.append(1)
+        raise BudgetExceeded(said, provider_error=TimeoutError("status 500"))
+
+    def start() -> None:
+        # Made anew, as in another process: the call has the same place in the run.
+        call = durable_tool(refused, name="read", store=store, run_id=f"{run_id}-tool")
+        step = Step("read", tool="read", system="crm")
+        _run(store, run_id, str, step, tools=(Tool("read", call),), tool_allow={"crm"})
+
+    for _start in range(2):
+        with pytest.raises(BudgetExceeded, match=re.escape(said)):
+            start()
+        assert run_status(store, run_id).failed
+    assert calls == [1]
 
 
 def test_a_billed_failure_past_the_cap_keeps_the_provider_error_on_the_try_masked(
@@ -978,7 +1002,8 @@ def _outlive_the_grace() -> None:
 
 
 def _grace_rows(store: str, run_id: str) -> list[tuple]:
-    return _rows(store, run_id, "step_key", "status", "cost_usd", "late_billed")
+    rows = _rows(store, run_id, "step_key", "status", "cost_usd", "late_billed")
+    return [(without_hash(key), *rest) for key, *rest in rows]
 
 
 def _grace_app(store: str, reply: Callable[[Any], str]) -> App:
@@ -1012,25 +1037,18 @@ def _past_grace_attempt(
 
     if surface == "model step":
         return lambda: ended(_grace_app(store, lambda step: answer()).run(run_id))
-    if surface == "metered call":
-        config = RunConfig(
-            task=Task("grace", "note", (Step("one"),), spend_cap=1.0),
-            tools=(),
-            store=store,
-            reply=lambda step: current_model().complete(step.goal),
-            call_cost=COST,
-            lease_seconds=30,
-            llm=SimpleNamespace(complete=answer),
-        )
-        return lambda: ended(config.run(run_id))
 
     class Slow(FakeLLM):
         async def complete(self, request: CompletionRequest):
             await asyncio.to_thread(answer, str(request.step))
             return await super().complete(request)
 
+    model = Slow([ScriptedTurn(content=text)], call_cost=COST)
+    if surface == "live call":
+        reply = partial(live_complete, "note", client=model)
+        return lambda: ended(_grace_app(store, lambda step: reply()).run(run_id))
+
     def turn() -> tuple[str, dict | None]:
-        model = Slow([ScriptedTurn(content=text)], call_cost=COST)
         with wrap(model, spend_cap=1.0, store=store, run_id=run_id) as wrapped:
             request = CompletionRequest(messages=[Message(role="user", content="hi")], step="0")
             return "done", {"text": asyncio.run(wrapped.complete(request)).content}
@@ -1043,7 +1061,7 @@ def _past_grace_attempt(
     ("surface", "step", "first_ends"),
     [
         pytest.param("model step", "one", "interrupted", id="model-step"),
-        pytest.param("metered call", "one:call:1", "interrupted", id="metered-call"),
+        pytest.param("live call", "one:live:1", "interrupted", id="live-call"),
         pytest.param("wrapped turn", "0", "done", id="wrapped-turn"),
     ],
 )
@@ -1060,6 +1078,9 @@ def test_a_model_call_that_returns_past_the_grace_is_billed_and_replays_whole(
         assert first_text == {"text": text}
     assert grace_expired()
     billed = [(f"{run_id}:{step}", "settled", COST, False)]
+    if surface == "live call":
+        # The step's own hold: its live call settled the usage.
+        billed.insert(0, (f"{run_id}:one", "released", 0.0, False))
     assert _grace_rows(store, run_id) == billed
     clear_drain()
     # The next worker replays the reply the row holds: no lease to wait out, no second call.
@@ -1770,18 +1791,18 @@ def test_a_settled_step_is_charged_and_a_late_bill_is_too(tmp_path: Path) -> Non
         row.update(input_tokens=1, output_tokens=1, owner_token=key.removeprefix("job:"))
         return ledger.reserve_within(account_cap=10, spend_cap=10, **row, lease_seconds=30)
 
-    def charged(key: str) -> tuple[bool, bool]:
-        return ledger.step_charged("job", key), settled(ledger, "job", key)
+    def charged(key: str) -> bool:
+        return ledger.step_charged("job", key)
 
     with SpendLedger(tmp_path / "charged.sqlite") as ledger:
         reserve("job:open", 0.1)
-        assert charged("job:open") == (False, False)
+        assert charged("job:open") is False
         plain = reserve("job:plain", 0.1)
         ledger.settle(plain, input_tokens=1, output_tokens=1, cost_usd=0.1, owner_token="plain")
-        assert charged("job:plain") == (True, True)
+        assert charged("job:plain") is True
         late = reserve("job:late", 0.2)
         assert ledger.settle_late(late, owner_token="late", cost_usd=0.2)
-        assert charged("job:late") == (True, True)
+        assert charged("job:late") is True
         held = reserve_hold(
             ledger,
             run_id="job",
@@ -1791,7 +1812,7 @@ def test_a_settled_step_is_charged_and_a_late_bill_is_too(tmp_path: Path) -> Non
             lease_seconds=30,
         )
         ledger.settle(held, input_tokens=0, output_tokens=0, cost_usd=0.0, owner_token="hold")
-        assert charged("job:hold") == (False, False)
+        assert charged("job:hold") is False
         parked = ledger._conn.execute(
             "SELECT provider, status FROM spend WHERE step_key = ?", ("job:hold",)
         ).fetchone()
@@ -1805,14 +1826,13 @@ _TOOLS = (Tool("open", lambda: {"ticket": "T-1"}),)
 _HIRE = "Onboard the new hire"
 
 
-def _onboard_config(store: str, reply: Callable[[StepInput], str], llm: Any) -> RunConfig:
+def _onboard_config(store: str, reply: Callable[[StepInput], str]) -> RunConfig:
     return RunConfig(
         task=Task("onboard", _HIRE, (_OPEN, Step("draft")), spend_cap=1.0),
         tools=_TOOLS,
         store=store,
         reply=reply,
         call_cost=0.01,
-        llm=llm,
         tool_allow=frozenset({"tickets"}),
     )
 
@@ -1848,18 +1868,28 @@ class _Calls:
         self.seen.append((began, self.done))
         return f"part {len(self.seen)}"
 
-    def finish_before(self, monkeypatch: pytest.MonkeyPatch, tail: str) -> None:
-        """Finish the run once, just before the reservation whose step key ends with ``tail``."""
+    def finish_before(self, monkeypatch: pytest.MonkeyPatch, part: str) -> None:
+        """Finish the run once, just before the reservation whose step key has ``part``."""
         real = SpendLedger.reserve_within
         fired: list[bool] = []
 
         def reserve(ledger: SpendLedger, **kwargs: Any) -> int:
-            if not fired and str(kwargs.get("step_key") or "").endswith(tail):
+            if not fired and part in str(kwargs.get("step_key") or ""):
                 fired.append(True)
                 self.finish()
             return real(ledger, **kwargs)
 
         monkeypatch.setattr(SpendLedger, "reserve_within", reserve)
+
+    def client(self, overtake: str = "before_first") -> Any:
+        """A client whose every call is one of ``call``, for a cent."""
+
+        class Client(FakeLLM):
+            async def complete(self, request: CompletionRequest) -> Completion:
+                return Completion(content=calls.call(overtake), priced_usd=0.01)
+
+        calls = self
+        return Client([], call_cost=0.01)
 
     def assert_stopped(self, expected: int) -> None:
         assert len(self.seen) == expected
@@ -1872,38 +1902,20 @@ class _Calls:
 
 # Where B finishes the run: before A's first call reserves, or while that call is in flight.
 @pytest.mark.parametrize(("overtake", "calls"), [("before_first", 0), ("during_first", 1)])
-@pytest.mark.parametrize("surface", ["metered", "live_complete"])
 def test_a_stale_model_step_sends_no_call_after_the_run_is_done(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    backend: str,
-    overtake: str,
-    calls: int,
-    surface: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, overtake: str, calls: int
 ) -> None:
-    store, run_id = store_case(tmp_path, backend, f"stale-{surface}-{overtake}")
+    store, run_id = store_case(tmp_path, backend, f"stale-{overtake}")
     seen = _Calls(store, run_id)
-
-    class Client:
-        model = "fake"
-
-        async def complete(self, request: CompletionRequest) -> Completion:
-            return Completion(content=seen.call(overtake), priced_usd=0.01)
-
-        def price(self) -> float:
-            return 0.01
+    client = seen.client(overtake)
 
     def draft(step: StepInput) -> str:
-        if surface == "metered":
-            return " ".join(current_model().complete(step.goal) for _ in range(5))
-        return " ".join(live_complete(step.goal, client=Client()) for _ in range(5))
+        return " ".join(live_complete(step.goal, client=client) for _ in range(5))
 
     if overtake == "before_first":
-        tail = ":draft:call:1" if surface == "metered" else ":draft:live:1"
-        seen.finish_before(monkeypatch, tail)
-    llm = SimpleNamespace(complete=lambda prompt: seen.call(overtake))
+        seen.finish_before(monkeypatch, ":draft:live:")
     with pytest.raises(Fenced):
-        _onboard_config(store, draft, llm if surface == "metered" else None).run(run_id)
+        _onboard_config(store, draft).run(run_id)
     seen.assert_stopped(calls)
 
 
@@ -1963,7 +1975,7 @@ def pool() -> Iterator[ThreadPoolExecutor]:
         yield executor
 
 
-# Where the step calls ``current_model().complete``: a thread it starts, a pool made before the
+# Where the step calls ``live_complete``: a thread it starts, a pool made before the
 # run, or a task on an event loop it runs.
 @pytest.mark.parametrize("where", ["thread", "pool", "task"])
 @pytest.mark.parametrize("stale", [False, True], ids=["live", "stale"])
@@ -1993,13 +2005,14 @@ def test_a_model_call_off_the_step_thread_is_settled_or_refused_when_stale(
         return str(Worker(fn).result())
 
     def draft(step: StepInput) -> str:
-        client = current_model()
-        return " ".join(off_the_step(lambda: client.complete(step.goal)) for _ in range(3))
+        call = partial(live_complete, step.goal, client=client)
+        return " ".join(off_the_step(call) for _ in range(3))
 
-    config = _onboard_config(store, draft, SimpleNamespace(complete=lambda prompt, /: seen.call()))
+    client = seen.client()
+    config = _onboard_config(store, draft)
     if stale:
         # A stale call is refused before it is sent.
-        seen.finish_before(monkeypatch, ":draft:call:1")
+        seen.finish_before(monkeypatch, ":draft:live:")
         with pytest.raises(Fenced):
             config.run(run_id)
         seen.assert_stopped(0)
@@ -2009,8 +2022,8 @@ def test_a_model_call_off_the_step_thread_is_settled_or_refused_when_stale(
     assert result.outputs["draft"] == {"text": "part 1 part 2 part 3"}
     assert len(seen.seen) == 3
     rows = _rows(store, run_id, "step_key", "status")
-    settled_keys = sorted(key for key, status in rows if status == "settled")
-    assert settled_keys == [f"{run_id}:draft:call:{n}" for n in (1, 2, 3)]
+    settled_keys = sorted(without_hash(key) for key, status in rows if status == "settled")
+    assert settled_keys == [f"{run_id}:draft:live:{n}" for n in (1, 2, 3)]
 
 
 # What the HTTP stack says about whether a request was sent.
@@ -3138,7 +3151,7 @@ def test_keel_serve_puts_back_a_queued_turn_another_worker_holds(
 
     holder = Worker(_turn, "messages", client, store, run_id)
     pause.wait()
-    # A worker that meets LeaseHeld skips the run for --lease-seconds, then tries it again.
+    # A worker that finds a step of the run held calls no task, and looks at the job again.
     service = Service(
         store, queue=True, workers=1, schema=schema, tasks={"turn": turn}, lease_seconds=2
     )
@@ -3148,9 +3161,14 @@ def test_keel_serve_puts_back_a_queued_turn_another_worker_holds(
             _post(f"http://127.0.0.1:{port}", {"task": "turn", "run_id": run_id, "input": {}})[0]
             == 202
         )
-        # Started, refused with LeaseHeld and kept, and started again.
-        assert _until_served(lambda: tried.count("LeaseHeld") >= 2, 10), tried
-        assert set(tried) == {"LeaseHeld"}
+        looked: set[float] = set()
+
+        def looked_twice() -> bool:
+            looked.update(service._not_before.values())
+            return len(looked) >= 2
+
+        assert _until_served(looked_twice, 10), looked
+        assert tried == []
         assert job_view(store, run_id, schema=schema) is not None
         pause.release()
         holder.join()
@@ -3159,7 +3177,7 @@ def test_keel_serve_puts_back_a_queued_turn_another_worker_holds(
         pause.release()
         service.stop()
     assert holder.raised is None
-    assert tried[-1] == "done" and set(tried[:-1]) == {"LeaseHeld"}
+    assert tried == ["done"]
     assert calls == [1]
     assert not _failed_mark(store, run_id, schema)
 
@@ -3313,8 +3331,10 @@ def test_a_turn_taken_over_mid_call_whose_stored_reply_cannot_be_read_raises(
     store, run_id = store_case(tmp_path, backend, f"unread-{kind}")
     real = middleware._stored_checkpoint
 
-    def stored_checkpoint(where: Any, key: str) -> Any:
-        return real(where, key) if threading.current_thread() is threading.main_thread() else None
+    def stored_checkpoint(where: Any, key: str, **more: Any) -> Any:
+        if threading.current_thread() is not threading.main_thread():
+            return None
+        return real(where, key, **more)
 
     monkeypatch.setattr(middleware, "_stored_checkpoint", stored_checkpoint)
     second, calls, _client_used = _taken_over_mid_call(

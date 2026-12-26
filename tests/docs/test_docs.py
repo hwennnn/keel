@@ -21,7 +21,6 @@ from scripts.gen_api_mdx import (
     API_DIR,
     EXTRA,
     GROUPS,
-    INTERNAL,
     MODULES,
     OUTPUT,
     TYPE_NAMES,
@@ -49,7 +48,8 @@ from scripts.gen_snippet_outputs import (
 from scripts.gen_spend_svg import OUTPUT as SPEND_SVG
 from scripts.gen_spend_svg import ledger
 from scripts.gen_spend_svg import render as render_spend_svg
-from tests.support import in_shard, request_of
+from tests import shards
+from tests.support import request_of
 
 import keel
 from examples import note_agent
@@ -209,7 +209,6 @@ def test_the_page_documents_each_name_once() -> None:
         ("keel.ops.prune.parse_duration", False),
         ("keel.ops.approval.Decision", False),
         ("keel.ops.actions.consume_retry", True),
-        ("keel.ops.actions.record_action", True),
         ("keel.ops.approval.is_decision", True),
         ("keel.wrappers.middleware.wrap_step", True),
     ],
@@ -235,7 +234,6 @@ def test_a_new_function_in_a_listed_module_is_not_public(monkeypatch) -> None:
     monkeypatch.setattr(actions, "brand_new", brand_new, raising=False)
     assert "ops.actions.brand_new" not in public_names()
     assert "ops.actions" in MODULES
-    assert all(entry.rsplit(".", 1)[1] != "wrap_step" for entry in INTERNAL)
 
 
 def test_the_type_names_come_from_one_public_module() -> None:
@@ -314,8 +312,6 @@ def test_every_job_has_a_time_limit_and_runs_on_linux() -> None:
             assert re.search(r"^    timeout-minutes: \d+$", block, re.MULTILINE), name
             runs_on = re.findall(r"^    runs-on: (.+)$", block, re.MULTILINE)
             assert runs_on == ["ubuntu-latest"], name
-            if (workflow, name) not in ((_CI, "test"), (_CI, "postgres")):
-                assert "matrix:" not in block, f"{name}: only the two suite jobs have a matrix"
 
 
 def _shards(job: str) -> list[str]:
@@ -324,25 +320,23 @@ def _shards(job: str) -> list[str]:
     return json.loads(listed.group(1))
 
 
-def test_main_runs_every_claimed_python_and_a_pull_request_the_newest_and_postgres() -> None:
-    test, postgres = _jobs(_CI)["test"], _jobs(_CI)["postgres"]
+def test_main_runs_every_claimed_python_and_a_pull_request_the_newest_and_the_oldest() -> None:
+    jobs = _jobs(_CI)
+    test, postgres = jobs["test"], jobs["postgres"]
     project = tomllib.loads(_read("pyproject.toml"))["project"]
     prefix = "Programming Language :: Python :: 3."
     claimed = [
         "3." + c.removeprefix(prefix) for c in project["classifiers"] if c.startswith(prefix)
     ]
     assert claimed == ["3.11", "3.12", "3.13", "3.14"]
-    listed = re.search(
-        r"^        python: \$\{\{ fromJSON\(github.event_name == 'pull_request' && "
-        r"'(\[.*?\])' \|\| '(\[.*?\])'\) \}\}$",
-        test,
-        re.MULTILINE,
-    )
+    listed = re.search(r"^        python: (\[.*\])$", test, re.MULTILINE)
     assert listed is not None
-    assert json.loads(listed.group(1)) == claimed[-1:]
-    assert sorted([*json.loads(listed.group(2)), "3.12"]) == claimed
+    assert sorted([*json.loads(listed.group(1)), "3.12"]) == claimed
+    assert "    if: github.event_name != 'pull_request'\n" in test
     assert "python-version: ${{ matrix.python }}" in test
-    assert 'python-version: "3.12"' in postgres and "image: postgres:16" in postgres
+    one = f"${{{{ github.event_name == 'pull_request' && '{claimed[-1]}' || '3.12' }}}}"
+    assert f"python-version: {one}\n" in postgres
+    assert "=trust postgres:16 " in postgres
     assert "KEEL_TEST_POSTGRES: postgresql://postgres@localhost:5432/postgres" in postgres
     for job in (test, postgres):
         # The suite step has no condition: every version and every shard runs it.
@@ -352,29 +346,91 @@ def test_main_runs_every_claimed_python_and_a_pull_request_the_newest_and_postgr
         assert "KEEL_TEST_SHARD: ${{ matrix.shard }}" in suite
         extras = '".[dev,serve,temporal,postgres,anthropic,openai,otel]"'
         assert f"uv pip install --system -e {extras}" in job
-        count = len(_shards(job))
-        assert _shards(job) == [f"{number}/{count}" for number in range(1, count + 1)]
-    assert "if: matrix.shard == '1/4'\n        run: pytest -m packaging" in postgres
-    assert "if: matrix.python == '3.14' && matrix.shard == '1/2'" in test
+    assert "run: pytest -m packaging" in jobs["once"]
+    assert 'python-version: "3.14"' in jobs["once"]
+    assert "python -X thread_inherit_context=1 -m pytest" in jobs["once"]
     # What only the oldest version shows is looked for before the merge, too.
-    oldest = _jobs(_CI)["oldest"]
+    oldest = jobs["oldest"]
     assert f'python-version: "{claimed[0]}"' in oldest
     assert "pytest --collect-only" in oldest and "tests/examples tests/docs" in oldest
 
 
-@pytest.mark.parametrize("count", [1, 2, 3, 4, 7])
-def test_the_shards_run_every_test_once_and_share_the_postgres_ones(count: int) -> None:
-    tests = [f"t.py::test_{n}[{store}]" for n in range(25) for store in ("sqlite", "postgres")]
-    shards = [in_shard(tests, f"{number}/{count}") for number in range(1, count + 1)]
-    assert sorted(place for shard in shards for place in shard) == list(range(len(tests)))
-    slow = [sum("postgres" in tests[place] for place in shard) for shard in shards]
-    assert max(slow) - min(slow) <= 1
+def test_every_shard_of_a_sharded_job_runs() -> None:
+    sharded = [
+        (workflow.stem, name, _shards(block))
+        for workflow in _WORKFLOWS
+        for name, block in _jobs(workflow).items()
+        if "matrix.shard" in block
+    ]
+    assert [name for _, name, _ in sharded] == ["postgres", "test", "pages"]
+    for _, name, listed in sharded:
+        assert listed == [f"{n}/{len(listed)}" for n in range(1, len(listed) + 1)], name
 
 
-@pytest.mark.parametrize("shard", ["0/4", "5/4"])
+def test_upgrade_yml_has_a_job_for_each_released_version() -> None:
+    """Here and not in tests/upgrade: pages.yml runs this for a change to upgrade.yml alone."""
+
+    known = _read(_ROOT / "tests" / "upgrade" / "test_store_upgrade.py")
+    (released,) = re.findall(r"^RELEASED = \((.+)\)$", known, re.MULTILINE)
+    (listed,) = re.findall(r"^ +version: \[(.+)\]$", _read(_UPGRADE), re.MULTILINE)
+    assert listed == released
+
+
+@pytest.mark.parametrize("name", ["test_late.py", "late_test.py"])
+def test_a_shard_opens_a_file_by_either_name_pytest_knows(tmp_path: Path, name: str) -> None:
+    (tmp_path / name).touch()
+    (tmp_path / "support.py").touch()
+    shards.test_files.cache_clear()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(shards, "_ROOT", tmp_path)
+        assert shards.test_files((".",)) == (name,)
+    shards.test_files.cache_clear()
+    assert shards.is_test_file(Path("tests/ops") / name)
+
+
+@pytest.mark.parametrize("count", [1, 2, 4, 14, 40])
+def test_the_shards_run_every_file_and_every_part_of_it_once(count: int) -> None:
+    files = shards.test_files()
+    assert len(files) > 50 and "tests/docs/test_docs.py" in files
+    cut: dict[str, list[tuple[int, int]]] = {}
+    for table in shards.plan((*files, "tests/test_new.py"), count):
+        for file, part in table.items():
+            cut.setdefault(file, []).append(part)
+    assert sorted(cut) == sorted((*files, "tests/test_new.py"))
+    for file, parts in cut.items():
+        assert sorted(parts) == [(n, len(parts)) for n in range(len(parts))], file
+
+
+def test_a_run_without_postgres_is_cut_by_the_times_of_one(monkeypatch) -> None:
+    """A test that skips there took hundreds of its seconds in the plan, and shard 4 the longest."""
+
+    file = "tests/store/test_cut_connection.py"  # every test in it needs Postgres
+    took = {}
+    for dsn in ("", "postgresql://x"):
+        monkeypatch.setenv("KEEL_TEST_POSTGRES", dsn)
+        shards.measured.cache_clear()
+        took[dsn] = shards.measured()["files"][file]
+    shards.measured.cache_clear()
+    assert took[""] < 1 < took["postgresql://x"]
+
+
+def test_a_cut_file_deals_each_test_to_one_part_and_the_slow_ones_apart(monkeypatch) -> None:
+    file = "tests/t.py"
+    tests = [f"{file}::test_{n}" for n in range(20)]
+    seconds = {"files": {file: 40.0}, "tests": {tests[3]: 15.0, tests[4]: 14.0}}
+    monkeypatch.setattr(shards, "measured", lambda: seconds)
+    dealt = shards.split(file, tests, 3)
+    assert len(dealt) == 20 and set(dealt) == {0, 1, 2}
+    assert dealt[3] != dealt[4]
+    order = shards.in_order(tests, 4)
+    assert sorted(order) == list(range(20))
+    assert (order[0], order[5]) == (3, 4)
+
+
+@pytest.mark.parametrize("shard", ["0/4", "5/4", "2", "a/b"])
 def test_a_shard_that_is_not_there_is_an_error_not_an_empty_run(shard: str) -> None:
     with pytest.raises(ValueError, match="KEEL_TEST_SHARD"):
-        in_shard(["a"], shard)
+        shards.own_files(shard)
 
 
 def test_a_pytest_that_a_test_starts_is_not_split() -> None:
@@ -390,6 +446,8 @@ def test_workflows_cancel_a_superseded_pull_request_run_only_and_tests_only_read
         assert "\n  push:\n    branches: [main]\n" in _head(workflow)
         for name, block in _jobs(workflow).items():
             draft = "if: github.event_name != 'pull_request' || !github.event.pull_request.draft"
+            if (workflow, name) == (_CI, "test"):
+                draft = "    if: github.event_name != 'pull_request'\n"
             if (workflow, name) == (_CI, "oldest"):
                 draft = draft.replace("!= 'pull_request' ||", "== 'pull_request' &&")
             assert draft in block or (workflow, name) == (_DOCS_CI, "deploy"), name
@@ -411,14 +469,13 @@ def test_a_pull_request_from_a_fork_gets_a_read_only_token_and_pinned_actions() 
     assert "if: github.event_name != 'pull_request' && " in _jobs(_DOCS_CI)["deploy"]
 
 
-def test_lint_runs_once_and_the_other_jobs_wait_for_it() -> None:
+def test_lint_runs_once_and_no_job_waits_for_another() -> None:
     jobs = _jobs(_CI)
-    assert list(jobs) == ["lint", "test", "oldest", "postgres", "adapters"]
+    assert list(jobs) == ["lint", "postgres", "test", "once", "oldest", "adapters"]
     for command in ("ruff check .", "ruff format --check .", "run: mypy\n"):
         assert command in jobs["lint"], command
         assert command not in jobs["test"] + jobs["postgres"] + jobs["oldest"], command
-    for name in ("test", "oldest", "postgres", "adapters"):
-        assert "    needs: lint\n" in jobs[name], name
+    assert not [name for name, job in jobs.items() if "needs:" in job]
 
 
 @pytest.mark.parametrize(
@@ -428,7 +485,7 @@ def test_lint_runs_once_and_the_other_jobs_wait_for_it() -> None:
             _UPGRADE,
             "upgrade",
             "3.12",
-            ["-m upgrade tests/upgrade", 'KEEL_TEST_UPGRADE: "1"'],
+            ['-m upgrade -k "${{ matrix.version }}" tests/upgrade', 'KEEL_TEST_UPGRADE: "1"'],
         ),
         (_LOWEST, "lowest", "3.11", ["--resolution lowest-direct", "tests/docs"]),
     ],
@@ -616,12 +673,6 @@ def test_every_test_a_site_page_cites_exists() -> None:
     assert missing == []
 
 
-# A block that is a region of a tested file names it in a comment just above the fence. It is
-# checked to equal that region instead of being run on its own, since an excerpt uses names
-# defined elsewhere in the file.
-_EXCERPT = r"<!-- excerpt: ([\w/.-]+\.py)#(\w+) -->\n```python\n"
-
-
 def _python_blocks() -> list[tuple[str, int, str]]:
     found = []
     for page in _FRONT_PAGES:
@@ -632,9 +683,7 @@ def _python_blocks() -> list[tuple[str, int, str]]:
             start = text.find(body, cursor)
             before = text[max(0, start - 400) : start]
             cursor = start + len(body)
-            if "This snippet is not run by the tests." in before or re.search(
-                _EXCERPT + "$", before
-            ):
+            if "This snippet is not run by the tests." in before:
                 continue
             found.append((page, index, body))
     return found
@@ -703,20 +752,6 @@ def test_the_generator_rewrites_only_an_output_that_says_something_else(
     assert "stuck: exit 124" in shown.err and "timed out after 120 seconds" in shown.err
     assert (tmp_path / "same.out").read_text(encoding="utf-8") == committed["same.out"]
     assert (tmp_path / "changed.out").read_text(encoding="utf-8") == printed["changed"]
-
-
-def test_an_excerpt_block_is_the_region_it_names() -> None:
-    for page in _FRONT_PAGES:
-        text = _read(page)
-        for match in re.finditer(_EXCERPT, text):
-            path, region = match.groups()
-            body = text[match.end() : text.index("```", match.end())]
-            source = _read(path)
-            start = source.index(f"# region {region}\n") + len(f"# region {region}\n")
-            # The formatter keeps two blank lines before "# endregion" in the file, and none at
-            # the end of a fenced block in Markdown.
-            shown = source[start : source.index("# endregion", start)].rstrip("\n") + "\n"
-            assert body == shown, (page, path, region)
 
 
 def test_there_are_snippets_and_every_committed_output_has_a_source() -> None:

@@ -126,12 +126,6 @@ The run reads `queued` until started again; `run()` then reruns `step` and every
 later step, tool bodies included, so give a tool step a `reconcile` when the external
 system cannot dedupe.
 
-In a wrapped loop (`wrap_openai`, `wrap_messages`, `wrap`), `step` and every model
-turn after it are sent again. They are new calls: what the earlier ones cost still counts
-toward every cap. Later `durable_tool` calls keep their stored results. If the new reply
-asks for one with other arguments, the run stops with `StepMismatch`, and a retry of that
-call makes it.
-
 `only` narrows that: `step` and the steps `only` names run again, every check
 after the earliest of them runs again, and the other steps keep their checkpoints.
 `only=()` reruns `step` and those checks. An approval step after the earliest of them
@@ -146,6 +140,13 @@ one, so name every step whose output must change. A step that stopped the run wi
 stored decision (a denied approval, a refused tool step, a wait that timed out) keeps that
 decision unless it is rerun, so `only` must name it.
 
+In a wrapped loop (`wrap_openai`, `wrap_messages`, `wrap`, an agent SDK adapter)
+`step` is a model turn or a `durable_tool` call. It is made again as a new call, and what
+the first one cost still counts toward every cap. The other calls keep their results, but a
+new reply replaces what every later call was made from. So a model turn that has later calls
+is refused until `only` names them all: their turns are then sent and paid again, and their
+tools run again.
+
 The `operator_action` event this appends keeps why the run had stopped, as `was`:
 `{status, step, error, message, at}`. The rows that said so are dropped here, so the event
 is where the report, the dashboard and `keel runs report` read the earlier failure.
@@ -153,9 +154,9 @@ is where the report, the dashboard and `keel runs report` read the earlier failu
 Raises `RetryRefused` when the run is not stopped, has no such step, `only` leaves
 out the step whose denial or timeout stopped it, or `only` names an approval step that
 stands approved while keeping every finished step after it: a no could then stop nothing.
-Also when a wrapped run still has a call in flight, or when a model call to run again was
-charged in a second database (`Policy.ledger`), where a retry cannot free it. Nothing is
-changed then.
+Also when a call of a wrapped run is still in flight, when calls came after a model turn and
+`only` does not name them (the error's `only` does), and when a model call to make again
+was charged in a second database (`Policy.ledger`), where a retry cannot free it.
 
 ### `RetryMark`
 

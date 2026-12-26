@@ -1,6 +1,7 @@
 """Track the ``run()`` step a ``live_complete()`` call should charge, across threads.
 
-A model step that calls a function the caller passed as ``model=`` wraps
+A model step that calls a function the caller passed as ``model=``, and a tool step in a
+process that has loaded ``live_complete`` or loads it later, wraps
 ``Thread.__init__``, ``Thread._bootstrap_inner`` and ``ThreadPoolExecutor.submit`` once for
 the process. A thread started inside the step is stamped with it, so a ``live_complete()``
 on that thread is charged to the step, or refused, and is never charged to another ledger.
@@ -13,10 +14,12 @@ live call from it is refused. This module imports no provider client, because im
 
 import contextvars
 import os
+import sys
 import threading
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeGuard
@@ -33,7 +36,7 @@ CLIENT_REPLY = "_keel_client_reply"
 
 @dataclass
 class LiveStep:
-    """One ``run()`` model step, while its ``reply`` is on the stack.
+    """One ``run()`` step, while its ``reply`` or its tool's function is on the stack.
 
     ``tenant_cap`` is the run's ``(tenant id, cap)`` at creation. A thread the hook stamps gets
     the step but none of the caller's other context variables, so the cap travels on the step.
@@ -42,7 +45,9 @@ class LiveStep:
     than opening its own connections; both are safe to share across threads. ``fence`` is the
     start's ``(owner, fence)`` for the run: the table that holds it is per thread and per task,
     so a call on a thread or event loop the step started finds it here. ``late_try`` is the
-    try the step is in, so a late bill on such a thread is written with it too.
+    try the step is in, so a late bill on such a thread is written with it too. ``tool`` is
+    True for a tool step and for a function beside a step, such as ``when=``. ``place`` is what
+    was open around such a step (``paying_place``): a loop opened inside it pays for its own calls.
     """
 
     store: str
@@ -59,11 +64,37 @@ class LiveStep:
     inherit: bool = True
     fence: tuple[str, int] | None = None
     late_try: "LateTry | None" = None
+    tool: bool = False
+    place: tuple[object, object] = (None, None)
     used: bool = False
-    calls: int = 0
+    asked: dict[str, int] = field(default_factory=dict)
     closed: bool = False
+    paid: frozenset[str] | None = None
     pid: int = field(default_factory=os.getpid)
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def name_call(self, digest: str) -> str:
+        """The step name of a model call that asks ``digest``: ``{step}:live:{hash}:{n}``, where
+        ``n`` counts the calls of this start that ask the same.
+
+        A model step that starts again gets the stored replies under these names. A tool's
+        function does all its work again, so each of its calls is made and charged: it takes the
+        next ``n`` no charge has. A row a dead try left reserved keeps no charge, and a call that
+        asks the same takes it over.
+        """
+
+        question = digest[:12]
+        with self.lock:
+            self.used = True
+            if self.tool and self.paid is None and self.ledger is not None:
+                rows = self.ledger.rows(self.run_id)
+                keys = [str(row.step_key) for row in rows if row.status == "settled"]
+                self.paid = frozenset(key.removeprefix(f"{self.run_id}:") for key in keys)
+            while True:
+                count = self.asked[question] = self.asked.get(question, 0) + 1
+                name = f"{self.step_name}:live:{question}:{count}"
+                if name not in (self.paid or ()):
+                    return name
 
 
 @dataclass(frozen=True)
@@ -78,12 +109,33 @@ class LateTry:
 
 _CURRENT: ContextVar[LiveStep | None] = ContextVar("keel_live_step", default=None)
 _TRY: ContextVar[LateTry | None] = ContextVar("keel_late_try", default=None)
+# The tool step whose function called a ``durable_tool`` with ``cost=`` that now runs.
+_PRICED_IN: ContextVar[LiveStep | None] = ContextVar("keel_priced_in", default=None)
 _HOOK = threading.Lock()
 _INHERIT = False
+# A tool step has run, so loading ``live_complete`` from here on wraps ``threading``.
+_WRAP_ON_LOAD = False
 
 
 def current() -> LiveStep | None:
-    return _CURRENT.get()
+    step = _CURRENT.get()
+    return None if step is not None and step is _PRICED_IN.get() else step
+
+
+@contextmanager
+def charged_by_tool(priced: bool) -> Iterator[None]:
+    """While a ``durable_tool`` with ``cost=`` runs inside a ``run()`` tool step, its price or
+    its ``note_tool_cost`` covers what it calls: the step does not charge that a second time."""
+
+    step = _CURRENT.get()
+    if not priced or step is None or not step.tool:
+        yield
+        return
+    token = _PRICED_IN.set(step)
+    try:
+        yield
+    finally:
+        _PRICED_IN.reset(token)
 
 
 def bind_late_try(late: LateTry) -> Token[LateTry | None]:
@@ -155,7 +207,7 @@ def born_step() -> LiveStep | None:
     """The step that was current when this thread was created, if any."""
 
     step = getattr(threading.current_thread(), "_keel_live_step", None)
-    if isinstance(step, LiveStep):
+    if isinstance(step, LiveStep) and step is not _PRICED_IN.get():
         return step
     return None
 
@@ -168,6 +220,25 @@ def bind(step: LiveStep, *, install: bool = True) -> Token[LiveStep | None]:
     return _CURRENT.set(step)
 
 
+def live_calls_loaded() -> bool:
+    """True when this process has loaded ``live_complete``.
+
+    When it has not, it keeps its own ``threading`` until it does: a tool's function is often
+    the first to import it, and starts its threads after that (``live_calls_load``).
+    """
+
+    global _WRAP_ON_LOAD
+    _WRAP_ON_LOAD = True
+    return "keel.llm.factory" in sys.modules
+
+
+def live_calls_load() -> None:
+    """``keel.llm.factory`` calls this as it loads."""
+
+    if _WRAP_ON_LOAD:
+        install_thread_hook()
+
+
 def _passes_on(step: LiveStep | None) -> bool:
     """True when a thread started inside ``step`` should run as part of it."""
 
@@ -175,7 +246,7 @@ def _passes_on(step: LiveStep | None) -> bool:
 
 
 def reset(token: Token[LiveStep | None]) -> None:
-    step = current()
+    step = _CURRENT.get()
     if step is not None:
         step.closed = True
     _CURRENT.reset(token)

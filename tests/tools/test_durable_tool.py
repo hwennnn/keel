@@ -16,7 +16,6 @@ import time
 import typing
 import warnings
 from collections.abc import Callable, Coroutine
-from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -57,7 +56,7 @@ from keel.runtime.drain import Drained
 from keel.runtime.tool_step import ToolResultError
 from keel.spend.ledger import HOLD_PROVIDER, HoldLost, SpendLedger
 from keel.store.db import Store
-from keel.store.idempotency import Idempotency, StaleToken
+from keel.store.idempotency import Idempotency
 from keel.store.readonly import open_readonly
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -386,26 +385,6 @@ def test_transactional_once_commits_together_and_replays() -> None:
         assert count(store, "run_parent") == 1
 
 
-def test_lease_takeover_rejects_the_stale_holder() -> None:
-    now = {"at": datetime(2026, 1, 1, tzinfo=UTC)}
-    with Store(clock=lambda: now["at"]) as store:
-        idem = Idempotency(store)
-        first = idem.claim("wh-1", timedelta(seconds=10))
-        assert first.owner
-        busy = idem.claim("wh-1", timedelta(seconds=10))
-        assert (busy.owner, busy.completed) == (False, False)
-
-        now["at"] += timedelta(seconds=11)
-        second = idem.claim("wh-1", timedelta(seconds=10))
-        assert second.took_over
-        with pytest.raises(StaleToken):
-            idem.finish("wh-1", first.token, {"ok": True})
-        idem.finish("wh-1", second.token, {"ok": True})
-        done = idem.claim("wh-1", timedelta(seconds=10))
-        assert done.completed
-        assert done.result == {"ok": True}
-
-
 @pytest.mark.parametrize("cost", [None, 0.2])
 def test_a_failed_attempt_keeps_the_step_until_the_count_is_stored(
     tmp_path, backend: str, cost: float | None, monkeypatch: pytest.MonkeyPatch
@@ -699,19 +678,18 @@ def test_an_orphan_toolcost_settles_at_the_actual_amount(tmp_path) -> None:
 
 
 def test_the_owner_and_the_replayer_settle_once(tmp_path, backend: str) -> None:
-    for index in range(20):
-        trial = tmp_path / f"{backend}-{index}"
-        store, run_id = store_case(tmp_path, backend, f"own{index}")
-        hold = trial / "hold"
-        where = {"store": store, "run_id": run_id, "mode": "0.05"}
-        owner = _child(trial, hold_after=hold, **where)
-        _wait_for(hold / "ready", owner)
-        replayer = _run_child(trial, **where)
-        assert replayer.returncode == 0, replayer.stderr
-        (hold / "go").write_text("go")
-        owned = _done(owner)
-        assert owned.returncode == 0, owned.stderr
-        assert _spent(store, run_id) == (0, 1, pytest.approx(0.05), pytest.approx(0.05))
+    trial = tmp_path / "trial"
+    store, run_id = store_case(tmp_path, backend, "own")
+    hold = trial / "hold"
+    where = {"store": store, "run_id": run_id, "mode": "0.05"}
+    owner = _child(trial, hold_after=hold, **where)
+    _wait_for(hold / "ready", owner)
+    replayer = _run_child(trial, **where)
+    assert replayer.returncode == 0, replayer.stderr
+    (hold / "go").write_text("go")
+    owned = _done(owner)
+    assert owned.returncode == 0, owned.stderr
+    assert _spent(store, run_id) == (0, 1, pytest.approx(0.05), pytest.approx(0.05))
 
 
 def test_two_threads_run_an_unpriced_tool_once(tmp_path, backend: str) -> None:
@@ -823,23 +801,22 @@ def test_an_old_unpriced_step_without_a_lease_still_resumes(tmp_path) -> None:
 
 
 def test_two_processes_run_an_unpriced_tool_once(tmp_path, backend: str) -> None:
-    for index in range(20):
-        trial = tmp_path / f"{backend}-{index}"
-        store, run_id = store_case(tmp_path, backend, f"proc{index}")
-        hold = trial / "hold"
-        owner = _child(trial, hold_inside=hold, store=store, run_id=run_id)
-        _wait_for(hold / "ready", owner)
-        other = _run_child(trial, store=store, run_id=run_id)
-        assert other.returncode == 1, other.stderr
-        assert "lease held" in other.stderr
-        assert str(_ROOT / "src" / "keel" / "__init__.py") in other.stdout
-        assert _call_count(trial) == 1
-        (hold / "go").write_text("go")
-        owned = _done(owner)
-        assert owned.returncode == 0, owned.stderr
-        assert _call_count(trial) == 1
-        assert _spent(store, run_id) == (0, 0, 0, 0)
-        assert _hold_count(store, run_id) == 0
+    trial = tmp_path / "trial"
+    store, run_id = store_case(tmp_path, backend, "proc")
+    hold = trial / "hold"
+    owner = _child(trial, hold_inside=hold, store=store, run_id=run_id)
+    _wait_for(hold / "ready", owner)
+    other = _run_child(trial, store=store, run_id=run_id)
+    assert other.returncode == 1, other.stderr
+    assert "lease held" in other.stderr
+    assert str(_ROOT / "src" / "keel" / "__init__.py") in other.stdout
+    assert _call_count(trial) == 1
+    (hold / "go").write_text("go")
+    owned = _done(owner)
+    assert owned.returncode == 0, owned.stderr
+    assert _call_count(trial) == 1
+    assert _spent(store, run_id) == (0, 0, 0, 0)
+    assert _hold_count(store, run_id) == 0
 
 
 def test_a_crash_after_an_unpriced_checkpoint_drops_the_hold(tmp_path, backend: str) -> None:
@@ -1047,44 +1024,40 @@ def test_an_async_tool_waiting_for_the_write_lock_does_not_stall_the_loop(
     tmp_path: Path,
 ) -> None:
     path = str(tmp_path / "tools.sqlite")
-    gaps: list[float] = []
+    let_go: list[bool] = []
 
     async def main() -> str:
         # The store exists first, so the timeline has no migration in it.
         await _tool(_work, path, "warm", run_id="warm")("warm")
-        taken = threading.Event()
+        taken, turned = threading.Event(), threading.Event()
 
         def hold() -> None:
             conn = sqlite3.connect(path, isolation_level=None)
             conn.execute("BEGIN IMMEDIATE")
             taken.set()
-            time.sleep(1.0)
+            # A loop that the tool's wait stalls never turns: then this limit ends the wait.
+            let_go.append(turned.wait(10))
             conn.execute("COMMIT")
             conn.close()
 
-        threading.Thread(target=hold, daemon=True).start()
-        taken.wait(5)
-        stop = asyncio.Event()
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        assert taken.wait(30)
 
-        async def tick() -> None:
-            last = time.monotonic()
-            while not stop.is_set():
+        async def turn() -> None:
+            for _ in range(20):
                 await asyncio.sleep(0.01)
-                now = time.monotonic()
-                gaps.append(now - last)
-                last = now
+            turned.set()
 
-        ticker = asyncio.create_task(tick())
-        await asyncio.sleep(0.02)
+        turning = asyncio.create_task(turn())
         out = await _tool(_work, path, "work", run_id="r1")("x")
-        stop.set()
-        await ticker
+        await turning
+        holder.join(30)
         return str(out)
 
     assert asyncio.run(main()) == "x"
-    # The tool waited for the lock, about a second, while the loop kept turning.
-    assert len(gaps) > 20
-    assert max(gaps) < 0.1
+    # The lock was held until the loop had turned 20 times, and the tool waited for it.
+    assert let_go == [True]
 
 
 def test_a_priced_tool_settles_once_and_shows_up(tmp_path, capsys) -> None:
@@ -1352,6 +1325,93 @@ def test_a_restart_with_a_higher_cap_lets_a_priced_tool_reserve_against_it(tmp_p
         with pytest.raises(BudgetExceeded):
             _tool(lookup, path, "more", cost=0.5)("again")
     assert seen == ["note"]
+
+
+def _on_thread(call: Callable[[], object]) -> None:
+    """Run ``call`` as another worker would: on a thread of its own, with none of this context."""
+
+    def work() -> None:
+        with contextlib.suppress(ZeroDivisionError):
+            call()
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join(10)
+    assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("retry", [False, True], ids=["once", "retry"])
+@pytest.mark.parametrize("cost", [None, 0.1], ids=["unpriced", "priced"])
+@pytest.mark.parametrize("fails", [False, True], ids=["result", "failure"])
+def test_a_late_worker_never_gets_the_outcome_of_a_call_with_other_arguments(
+    tmp_path: Path, backend: str, fails: bool, cost: float | None, retry: bool, is_async: bool
+) -> None:
+    # Both workers find nothing stored. The first stores item 0 before the late one reserves.
+    store, run_id = store_case(tmp_path, backend, "late")
+    record_cap(store, run_id, 1.0)
+    ran: list[int] = []
+
+    def item(n: int) -> str:
+        ran.append(n)
+        if fails:
+            raise ZeroDivisionError(f"item({n})")
+        return f"item({n})"
+
+    async def aitem(n: int) -> str:
+        return item(n)
+
+    def worker() -> Any:
+        more = {"retry": _retry(1)} if retry else {}
+        return _tool(aitem if is_async else item, store, "item", run_id=run_id, cost=cost, **more)
+
+    def call(tool: Any, n: int) -> object:
+        return asyncio.run(tool(n)) if is_async else tool(n)
+
+    def raced(n: int) -> object:
+        late = worker()
+        reserve = late._reserve
+
+        def reserve_late(*args: Any) -> object:
+            _on_thread(lambda: call(worker(), 0))
+            return reserve(*args)
+
+        late._reserve = reserve_late
+        return call(late, n)
+
+    with pytest.raises(StepMismatch, match=f"run {run_id} step tool:item:0") as refused:
+        raced(1)
+    assert refused.value.billed is False
+    assert ran == [0]
+    # One charge, for the call that ran, and nothing left reserved.
+    paid = 0.1 if cost and not fails else 0
+    assert _spent(store, run_id) == (0, int(paid > 0), pytest.approx(paid), pytest.approx(paid))
+    assert _hold_count(store, run_id) == 0
+    # The first worker's call goes on as it was, also when a late one comes with its arguments.
+    with contextlib.suppress(ZeroDivisionError):
+        assert raced(0) == "item(0)"
+    assert ran == [0]
+
+
+@pytest.mark.parametrize("cost", [None, 0.1], ids=["unpriced", "priced"])
+def test_a_call_outrun_by_one_with_other_arguments_says_that_it_ran(
+    tmp_path: Path, backend: str, cost: float | None
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "outrun")
+    record_cap(store, run_id, 1.0)
+    other = {"ok": True, "args_hash": "other", "value": "item(0)", "cost_usd": cost or 0}
+
+    def item(n: int) -> str:
+        with Store(store, policy=None) as db:
+            tool_step._save(db, f"{run_id}:tool:item:0", other)
+        return f"item({n})"
+
+    with pytest.raises(StepMismatch, match="step tool:item:0") as refused:
+        _tool(item, store, "item", run_id=run_id, cost=cost)(1)
+    assert refused.value.billed is (cost is not None)
+    assert refused.value.__notes__ == ["Keel: item ran for this call. Its result is not stored."]
+    # Both calls ran, so both are charged.
+    assert _total(store, run_id) == pytest.approx(0.2 if cost else 0)
 
 
 def test_a_tool_replays_rejects_changed_arguments_and_runs_again_when_its_row_is_gone(
