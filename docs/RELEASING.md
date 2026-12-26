@@ -150,6 +150,7 @@ For a release, also check that:
     keel-soak-client python -m pytest -m soak tests/soak
   docker rm -f -v keel-soak-client keel-soak-pg && docker network rm keel-soak
   ```
+  To run the upgrade tests there too, add the `openai` extra: ten of them need it.
 
 ### 4. Build the files and check them
 
