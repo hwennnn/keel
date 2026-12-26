@@ -34,6 +34,7 @@ from keel._units import Spent, cap_units
 from keel.errors import BudgetExceeded
 from keel.runtime.control import FailedView, cap_needs, stopped_by_cap, view_run
 from keel.runtime.status import expired_reservation
+from keel.runtime.stored_refusal import to_go_on, with_stored
 from keel.spend.caps import (
     TENANT_HEAD,
     cap_parts,
@@ -177,10 +178,13 @@ def _check(
     run_id = probe.run_id
     with contextlib.ExitStack() as opened:
         reader = spend = opened.enter_context(open_readonly(store, schema=schema))
-        failed = view_run(reader, run_id).failed
+        failed = with_stored(reader, run_id, view_run(reader, run_id).failed)
         if not stopped_by_cap(failed):
             return
         assert failed is not None
+        if to_go_on(failed["message"]):
+            probe.refused = f"{failed['message']} Nothing was started."
+            raise StillOverCap(probe.refused)
         if stopped_by_provider_cap(failed):
             probe.refused = (
                 f"run {run_id} was stopped by a provider cap, which tick cannot check. "

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import html
 import inspect
 import json
 import os
@@ -48,8 +49,13 @@ from keel.errors import BudgetExceeded
 from keel.llm.factory import live_complete
 from keel.llm.fake import FakeLLM
 from keel.llm.types import Completion
+from keel.ops import cli as runs_cli
+from keel.ops.health import check_health
+from keel.ops.readmodel import load_graph
+from keel.ops.report import run_view
 from keel.ops.tick import start_run, tick
 from keel.runtime.control import view_run
+from keel.serve.ui.run import RunPage, render_page
 from keel.spend.ledger import SpendLedger
 from keel.store.db import Store
 from keel.store.idempotency import put_completed
@@ -464,6 +470,67 @@ def test_a_refusal_an_earlier_version_stored_is_not_run_again(
     retry_from(store, run_id, step, by="ops")
     assert start() == ("done" if where == "run-step" else "paid")
     assert calls == ["out", "in"]
+
+
+@pytest.mark.parametrize("mark", ["by-0-4-2", "by-a-start-now"])
+@pytest.mark.parametrize("where", ["block", "run-step"])
+def test_every_view_of_a_stored_refusal_says_how_the_run_goes_on(
+    tmp_path: Path, backend: str, where: str, mark: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store, run_id = store_case(tmp_path, backend, f"views-{where}-{mark}")
+    calls: list[str] = []
+
+    def task(_call: Any) -> Any:
+        if where == "run-step":
+            return _step_run(store, run_id, 5.0, _nested(calls, "sync"), name=run_id)
+        with _block(store, run_id, 5.0, task=run_id):
+            return _nested(calls, "sync")()
+
+    # The Postgres store is shared: runs that other tests left stopped by a cap count too.
+    Store(store, policy=None).close()
+    with open_readonly(store) as reader:
+        others = check_health(reader).capped
+    head = f"{run_id}:{'s:' if where == 'run-step' else ''}tool:"
+    kept = json.loads(json.dumps(_BY_0_4_1).replace("run r ", f"run {run_id} "))
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        now = db.clock().isoformat()
+        put_completed(conn, f"{head}out:0", kept, token="old", at=now)
+        # A tool inside it that the same refusal passed through.
+        kept["started_at"] = "2026-12-25T13:51:14.900000+00:00"
+        put_completed(conn, f"{head}mid:0", kept, token="old", at=now)
+    with pytest.raises(BudgetExceeded):
+        start_run({run_id: task}, run_id, run_id, store=store)
+    if mark == "by-0-4-2":
+        # The version that stored the refusal left only its words as the run's reason.
+        with Store(store, policy=None) as db, db.transaction() as conn:
+            key = f"{run_id}:failed"
+            row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
+            body = {**json.loads(row["result"]), "message": kept["error_message"]}
+            conn.execute("UPDATE idempotency SET result = ? WHERE key = ?", (json.dumps(body), key))
+
+    again = '"s"' if where == "run-step" else '"tool:out:0", only=["tool:mid:0"]'
+    to_do = f"tart a new run id, or call retry_from(store, run_id, {again}, by=...)"
+    report = run_report(store, run_id)
+    with open_readonly(store) as reader:
+        graph = load_graph(reader, run_id)
+        assert check_health(reader).capped == others
+    assert runs_cli.main(["show", run_id, "--store", store]) == 0
+    shown = capsys.readouterr().out
+    [ticked] = [one for one in tick({run_id: task}, store) if one.run_id == run_id]
+    views = {
+        "show": shown,
+        "report": render_report(report),
+        "page": html.unescape(render_page(RunPage(), graph, report=report)),
+        "GET /runs/<id>": run_view(store, run_id)["failed"]["message"],
+        "tick": ticked.detail,
+    }
+    for view, words in views.items():
+        assert to_do in words, view
+        assert "with a higher spend cap" not in words, view
+        assert "while the cap is full" not in words, view
+        assert "once the cap has room" not in words, view
+    assert f"to go on: s{to_do}" in shown
+    assert ticked.outcome == "skipped" and calls == []
 
 
 def test_a_tick_the_cap_still_refuses_stores_nothing_for_the_tool_around_the_block(

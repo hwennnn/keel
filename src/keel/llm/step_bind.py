@@ -130,6 +130,10 @@ _WRAP_ON_LOAD: bool | None = None
 _COPIES = False
 
 
+# Context variables and their values, whatever each one holds.
+Variables = tuple[tuple[ContextVar[Any], Any], ...]
+
+
 def current() -> LiveStep | None:
     step = _CURRENT.get()
     return None if step is not None and step is _PRICED_IN.get() else step
@@ -225,6 +229,28 @@ def born_step() -> LiveStep | None:
     return None
 
 
+def _is_keels(var: ContextVar[Any]) -> bool:
+    return var.name.startswith("keel_")
+
+
+def keel_variables() -> Variables:
+    """Keel's own context variables here, without where this thread started: that would keep
+    each block of a chain of threads alive for the next."""
+
+    here = contextvars.copy_context().items()
+    return tuple((var, value) for var, value in here if _is_keels(var) and var is not _STARTED)
+
+
+def context_with(variables: Variables) -> contextvars.Context:
+    """A new context with this thread's own variables, and ``variables`` in place of Keel's."""
+
+    here = contextvars.copy_context().items()
+    made = contextvars.Context()
+    for var, value in (*((v, x) for v, x in here if not _is_keels(v)), *variables):
+        made.run(var.set, value)
+    return made
+
+
 def _no_place() -> object | None:
     return None
 
@@ -235,10 +261,17 @@ place_here: Callable[[], object | None] = _no_place
 
 
 def started_in() -> tuple[object | None, bool]:
-    """The place this thread or pool job was started in, and whether it runs as part of it."""
+    """The place this thread or pool job was started in, and whether it runs as part of it.
 
-    stamp = getattr(threading.current_thread(), "_keel_started_in", None)
-    return _STARTED.get() or (stamp, False)
+    A thread that inherits keeps it in its context. Work that runs there in another context was
+    brought by someone else, as ``anyio`` and ``run_coroutine_threadsafe`` do: it has no place.
+    """
+
+    if (started := _STARTED.get()) is not None:
+        return started
+    if _INHERIT and thread_hook_enabled():
+        return None, False
+    return getattr(threading.current_thread(), "_keel_started_in", None), False
 
 
 def bind(step: LiveStep, *, install: bool = True) -> Token[LiveStep | None]:
@@ -382,6 +415,7 @@ def _install_submit_hook() -> None:
             return submit(self, fn, *args, **kwargs)
         started = (place_here() if step is None else None, passes)
         ctx = contextvars.copy_context()
+        copied = passes and (step is not None or _COPIES)
 
         def runner() -> Any:
             thread = threading.current_thread()
@@ -390,14 +424,18 @@ def _install_submit_hook() -> None:
             setattr(thread, "_keel_started_in", None)  # noqa: B010
             # Not seen by ``asyncio.to_thread``, whose function runs in a context of its own.
             token = _STARTED.set(started)
+            # Without a copy the job runs in the worker's context, which holds the step that the
+            # worker was born in.
+            born_in = None if copied else _CURRENT.set(None)
             try:
                 return fn(*args, **kwargs)
             finally:
+                if born_in is not None:
+                    _CURRENT.reset(born_in)
                 _STARTED.reset(token)
                 for name, value in before.items():
                     setattr(thread, name, value)
 
-        copied = passes and (step is not None or _COPIES)
         return submit(self, (lambda: ctx.run(runner)) if copied else runner)
 
     setattr(submit_wrapper, _HOOK_MARK, True)

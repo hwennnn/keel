@@ -105,12 +105,12 @@ class TurnHold:
         return False
 
 
-def _same_database(ledger: SpendLedger, db: Store) -> bool:
-    """True when the ledger and the store are surely one database, however each was named: a
-    relative path, a link, another spelling of one Postgres URL. Two URLs are one database
-    only when each writes its host, port and database itself and they are equal
-    (``StoreName.surely_same``); the same text twice is one name. Everything else is two
-    databases: the reply then goes to the store's own, never into the ledger's."""
+def _same_database(ledger: SpendLedger, db: Store | SpendLedger) -> bool:
+    """True when the two are surely one database, however each was named: a relative path, a
+    link, another spelling of one Postgres URL. Two URLs are one database only when each writes
+    its host, port and database itself and they are equal (``StoreName.surely_same``); the same
+    text twice is one name. Everything else is two databases: a reply then goes to the store's
+    own, never into the ledger's, and a call on one is not covered by a charge on the other."""
 
     if (ledger.path, ledger.schema) == (str(db.path), db.schema):
         return True

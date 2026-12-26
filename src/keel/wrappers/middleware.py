@@ -36,7 +36,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, TypedDict
 
 from keel._checks import as_dollars, check_lease, dollars
@@ -51,7 +51,7 @@ from keel.llm.adapters import (
 from keel.llm.counts import counts_missing, reported_count
 from keel.llm.fake import FakeLLM
 from keel.llm.retry_policy import Clock, RetryPolicy
-from keel.llm.step_bind import late_recorder
+from keel.llm.step_bind import current, late_recorder
 from keel.llm.types import (
     Completion,
     CompletionRequest,
@@ -75,7 +75,14 @@ from keel.runtime.held import held_step, moment
 from keel.runtime.keys import check_run_id
 from keel.runtime.loop_limits import NO_LIMITS, check_turn, loop_limits
 from keel.runtime.permissions import resolve_tenant_cap
-from keel.runtime.tool_run import RunScope, ToolRunScope, old_stop, stopping
+from keel.runtime.tool_run import (
+    RunScope,
+    ToolRun,
+    ToolRunScope,
+    old_stop,
+    paying_place,
+    stopping,
+)
 from keel.spend.caps import (
     billed_past_cap,
     bind_tenant_cap,
@@ -117,6 +124,7 @@ from keel.wrappers.store_layers import (
     TraceLayer,
     TurnHold,
     _run_secrets,
+    _same_database,
     checkpoint,
     checkpoint_key,
     checkpoint_owner,
@@ -164,6 +172,8 @@ class Required:
 REQUIRED = Required()
 _ledger: ContextVar[SpendLedger | None] = ContextVar("keel_ledger", default=None)
 _row: ContextVar[int | None] = ContextVar("keel_row", default=None)
+# The charged call whose model is being asked, for a call that model's client makes of its own.
+_in_flight: ContextVar[_InFlight | None] = ContextVar("keel_in_flight", default=None)
 _spend_cap: ContextVar[float | None] = ContextVar("keel_spend_cap", default=None)
 _account: ContextVar[float] = ContextVar("keel_account", default=math.inf)
 _provider_cap: ContextVar[float | None] = ContextVar("keel_provider_cap", default=None)
@@ -223,6 +233,8 @@ class CapLayer:
         self.account_cap: float | None = None
         self._recorded: set[str] = set()
         self._model: _Adapted | None = None
+        # The wrapped model this layer is the cap of.
+        self._owner: WrappedModel | None = None
         self._ready = False
         self._opened_ledger = False
 
@@ -299,13 +311,47 @@ class CapLayer:
         self._opened_ledger = False
         self._ready = False
 
+    def pays(self) -> tuple[ToolRun, float] | None:
+        """The run this layer charges and its cap, for ``live_complete``."""
+
+        given = self.store
+        if given is None or not self.run_id or self.amount is None:
+            return None
+        ledger = given if isinstance(given, SpendLedger) else None
+        run = ToolRun(
+            str(given if ledger is None else ledger.path),
+            self.run_id,
+            scope=RunScope(policy=self.policy),
+            schema=self.schema if ledger is None else ledger.schema,
+        )
+        return run, self.amount
+
+    def charges_as(self, other: CapLayer) -> bool:
+        """True when both layers charge one run in one ledger."""
+
+        mine, its = self.ledger, other.ledger
+        if mine is None or its is None or self.run_id != other.run_id:
+            return False
+        return _same_database(mine, its)
+
     def _completions(self) -> str | os.PathLike[str] | Store | SpendLedger | None:
         return self.completions if self.completions is not None else self.store
 
     async def __call__(self, request: CompletionRequest, nxt: Next) -> Completion:
+        around = _in_flight.get()
+        if around is not None and around.is_this_call(self, request):
+            # Charged by the wrapper around this one, which reserves once for both.
+            token = _in_flight.set(replace(around, asks=getattr(self._model, "model", None)))
+            try:
+                return await nxt(request)
+            finally:
+                _in_flight.reset(token)
         try:
             with naming_caps(self.cap_names, outer_wins=True):
-                return await self._charge(request, nxt)
+                completion = await self._charge(request, nxt)
+            if around is not None and around.layer.charges_as(self):
+                around.hold.inner.append(completion)
+            return completion
         except (BudgetExceeded, LeaseHeld) as refused:
             if self.policy is not None and self.policy.ledger and refused._keel_refused is not None:
                 # The spend is in a second database, and the call was still this run's.
@@ -329,8 +375,6 @@ class CapLayer:
                 "middleware.cap() is not open. Pass store= to wrap or wrap_model, "
                 "a SQLite path or a database URL."
             )
-        if _row.get() is not None:
-            return await nxt(request)
         opened = _Opened(self.ledger, self.guard, self.amount, self.run_id, self._model)
         hold = self._reserve(request, opened)
         if isinstance(hold, Completion):
@@ -339,6 +383,9 @@ class CapLayer:
         pid = os.getpid()
         noting = _failed_try.set(self._try_noter(hold.step_key))
         sends, watching = watch()
+        made_in = (current(), *paying_place())
+        digest = getattr(request, "request_hash", None)
+        in_flight = _in_flight.set(_InFlight(self, hold, opened.model.model, made_in, digest))
         with _bound(opened.ledger, hold, self.lease_seconds) as turn:
             try:
                 if turn is None:
@@ -375,6 +422,7 @@ class CapLayer:
             finally:
                 _failed_try.reset(noting)
                 stop_watching(watching)
+                _in_flight.reset(in_flight)
             if turn is not None and turn.settled:
                 return completion
             # A retry that replays a reply another worker stored made no call to bill.
@@ -719,13 +767,33 @@ class _Hold:
     provider_cap: float | None
     # What a loose call holds while it runs: its reservation is renewed only while this lives.
     alive: object = None
+    # The replies the client got from wrapped models of its own, charged to the same run.
+    inner: list[Completion] = field(default_factory=list, repr=False)
 
     def usage(self, completion: Completion) -> tuple[int, int, float]:
-        """The input tokens, output tokens and dollars ``completion`` settles this call at."""
+        """The input tokens, output tokens and dollars ``completion`` settles this call at: none
+        for a reply the client only hands on, which the run has paid for."""
 
+        usage = self._reported(completion)
+        handed_on = any(
+            completion is one or (_same_reply(completion, one) and usage == self._reported(one))
+            for one in self.inner
+        )
+        return (0, 0, 0.0) if handed_on else usage
+
+    def _reported(self, completion: Completion) -> tuple[int, int, float]:
         return _usage(
             completion, self.model_name, self.estimate_in, self.estimate_out, self.estimate_usd
         )
+
+
+def _same_reply(one: Completion, other: Completion) -> bool:
+    """True when both say the same and both report their token counts, which the caller compares
+    as usage. Two calls of one prompt can meet in their counts alone; a missing count says
+    nothing."""
+
+    counts = (one.input_tokens, one.output_tokens, other.input_tokens, other.output_tokens)
+    return None not in counts and (one.content, one.tool_calls) == (other.content, other.tool_calls)
 
 
 @contextmanager
@@ -748,6 +816,43 @@ def _bound(ledger: SpendLedger, hold: _Hold, lease_seconds: float) -> Iterator[T
         _spend_cap.reset(run_token)
         _account.reset(account_token)
         _provider_cap.reset(provider_token)
+
+
+@dataclass(frozen=True)
+class _InFlight:
+    """One charged call while its model is asked: what a call made in there needs to know."""
+
+    layer: CapLayer
+    hold: _Hold
+    # The model asked next: the client, or the wrapped model that this one wraps.
+    asks: object
+    # The ``run()`` step, the block and the tool the call was made in.
+    made_in: tuple[object, ...]
+    digest: str | None
+
+    def is_this_call(self, layer: CapLayer, request: CompletionRequest) -> bool:
+        """True when ``layer`` was reached by this call and not by one its client makes: it is
+        the wrapped model this one wraps, or it was asked for the same step of the same run."""
+
+        if layer._owner is not None and self.asks is layer._owner:
+            return True
+        step_key = checkpoint_key(layer.run_id, request)
+        return (
+            step_key is not None and step_key == self.hold.step_key and self.layer.charges_as(layer)
+        )
+
+
+def turn_in_flight() -> tuple[ToolRun, float] | None:
+    """For a ``live_complete`` that a model's client makes, such as a router's or a guard's: the
+    run of the call in flight and its cap. None when no call is, or when a step, a block or a
+    tool was opened since: that pays then."""
+
+    turn = _in_flight.get()
+    if turn is None:
+        return None
+    now = (current(), *paying_place())
+    same = all(was is at for was, at in zip(turn.made_in, now, strict=True))
+    return turn.layer.pays() if same else None
 
 
 class RetryLayer:
@@ -1186,6 +1291,7 @@ class WrappedModel:
         for layer in layers:
             if isinstance(layer, CapLayer):
                 layer._model = self._inner
+                layer._owner = self
 
     def as_run(self) -> WrappedRun:
         """Return a ``with`` block that is the whole run this wrapper charges.
@@ -1278,7 +1384,15 @@ class WrappedModel:
             or _OWN_TURN in str(request.step)
         ):
             return request
+        around = _in_flight.get()
         with self._places:
+            if (
+                around is not None
+                and around.digest
+                and around.hold.step_key == (f"{self.run_id}:{step}")
+            ):
+                # Made by the client of the turn at this position, which came first.
+                self._claimed.setdefault(step, around.digest)
             first = self._claimed.setdefault(step, digest)
         stored = read_checkpoint(db, f"{self.run_id}:{step}")
         if stored is not None and same_request(stored[1], request):

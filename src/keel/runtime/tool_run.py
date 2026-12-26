@@ -306,11 +306,12 @@ _calling: contextvars.ContextVar[_Call | None] = contextvars.ContextVar(
 @dataclass(frozen=True)
 class Place:
     """The wrapped loop and the ``durable_tool`` around a piece of code. A thread started in it is
-    stamped with it, and with the context there, which holds every cap (``context_to_join``)."""
+    stamped with it, and with Keel's variables there, which hold every cap and the turn in flight
+    (``context_to_join``)."""
 
     block: ToolRun | None
     call: _Call | None
-    context: contextvars.Context | None = None
+    variables: step_bind.Variables | None = None
 
     def payer(self) -> ToolRun | None:
         """The run charged for a call made here, whether or not the place is still open."""
@@ -388,7 +389,7 @@ def _place_to_carry() -> Place | None:
     if here.block is None and here.call is None:
         place, _inherited = step_bind.started_in()
         return place if isinstance(place, Place) else None
-    return replace(here, context=contextvars.copy_context())
+    return replace(here, variables=step_bind.keel_variables())
 
 
 step_bind.place_here = _place_to_carry
@@ -397,14 +398,15 @@ step_bind.place_here = _place_to_carry
 def context_to_join() -> contextvars.Context | None:
     """The context a ``live_complete`` that no step pays for is made in, None for its own.
 
-    It is that of the loop or tool this thread was started in. A thread that has its own loop or
-    tool open, or a copy of the context (``asyncio.to_thread``), is in that one already. One that
-    outlived its place, or was started with the hook off, is refused before a call is made, as a
-    thread of a ``run()`` step is.
+    It has Keel's variables from the loop or tool this thread was started in, and the thread's
+    own for all else, such as a trace span. A thread that has its own loop or tool open, or a
+    copy of the context (``asyncio.to_thread``), is in that one already. One that outlived its
+    place, or was started with the hook off, is refused before a call is made, as a thread of a
+    ``run()`` step is. The error names no run: a worker can serve another tenant by then.
     """
 
     place, inherited = step_bind.started_in()
-    if not isinstance(place, Place) or place.context is None or not _here().over():
+    if not isinstance(place, Place) or place.variables is None or not _here().over():
         return None
     run = place.payer()
     if run is None or _cap_of(run) is None:
@@ -412,16 +414,18 @@ def context_to_join() -> contextvars.Context | None:
         return None
     if place.over():
         raise RuntimeError(
-            f"live_complete() was called from a thread of run {run.run_id!r} after its wrapped "
-            "loop or durable_tool ended. The call was not made."
+            "live_complete() was called from a thread or a pool job after the wrapped loop or "
+            "the durable_tool that started it had ended. The call was not made. Wait for the "
+            "thread inside the block or the tool (join it, or read the job's result), or start "
+            "it outside."
         )
     if not inherited:
         raise RuntimeError(
-            f"live_complete() was called from a thread started inside run {run.run_id!r}, but "
-            "that thread did not inherit the run. The call was not made. Leave KEEL_THREAD_HOOK "
-            "unset, or start the thread with contextvars.copy_context().run."
+            "live_complete() was called from a thread started inside a wrapped loop or a "
+            "durable_tool, but that thread did not inherit the run. The call was not made. Leave "
+            "KEEL_THREAD_HOOK unset, or start the thread with contextvars.copy_context().run."
         )
-    return place.context.copy()
+    return step_bind.context_with(place.variables)
 
 
 def paying_place() -> tuple[object, object]:

@@ -43,7 +43,14 @@ from keel.spend.guard import (
     max_output_tokens,
 )
 from keel.spend.ledger import SpendLedger
-from keel.wrappers.middleware import CapLayer, WrappedModel, retry, wrap_model, wrap_step
+from keel.wrappers.middleware import (
+    CapLayer,
+    WrappedModel,
+    retry,
+    turn_in_flight,
+    wrap_model,
+    wrap_step,
+)
 from keel.wrappers.store_layers import LEASE_SECONDS, checkpoint, trace
 
 
@@ -79,7 +86,8 @@ def live_complete(
     the ``with`` block of a wrapped loop and its tools, which holds it to the block's cap, also
     on a thread started there. A
     loop opened inside a tool, or one of those functions, pays for its own calls. A model step
-    pays for every call made inside it, also in a loop or a tool.
+    pays for every call made inside it, also in a loop or a tool. A call that a model's client
+    makes while its own turn is in flight is charged to the run of that turn, beside the turn.
     Outside a run it is reserved on ``KEEL_LEDGER_PATH`` (default ``keel_spend.sqlite`` in the
     working directory) under ``KEEL_RUN_ID`` or ``live``. So is a call inside a ``durable_tool``
     with ``cost=``: the run is charged that tool's price, or what it notes with
@@ -126,13 +134,17 @@ def live_complete(
 def _charged(
     model: LLMClient, prompt: str, source: Mapping[str, str], step: LiveStep | None
 ) -> str:
-    """One call, charged to ``step``, to the wrapped loop or tool around it, or to the ledger
-    ``source`` names."""
+    """One call, charged to ``step``, to the run of the call whose client makes it, to the
+    wrapped loop or tool around it, or to the ledger ``source`` names."""
 
-    if step is None:
+    turn = turn_in_flight()
+    if turn is None and step is None:
         joined = context_to_join()
         if joined is not None:
             return joined.run(_charged, model, prompt, source, None)
+    if turn is not None and (step is None or step.tool):
+        paying: tuple[ToolRun, float] | None = turn
+    elif step is None:
         paying = paying_run()
     elif step.tool:
         paying = paying_since(step.place, step.store, step.run_id)
@@ -204,7 +216,7 @@ def _in_loop(model: LLMClient, prompt: str, run: ToolRun, cap: float) -> str:
         )
         with wrapped, stopping(run.store, run.run_id):
             text = run_sync(_complete_text(wrapped, prompt))
-            _stop_if_over(run.store, run.run_id, cap)
+            _stop_if_over(run.store, run.run_id, cap, schema=run.schema)
         return text
     finally:
         if bound is not None:
@@ -235,14 +247,23 @@ def _gated_client(source: Mapping[str, str]) -> SdkClient:
     return build_provider_client(source, max_output_tokens(source))
 
 
-def _stop_if_over(store: str, run_id: str, cap: float, ledger: SpendLedger | None = None) -> None:
+def _stop_if_over(
+    store: str,
+    run_id: str,
+    cap: float,
+    ledger: SpendLedger | None = None,
+    schema: str | None = None,
+) -> None:
     """The call already happened. Usage past the cap stops the run.
 
     ``ledger``, the step's open one, reads the same figure ``run_status`` does without
     opening a store.
     """
 
-    charged = ledger.total(run_id) if ledger is not None else run_status(store, run_id).charged_usd
+    if ledger is not None:
+        charged, schema = ledger.total(run_id), ledger.schema
+    else:
+        charged = run_status(store, run_id, schema=schema).charged_usd
     if charged > cap and not math.isclose(charged, cap):
         over = BudgetExceeded(
             f"run {run_id} spend {usd(charged)} exceeds the cap {usd(cap)}",
@@ -250,7 +271,7 @@ def _stop_if_over(store: str, run_id: str, cap: float, ledger: SpendLedger | Non
             spent=charged,
             limit=float(cap),
         )
-        raise refused_for(over, store, None if ledger is None else ledger.schema, run_id)
+        raise refused_for(over, store, schema, run_id)
 
 
 async def _complete_text(client: LLMClient, prompt: str) -> str:

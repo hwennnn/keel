@@ -1304,6 +1304,8 @@ def _rerun_with_thread_inherit_context(tmp_path: Path, test: str) -> None:
     proc = subprocess.run(
         [sys.executable, *flags, str(tmp_path / "inherit-context")],
         cwd=str(Path(__file__).resolve().parents[2]),
+        # ``-n`` in there would run the test in a worker, which has no ``-X`` and starts it again.
+        env={k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"},
         check=False,
         capture_output=True,
         text=True,

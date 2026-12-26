@@ -2,10 +2,13 @@
 It counts toward the loop as on the loop's own thread, or it is refused before it is sent."""
 
 import asyncio
+import contextvars
+import gc
 import subprocess
 import sys
 import textwrap
 import threading
+import weakref
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -20,7 +23,8 @@ from keel import Step, Tool, durable_tool, note_tool_cost, run, run_status
 from keel.errors import BudgetExceeded
 from keel.llm.factory import live_complete
 from keel.llm.fake import FakeLLM
-from keel.llm.types import Completion
+from keel.llm.types import Completion, CompletionRequest, Message
+from keel.runtime.tool_run import tool_run
 from keel.spend.caps import CapSource, holding_account_cap
 from keel.spend.ledger import SpendLedger
 
@@ -275,7 +279,7 @@ def test_a_thread_that_outlives_its_loop_makes_no_call(
             if how == "to_thread":
                 await jobs[0]
             else:
-                with pytest.raises(RuntimeError, match="after its wrapped loop or durable_tool"):
+                with pytest.raises(RuntimeError, match="Wait for the thread inside the block"):
                     await jobs[0]
 
     asyncio.run(go())
@@ -525,3 +529,197 @@ def test_a_loop_wraps_threading_only_for_live_complete_and_leaves_tools_in_a_poo
     """
     with _script(tmp_path, body) as said:
         assert said.split() == ["False", "True", "True", "False", "ValueError"]
+
+
+class _Asking(_Live):
+    """A model client that does ``work`` before each reply. Its own part is free."""
+
+    def __init__(self, work: Work) -> None:
+        super().__init__(0.0)
+        self.work = work
+
+    async def complete(self, request: Any) -> Completion:
+        self.work()
+        return await super().complete(request)
+
+
+@pytest.mark.parametrize("how", STARTED)
+def test_a_thread_that_a_models_client_starts_is_held_to_the_cap_of_the_turn(
+    tmp_path: Path, backend: str, elsewhere: Path, how: Callable[[Work], Any]
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "threads-client")
+    guard = _Live()
+
+    def ask_twenty_times() -> None:
+        for _ in range(20):
+            how(lambda: live_complete("is this safe?", client=guard))
+
+    question = CompletionRequest(messages=[Message(role="user", content="hi")])
+    model = keel.wrap(_Asking(ask_twenty_times), spend_cap=1.0, store=store, run_id=run_id)
+    with pytest.raises(BudgetExceeded), model.as_run():
+        asyncio.run(model.complete(question))
+    assert guard.sent == 3
+    assert run_status(store, run_id).charged_usd == pytest.approx(0.9)
+    assert not elsewhere.exists()
+
+
+@pytest.mark.parametrize("turn_on", ["the-block", "the-thread"])
+def test_a_turn_of_another_run_pays_for_the_calls_its_client_makes(
+    tmp_path: Path, backend: str, elsewhere: Path, turn_on: str
+) -> None:
+    store, outer = store_case(tmp_path, backend, "threads-outer")
+    inner, guard = f"{outer}-inner", _Live()
+
+    def ask() -> str:
+        return live_complete("is this safe?", client=guard)
+
+    # The client asks on a thread of its own, or the whole turn runs on a thread.
+    client = _Asking(ask if turn_on == "the-thread" else lambda: _on_thread(ask))
+    model = keel.wrap(client, spend_cap=1.0, store=store, run_id=inner)
+    question = CompletionRequest(messages=[Message(role="user", content="hi")])
+
+    def turn() -> object:
+        return asyncio.run(model.complete(question))
+
+    with _loop(store, outer), model:
+        _on_thread(turn) if turn_on == "the-thread" else turn()
+    assert guard.sent == 1
+    assert run_status(store, inner).charged_usd == pytest.approx(0.3)
+    assert run_status(store, outer).charged_usd == pytest.approx(0)
+    assert not elsewhere.exists()
+
+
+def test_a_shared_worker_born_in_a_model_step_does_not_keep_the_step(tmp_path: Path) -> None:
+    # In a process of its own: once a tool step ran, a pool job gets a copy of the context.
+    body = """
+        from keel.llm.factory import live_complete
+        from keel.llm.types import Completion
+        import contextvars
+        with loop("first"):
+            pass
+        pool, client = ThreadPoolExecutor(1), Live([], call_cost=0.3)
+        def ask():
+            return pool.submit(lambda: live_complete("hi", client=client)).result()
+        class Client(Live):
+            async def complete(self, request):
+                pool.submit(int).result()
+                outside = threading.Thread(target=contextvars.Context().run, args=(ask,))
+                outside.start()
+                outside.join()
+                return Completion(content="x", priced_usd=0.0, price_measured=True)
+        keel.run(name="t", goal="g", store="s.sqlite", run_id="step", spend_cap=1.0,
+                 steps=[keel.Step("go", prompt="Write.")], model=Client([], call_cost=0.0))
+        with loop("later"):
+            ask()
+        ask()
+        for run_id in ("step", "later"):
+            print(round(float(keel.run_status("s.sqlite", run_id).charged_usd), 2))
+        from keel.spend.ledger import SpendLedger
+        print(round(SpendLedger("elsewhere.sqlite").total("live"), 2))
+    """
+    with _script(tmp_path, body) as said:
+        assert said.split() == ["0.0", "0.3", "0.6"]
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["block-open", "block-over"])
+def test_work_brought_to_a_thread_of_a_block_is_not_the_blocks(
+    tmp_path: Path, elsewhere: Path, ended: bool
+) -> None:
+    """A web server's worker threads and a background event loop run each caller's work in the
+    caller's own context, whichever block started the thread."""
+
+    store, client = str(tmp_path / "s.sqlite"), _Live()
+    events = asyncio.new_event_loop()
+
+    async def ask() -> str:
+        return live_complete("hi", client=client)
+
+    def bring() -> str:
+        return asyncio.run_coroutine_threadsafe(ask(), events).result(20)
+
+    try:
+        with _loop(store, "r"):
+            worker = threading.Thread(target=events.run_forever)
+            worker.start()
+            bring()
+            if not ended:
+                contextvars.Context().run(bring)
+        if ended:
+            bring()
+        with _loop(store, "other"):
+            bring()
+    finally:
+        events.call_soon_threadsafe(events.stop)
+        worker.join(20)
+        events.close()
+    assert client.sent == 3
+    assert run_status(store, "r").charged_usd == pytest.approx(0.3)
+    assert run_status(store, "other").charged_usd == pytest.approx(0.3)
+    assert _spent_elsewhere(elsewhere) == pytest.approx(0.3)
+
+
+@pytest.mark.parametrize("hook", ["1", "0"], ids=["hook-on", "hook-off"])
+def test_a_refusal_names_no_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook: str) -> None:
+    # The worker of one tenant's block can serve another tenant after it.
+    monkeypatch.setenv("KEEL_THREAD_HOOK", hook)
+    ended, jobs = threading.Event(), []
+
+    def late() -> str:
+        assert ended.wait(20)
+        return live_complete("hi", client=_Live())
+
+    with _loop(str(tmp_path / "s.sqlite"), "tenant-a-run"):
+        jobs.append(_start(late))
+        if hook == "0":
+            now = _start(lambda: live_complete("hi", client=_Live())).exception(20)
+            assert "KEEL_THREAD_HOOK" in str(now) and "tenant-a-run" not in str(now)
+    ended.set()
+    said = str(jobs[0].exception(20))
+    assert "Wait for the thread inside the block" in said and "tenant-a-run" not in said
+
+
+@pytest.mark.parametrize("how", [_on_thread, _on_pool, _to_thread])
+def test_the_client_sees_the_threads_own_context_variables(
+    tmp_path: Path, how: Callable[[Work], Any]
+) -> None:
+    span: contextvars.ContextVar[str] = contextvars.ContextVar("span", default="none")
+    seen: list[str] = []
+
+    def work() -> str:
+        span.set("the thread's")
+        return live_complete("hi", client=_Asking(lambda: seen.append(span.get())))
+
+    span.set("the block's")
+    with _loop(str(tmp_path / "s.sqlite"), "r"):
+        how(work)
+    assert seen == ["the thread's"]
+
+
+@pytest.mark.parametrize("start", ["thread", "pool"])
+def test_a_chain_of_blocks_keeps_no_earlier_block(tmp_path: Path, start: str) -> None:
+    """Each block starts the thread or the job that opens the next one."""
+
+    blocks: list[weakref.ref[Any]] = []
+    done: Future[None] = Future()
+
+    def link(number: int, pool: ThreadPoolExecutor) -> None:
+        try:
+            if number == 6:
+                gc.collect()
+                done.set_result(None)
+                return
+            with _loop(str(tmp_path / "s.sqlite"), f"r{number}"):
+                blocks.append(weakref.ref(tool_run.get()))
+                if start == "pool":
+                    pool.submit(link, number + 1, pool)
+                else:
+                    threading.Thread(target=link, args=(number + 1, pool)).start()
+        except BaseException as exc:
+            done.set_exception(exc)
+
+    with ThreadPoolExecutor(1) as pool:
+        _start(lambda: link(0, pool)).result(20)
+        done.result(20)
+        # The pool's worker keeps the block it was born in, and the last one may still be ending.
+        alive = [number for number, block in enumerate(blocks) if block() is not None]
+    assert not set(alive) & {1, 2, 3}, alive

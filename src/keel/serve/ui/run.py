@@ -26,6 +26,7 @@ from keel.ops.readmodel import RunGraph
 from keel.ops.report import RunReport, also_words, full_stop, render_report, was_words
 from keel.runtime.secret_names import ApprovalView
 from keel.runtime.status import child_runs_words
+from keel.runtime.stored_refusal import to_go_on
 from keel.serve.ui.detail import Body, _pre, render_panels
 from keel.serve.ui.events import render_events
 from keel.serve.ui.layout import RUN_PAGE, RUNS_PAGE, document
@@ -569,7 +570,8 @@ def _banners(
         said = failed_words(report, step_list=step_list)
         headline = "Failed."
         if report["stopped_by_cap"]:
-            said = said.rstrip(".") + ". Nothing more is charged while the cap is full."
+            if not to_go_on(failed["message"]):
+                said = said.rstrip(".") + ". Nothing more is charged while the cap is full."
             headline = "Stopped at a spend cap."
         elif report.get("stopped_by_limit"):
             headline = "Stopped at a loop limit."
