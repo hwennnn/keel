@@ -208,11 +208,10 @@ def test_three_that_overlap_after_a_prefix_are_told_apart(stopped: Any) -> None:
     assert _counts(writes) == {**_ONCE, "D": 1}
 
 
-def test_prompts_that_overlap_in_a_later_start_are_told_apart_too(
-    stopped: Any, tmp_path: Path
-) -> None:
-    """A and Z are asked one at a time by one start, and B and C overlap in the next, which has not
-    asked Z yet. Z was never out beside another prompt, so its reply holds up nothing."""
+@pytest.fixture
+def overlapped_later(stopped: Any, tmp_path: Path) -> tuple[Path, list[str]]:
+    """The store of a run that asked A and Z one at a time in one start. The next one asked A
+    again and not Z, and stopped when C had written while B was out."""
 
     store, writes = stopped("AZ", "", "")
     again = tmp_path / "again.sqlite"
@@ -234,10 +233,52 @@ def test_prompts_that_overlap_in_a_later_start_are_told_apart_too(
     asyncio.run(start())
     writes.remove("B")  # it was written after the copy
     expire_leases(str(again), _RUN)
-    ended, asked = _starts(again, writes, "A", "C changed", "Z", "C changed", "B", "C")
+    return again, writes
+
+
+def test_prompts_that_overlap_in_a_later_start_are_told_apart_too(
+    overlapped_later: tuple[Path, list[str]],
+) -> None:
+    store, writes = overlapped_later
+    ended, asked = _starts(store, writes, "A", "C changed", "Z", "C changed", "B", "C")
     assert ended == ["wrote A", StepMismatch, "wrote Z", StepMismatch, "wrote B", "wrote C"]
     assert asked == ["B"]
     assert _counts(writes) == {**_ONCE, "Z": 1}
+
+
+def test_after_an_overlap_only_the_first_of_the_earlier_prompts_holds_up_a_new_one(
+    overlapped_later: tuple[Path, list[str]],
+) -> None:
+    """A and Z finished before B and C went out. A is the first prompt, so W may be A with another
+    text. Z is not, and W goes out without it."""
+
+    store, writes = overlapped_later
+    for sent in (["B"], []):
+        assert _starts(store, writes, "B", "C", "W") == (["wrote B", "wrote C", StepMismatch], sent)
+    ended, asked = _starts(store, writes, "B", "C", "A changed", "A", "W")
+    assert ended == ["wrote B", "wrote C", StepMismatch, "wrote A", "wrote W"]
+    assert asked == ["W"]
+    assert _counts(writes) == {**_ONCE, "Z": 1, "W": 1}
+    # Z was asked alone, so with another text it is a new prompt.
+    assert _starts(store, writes, *"ABCW", "Z changed")[1] == ["Z changed"]
+    assert _counts(writes) == {**_ONCE, "Z": 1, "W": 1, "Z changed": 1}
+
+
+def test_a_prompt_first_asked_after_an_overlap_is_held_until_the_original_is_asked(
+    stopped: Any,
+) -> None:
+    """The run had finished, with nothing out beside Z."""
+
+    store, writes = stopped("A", "B", "C")
+    once = {**_ONCE, "Z": 1}
+    assert _starts(store, writes, *"ABCZ")[1] == ["B", "Z"]
+    for _ in range(2):
+        ended, asked = _starts(store, writes, *"ABC", "Z changed")
+        assert (ended[-1], asked) == (StepMismatch, [])
+    assert _counts(writes) == once
+    ended, asked = _starts(store, writes, *"ABC", "Z", "Z changed")
+    assert (ended[-2:], asked) == (["wrote Z", "wrote Z changed"], ["Z changed"])
+    assert _counts(writes) == {**once, "Z changed": 1}
 
 
 def test_one_prompt_at_a_time_is_written_down_nowhere(stopped: Any) -> None:

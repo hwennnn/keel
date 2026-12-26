@@ -249,13 +249,21 @@ See [Permissions](/docs/add-keel/permissions).
 
 ### `StepMismatch: run <run> step <step>: an earlier start asked several prompts here at once`
 
-**Cause.** An earlier start asked several prompts at the same time, for example with `asyncio.gather`, and stopped before every reply was stored. This start asked a prompt that the run does not know, while the stored reply to one of them still waits for its own prompt. It may be that same prompt with another text, whose tools would act a second time. Nothing was sent.
+**Cause.** An earlier start asked several prompts at the same time, for example with `asyncio.gather`, and stopped before every reply was stored. This start asked a prompt that the run does not know, while a stored reply still waits for its own prompt. It may be that same prompt with another text, whose tools would act a second time. Nothing was sent.
+
+| Prompt with a stored reply | Holds up an unknown prompt until it is asked again |
+|---|---|
+| The first prompt | Yes, also when it had finished before the others went out |
+| One that was out at the same time as another | Yes |
+| One first asked after that | Yes, also when the run had finished |
+| Another one, asked alone before that | No. With another text it is a new prompt, and its tools act |
+| One that a model's own client asked | Only until the turn it belongs to is stored |
 
 **Fix.** It depends on the prompt:
 
-- **You changed the text.** Start the run with the prompts it was first started with, or give the new work a new run id.
+- **You changed the text.** Start the run with the text it was first started with. Give the new text a new run id. In this run it counts as new work once the prompts above have been asked, and its tools act.
 - **You changed nothing, and Keel 0.6.1 or earlier started the run.** That version did not store which prompts were asked. Ask the ones that have a stored reply first, one at a time, then this one. `keel runs show` lists the stored replies.
-- **The prompt is new.** Ask it after the ones the run knows.
+- **The prompt is new.** Ask the first prompt again, then the others that were out at once or asked after that, and the new one last. Those with a stored reply get it and send nothing.
 
 ### `the stored reply goes to a request with another output type or tool_choice than it was stored for`
 
