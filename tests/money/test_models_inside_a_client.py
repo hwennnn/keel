@@ -6,11 +6,10 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-import httpx2
 import pytest
-from anthropic import Anthropic
 from tests.support import store_case
 
 import keel
@@ -266,25 +265,19 @@ def test_a_call_in_another_ledger_does_not_cover_the_turn(tmp_path: Path) -> Non
     assert _charged(store, "r") == [0.3]
 
 
-def _sdk(said: str, tokens: int, before: Callable[[], object] = lambda: None) -> Anthropic:
-    """An SDK client whose transport runs ``before`` and then answers ``said``."""
+def _sdk(said: str, tokens: int, before: Callable[[], object] = lambda: None) -> Any:
+    """A Messages client that runs ``before`` and then answers ``said``."""
 
-    def handle(request: httpx2.Request) -> httpx2.Response:
+    def create(**asked: Any) -> SimpleNamespace:
         before()
-        body = {
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-haiku-4-5",
-            "content": [{"type": "text", "text": said}],
-            "stop_reason": "end_turn",
-            "stop_sequence": None,
-            "usage": {"input_tokens": tokens, "output_tokens": 10},
-        }
-        return httpx2.Response(200, json=body)
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=said)],
+            model=asked["model"],
+            stop_reason="end_turn",
+            usage=SimpleNamespace(input_tokens=tokens, output_tokens=10),
+        )
 
-    http = httpx2.Client(transport=httpx2.MockTransport(handle))
-    return Anthropic(api_key="test", http_client=http)
+    return SimpleNamespace(messages=SimpleNamespace(create=create))
 
 
 def _create(client: Any, question: str) -> str:
@@ -294,7 +287,7 @@ def _create(client: Any, question: str) -> str:
 
 
 @pytest.mark.parametrize("own_run", [False, True], ids=["one-run", "a-run-of-its-own"])
-def test_a_guard_in_the_transport_of_an_sdk_client_keeps_its_reply_apart(
+def test_a_guard_inside_an_sdk_client_keeps_its_reply_apart(
     tmp_path: Path, backend: str, own_run: bool
 ) -> None:
     # Both are the first turn of the run. The guard's reply was stored as the turn's, and a

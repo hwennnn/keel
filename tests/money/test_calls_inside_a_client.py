@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -356,6 +357,30 @@ def test_a_client_that_reports_no_usage_is_charged_its_estimate_and_its_calls(
     assert 0 < estimate < call == 0.3
     _no_block(_Client(ask, usage=0), store, f"{run_id}-zero")
     assert _charged(store, f"{run_id}-zero") == [0.3]
+
+
+@pytest.mark.parametrize(("tokens", "own"), [(0, 0.005004), (1, 0.000006)])
+def test_an_sdk_reply_that_only_passes_on_reports_one_token_and_not_zero(
+    tmp_path: Path, backend: str, tokens: int, own: float
+) -> None:
+    # Zeros in an SDK's reply are taken for a wrong count, so the turn settles at its estimate.
+    store, run_id = store_case(tmp_path, backend, "client-sdk")
+    paid = _Paid()
+
+    def create(**asked: Any) -> SimpleNamespace:
+        said = live_complete("hi", client=paid)
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=said)],
+            model=asked["model"],
+            stop_reason="end_turn",
+            usage=SimpleNamespace(input_tokens=tokens, output_tokens=tokens),
+        )
+
+    client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    with keel.wrap_messages(client, spend_cap=1.0, store=store, run_id=run_id) as model:
+        asked: Any = [{"role": "user", "content": "hi"}]
+        model.messages.create(model="claude-haiku-4-5", max_tokens=1000, messages=asked)
+    assert sorted(_charged(store, run_id)) == [pytest.approx(own), 0.3]
 
 
 def test_a_retry_of_the_client_pays_for_each_call_it_makes(tmp_path: Path, backend: str) -> None:
