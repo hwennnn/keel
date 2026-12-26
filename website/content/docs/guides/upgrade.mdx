@@ -1,9 +1,34 @@
 ---
 title: Upgrade
-description: What to check before you move Keel to a new release, how to upgrade, and every change you may have to act on. From 0.4 to 0.5, from 0.4.1 to 0.4.2, from 0.4.0 to 0.4.1, from 0.3 to 0.4, from 0.2 to 0.3, and from 0.1 to 0.2.
+description: What to check before you move Keel to a new release, how to upgrade, and every change you may have to act on. From 0.5.0 to 0.5.1, from 0.4 to 0.5, from 0.4.1 to 0.4.2, from 0.4.0 to 0.4.1, from 0.3 to 0.4, from 0.2 to 0.3, and from 0.1 to 0.2.
 ---
 
 After this page your agent runs on the new release, with its store and its runs. Read the section for the release you leave, then each one above it. From 0.1.x, do [0.1 to 0.2](#from-01-to-02) first.
+
+## From 0.5.0 to 0.5.1
+
+0.5.1 only fixes, and adds one warning to the log. There is nothing to do first. The store does not change: catalog 19, no new table, nothing to migrate. The [changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md) has every fix.
+
+Run `pip install --upgrade "keel-runtime>=0.5.1,<0.6"` for every worker and server, and restart them.
+
+| If you have | What changes, and what to do |
+| --- | --- |
+| A run that a retry left stuck: every start stops with `WrapError: ... is already charged and has no stored completion` | It can go on: [retry the same turn once more](#a-run-that-a-retry-left-stuck). |
+| Pydantic AI, LangGraph or the OpenAI Agents SDK with an output type | The output schema now counts in what a turn reserves, so a run close to its cap can stop sooner. Raise the cap if it does. What a turn is charged does not change. |
+| A script that retries a model turn of a wrapped loop | A turn that has later calls raises `RetryRefused`, and nothing changes. Such a retry used to be accepted and left the run stuck. Pass the names in the error's `only`, or start a new run id. |
+| A priced `durable_tool` call that you retry in a wrapped loop | Both calls count toward the cap. The first charge was missing. Leave room for both. |
+
+### A run that a retry left stuck
+
+In 0.5.0 and earlier, a retry of a model turn in a wrapped loop dropped the reply and left its charge in the way. If the loop has a tool that can act and then raise and stores nothing, such as a `retry=True` tool, look in the other system first: the old reply is gone, so Keel cannot name a call it asked for. To free the run:
+
+1. If the run reads `queued`, start it once. It stops with the same error.
+2. Run `keel runs retry RUN STEP --by NAME`. The error names both: in `step order-7:3`, the run is `order-7` and the step is `3`.
+3. Start the run again. The turn is sent again, and both calls count toward the cap.
+
+If the retry is refused because later calls came after that turn, the message prints the command that names them all. With it, every turn it names is paid again and every tool it names runs again, so an email is sent twice. If that is not safe, start a new run id for the work that is left. Under Pydantic AI the list can hold `final_result`, the call that gives the answer. It is no tool, so naming it is safe.
+
+To go back, install 0.5.0 again: it continues the same store, and has the faults above again.
 
 ## From 0.4 to 0.5
 
@@ -15,7 +40,7 @@ A run's cap now holds the `live_complete` calls in its tools, conditions, wrappe
 | If you have | What changes, and what to do |
 | --- | --- |
 | `live_complete` in a tool of `run()`, in `when=`, `until=`, `shows=` or `approval_when=`, or in a wrapped loop | The run pays for it, and `KEEL_SPEND_CAP` no longer holds it. Raise `spend_cap` by what these calls cost. A tool that starts again asks its questions again, so leave room for the whole tool more than once. A plain thread or thread pool in a wrapped loop is still not covered: use `asyncio.to_thread`, or start the work with `contextvars.copy_context().run`. |
-| A model client of your own that calls `live_complete`, such as a router, a guard or a fallback | These calls were charged to nobody. The run pays for them now, so it shows more spend and stops sooner: raise `spend_cap` by what they cost. If the client adds their tokens or price to its own usage, stop adding them, or they count twice. If it only passes on their reply, [report that its own part cost nothing](/docs/reference/spend-accounting#a-model-call-inside-a-tool). |
+| A model client of your own that calls `live_complete`, such as a router, a guard or a fallback | These calls were charged to nobody. The run pays for them now, so it shows more spend and stops sooner: raise `spend_cap` by what they cost. If the client adds their tokens or price to its own usage, stop adding them, or they count twice. If it only passes on their reply, [report that its own part cost nothing](/docs/reference/spend-accounting#a-model-call-inside-a-tool). A second wrapped model or a `run()` inside the client is still charged to nobody before 0.6. |
 | `live_complete` in a wrapped loop, and processes that get killed | The estimate of the killed call stays on the run, because it may have been billed. A run with a tight cap can stop before it spent the money: raise the cap, or free the hold after an hour with `keel runs release-hold`. |
 | An alarm on the exit code or the output of `keel runs tick` | A ready run that meets a spend cap prints `failed`, not `error`, and `tick` exits 0 for it. Look for `failed` in the output, or for `capped_runs` in `keel runs health --json`. |
 | Two or more `keel serve --queue` servers on one store | Only one of them calls the task of a run, once every server is on 0.5. Until the last older one is gone, a task function can still be called twice, as before. |
@@ -36,7 +61,7 @@ A run's cap now holds the `live_complete` calls in its tools, conditions, wrappe
 
 In a wrapped loop, the calls inside the tool that finished replay. In `run()`, the whole step runs again, and the calls inside its tool are made and paid again. If that is not safe, start a new run id for the work that is left.
 
-Retry only a tool call in this way. On a turn of a wrapped client, `keel runs retry` of 0.5.0 still ends the run.
+On 0.5.0, retry only a tool call in this way. A retry of a model turn needs [0.5.1](#a-run-that-a-retry-left-stuck).
 
 To go back, install 0.4.2 again: it continues the same store, and has the faults of 0.4.2 again. A model step left halfway asks its questions again then too. On Temporal, read [what an older worker cannot continue](/docs/guides/temporal#upgrade-with-runs-parked) first.
 
@@ -69,7 +94,7 @@ To go back, install 0.4.1 again: it continues the same store, and has the faults
 | A tool that notes the sum of what its child tasks or threads paid, while they note their own | Remove one of the two notes, or the call is charged twice. |
 | A `durable_tool` outside a wrapped block that a cap stopped | Start it with a higher `spend_cap=`. If 0.4.0 stored the cap, call it inside `with wrap_messages(..., run_id=..., spend_cap=...)`. |
 
-**Do not use `keel runs retry` on a turn of a wrapped client.** It ends the run, in 0.4.0 too. Start a new run id.
+**Do not use `keel runs retry` on a turn of a wrapped client before 0.5.1.** It leaves the run stuck, in 0.4.0 too. [Upgrade to 0.5.1](#a-run-that-a-retry-left-stuck), or start a new run id.
 
 To go back, install 0.4.0 again: it continues the same store. It refuses an approval that 0.4.1 asked for a call with a hidden field, and when that approval is asked inside the tool's function, the refusal ends the run. Finish those approvals before you go back.
 
