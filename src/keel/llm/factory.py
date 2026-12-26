@@ -8,12 +8,18 @@ the fake. ``keel.llm.provider.build_provider_client`` lists the variables it rea
 import math
 import os
 from collections.abc import Mapping
+from contextlib import suppress
 
 from keel._aio import run_sync
 from keel._money import usd
 from keel.errors import BudgetExceeded
 from keel.llm.live_replies import live_reply
-from keel.llm.provider import NetworkDisabled, build_provider_client, network_allowed
+from keel.llm.provider import (
+    NetworkDisabled,
+    SdkClient,
+    build_provider_client,
+    network_allowed,
+)
 from keel.llm.step_bind import LiveStep, born_step, current, from_submit, live_calls_load
 from keel.llm.types import CompletionRequest, LLMClient, Message
 from keel.policy import Policy
@@ -78,6 +84,9 @@ def live_complete(
     with ``cost=``: the run is charged that tool's price, or what it notes with
     ``note_tool_cost``. ``keel.llm.step_bind`` says which step a call on another thread charges.
 
+    With no ``client=`` the call builds the client that ``env`` names, and closes it when it
+    returns or raises. A client you pass stays open.
+
     Raises:
         BudgetExceeded: Recorded usage is over ``KEEL_SPEND_CAP``.
     """
@@ -101,7 +110,24 @@ def live_complete(
             "Leave KEEL_THREAD_HOOK unset and thread_hook on, or start the thread with "
             "contextvars.copy_context().run."
         )
-    model = client if client is not None else _gated_client(source)
+    if client is not None:
+        return _charged(client, prompt, source, step)
+    made = _gated_client(source)
+    try:
+        return _charged(made, prompt, source, step)
+    finally:
+        # Every connection was closed with its request. A close that fails must not take the
+        # place of a reply that was paid for, or of the call's own error.
+        with suppress(Exception):
+            run_sync(made.close())
+
+
+def _charged(
+    model: LLMClient, prompt: str, source: Mapping[str, str], step: LiveStep | None
+) -> str:
+    """One call, charged to ``step``, to the wrapped loop or tool around it, or to the ledger
+    ``source`` names."""
+
     if step is None:
         paying = paying_run()
     elif step.tool:
@@ -197,7 +223,7 @@ def provider_client(env: Mapping[str, str] | None = None) -> LLMClient:
     return _gated_client(os.environ if env is None else env)
 
 
-def _gated_client(source: Mapping[str, str]) -> LLMClient:
+def _gated_client(source: Mapping[str, str]) -> SdkClient:
     if not network_allowed(source):
         raise NetworkDisabled(
             "A live model needs KEEL_ALLOW_NETWORK=1. Refusing to call a provider."
