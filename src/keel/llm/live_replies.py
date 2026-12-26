@@ -1,9 +1,10 @@
-"""One model call inside a ``run()`` model step, kept under a name that says what it asked.
+"""One model call inside a ``run()`` step, kept under a name that says what it asked.
 
 A model step that starts again makes its calls again and gets the stored replies. The place of
 a call in the step does not say which question it is: a ``durable_tool`` that replays its result
 skips the calls it made, and threads make theirs in another order. So the name holds a hash of
-the question, and a stored reply goes only to a call that asks the same.
+the question, and a stored reply goes only to a call that asks the same. A tool's function pays
+for its calls again (``LiveStep.name_call``).
 """
 
 from keel._aio import run_sync

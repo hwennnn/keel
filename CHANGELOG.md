@@ -52,6 +52,10 @@ All notable changes to this project are recorded here. The format follows
   - The upgrade costs at most the calls of one step, one time, for each run that 0.4.2 or earlier left halfway in a model step. That step asks its questions again, because the stored replies do not say what they answer. A run near its cap can stop there with `BudgetExceeded`: start it again with a higher cap. The same holds if you go back to 0.4.2.
   - A question that changes with every start, such as a prompt with the time in it, is now asked and charged again by each start that gets to it, so a run near its cap can stop there. Before, it got the stored reply. Make such a value in an earlier step to keep the reply.
   - The `step_key` of such a charge is `<run>:<step>:live:<hash>:<n>`. It was `<run>:<step>:live:<n>`.
+- **A `live_complete` call inside a tool of `run()` counts toward the run's `spend_cap`.** It was charged to `keel_spend.sqlite` in the working directory, or `KEEL_LEDGER_PATH`, under the run id `live`, so the run could pass its cap and its report did not show the cost. It is now charged to the run, on its step, also from a thread the tool starts.
+  - A run whose tools call the model this way reaches its cap sooner. Check that `spend_cap` has room for those calls; `KEEL_SPEND_CAP` and `KEEL_OPENAI_CAP` no longer hold them.
+  - Inside a `durable_tool` with `cost=` nothing changes: the run is charged the tool's price or its note, and not the call a second time.
+  - A process forked inside a tool, and a thread that outlives its tool step, get a `RuntimeError` from `live_complete`, as in a model step. The call is not made.
 
 ### Changed
 

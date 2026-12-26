@@ -14,7 +14,7 @@ from keel._money import usd
 from keel.errors import BudgetExceeded
 from keel.llm.live_replies import live_reply
 from keel.llm.provider import NetworkDisabled, build_provider_client, network_allowed
-from keel.llm.step_bind import LiveStep, born_step, current, from_submit
+from keel.llm.step_bind import LiveStep, born_step, current, from_submit, live_calls_load
 from keel.llm.types import CompletionRequest, LLMClient, Message
 from keel.policy import Policy
 from keel.runtime.status import run_status
@@ -63,11 +63,14 @@ def live_complete(
 ) -> str:
     """Call the provider through the spend cap.
 
-    Inside a ``run()`` step the call is reserved on that step's store against ``Task.spend_cap``
-    and settled at the provider's usage, not the flat ``call_cost``. Outside a step it is
-    reserved on ``KEEL_LEDGER_PATH`` (default ``keel_spend.sqlite`` in the
-    working directory) under ``KEEL_RUN_ID`` or ``live``. ``keel.llm.step_bind`` says which
-    step a call on another thread charges.
+    Inside a ``run()`` step, a model step or a tool's function, the call is reserved on that
+    step's store against ``Task.spend_cap`` and settled at the provider's usage, not the flat
+    ``call_cost``. A tool's function that runs again makes its calls again, and each is charged.
+    Outside a step it is reserved on ``KEEL_LEDGER_PATH`` (default ``keel_spend.sqlite`` in the
+    working directory) under ``KEEL_RUN_ID`` or ``live``. So is a call inside a ``durable_tool``
+    with ``cost=`` that a tool's function calls: the run is charged that tool's price, or what it
+    notes with ``note_tool_cost``. ``keel.llm.step_bind`` says which step a call on another
+    thread charges.
 
     Raises:
         BudgetExceeded: Recorded usage is over ``KEEL_SPEND_CAP``.
@@ -209,3 +212,6 @@ def _with_cap(client: LLMClient, source: Mapping[str, str], run_id: str) -> Wrap
         policy=policy,
         run_id=run_id,
     )
+
+
+live_calls_load()

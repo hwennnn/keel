@@ -53,6 +53,7 @@ from keel.errors import (
     ToolResultError,
     is_key,
 )
+from keel.llm.step_bind import charged_by_tool
 from keel.runtime.arguments import (
     Bound,
     arguments_digest,
@@ -1754,7 +1755,7 @@ class _ToolBase:
 
         note = begin_note(state.run_id, self._name)
         try:
-            with calling(key, done + 1):
+            with calling(key, done + 1), charged_by_tool(not bill.hold):
                 return call_held(
                     bill,
                     lambda: self._body(state, bill, args, kwargs),
@@ -1790,7 +1791,7 @@ class _ToolBase:
 
         note = begin_note(state.run_id, self._name)
         try:
-            with calling(key, done + 1):
+            with calling(key, done + 1), charged_by_tool(not bill.hold):
                 return await call_held_async(
                     bill,
                     functools.partial(self._body_async, state, bill, args, kwargs),
@@ -1909,7 +1910,7 @@ class _SyncTool(_ToolBase):
 
         note = begin_note(state.run_id, self._name)
         try:
-            with calling(key, 1):
+            with calling(key, 1), charged_by_tool(not bill.hold):
                 return call_held(
                     bill,
                     lambda: self._body(state, bill, args, kwargs),
@@ -2006,7 +2007,7 @@ class _AsyncTool(_ToolBase):
 
         note = begin_note(state.run_id, self._name)
         try:
-            with calling(key, 1):
+            with calling(key, 1), charged_by_tool(not bill.hold):
                 return await call_held_async(
                     bill,
                     functools.partial(self._body_async, state, bill, args, kwargs),
