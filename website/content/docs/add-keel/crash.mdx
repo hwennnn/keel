@@ -37,6 +37,7 @@ The same holds for tool calls: a finished one is read from the store. A tool tha
 | --- | --- |
 | After a turn or tool call returned and was stored | Replays it. No call, no charge. |
 | During a model call, before its reply was stored | Calls the model again. A turn that returned is not called again and is billed once. |
+| After a `live_complete` call in a tool that had not finished, or in the loop itself | Asks and pays again. Only a model step of `run()` keeps these replies. In a loop, make the call in a `durable_tool` of its own: its result is stored. |
 | During a tool that writes | Runs the tool again, unless [`reconcile`](/docs/add-keel/retries) finds the write. |
 
 A stored tool error replays too. It is raised again with the same text, as the same class when that class's module is loaded, and as a [`ReplayedError`](/docs/reference/api/errors#replayederror) otherwise.

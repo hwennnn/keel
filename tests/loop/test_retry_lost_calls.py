@@ -351,7 +351,7 @@ def _steps(store: str, names: list[str], sent: list[str]) -> list[str]:
 
 
 def test_a_charge_whose_reply_is_gone_is_a_later_call(tmp_path: Path) -> None:
-    # What a retry by Keel 0.4.2 left of each turn it named.
+    # What a retry by Keel 0.5.0 or earlier left of each turn it named.
     store, sent = str(tmp_path / "s.sqlite"), list[str]()
     names = ["one", "two", "three"]
     _steps(store, names, sent)

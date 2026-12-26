@@ -225,7 +225,7 @@ See [Permissions](/docs/add-keel/permissions).
 
 **Cause.** A tool call reached its approval with arguments other than the ones the approver saw. The call was not run. A changed default, or a changed earlier output that the tool reads, does not raise this: the approval is asked again instead.
 
-**Fix.** Keep the call's arguments the same from one start to the next, by reading them from a stored step, or start a new run. A start with the arguments the approver saw goes on. If Keel 0.4.2 or earlier refused a call whose approval is asked inside the tool's function, it stored the refusal as the tool's result: that run cannot go on, so start a new one. Catch the error as `StepMismatch`: the subclass is not exported from `keel`.
+**Fix.** Keep the call's arguments the same from one start to the next, by reading them from a stored step, or start a new run. A start with the arguments the approver saw goes on. If Keel 0.4.2 or earlier refused a call whose approval is asked inside the tool's function, it stored the refusal as the tool's result: that run cannot go on, so start a new one. The error is an `ApprovedForOtherArguments`, a kind of `StepMismatch`. Both are exported from `keel`.
 
 ### A run you retried waits on an approval it had
 
@@ -237,7 +237,7 @@ See [Permissions](/docs/add-keel/permissions).
 
 ### `StepMismatch: run <run> step <step> was saved for a different request.`
 
-**Cause.** A start sent the model something other than what the run stored at that place. Either the run id was used again for other work (another input, prompt, model or tool list), or the loop's code changed between starts. Nothing was replayed and the model was not called. A run that had finished stays `done`, and its report lists the refused start.
+**Cause.** A start sent the model something other than what the run stored at that place. Either the run id was used again for other work (another input, prompt, model or tool list), or the loop's code changed between starts. A `durable_tool` call raises it too, when the run stored that call with other arguments. Nothing was replayed and the model was not called. A run that had finished stays `done`, and its report lists the refused start.
 
 **Fix.** Give new work a new run id. To continue the run, start it with the input and prompt it was first started with.
 
@@ -281,7 +281,7 @@ The list holds every tool call that may have acted: one that finished, one whose
 
 ### `WrapError: step <run>:<step> is already charged and has no stored completion`
 
-**Cause.** `retry_from` or `keel runs retry` of Keel 0.4.2 or earlier dropped the reply of a model turn and left its charge in the way.
+**Cause.** `retry_from` or `keel runs retry` of Keel 0.5.0 or earlier dropped the reply of a model turn and left its charge in the way.
 
 **Fix.** Upgrade, start the run once if it reads `queued`, and retry the same step again. Both calls count.
 
@@ -386,6 +386,12 @@ The list holds every tool call that may have acted: one that finished, one whose
 **Cause.** The server refused the connection, did not answer, or rejected the user or database.
 
 **Fix.** Check the host, the port and that the server is up. A code after `OperationalError` is the SQLSTATE.
+
+### `RuntimeError: the connection you gave Keel is in a transaction of yours`
+
+**Cause.** You passed `connection=`, and a Keel call that writes, `live_complete` included, came inside a transaction you had open. Keel wrote nothing. A tool that returns with its transaction open fails its step the same way.
+
+**Fix.** Commit or roll back before the call and before your tool returns, or give Keel a connection of its own. See [the rules](/docs/reference/lower-level#policy-store-and-roles).
 
 ### `StoreUnavailable: store <path> stayed locked for <n> seconds (database is locked)`
 

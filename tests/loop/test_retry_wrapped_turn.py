@@ -387,7 +387,7 @@ def test_the_first_call_still_counts_toward_the_caps(tmp_path: Path) -> None:
 def test_a_run_an_earlier_retry_left_dead_goes_on_after_one_retry(
     tmp_path: Path, backend: str, turns: int
 ) -> None:
-    """Keel 0.4.2 dropped the reply and left the charge under the turn's own key."""
+    """Keel 0.5.0 and earlier dropped the reply and left the charge under the turn's own key."""
 
     store, run_id = store_case(tmp_path, backend, f"dead-{turns}")
     loop = _Loop("chat", store, run_id, turns=turns)

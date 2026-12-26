@@ -150,6 +150,7 @@ For a release, also check that:
     keel-soak-client python -m pytest -m soak tests/soak
   docker rm -f -v keel-soak-client keel-soak-pg && docker network rm keel-soak
   ```
+  To run the upgrade tests there too, add the `openai` extra: ten of them need it.
 
 ### 4. Build the files and check them
 
@@ -207,7 +208,7 @@ at the first one that fails.
 ### 7. CI is green on the release commit
 
 The release commit changes the version, code and pages, so it has a `ci` run
-(all four jobs: `lint`, `postgres`, the three `test` versions and `adapters`), and a
+(five jobs on `main`: `lint`, `postgres`, `test`, `once` and `adapters`), and a
 `lowest`, an `upgrade`, a `pages` and a `docs` run. All five must be green
 before it is tagged. The release workflow checks this again. If Actions cannot
 run at all, no tag can publish: verify everything locally (step 3), say so in

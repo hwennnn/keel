@@ -331,9 +331,7 @@ class PermissionDenied(KeelError):
 
 class RetryRefused(KeelError, RuntimeError):
     """The run cannot be retried from that step. Nothing was changed.
-
-    ``only`` is set when a retry that names these steps too is accepted: the calls of a wrapped
-    loop that came after the reply to replace.
+    ``only`` lists the later calls of a wrapped loop when a retry that names them too is accepted.
     """
 
     only: tuple[str, ...] = ()
@@ -495,7 +493,8 @@ class StepMismatch(KeelError, RuntimeError):
     with another input or prompt raises this, calls nothing, and leaves a run that had
     finished ``done``. Start the run with what it was first started with, or give new work a
     new run id. A later, different call at a position (a trimmed history, a helper call with
-    its own messages) is a turn of its own and does not raise.
+    its own messages) is a turn of its own and does not raise. A ``durable_tool`` call raises
+    it too, when the run stored that call with other arguments.
 
     ``billed`` is True when this call reached the model before the clash was found: another
     worker took the step over and stored its reply first, and this call stays billed. Otherwise

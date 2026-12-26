@@ -22,8 +22,8 @@ from keel.store.types import Conn
 class LoopCalls:
     """The calls of one run by name, each with when its last trace was written.
 
-    ``turns`` are the model turns that got a reply, also one whose reply a retry by Keel 0.4.2
-    dropped while its charge stayed. A turn that only failed, or that a dead process left
+    ``turns`` are the model turns that got a reply, also one whose reply a retry by Keel 0.5.0
+    or earlier dropped while its charge stayed. A turn that only failed, or that a dead process left
     reserved, has no reply that a later call was made from.
 
     ``tools`` are the ``durable_tool`` calls with any trace at all, since each may have acted: a

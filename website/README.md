@@ -53,8 +53,9 @@ Snippets import only public names.
 
 ## Moving to Mintlify
 
-Pages use only Mintlify's component names and standard Markdown, so
+Pages use Mintlify's component names and standard Markdown, so
 most move as they are. `node scripts/to-mintlify.mjs > docs.json`
-writes the navigation. Two things need a hand pass: `<include>` tags
-become Mintlify snippets, and code-block titles change from
-`title="x.py"` to a bare `x.py` after the language.
+writes the navigation. Three things need a hand pass: `<include>` tags
+become Mintlify snippets, code-block titles change from
+`title="x.py"` to a bare `x.py` after the language, and `<Img>` and
+`<RunAnimation>` are this site's own components.
