@@ -176,7 +176,8 @@ def test_a_changed_prompt_is_refused_after_both_replies_were_stored(killed: Kill
     for order in (("ann", "bob"), ("bob", "ann")):
         ends = case.start(*order, texts={"bob": "please mail bob"}, at_once=False)
         assert ends["bob"] is StepMismatch
-    assert case.start("ann", "bob") == _BOTH
+    # ``ann`` is ahead now and goes first: see the known limit below.
+    assert case.start("ann", "bob", at_once=False) == _BOTH
     assert case.mails() == {"ann": 1, "bob": 1}
 
 
