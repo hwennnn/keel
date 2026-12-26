@@ -278,6 +278,8 @@ The list holds every tool call that may have acted: one that finished, one whose
 - It is a function that is no `durable_tool`. It may have finished.
 - It is one of the stored calls in the list, keyed another way. A `durable_tool` without `call_id=`, or with another name than the model uses, is listed twice. Name both.
 
+Under Pydantic AI with an `output_type`, the last reply can be a call of `final_result`. Then the last turn is refused too, until you name that call. It is an answer and no tool, so naming it is safe.
+
 One kind of call is in no list: it stored nothing, and no stored reply asks for it. An example is a `retry=True` tool that your loop chose itself and that raised. If your loop picks tools itself, look in the other system before you retry the turn.
 
 If a run moved between machines whose clocks differ, look there too. A finished call that your loop chose itself, without `cost=`, and an approval outside a tool are placed by their time alone.
@@ -306,7 +308,7 @@ You can also retry one tool call alone. If its new result differs, the next turn
 
 **Cause.** `retry_from` or `keel runs retry` of Keel 0.5.0 or earlier dropped the reply of a model turn and left its charge in the way.
 
-**Fix.** Upgrade, start the run once if it reads `queued`, and retry the same step again. Both calls count.
+**Fix.** Upgrade, start the run once if it reads `queued`, and retry the same step again. Both calls count. The old reply is gone, so Keel cannot name a tool that acted for it and stored nothing, such as a `retry=True` tool that raised. If the loop has one, look in the other system first.
 
 ### `UnknownRun: run <run> is not in this store`
 

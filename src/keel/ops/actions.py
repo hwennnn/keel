@@ -285,10 +285,12 @@ def _mark_retry(
         now = (name, *(one for one in others or () if loop or is_tool_call(one)))
         for key in (f"{run}:failed", f"{run}:done", *(f"{run}:{one}" for one in now)):
             conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
+        # In a loop, ``news:live:1`` is no call inside ``news`` but another turn: it is kept.
+        spared = calls.turns.keys() - redone
         for one in now:
-            _drop_step_rows(conn, run, one)
+            _drop_step_rows(conn, run, one, spared)
             if loop:
-                _retire_charge(conn, run, one)
+                _retire_charge(conn, run, one, inside=False)
                 _settle_lost_hold(conn, run, one)
         # A tool's own approval (``Tool(approval=)``, ``durable_tool(approval=)``) is named for
         # the call, not the step. The steps that run again lose it now, with any denial on it, so
@@ -546,14 +548,21 @@ def _recorded_done(conn: Conn, run: str) -> bool:
     return row is not None and row["status"] == "ok"
 
 
-def _retire_charge(conn: Conn, run: str, name: str) -> None:
+def _retire_charge(conn: Conn, run: str, name: str, *, inside: bool = True) -> None:
     """Rename a settled charge to ``<key>#retried-<id>`` so it stops replaying.
 
     The next attempt then calls the model again, while the earlier cost still counts toward
-    the run's cap.
+    the run's cap. ``inside`` takes the charges of the calls made inside a ``run()`` step along.
     """
 
     key = f"{run}:{name}"
+    if not inside:
+        conn.execute(
+            "UPDATE spend SET step_key = step_key || '#retried-' || id "
+            "WHERE run_id = ? AND status = 'settled' AND step_key = ?",
+            (run, key),
+        )
+        return
     live = f"{key}:live:"
     tools = f"{key}:tool:"
     # A model client bills each call of the step under ``<key>:live:...``, and a priced
@@ -567,10 +576,13 @@ def _retire_charge(conn: Conn, run: str, name: str) -> None:
     )
 
 
-def _drop_step_rows(conn: Conn, run: str, name: str) -> None:
-    """Delete this step's own tail, wait, and signal rows by exact key, not prefix."""
+def _drop_step_rows(conn: Conn, run: str, name: str, spared: Collection[str] = ()) -> None:
+    """Delete this step's own tail, wait, and signal rows by exact key, not prefix. ``spared``
+    names other steps, whose rows stay."""
 
     for key in step_rows(conn, run, name):
+        if key[len(run) + 1 :] in spared:
+            continue
         conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
 
 
@@ -729,7 +741,7 @@ def _refuse_charged_elsewhere(
     """
 
     for turn, (_at, charged) in turns.items():
-        if not charged or turn.partition(":live:")[0] not in redone:
+        if not charged or not redone & {turn, turn.partition(":live:")[0]}:
             continue
         paid = "SELECT 1 FROM spend WHERE run_id = ? AND step_key = ?"
         if conn.execute(paid, (run, f"{run}:{turn}")).fetchone() is None:

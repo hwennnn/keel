@@ -70,24 +70,25 @@ def loop_calls(conn: Conn, run: str) -> LoopCalls:
         key, at = str(row["key"]), str(row["lease_expires_at"])
         tail = key[len(run) + 1 :]
         kept = body(row["result"]) or {}
-        if tail.startswith("tool:"):
+        if row["token"] == "wrap" and row["status"] == "completed":
+            # Read first, since a ``wrap()`` step can have any name, also one shaped as a tool
+            # call or as a model call inside a ``run()`` step (``{step}:live:...``). The latter
+            # are not in here: every release stored the step list of a ``run()`` before its work.
+            found.turns[tail] = at
+            for asked in asked_calls(tail, kept):
+                found.asked[asked].add(tail)
+        elif tail.startswith("tool:"):
             # ``tool:{name}:{n}`` itself, or a row of it: ``:attempts``, ``:denied``.
-            name = tail if is_tool_call(tail) else tail.rpartition(":")[0]
-            if is_tool_call(name):
-                tool(name, at)
-                if name == tail and row["status"] == "completed":
-                    found.finished.add(name)
+            called = tail if is_tool_call(tail) else tail.rpartition(":")[0]
+            if is_tool_call(called):
+                tool(called, at)
+                if called == tail and row["status"] == "completed":
+                    found.finished.add(called)
         elif (label := wait_name(run, key)) is not None:
             if (call := _asking_tool(label, kept)) is not None:
                 tool(call, at)
             elif kept.get("approval"):
                 found.approvals[label] = at
-        elif row["token"] == "wrap" and row["status"] == "completed" and ":live:" not in tail:
-            # A run() that Keel 0.2.0 began stored no step list: the calls inside its steps
-            # (``:live:``) go with them.
-            found.turns[tail] = at
-            for call in asked_calls(tail, kept):
-                found.asked[call].add(tail)
     for row in conn.execute(
         "SELECT id, step_key, status, at FROM spend WHERE run_id = ? ORDER BY id",
         (run,),
@@ -98,13 +99,12 @@ def loop_calls(conn: Conn, run: str) -> LoopCalls:
         if not key.startswith(f"{run}:") or "#retried-" in tail.rpartition(":")[2]:
             continue
         name = charged_name(tail)
-        if name.startswith("tool:") and is_tool_call(name):
+        if name.startswith("tool:") and is_tool_call(name) and name not in found.turns:
             tool(name, str(row["at"]))
             found.rows[name] = int(row["id"])
-        elif name == tail and row["status"] == "settled" and not is_tool_call(name):
-            if ":live:" not in name:
-                found.turns.setdefault(name, str(row["at"]))
-                found.rows[name] = int(row["id"])
+        elif name == tail and row["status"] == "settled":
+            found.turns.setdefault(name, str(row["at"]))
+            found.rows[name] = int(row["id"])
     return found
 
 

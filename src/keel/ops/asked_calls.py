@@ -63,10 +63,10 @@ def _in_sdk_reply(body: dict[str, Any]) -> Iterator[tuple[object, object]]:
 
     items = _dicts(body.get("output"))
     answered = {
-        item.get("call_id") for item in items if str(item.get("type")).endswith("_call_output")
+        str(item.get("call_id")) for item in items if str(item.get("type")).endswith("_call_output")
     }
     for item in items:
-        if _is_the_loops(item) and item.get("call_id") not in answered:
+        if _is_the_loops(item) and str(item.get("call_id")) not in answered:
             yield item.get("name") or item["type"], item.get("call_id") or item.get("id")
     for choice in _dicts(body.get("choices")):
         message = choice.get("message")

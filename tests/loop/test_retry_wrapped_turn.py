@@ -473,6 +473,22 @@ def test_with_spend_in_a_second_database_the_retry_is_refused_and_the_run_lives(
     assert loop.start() == ["a1", "a2"] and loop.sent == 2
 
 
+def test_a_turn_named_as_a_call_in_a_step_is_refused_there_too(tmp_path: Path) -> None:
+    store, policy = _two_databases(tmp_path)
+
+    class _Client:
+        model = GPT6_LUNA
+
+        async def complete(self, request: CompletionRequest) -> Completion:
+            return Completion("a", [], 10, 5)
+
+    asked = CompletionRequest([Message("user", "hi")], step="news:live:1", request_hash="x")
+    with wrap(_Client(), store=store, run_id="r", spend_cap=1.0, policy=policy).as_run() as model:
+        asyncio.run(model.complete(asked))
+    with pytest.raises(RetryRefused, match="not in this store.*new run id"):
+        retry_from(store, "r", "news:live:1", by="sam")
+
+
 def test_a_step_list_with_spend_in_a_second_database_is_refused_too(tmp_path: Path) -> None:
     store, policy = _two_databases(tmp_path)
     sent: list[int] = []

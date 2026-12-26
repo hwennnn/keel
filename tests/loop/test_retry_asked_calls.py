@@ -109,6 +109,18 @@ def test_the_calls_of_an_anthropic_message_are_named() -> None:
     assert asked_calls("0", {"raw": {"body": {"content": blocks}}}) == {"tool:send:id-a"}
 
 
+def test_an_id_that_is_no_text_does_not_stop_the_retry() -> None:
+    items = [
+        _item("function_call", id=None, call_id=["a"], name="send"),
+        _item("shell_call_output", call_id={"b": 1}),
+    ]
+    named = asked_calls("r", {"tool_calls": [], "raw": {"body": {"output": items}}})
+    assert named == {"tool:send:id-r.0"}
+    # Half of a surrogate pair, which JSON can hold.
+    (name,) = asked_calls("r", {"tool_calls": [{"call_id": "\ud800", "name": "send"}]})
+    assert name.startswith("tool:send:id-h")
+
+
 def test_two_calls_without_an_id_are_two_names() -> None:
     call = {"call_id": "", "name": "send", "arguments": "{}"}
     item = _item("function_call", id=None, call_id=None, name="send")

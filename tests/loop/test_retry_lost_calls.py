@@ -29,7 +29,7 @@ from keel import (
     wrap,
 )
 from keel.errors import RetryRefused, RunSuspended
-from keel.llm.types import Completion, CompletionRequest, Message
+from keel.llm.types import Completion, CompletionRequest, Message, ToolCall
 from keel.ops.cli import main as runs_main
 from keel.ops.holds import void_billed_charge
 from keel.store.db import Store
@@ -364,6 +364,90 @@ class _TwoTurns:
                 named: dict[str, Any] = {"call_id": lambda: "call_0"} if self.by_id else {}
                 with suppress(RuntimeError):
                     durable_tool(send, name="send", retry=True, **named)()
+
+
+def _named_steps(
+    store: str, run_id: str, names: list[str], asks: str, acted: list[str], *, raises: bool = False
+) -> None:
+    """A wrapped client of the caller's with steps ``names``. The reply of ``asks`` asks for the
+    tool ``send``, which acts and finishes, or ``raises``. Each reply has text and a call id of
+    its own."""
+
+    class _Client:
+        model = MODEL
+
+        async def complete(self, request: CompletionRequest) -> Completion:
+            said = f"a{len(sent)}-{len(acted)}"
+            sent.append(said)
+            calls = [ToolCall(f"c{said}", "send", "{}")] if request.step == asks else []
+            return Completion(said, calls, 10, 5)
+
+    sent: list[str] = []
+    asked = [Message("user", "hi")]
+    with wrap(_Client(), store=store, run_id=run_id, spend_cap=1.0).as_run() as model:
+        for name in names:
+            digest = str([one.content for one in asked])
+            request = CompletionRequest(list(asked), step=name, request_hash=digest)
+            reply = asyncio.run(model.complete(request))
+            asked.append(Message("assistant", reply.content))
+            for call in reply.tool_calls:
+                call_id = call.call_id
+
+                def send(call_id: str = call_id) -> None:
+                    acted.append(call_id)
+                    if raises:
+                        raise RAISED
+
+                with suppress(RuntimeError):
+                    durable_tool(send, name="send", retry=True, call_id=lambda one=call_id: one)()
+
+
+# Names a ``wrap()`` step can have that Keel's own keys have too: a model call inside a step of
+# ``run()``, a ``durable_tool`` call there or in a loop, a wait.
+ODD = ["news:live:1", "news:tool:x:0", "tool:send:0", "wait:x:0"]
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["finished", "raised"])
+@pytest.mark.parametrize("name", ODD)
+def test_a_turn_can_have_any_name_and_its_tool_is_named(
+    tmp_path: Path, backend: str, name: str, raises: bool
+) -> None:
+    for case, names, step in (
+        ("alone", [name], name),
+        ("first", [name, "sum"], name),
+        ("second", ["plan", name], "plan"),
+    ):
+        store, run_id = store_case(tmp_path, backend, f"odd-{case}")
+        acted: list[str] = []
+        _named_steps(store, run_id, names, name, acted, raises=raises)
+        with pytest.raises(RetryRefused, match="Nothing was changed") as refused:
+            retry_from(store, run_id, step, by="sam")
+        turns = "" if case == "alone" else "1 model turn and "
+        how = " with no stored result" if raises else ""
+        assert f": {turns}1 tool call{how} came after" in str(refused.value)
+        later = {*names[names.index(step) + 1 :], f"tool:send:id-{acted[0]}"}
+        assert set(refused.value.only) == later
+        retry_from(store, run_id, step, by="sam", only=refused.value.only)
+        _named_steps(store, run_id, names, name, acted)
+        assert len(acted) == 2
+        assert run_status(store, run_id).status == "done"
+
+
+@pytest.mark.parametrize("name", ODD[:2])
+def test_a_retried_turn_does_not_take_one_whose_name_starts_with_its_own(
+    tmp_path: Path, backend: str, name: str
+) -> None:
+    # The earlier turn is kept, so its reply has to stay: a new one would run its tool again.
+    store, run_id = store_case(tmp_path, backend, "starts")
+    acted: list[str] = []
+    _named_steps(store, run_id, [name, "news"], name, acted)
+    retry_from(store, run_id, "news", by="sam")
+    _named_steps(store, run_id, [name, "news"], name, acted)
+    assert len(acted) == 1
+    assert run_status(store, run_id).charged_usd == pytest.approx(3 * 3.5e-6)
+    assert [row[0].partition("#")[0] for row in _spend(store) if "#retried-" in row[0]][-1:] == [
+        f"{run_id}:news"
+    ]
 
 
 def test_a_later_call_does_not_stand_for_an_earlier_one_that_raised(
