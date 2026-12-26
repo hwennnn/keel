@@ -1,9 +1,20 @@
 ---
 title: Upgrade
-description: What to check before you move Keel to a new release, how to upgrade, and every change you may have to act on. From 0.5 to 0.6, from 0.5.0 to 0.5.1, from 0.4 to 0.5, from 0.4.1 to 0.4.2, from 0.4.0 to 0.4.1, from 0.3 to 0.4, from 0.2 to 0.3, and from 0.1 to 0.2.
+description: What to check before you move Keel to a new release, how to upgrade, and every change you may have to act on. From 0.6.0 to 0.6.1, from 0.5 to 0.6, from 0.5.0 to 0.5.1, from 0.4 to 0.5, from 0.4.1 to 0.4.2, from 0.4.0 to 0.4.1, from 0.3 to 0.4, from 0.2 to 0.3, and from 0.1 to 0.2.
 ---
 
 After this page your agent runs on the new release, with its store and its runs. Read the section for the release you leave, then each one above it. From 0.1.x, do [0.1 to 0.2](#from-01-to-02) first.
+
+## From 0.6.0 to 0.6.1
+
+The store stays on catalog 19. There is no migration. Check these cases before you restart your workers.
+
+- **Approvals and signals need separate names in a run.** A wait for a signal under an approval's name raises `SignalConflict`. An approval under a signal's name asks for a decision.
+- **Retrying a model reply can ask for approval again.** Keel 0.6.0 and earlier did not record the order of approvals and calls. If `retry_from` refuses the retry, review the approvals it lists. Include them in `only=` or `--only` to ask again. Approvals for finished tool calls stay in place.
+- **If you send a signal before the first run with an explicit Postgres `schema=`,** create the store there first with `keel migrate --mode create --schema NAME`. A missing Keel store in that schema raises `UnknownStore`. A signal can still create a missing SQLite file.
+- **On a shared queue,** posting the same run again while it runs can schedule another start even on a different server. A client retry after a timeout counts too. Keep effects inside steps or `durable_tool` because code outside them runs again. If your loop sends several prompts at once, a crash can still repeat a write on replay. Send one prompt at a time.
+
+Run `pip install --upgrade "keel-runtime>=0.6.1,<0.7"` on every worker and server and restart them. An older queue server can still answer `queued` without scheduling another start. If you go back to 0.6.0, it opens the same store but loses these fixes. Readers of saved reports should allow for a missing `other_calls` key.
 
 ## From 0.5 to 0.6
 

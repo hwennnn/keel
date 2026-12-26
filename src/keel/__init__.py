@@ -239,7 +239,7 @@ __all__ = [
     "wrap_openai",
 ]
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 
 # Imported on first use, so importing ``keel`` loads neither ``keel.llm.factory`` nor
