@@ -1,3 +1,5 @@
+<img src="website/app/icon.svg" width="72" height="72" alt="">
+
 # Keel
 
 Keel is a Python library that puts guardrails on the AI agent you already have. It wraps the model client and the tools, and adds spend caps, writes that happen once, permissions, approvals and a record of every run. No server and no account: runs are stored in a SQLite file. Beta (0.5.0): a minor release can still change the API, and [says how](https://hwennnn.github.io/keel/docs/reference/compatibility).
