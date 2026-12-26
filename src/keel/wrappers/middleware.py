@@ -120,6 +120,7 @@ from keel.wrappers.sends import charged, entering, last_try_unsent, stop_watchin
 from keel.wrappers.store_layers import (
     LEASE_SECONDS,
     CheckpointLayer,
+    StoredFor,
     StoredForAnotherRequest,
     TraceLayer,
     TurnHold,
@@ -131,6 +132,7 @@ from keel.wrappers.store_layers import (
     note_failed_try,
     read_checkpoint,
     replayed,
+    stored_for,
     superseded,
     trace,
     turn_hold,
@@ -1287,6 +1289,8 @@ class WrappedModel:
         # the steps a turn has finished under.
         self._claimed: dict[str, str] = {}
         self._turned: set[str] = set()
+        # Whether this start has said that a stored reply went to another kind of request.
+        self._kind_said = False
         self._places = threading.Lock()
         for layer in layers:
             if isinstance(layer, CapLayer):
@@ -1384,32 +1388,51 @@ class WrappedModel:
             or _OWN_TURN in str(request.step)
         ):
             return request
+        own, *older = (f"{step}{_OWN_TURN}{was[:12]}" for was in (digest, *request.earlier_hashes))
+        keys = {f"{self.run_id}:{name}": name for name in (step, own, *older)}
+        found = {keys[key]: was for key, was in stored_for(db, list(keys)).items()}
+        first = found.get(step)
         around = _in_flight.get()
         with self._places:
             if (
                 around is not None
                 and around.digest
-                and around.hold.step_key == (f"{self.run_id}:{step}")
+                and around.hold.step_key == f"{self.run_id}:{step}"
             ):
                 # Made by the client of the turn at this position, which came first.
                 self._claimed.setdefault(step, around.digest)
-            first = self._claimed.setdefault(step, digest)
-        stored = read_checkpoint(db, f"{self.run_id}:{step}")
-        if stored is not None and same_request(stored[1], request):
+            claimed = self._claimed.setdefault(step, digest)
+        if first is None and claimed == digest:
+            # The first request at this position is a new turn, also when an earlier start stored
+            # it beside a first turn that was cut off. It is paid for again, but it takes the
+            # position, so a later start with another prompt is held to it.
             return request
-        own = replace(request, step=f"{step}{_OWN_TURN}{digest[:12]}")
-        for was in request.earlier_hashes if stored is not None else ():
-            # A turn of its own that Keel 0.1 stored under the digest it gave this request.
-            older = f"{step}{_OWN_TURN}{was[:12]}"
-            if read_checkpoint(db, f"{self.run_id}:{older}") is not None:
-                own = replace(request, step=older)
-                break
-        if first != digest:
-            return own
-        if stored is None or read_checkpoint(db, f"{self.run_id}:{own.step}") is None:
-            # The first request at this position: a new turn, or one held to what is stored.
-            return request
-        return own
+        if first is not None and same_request(first.request_hash, request):
+            return self._replays(request, first)
+        # A turn of its own. Keel 0.1 stored it under the digest it gave this request.
+        for name in (*(older if first is not None else ()), own):
+            if name in found:
+                return self._replays(replace(request, step=name), found[name])
+        # The first request here is held to what is stored, and any other is a new turn.
+        return request if claimed == digest else replace(request, step=own)
+
+    def _replays(self, request: CompletionRequest, was: StoredFor) -> CompletionRequest:
+        """``request``, which gets the turn stored for ``was``. The first one of a start that
+        asks for another kind of answer than the turn was stored for is logged."""
+
+        asked = request.answer_kind
+        if asked and was.answer_kind and asked != was.answer_kind:
+            with self._places:
+                said, self._kind_said = self._kind_said, True
+            if not said:
+                logger.warning(
+                    "run %s step %s: the stored reply goes to a request with another output type "
+                    "or tool_choice than it was stored for. Keel does not compare these, so the "
+                    "reply may not parse. For new work, give each output type a run id of its own.",
+                    self.run_id,
+                    request.step,
+                )
+        return request
 
     async def complete(self, request: CompletionRequest) -> Completion:
         if self._closed:

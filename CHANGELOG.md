@@ -13,6 +13,11 @@ All notable changes to this project are recorded here. The format follows
   - A reply that your client only hands on is charged once, when both wrappers have the same run id. With two run ids it counts on each run, and twice under an account cap.
   - An adapter that changes the text of a reply and copies its usage is charged twice. Report only what the client's own part used: `input_tokens=0` and `output_tokens=0` in a `Completion`.
   - A guard with the run id of the turn around it no longer has its reply stored as the turn's. After a restart that raised `StepMismatch`.
+- **The reservation of a turn under an agent SDK counts the output schema.** The schema is sent and billed, but Keel reserved nothing for it, so a turn could go past the cap. A turn with a large schema is now refused with `BudgetExceeded` before it is sent when it does not fit, so a run close to its cap can stop there sooner. What a turn is charged does not change.
+
+### Added
+
+- **A warning when a stored reply goes to a request with another output type.** That Keel does not compare the output type or `tool_choice` under an agent SDK stays so, because a new reply could call a tool that already ran. Keel's log now names the run and the step, once for each start. A turn that 0.5.0 or earlier stored gives no warning. [The guide](https://hwennnn.github.io/keel/docs/guides/integrations#another-output-type-for-a-run-that-has-already-acted) says what to do when the run has already acted.
 
 ## 0.5.0 - 2026-12-26
 

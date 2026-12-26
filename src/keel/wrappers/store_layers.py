@@ -10,9 +10,10 @@ from __future__ import annotations
 import copy
 import json
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from keel.api import JSON
 from keel.errors import StepMismatch, WrapError
@@ -221,6 +222,7 @@ class CheckpointLayer(_StoreLayer):
             key,
             completion,
             request_hash=getattr(request, "request_hash", None),
+            answer_kind=getattr(request, "answer_kind", None),
             started_at=started,
         )
         hold = turn_hold.get()
@@ -339,9 +341,34 @@ def read_checkpoint(store: Store, key: str) -> tuple[Completion, str | None] | N
     problem = payload.get("usage_problem")
     if isinstance(problem, str) and problem:
         completion.usage_problem = problem
-    stored = payload.get("request_hash")
-    request_hash = stored if isinstance(stored, str) and stored else None
-    return completion, request_hash
+    return completion, _text(payload, "request_hash")
+
+
+def _text(payload: Mapping[str, object], name: str) -> str | None:
+    value = payload.get(name)
+    return value if isinstance(value, str) and value else None
+
+
+class StoredFor(NamedTuple):
+    """The request a stored turn answers: its hash, and the kind of answer it asked for."""
+
+    request_hash: str | None
+    answer_kind: str | None
+
+
+def stored_for(store: Store, keys: Sequence[str]) -> dict[str, StoredFor]:
+    """What each of ``keys`` that has a stored turn was stored for, in one read."""
+
+    marks = ", ".join("?" * len(keys))
+    rows = store.fetchall(
+        f"SELECT key, status, result FROM idempotency WHERE key IN ({marks})", tuple(keys)
+    )
+    found = ((row["key"], completed_result(row)) for row in rows)
+    return {
+        key: StoredFor(_text(payload, "request_hash"), _text(payload, "answer_kind"))
+        for key, payload in found
+        if payload is not None
+    }
 
 
 # A wrapped model turn's failed tries: ``{turn key}:tries``, beside the turn's checkpoint.
@@ -526,6 +553,7 @@ def _save_checkpoint(
     completion: Completion,
     *,
     request_hash: str | None = None,
+    answer_kind: str | None = None,
     started_at: str | None = None,
 ) -> bool:
     """Store ``completion`` as ``key``'s checkpoint; False when an earlier one stands, or when
@@ -558,6 +586,8 @@ def _save_checkpoint(
         payload_dict["usage_problem"] = problem.strip()
     if isinstance(request_hash, str) and request_hash:
         payload_dict["request_hash"] = request_hash
+    if answer_kind:
+        payload_dict["answer_kind"] = answer_kind
     if started_at:
         payload_dict["started_at"] = started_at
     raw = getattr(completion, "raw", None)

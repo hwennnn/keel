@@ -198,16 +198,23 @@ class KeelModel(BaseChatModel):
         self, messages: list[BaseMessage], stop: list[str] | None, options: Mapping[str, Any]
     ) -> CompletionRequest:
         turn = sum(isinstance(message, AIMessage) for message in messages)
+        settings = _settings(self.inner, options)
+        kind = {name: _schema(settings[name]) for name in _KIND if settings.get(name)}
         request = CompletionRequest(
             messages=[_keel_message(message) for message in messages],
-            # The bound tools go out with every turn, so the estimate counts their schemas.
-            tools=[_tool_spec(spec) for spec in self.tool_specs],
+            # The bound tools and the output schema go out with every turn, so the estimate
+            # counts them.
+            tools=[
+                *(_tool_spec(spec) for spec in self.tool_specs),
+                *(ToolSpec("", "", {"spec": kind[name]}) for name in _SCHEMAS if name in kind),
+            ],
             model=self.wrapped.model,
             step=f"turn-{turn}",
             max_output_tokens=self.max_output_tokens,
             request_hash=_request_hash(messages, self.tool_specs, stop),
+            answer_kind=request_digest(kind),
         )
-        return as_sent(request, _settings(self.inner, options))
+        return as_sent(request, settings)
 
     def _sent(self, messages: list[BaseMessage], options: Mapping[str, Any]) -> list[Any]:
         return [_settings(self.inner, options), [message.content for message in messages]]
@@ -470,6 +477,22 @@ _COST_FIELDS = (
     "extra_body",
     "prompt_cache_options",
 )
+
+
+# The settings that hold an output schema, by the names LangChain's chat models bind it under.
+_SCHEMAS = (
+    *("response_format", "output_config", "output_format"),
+    *("response_schema", "response_json_schema"),
+)
+# What the model is asked to answer with, and no part of the request hash.
+_KIND = (*_SCHEMAS, "tool_choice")
+
+
+def _schema(value: Any) -> Any:
+    """``value``, or its JSON schema when it is a Pydantic model class (``bind`` keeps it)."""
+
+    made = getattr(value, "model_json_schema", None) if isinstance(value, type) else None
+    return made() if callable(made) else value
 
 
 def _settings(model: Any, options: Mapping[str, Any]) -> dict[str, Any]:
