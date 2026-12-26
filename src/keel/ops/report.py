@@ -51,6 +51,7 @@ from keel.runtime.loop_tries import (
 from keel.runtime.queue import Job, queued_in
 from keel.runtime.secret_names import mask_secrets
 from keel.runtime.status import RunTotals, child_runs_words, run_spend
+from keel.runtime.stored_refusal import to_go_on
 from keel.runtime.task_steps import spend_owner
 from keel.runtime.waits import request_id
 from keel.spend.ledger import ESTIMATE_TAIL, HOLD_PROVIDER
@@ -777,6 +778,11 @@ _CAPPED_WORDS_OWN_CODE = (
     "has room, start it again from your code, with the same store and run_id: the run has "
     "no task name, so `keel runs tick` cannot start it."
 )
+# A refusal a tool call stored (``keel.runtime.stored_refusal``).
+_STORED_WORDS = (
+    "It stopped at a spend cap, and a tool call stored that refusal. A higher cap does not "
+    "change it, and `keel runs tick` does not continue the run. To go on, "
+)
 _PROVIDER_CAPPED_WORDS = (
     "It stopped at a provider cap. Nothing more is charged while the cap is full. "
     "`keel runs tick` cannot check a provider cap, so it does not continue this run: "
@@ -796,6 +802,9 @@ def _capped_lines(report: RunReport) -> list[str]:
         return [_LIMIT_WORDS]
     if not report.get("stopped_by_cap"):
         return []
+    stored = to_go_on(report["failed"]["message"]) if report["failed"] is not None else ""
+    if stored:
+        return [_STORED_WORDS + stored]
     if report.get("stopped_by_provider_cap"):
         return [_PROVIDER_CAPPED_WORDS]
     return [_CAPPED_WORDS if report.get("task") else _CAPPED_WORDS_OWN_CODE]
