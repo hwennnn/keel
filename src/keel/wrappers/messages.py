@@ -72,6 +72,7 @@ from keel.wrappers.surface import (
     MessagesView,
     absent,
     needs_timeout,
+    wrapped_behind,
 )
 
 __all__ = ["StepMismatch", "wrap_async_messages", "wrap_messages"]
@@ -115,6 +116,9 @@ class MessagesModel:
         # Each try's HTTP requests are counted when the client sends through httpx or httpx2,
         # so a try the SDK refused before sending is released (``keel.wrappers.sends``).
         self._counted = count_requests(client)
+
+    def _behind(self) -> object:
+        return wrapped_behind(self.client, "messages")
 
     async def complete(self, request: CompletionRequest) -> Completion:
         body = dict(call_kwargs_var.get() or {})
@@ -170,6 +174,7 @@ class DurableMessages(ToolRunScope):
         self._tool_run_id = run_id
         self._tool_token = None
         self._client = client
+        self._wrapped_models = {"messages": wrapped}
         self._wrapper = wrapper
         self._step = DurableStep(
             client=client,

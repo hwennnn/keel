@@ -4,6 +4,19 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **Breaking. A second wrapped model, or a `run()`, inside a model's own client is charged to its own run, and held to that run's cap.** This concerns you if the client you pass to `keel.wrap` or `run(model=)` calls another wrapped model or `run()`, as a router, a guard or a fallback does. Those calls were charged to nobody, and no cap held them: a `run()` with a cap of $0.10 made a $0.30 call and ended `done` at $0. Keel 0.4.2 has the same fault. [Spend accounting](https://hwennnn.github.io/keel/docs/reference/spend-accounting#a-model-call-inside-a-models-client) has every case.
+  - Runs with such a client show more spend than before, and can stop at a cap they used to pass. Raise `spend_cap` by what the inner calls cost.
+  - The cap needs room for both estimates, as the turn stays held at its own while the client asks. A tight cap can refuse a call that costs far less.
+  - A reply that your client only hands on is charged once, when both wrappers have the same run id. With two run ids it counts on each run, and twice under an account cap.
+  - An adapter that changes the text of a reply and copies its usage is charged twice. Report only what the client's own part used: `input_tokens=0` and `output_tokens=0` in a `Completion`.
+  - These calls are no turns, so `max_turns` does not count them.
+  - A guard with the run id of the turn around it no longer has its reply stored as the turn's. A restart that made that turn again raised `StepMismatch`. A guard that asks something new in each turn still needs a run id per turn.
+- **`max_turns` no longer counts `live_complete`.** The changelog and the pages of 0.5 said so, but a wrapped loop with `live_complete` in its block, a tool or its client reached `max_turns` too soon. Calls that 0.5 stored are still counted.
+
 ## 0.5.1 - 2026-12-26
 
 A model turn of a wrapped loop can be retried, and a run that such a retry left stuck can go on. The store does not change: catalog 19, no new table, nothing to migrate.

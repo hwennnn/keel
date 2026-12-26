@@ -46,8 +46,8 @@ from keel.spend.ledger import SpendLedger
 from keel.wrappers.middleware import (
     CapLayer,
     WrappedModel,
-    another_call,
     retry,
+    turn_in_flight,
     wrap_model,
     wrap_step,
 )
@@ -137,22 +137,10 @@ def live_complete(
 def _charged(
     model: LLMClient, prompt: str, source: Mapping[str, str], step: LiveStep | None
 ) -> str:
-    """One call and its charge, also when a model's client makes it while its own is in flight."""
+    """One call, charged to ``step``, to the run of the call whose client makes it, to the
+    wrapped loop or tool around it, or to the ledger ``source`` names."""
 
-    with another_call() as turn:
-        return _charge(model, prompt, source, step, turn)
-
-
-def _charge(
-    model: LLMClient,
-    prompt: str,
-    source: Mapping[str, str],
-    step: LiveStep | None,
-    turn: tuple[ToolRun, float] | None,
-) -> str:
-    """One call, charged to ``step``, to the run of the ``turn`` in flight, to the wrapped loop
-    or tool around it, or to the ledger ``source`` names."""
-
+    turn = turn_in_flight()
     if turn is not None and (step is None or step.tool):
         paying: tuple[ToolRun, float] | None = turn
     elif step is None:
@@ -189,6 +177,7 @@ def _charge(
         schema=None,
         # On the step, since a thread it started may not have the run's context.
         account_cap=step.account_cap,
+        live=True,
     )
     # The step's tenant cap, even on a thread that did not copy the
     # caller's context variables.
@@ -224,6 +213,7 @@ def _in_loop(model: LLMClient, prompt: str, run: ToolRun, cap: float) -> str:
             run_id=run.run_id,
             lease_seconds=LEASE_SECONDS if run.lease is None else run.lease,
             schema=run.schema,
+            live=True,
         )
         with wrapped, stopping(run.store, run.run_id):
             text = run_sync(_complete_text(wrapped, prompt))
