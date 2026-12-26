@@ -6,7 +6,7 @@ Keel is a Python library that puts guardrails on the AI agent you already have. 
 model client and the tools, and adds spend caps, writes that happen once, permissions,
 approvals and a record of every run.
 
-No server and no account: runs are stored in a SQLite file. Beta (0.6.0): a minor release can
+No server and no account: runs are stored in a SQLite file. Beta (0.6.1): a minor release can
 still change the API, and [says how](https://hwennnn.github.io/keel/docs/reference/compatibility).
 
 The distribution is `keel-runtime` and the import is `keel`.
@@ -118,7 +118,7 @@ have a page for each.
 
 ## Status and limits
 
-- Beta, version 0.6.0, Python only. A 0.x minor release can still change the API: see [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility).
+- Beta, version 0.6.1, Python only. A 0.x minor release can still change the API: see [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility).
 - No streaming: a streamed call is refused before anything is sent. That is `stream=True` and the `stream()` methods on `wrap_messages` and `wrap_openai`, and the agent SDK adapters' stream methods.
 - A wrapped loop has no `when` rules (run a step only if a condition holds) and no check steps (a last step that reads the real system, so the run is done only if it passes). Both need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps), where Keel runs the steps.
 - A tool whose write cannot be read back can still write twice after a crash.

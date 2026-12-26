@@ -4,7 +4,11 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.6.1 - 2026-12-26
+
+Queue servers now agree on a second start, and reports list the calls a wrapped loop paid for outside its steps. The store stays on catalog 19. There is nothing to migrate.
+
+Before you upgrade, check [approvals, signals and queue retries](https://hwennnn.github.io/keel/docs/guides/upgrade#from-060-to-061). For SQLite backups, keep the [journal beside the real file](https://hwennnn.github.io/keel/docs/guides/production#back-up-and-restore).
 
 ### Added
 
