@@ -231,11 +231,13 @@ def run_money(store: Reader, run_id: str) -> RunMoney:
 
 
 class Outcome(NamedTuple):
-    """A run's state, its stored failure and whether a start now would move it on."""
+    """A run's state, its stored failure, whether a start now would move it on, and why it is
+    paused (empty when it is not)."""
 
     status: OperatorState | None
     failed: FailedView | None
     ready: bool = False
+    paused: str = ""
 
 
 def run_outcome(store: Reader, run_id: str) -> Outcome:
@@ -249,15 +251,17 @@ def run_outcome(store: Reader, run_id: str) -> Outcome:
 
     view = view_run(store, run_id)
     if view.status in OPERATOR_STATUSES:
-        return Outcome(view.status, view.failed, view.ready)
+        return Outcome(view.status, view.failed, view.ready, view.paused)
     status = load_graph(store, run_id).nodes[0].status
     if not status:
         return Outcome(None, None)
     # ``load_graph`` gives the run's own node an ``OPERATOR_STATUSES`` word or nothing.
-    return Outcome(cast(OperatorState, status), None)
+    return Outcome(cast(OperatorState, status), None, paused=view.paused)
 
 
-def waiting_on(store: Reader, run_id: str) -> dict[str, object] | None:
+def waiting_on(
+    store: Reader, run_id: str, status: OperatorState | None = None
+) -> dict[str, object] | None:
     """What a ``waiting`` run waits on, as ``RunResult.waiting_on`` puts it in JSON, for the
     person who decides it: ``keel runs show`` and ``GET /runs/<id>``.
 
@@ -268,10 +272,10 @@ def waiting_on(store: Reader, run_id: str) -> dict[str, object] | None:
     (``keel.ops.approval_view``), with ``masked`` when that view hid part of an argument. Once
     a decision is stored and waits for the next start, no one decides the request: ``call`` is
     masked broadly, as ``waiting_on_listed`` masks it.
-    None for a run in any other state.
+    None for a run in any other state. ``status`` is the run's when the caller has read it.
     """
 
-    found = _waiting(store, run_id)
+    found = _waiting(store, run_id, status)
     if found is None:
         return None
     on, call = found
@@ -279,7 +283,7 @@ def waiting_on(store: Reader, run_id: str) -> dict[str, object] | None:
         return on
     asked = on.get("step")
     if on["kind"] == "approval" and decision_stored(store, signal_key(run_id, str(asked), 0)):
-        return waiting_on_listed(store, run_id)
+        return _listed(found)
     on["call"] = approval_call(call)
     return on
 
@@ -375,10 +379,12 @@ def _undecided(store: Reader, run_id: str) -> list[tuple[str, dict[str, Any]]]:
     return found
 
 
-def _waiting(store: Reader, run_id: str) -> tuple[dict[str, object], Any] | None:
+def _waiting(
+    store: Reader, run_id: str, status: OperatorState | None = None
+) -> tuple[dict[str, object], Any] | None:
     """``waiting_on`` less its call, and the call as stored (or None)."""
 
-    if run_outcome(store, run_id).status != "waiting":
+    if (status or run_outcome(store, run_id).status) != "waiting":
         return None
     waits = dict(_pending_waits(store, run_id))
     return _first_open(waits, lambda: stored_task(store, run_id)["steps"])

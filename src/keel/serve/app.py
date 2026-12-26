@@ -72,7 +72,7 @@ from keel.store.dialect import is_postgres
 from keel.store.readonly import open_readonly
 
 # How often the dispatcher looks for a job while there may be one, and at most while the
-# queue is empty.
+# queue is empty. With no free worker slot it waits for one instead (``_no_room``).
 _BUSY_POLL_SECONDS = 0.05
 _IDLE_POLL_SECONDS = 0.8
 # How often the listener and its watchdog look whether to stop. ``serve_forever`` takes half a
@@ -284,7 +284,11 @@ class Service:
 
     def _release_slot(self) -> None:
         with self._slots:
+            was_full = self._busy >= self.workers
             self._busy -= 1
+        if was_full:
+            # The dispatcher waits for this while no slot is free.
+            self._queue_wake.set()
 
     def pool_view(self) -> dict[str, object]:
         """The ``GET /pool`` body; ``queued`` counts the jobs on this store that this process
@@ -322,10 +326,10 @@ class Service:
 
     def _dispatch_loop(self) -> None:
         # An empty queue is polled less often, up to _IDLE_POLL_SECONDS; an enqueue on this
-        # server wakes the loop at once.
+        # server wakes the loop at once, and so does a slot that comes free on a full one.
         wait = _BUSY_POLL_SECONDS
         while not self._queue_stop.is_set():
-            self._queue_wake.wait(wait)
+            self._queue_wake.wait(self._until_stamp() if self._no_room() else wait)
             woken = self._queue_wake.is_set()
             self._queue_wake.clear()
             if self._queue_stop.is_set():
@@ -335,11 +339,28 @@ class Service:
             else:
                 wait = min(wait * 2, _IDLE_POLL_SECONDS)
 
+    def _no_room(self) -> bool:
+        """Whether a look at the queue could change nothing: every slot is taken, and no job
+        here has a store error whose note must go when the job is cancelled or a peer ends it."""
+
+        with self._slots:
+            if self._busy < self.workers:
+                return False
+        with self._skip_guard:
+            return not self._store_pauses and not self._ended
+
+    def _until_stamp(self) -> float:
+        """Seconds until the store is to be stamped again, or tried again after a failure."""
+
+        left = 0.0 if self._stamped is None else self._stamped + STAMP_SECONDS - time.monotonic()
+        return max(left, _IDLE_POLL_SECONDS)
+
     def _claims_allowed(self) -> bool:
         return not draining() and not _claims_held()
 
     def _pump(self) -> bool:
         """Start queued jobs while slots are free. False when there was nothing to start.
+        The queue is not read while none is free (``_no_room``).
 
         A job this process runs is skipped, and so is one a peer has claimed: the peer drops
         it when it is done, or its claim runs out. So is, for a while, one whose run another
@@ -355,6 +376,8 @@ class Service:
             if self._stamped is None or now - self._stamped >= STAMP_SECONDS:
                 if stamp_served(self.store, schema=self.schema):
                     self._stamped = now
+            if self._no_room():
+                return True
             jobs = queued(self.store, schema=self.schema)
         except Exception as exc:
             # A store that will not open, or is at another catalog version: look again later.
@@ -508,6 +531,12 @@ class Service:
                     self._claims.let_go(job)
                 elif claimed:
                     self._claims.release(job)
+                    # It stays queued, and the slot it frees is looked at right away: without
+                    # a pause a start that gives up at once would be made again without end.
+                    with self._skip_guard:
+                        soon = time.monotonic() + _BUSY_POLL_SECONDS
+                        until = self._not_before.get(job.run_id, 0.0)
+                        self._not_before[job.run_id] = max(until, soon)
                 if not store_failed:
                     with self._skip_guard:
                         self._forget(job.run_id)

@@ -17,7 +17,6 @@ from keel._money import usd
 from keel.api import RunStatus, SpendMeasure, SpendTotal
 from keel.runtime.control import (
     Reader,
-    RunView,
     pruned_at,
     stopped_by_cap,
     stopped_by_limit,
@@ -51,26 +50,11 @@ def run_status(
     that never ran. Raises ``UnknownStore`` for a missing SQLite file.
     """
 
-    return read_run(store, run_id, spend_cap=spend_cap, schema=schema)[0]
-
-
-def read_run(
-    store: str | os.PathLike[str],
-    run_id: str,
-    *,
-    spend_cap: float | None = None,
-    schema: str | None = None,
-) -> tuple[RunStatus, RunView]:
-    """``run_status``, with the ``RunView`` its status came from (the stored failure is on it)."""
-
     store = existing_store(store, "run_status")
     run_id = check_run_id(run_id)
     with open_readonly(store, schema=schema) as reader:
         query = ReaderQuery(reader)
-        tree = _tree(query, run_id, "?")
-        rows = _rows_by_run(query, _columns(reader, "spend"), "?", tree)
-        # A child counts only its own rows; the root's include every run below it.
-        counted = [run_id] if _has_parent(query, run_id, "?") else tree
+        counted, rows = _counted(query, _columns(reader, "spend"), run_id)
         fenced = _fenced(query, _columns(reader, "spans"), "?", counted)
         view = view_run(reader, run_id)
         pruned = pruned_at(reader, run_id)
@@ -80,7 +64,7 @@ def read_run(
         [row for one in counted for row in rows[one]], fenced=fenced, spend_cap=spend_cap
     )
     totals = _totals(run_id, rows)
-    status = RunStatus(
+    return RunStatus(
         run_id=run_id,
         spend_cap=spend_cap,
         reserved=measured.reserved,
@@ -109,7 +93,6 @@ def read_run(
         stopped_by_limit=stopped_by_limit(view.failed),
         pruned_at=pruned,
     )
-    return status, view
 
 
 @dataclass(frozen=True)
@@ -132,14 +115,26 @@ def spend_totals(conn: Query, columns: set[str], mark: str, run_id: str) -> RunT
     return _totals(run_id, _rows_by_run(conn, columns, mark, tree))
 
 
-def run_totals(reader: ReadStore, run_id: str) -> RunTotals:
-    """``spend_totals`` on a store opened read-only."""
+def run_spend(reader: ReadStore, run_id: str) -> tuple[SpendMeasure, RunTotals]:
+    """The spend ``run_status`` counts for ``run_id``, and its ``RunTotals``, from the same rows."""
 
-    return spend_totals(ReaderQuery(reader), _columns(reader, "spend"), "?", run_id)
+    counted, rows = _counted(ReaderQuery(reader), _columns(reader, "spend"), run_id)
+    return measure_spend([row for one in counted for row in rows[one]]), _totals(run_id, rows)
+
+
+def _counted(
+    query: Query, columns: set[str], run_id: str
+) -> tuple[list[str], dict[str, list[tuple[str, float, bool]]]]:
+    """The runs whose rows ``run_status`` counts for ``run_id``, and the spend rows of it and
+    every run below it. A child counts only its own rows; a root's include every run below."""
+
+    tree = _tree(query, run_id, "?")
+    rows = _rows_by_run(query, columns, "?", tree)
+    return [run_id] if len(tree) > 1 and _has_parent(query, run_id, "?") else tree, rows
 
 
 def totals_of(reader: ReadStore, runs: Sequence[str]) -> dict[str, tuple[SpendMeasure, RunTotals]]:
-    """The own spend of each of ``runs`` and its ``run_totals``, read together. Only a run that
+    """The own spend of each of ``runs`` and its ``RunTotals``, read together. Only a run that
     has child runs takes statements of its own."""
 
     conn, columns = ReaderQuery(reader), _columns(reader, "spend")
