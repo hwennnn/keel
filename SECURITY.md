@@ -4,13 +4,14 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.5.x | Yes |
-| 0.4.x | No. Upgrade to 0.5: the store carries over. |
-| 0.3.x | No. Upgrade to 0.5: the store carries over. |
-| 0.2.x | No. Upgrade to 0.5: the store carries over. |
-| 0.1.x | No. Upgrade to 0.5: the store carries over. |
+| 0.6.x | Yes |
+| 0.5.x | No. Upgrade to 0.6: the store carries over. |
+| 0.4.x | No. Upgrade to 0.6: the store carries over. |
+| 0.3.x | No. Upgrade to 0.6: the store carries over. |
+| 0.2.x | No. Upgrade to 0.6: the store carries over. |
+| 0.1.x | No. Upgrade to 0.6: the store carries over. |
 
-Fixes land on `main` and ship in the next 0.5.x release. Only the newest minor gets
+Fixes land on `main` and ship in the next 0.6.x release. Only the newest minor gets
 fixes. What a release may change is on the
 [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) page.
 

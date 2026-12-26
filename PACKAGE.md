@@ -6,7 +6,7 @@ Keel is a Python library that puts guardrails on the AI agent you already have. 
 model client and the tools, and adds spend caps, writes that happen once, permissions,
 approvals and a record of every run.
 
-No server and no account: runs are stored in a SQLite file. Beta (0.5.1): a minor release can
+No server and no account: runs are stored in a SQLite file. Beta (0.6.0): a minor release can
 still change the API, and [says how](https://hwennnn.github.io/keel/docs/reference/compatibility).
 
 The distribution is `keel-runtime` and the import is `keel`.
@@ -118,7 +118,7 @@ have a page for each.
 
 ## Status and limits
 
-- Beta, version 0.5.1, Python only. A 0.x minor release can still change the API: see [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility).
+- Beta, version 0.6.0, Python only. A 0.x minor release can still change the API: see [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility).
 - No streaming: a streamed call is refused before anything is sent. That is `stream=True` and the `stream()` methods on `wrap_messages` and `wrap_openai`, and the agent SDK adapters' stream methods.
 - A wrapped loop has no `when` rules (run a step only if a condition holds) and no check steps (a last step that reads the real system, so the run is done only if it passes). Both need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps), where Keel runs the steps.
 - A tool whose write cannot be read back can still write twice after a crash.
@@ -131,7 +131,7 @@ have a page for each.
 - [Add Keel to your agent](https://hwennnn.github.io/keel/docs/add-keel): one page per guardrail, each with a before and an after.
 - [Why Keel](https://hwennnn.github.io/keel/docs/why-keel): when a provider spend limit, a tracing tool or Temporal is enough.
 - [Run in production](https://hwennnn.github.io/keel/docs/guides/production), and [on Temporal](https://hwennnn.github.io/keel/docs/guides/temporal).
-- [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade): what to check first. From 0.4, raise the cap of a run whose tools, conditions, wrapped loop or model client call `live_complete`: the run now pays for those model calls. Upgrade every `keel serve --queue` server on a store. From 0.2, a reply cut at its output limit before any text is an error. From 0.1, set an account cap if your store may spend more than $10 a day, and on Postgres run `keel migrate`, then `keel grants --apply`.
+- [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade): what to check first. From 0.5, raise the cap of a run that calls `live_complete` on a thread of a wrapped loop, or whose model client calls a second wrapped model or `run()`, and wait for such threads inside the block. From 0.4, raise the cap of a run whose tools, conditions, wrapped loop or model client call `live_complete`: the run now pays for those model calls. Upgrade every `keel serve --queue` server on a store. From 0.2, a reply cut at its output limit before any text is an error. From 0.1, set an account cap if your store may spend more than $10 a day, and on Postgres run `keel migrate`, then `keel grants --apply`.
 - [Changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md) · [Issues](https://github.com/hwennnn/keel/issues)
 
 Apache-2.0. See [LICENSE](https://github.com/hwennnn/keel/blob/main/LICENSE).
