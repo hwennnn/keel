@@ -1835,6 +1835,8 @@ def test_post_runs_names_the_tenant_and_refuses_a_field_it_does_not_know(
         view = _view(base, "t1")
         assert (view["tenant"], view["task"]) == ("acme", "tenanted")
         assert seen[0] == ("acme", {"who": "Dana"})
+        # Until the worker has dropped the job, another body for its run is a Conflict.
+        assert _until(lambda: _busy_queued(base)[0] == 0, 8)
         # A later start that names none gets the run's own; another tenant's is refused.
         assert _post(base, {"task": "tenanted", "run_id": "t1"})[0] == (202 if queue else 200)
         assert _until(lambda: len(seen) == 2, 8) and seen[1][0] == "acme"
