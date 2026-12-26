@@ -6,6 +6,8 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+You have nothing to do if no thread or pool job of a wrapped loop or a `durable_tool` calls `live_complete`, no model client of your own calls a wrapped model or `run()`, and no loop with `max_turns` calls `live_complete`. Otherwise read [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade#from-05-to-06) first: it lists what to change before you install.
+
 ### Fixed
 
 - **Breaking. A second wrapped model, or a `run()`, inside a model's own client is charged to its own run, and held to that run's cap.** This concerns you if the client you pass to `keel.wrap` or `run(model=)` calls another wrapped model or `run()`, as a router, a guard or a fallback does. Those calls were charged to nobody, and no cap held them: a `run()` with a cap of $0.10 made a $0.30 call and ended `done` at $0. Keel 0.4.2 has the same fault. [Spend accounting](https://hwennnn.github.io/keel/docs/reference/spend-accounting#a-model-call-inside-a-models-client) has every case.
@@ -23,7 +25,7 @@ All notable changes to this project are recorded here. The format follows
   - With `KEEL_THREAD_HOOK=0`, `live_complete` on such a thread raises `RuntimeError`, as it does in a step. It was charged to `KEEL_LEDGER_PATH` before. A worker or event loop thread first started in a block then refuses the calls of other work too.
   - When a cap stops the block while a tool of it still runs, for example beside others in `asyncio.gather`, a `live_complete` in that tool raises the same stop and makes no call. The next start runs the tool again. If the block ended without a stop, the call is charged to the run.
   - To do this, a wrapped loop or a `durable_tool` now wraps `threading.Thread` and `ThreadPoolExecutor.submit`, as a tool step does, and only in a process that imports `keel.llm.factory`.
-- **`max_turns` no longer counts `live_complete`.** The changelog and the pages of 0.5 said so, but a wrapped loop with `live_complete` in its block, a tool or its client reached `max_turns` too soon. Calls that 0.5 stored are still counted.
+- **`max_turns` no longer counts `live_complete`.** The changelog and the pages of 0.5 said so, but a wrapped loop with `live_complete` in its block, a tool or its client reached `max_turns` too soon. Such a loop can now make more turns: set a lower `max_turns` if you raised it for this. Calls that 0.5 stored are still counted.
 
 ## 0.5.1 - 2026-12-26
 

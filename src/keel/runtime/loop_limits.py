@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -49,7 +49,6 @@ from keel.spend.ledger import (
     HOLD_PROVIDER,
     SpendLedger,
     SpendRow,
-    estimate_key,
 )
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, prefix_range
@@ -108,27 +107,23 @@ def _turn_of(step_key: str) -> str:
     return step_key
 
 
-def model_turns(
-    rows: Iterable[SpendRow], inside: Iterable[tuple[int, str | None]]
-) -> tuple[set[str], int]:
+def model_turns(rows: Iterable[SpendRow], inside: Collection[int]) -> tuple[set[str], int]:
     """The steps a run's model calls were charged under, and how many calls had no step, without
-    the calls ``inside`` a turn."""
+    the rows of the calls ``inside`` a turn. Those go by row and not by step: a turn may stand
+    where a call inside one was tried."""
 
-    left_out = dict(inside)
-    apart = {_turn_of(key or estimate_key(None, row)) for row, key in left_out.items()}
     steps: set[str] = set()
     loose = 0
     for row in rows:
-        if row.status in ("released", "abandoned") or row.provider in (
-            HOLD_PROVIDER,
-            _TOOL_PROVIDER,
-        ):
+        if row.id in inside or row.status in ("released", "abandoned"):
+            continue
+        if row.provider in (HOLD_PROVIDER, _TOOL_PROVIDER):
             continue
         if row.step_key:
             steps.add(_turn_of(row.step_key))
-        elif row.id not in left_out:
+        else:
             loose += 1
-    return steps - apart, loose
+    return steps, loose
 
 
 def check_turn(

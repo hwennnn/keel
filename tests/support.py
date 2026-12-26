@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import re
+import signal
+import sqlite3
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from keel.store.db import Store
+from keel.store.dialect import is_postgres
 
 
 class FakeClock:
@@ -89,6 +93,32 @@ def wait_until(check, timeout: float = 30.0, step: float = 0.01) -> None:
     while not check():
         assert time.monotonic() < deadline, "the condition did not become true"
         time.sleep(step)
+
+
+def stop_between_writes(pid: int, store: str) -> None:
+    """Stop the child process ``pid`` (``SIGSTOP``) at a moment it holds no lock on ``store``.
+
+    One stopped in the middle of a SQLite transaction, such as a lease renewal, keeps the lock, and
+    nobody else can write until it goes on or dies. On Postgres the server ends such a transaction
+    by itself (``KEEL_PG_IDLE_TRANSACTION_SECONDS``).
+    """
+
+    for _ in range(100):
+        os.kill(pid, signal.SIGSTOP)
+        os.waitpid(pid, os.WUNTRACED)  # the signal is sent; this waits until it has stopped
+        if is_postgres(store):
+            return
+        probe = sqlite3.connect(store, timeout=0, isolation_level=None)
+        try:
+            probe.execute("BEGIN EXCLUSIVE")  # refused while a writer or a reader has a lock
+            probe.execute("ROLLBACK")
+            return
+        except sqlite3.OperationalError:
+            os.kill(pid, signal.SIGCONT)
+            time.sleep(0.01)
+        finally:
+            probe.close()
+    raise AssertionError(f"process {pid} held a lock on the store at every stop")
 
 
 def store_case(tmp_path: Path, backend: str, name: str) -> tuple[str, str]:

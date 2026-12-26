@@ -21,7 +21,7 @@ import warnings
 from contextlib import nullcontext, redirect_stdout
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from signal import SIGCONT, SIGKILL, SIGSTOP
+from signal import SIGCONT, SIGKILL
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -36,6 +36,7 @@ from tests.support import (
     empty_store,
     expire_spend,
     request_of,
+    stop_between_writes,
     store_case,
     wait_until,
     without_hash,
@@ -1499,7 +1500,7 @@ def test_a_paused_owner_is_fenced_before_a_second_reservation(
     )
     proc.start()
     wait_until(started.exists, timeout=10, step=0.02)
-    os.kill(proc.pid, SIGSTOP)
+    stop_between_writes(proc.pid, store)
     try:
         _expire_lease(store)
         _cheap(store).run("run-a")
