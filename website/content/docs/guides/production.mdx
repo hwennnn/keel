@@ -263,6 +263,7 @@ A store records the catalog version (the version of its table layout) that creat
 - **0.4.1 changes nothing in the store.** Stop every 0.4.0 worker before you start it: [Upgrade](/docs/guides/upgrade#from-040-to-041) says why.
 - **0.4.2 changes nothing in the store.** [Upgrade](/docs/guides/upgrade#from-041-to-042) lists what to check.
 - **0.5.0 and 0.5.1 change nothing in the store.** Since 0.5.0 some runs reach their cap sooner, and the claims of queue servers need every server upgraded: [Upgrade](/docs/guides/upgrade#from-04-to-05).
+- **0.6.0 changes nothing in the store.** Some more runs reach their cap sooner, and some threads that outlive their block get an error: [Upgrade](/docs/guides/upgrade#from-05-to-06).
 - **From 0.1.x, read [Upgrade](/docs/guides/upgrade#from-01-to-02) first.** The account cap now holds model calls, and a few kinds of unfinished run need care before you upgrade.
 - **A release that changes the catalog must convert the older store,** and its changelog will say what to run. No release has needed to, so there is no converter today. [Compatibility](/docs/reference/compatibility#your-store) has the whole rule and its exceptions.
 - **An older Keel refuses a newer catalog** with `SchemaMismatch` and changes nothing.

@@ -4,7 +4,9 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.6.0 - 2026-12-26
+
+A run now pays for two more kinds of model call, and its spend cap holds them: `live_complete` on a thread or a pool job of a wrapped loop, and a second wrapped model or a `run()` inside a model's own client. It is 0.6.0 and not 0.5.2 because some runs now reach their cap sooner, and some threads that outlive their block get an error. The store does not change: catalog 19, no new table, nothing to migrate.
 
 You have nothing to do if no thread or pool job of a wrapped loop or a `durable_tool` calls `live_complete`, no model client of your own calls a wrapped model or `run()`, and no loop with `max_turns` calls `live_complete`. Otherwise read [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade#from-05-to-06) first: it lists what to change before you install.
 
