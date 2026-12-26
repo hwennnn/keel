@@ -37,7 +37,7 @@ from temporalio.exceptions import ApplicationError, CancelledError
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
 from temporalio.workflow import NondeterminismError
-from tests.support import request_of, store_case
+from tests.support import request_of, stop_between_writes, store_case
 from tests.temporal_sandbox_probe import Probe
 from tests.temporal_support import (
     Model,
@@ -2296,7 +2296,7 @@ async def test_a_stopped_worker_whose_run_was_taken_over_is_fenced_where_it_writ
         try:
             await until((tmp_path / "entered").exists, what="the first worker's model call")
             assert first.pid is not None
-            os.kill(first.pid, signals.SIGSTOP)
+            stop_between_writes(first.pid, store)
             other = taken_app(store, reply, lambda: sent.append(1) or True)
             await until(lambda: not worker._leased(other, run_id), what="its lease's end")
             second = pool.submit(other.run, run_id)
