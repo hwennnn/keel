@@ -129,7 +129,7 @@ have a page for each.
 - [Add Keel to your agent](https://hwennnn.github.io/keel/docs/add-keel): one page per guardrail, each with a before and an after.
 - [Why Keel](https://hwennnn.github.io/keel/docs/why-keel): when a provider spend limit, a tracing tool or Temporal is enough.
 - [Run in production](https://hwennnn.github.io/keel/docs/guides/production), and [on Temporal](https://hwennnn.github.io/keel/docs/guides/temporal).
-- [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade): what to check first. From 0.2, a reply cut at its output limit before any text is an error. From 0.1, set an account cap if your store may spend more than $10 a day, and on Postgres run `keel migrate`, then `keel grants --apply`.
+- [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade): what to check first. From 0.4, raise the cap of a run whose tools, conditions, wrapped loop or model client call `live_complete`, and upgrade every `keel serve --queue` server on a store. From 0.2, a reply cut at its output limit before any text is an error. From 0.1, set an account cap if your store may spend more than $10 a day, and on Postgres run `keel migrate`, then `keel grants --apply`.
 - [Changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md) · [Issues](https://github.com/hwennnn/keel/issues)
 
 Apache-2.0. See [LICENSE](https://github.com/hwennnn/keel/blob/main/LICENSE).

@@ -14,15 +14,18 @@ A run's cap now holds the `live_complete` calls in its tools, conditions, wrappe
 
 | If you have | What changes, and what to do |
 | --- | --- |
-| `live_complete` in a tool of `run()`, in `when=`, `until=`, `shows=` or `approval_when=`, or in a wrapped loop | The run pays for it, and `KEEL_SPEND_CAP` no longer holds it. Raise `spend_cap` by what these calls cost. A tool that starts again asks its questions again, so leave room for the whole tool more than once. |
+| `live_complete` in a tool of `run()`, in `when=`, `until=`, `shows=` or `approval_when=`, or in a wrapped loop | The run pays for it, and `KEEL_SPEND_CAP` no longer holds it. Raise `spend_cap` by what these calls cost. A tool that starts again asks its questions again, so leave room for the whole tool more than once. A plain thread or thread pool in a wrapped loop is still not covered: use `asyncio.to_thread`, or start the work with `contextvars.copy_context().run`. |
 | A model client of your own that calls `live_complete`, such as a router, a guard or a fallback | These calls were charged to nobody. The run pays for them now, so it shows more spend and stops sooner: raise `spend_cap` by what they cost. If the client adds their tokens or price to its own usage, stop adding them, or they count twice. If it only passes on their reply, [report that its own part cost nothing](/docs/reference/spend-accounting#a-model-call-inside-a-tool). A second wrapped model or a `run()` inside the client is [still charged to nobody](/docs/reference/spend-accounting#a-model-call-inside-a-tool). |
+| `live_complete` in a wrapped loop, and processes that get killed | The estimate of the killed call stays on the run, because it may have been billed. A run with a tight cap can stop before it spent the money: raise the cap, or free the hold after an hour with `keel runs release-hold`. |
+| An alarm on the exit code or the output of `keel runs tick` | A ready run that meets a spend cap prints `failed`, not `error`, and `tick` exits 0 for it. Look for `failed` in the output, or for `capped_runs` in `keel runs health --json`. |
 | Two or more `keel serve --queue` servers on one store | Only one of them calls the task of a run, once every server is on 0.5. Until the last older one is gone, a task function can still be called twice, as before. |
 | A run left halfway in a model step that calls `live_complete` | The step asks its questions again, once, and pays for them. If the run stops at its cap, start it with a higher one. |
 | A prompt with the time, or another value that changes with every start, in a model step | Each start asks and pays again. Make the value in an earlier step. |
 | A run that a cap stopped inside a tool under 0.4.2 or earlier | It [stays stopped](#a-run-that-a-cap-stopped-inside-a-tool), whatever the cap is now. |
 | `connection=`, with transactions of your own on it | A Keel call inside your open transaction raises `RuntimeError`, and so does `live_complete`. Commit or roll back before the call, and before your tool returns: [the rules](/docs/reference/lower-level#policy-store-and-roles). |
 | Code that builds a `Decision` | An empty `step` or `by` raises `ValueError`. |
-| Approvals on Temporal | A deny is safe only when the last older worker is gone: see [Upgrade with runs parked](/docs/guides/temporal#upgrade-with-runs-parked). |
+| Approvals on Temporal | A deny is safe only when the last older worker is gone: see [Upgrade with runs parked](/docs/guides/temporal#upgrade-with-runs-parked). Until then, check that a run you denied has ended `denied`, and read `refused_decisions` of your open workflows: a deny listed there has to be sent again. |
+| Code that reads `step_key` of spend rows | A `live_complete` charge in a model step reads `<run>:<step>:live:<hash>:<n>`. It was `<run>:<step>:live:<n>`. |
 
 ### A run that a cap stopped inside a tool
 

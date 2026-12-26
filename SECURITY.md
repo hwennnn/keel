@@ -354,9 +354,10 @@ spend of up to its estimate outside every cap; a worker that crashes
 on a new run id each time repeats that. Start crashed runs again
 (`keel runs tick`, `keel serve --queue`), and keep the provider's own
 spend limit as the hard stop. A reservation with no lease
-(`SpendGuard`'s, a wrapped model call with no step) is different: it
-stays counted in lifetime caps until it is settled or an operator
-releases it (`keel runs release-hold`).
+(`SpendGuard`'s, a wrapped model call with no step, a `live_complete`
+call in a wrapped loop) is different: it stays counted in lifetime caps
+until it is settled or, an hour after the crash, an operator releases it
+(`keel runs release-hold`).
 
 `Policy` (`src/keel/policy.py`) holds a spend cap, an account
 cap, per-provider caps, and per-tenant caps. A tenant cap covers every
@@ -369,6 +370,15 @@ toward its parent's spend cap, not the tenant's. Pass the tenant to the
 child to cap it. A nested run for another tenant is held to that
 tenant's cap, or to none, not to the outer run's. A task's `spend_cap`
 defaults to $1.00.
+
+Two kinds of model call are not held by the run's caps. A
+`live_complete` call on a plain thread or thread pool that a wrapped
+loop or a model's client starts can be charged to `KEEL_LEDGER_PATH`
+and held to `KEEL_SPEND_CAP` instead. The model calls of a second
+wrapped model or a `run()` inside a model's client are charged to
+nobody.
+[Spend accounting](https://hwennnn.github.io/keel/docs/reference/spend-accounting#a-model-call-inside-a-tool)
+says how to avoid both.
 
 A tenant id must not contain `|` or a control character: `run()`, the
 wrappers and `durable_tool` refuse one. Whitespace around an id is
@@ -388,11 +398,11 @@ How far a cap can be passed, and by what, is in
 A model step whose `model=` is a function of the caller's wraps
 `threading.Thread.__init__`, `threading.Thread._bootstrap_inner` and
 `concurrent.futures.ThreadPoolExecutor.submit` (`src/keel/llm/step_bind.py`),
-once, for the rest of the process. A run whose `model=` is a client
-object, or that has no model step, wraps nothing, and neither does
-`import keel`.
+once, for the rest of the process. So does a tool step, in a process
+that has imported `keel.llm.factory` or imports it later. A run with
+neither wraps nothing, and neither does `import keel`.
 
-The wrappers record which model step a thread was started in, so that a
+The wrappers record which model or tool step a thread was started in, so that a
 `live_complete` call on that thread is charged to that step and its
 caps, or refused. Each wrapper calls the function it replaced. A
 `_bootstrap_inner` that is not a plain function, such as one another

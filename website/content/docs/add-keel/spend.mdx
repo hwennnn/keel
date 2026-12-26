@@ -128,13 +128,14 @@ The table has no price for the faster modes, which cost 1.7 to 6 times the stand
 
 ## How far a cap can be passed
 
-A cap is checked against the estimate, before the call. The bill comes after. So a cap can be passed in three cases:
+A cap is checked against the estimate, before the call. The bill comes after. So a cap can be passed in four cases:
 
 | Case | By how much |
 | --- | --- |
 | The reply cost more than the estimate: a long reply with no `max_tokens`, or one of the exceptions below | That difference, once. The next call is refused. |
 | Several calls were in flight at once | One difference for each of them. |
 | The process died during a call, and the run was never started again | That call's bill. Keel never saw it. |
+| `live_complete` on a plain thread in a wrapped loop or in a model's client, or a second wrapped model or `run()` inside a model's client | All of it. The run is not charged: see [A model call inside a tool](/docs/reference/spend-accounting#a-model-call-inside-a-tool). |
 
 Two habits keep this small. Set `max_tokens` on every call. And set a spend limit at your provider as the hard stop.
 

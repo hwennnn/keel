@@ -106,7 +106,7 @@ This runs an email agent three times and prints what Keel did each time. It is o
 
 ## Compatibility
 
-A 0.x patch breaks nothing on purpose. A breaking change waits for a minor release and is marked **Breaking** in the [changelog](CHANGELOG.md) with what to do. Your store carries over: a test continues stores written by 0.1.0, 0.1.1 and 0.2.0, with exceptions for a few unfinished 0.1.x runs. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) has the whole promise, and [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade) says what to check first.
+A 0.x patch breaks nothing on purpose. A breaking change waits for a minor release and is marked **Breaking** in the [changelog](CHANGELOG.md) with what to do. Your store carries over: a test continues stores written by every earlier release, with exceptions for a few unfinished 0.1.x runs. [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility) has the whole promise, and [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade) says what to check first.
 
 ## Next steps
 

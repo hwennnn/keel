@@ -122,7 +122,7 @@ A wrapped or SDK run takes its spend cap from your code on each start. `tick` sk
 
 **After a cap stop, `tick` waits until the call can fit.** It adds up what is spent, what the refused call asks for and what the tools around that call hold while they run. If that is over the cap, it prints `skipped` with the reason, and runs none of your tools. So no tool repeats anything while there is no room, however often `tick` runs.
 
-- **When there is room, a tool that the cap stopped runs again from its first line.** The calls inside it that finished replay. Give the tool a `reconcile`, which Keel asks first, or put what must not happen twice in a `durable_tool` of its own.
+- **When there is room, a tool that the cap stopped runs again from its first line.** The `durable_tool` calls inside it that finished replay. Its `live_complete` calls are made and paid again, so raise the cap by enough for the whole tool. Give the tool a `reconcile`, which Keel asks first, or put what must not happen twice in a `durable_tool` of its own.
 - **Some caps `tick` cannot see:** one that code inside a tool sets and that is lower than the run's, such as the `spend_cap=` of a tool inside another tool, or a block that opens inside a tool. Raise the cap, then start the run yourself. The reason says so.
 - **`tick` also waits for a call that is still held.** When a cap refuses one of several calls side by side, another one can be cancelled in the middle and keep its hold until its lease ends. `tick` prints `skipped` until then. If you start the run yourself in that time, you get `LeaseHeld`: start it again after the lease.
 - **A start by hand always runs,** whether the call fits or not.
@@ -286,7 +286,7 @@ What `keel serve`, the CLI and the store give an operator today, and what they d
 | Liveness | `GET /healthz`: the server answers and its store can be read. | |
 | Alerts | `keel runs health` and `GET /health`: a stale tick with runs ready, stuck runs, stuck holds, queued runs with no server. `GET /pool`: workers, busy, queued. | A metrics route. There is no `/metrics`. |
 | Metrics and traces | OpenTelemetry spans and metrics from the process that runs the steps ([Telemetry](/docs/guides/telemetry)). | Request counts, latencies or status codes of the HTTP service. |
-| Logs | `keel serve` prints one line when it starts. A task that raises prints its traceback to stderr, with secrets masked. | An access log, timestamps, request ids, and a line for a `401`, a `403`, a refused request, a drain or a shutdown. |
+| Logs | `keel serve` prints one line when it starts. A task that raises prints its traceback to stderr, with secrets masked. It also prints a line when a queued run waits because the store failed (`run ID stays queued`), when the queue cannot be read, and when it ended a process that was forked inside a task. | An access log, timestamps, request ids, and a line for a `401`, a `403`, a refused request, a drain or a shutdown. |
 | Abuse | A wrong token is `401` before the body is read, compared in constant time. `--max-requests` and `--request-seconds` bound slow clients. | A rate limit on wrong tokens, or a lockout. |
 | Record of who did what | Every approve, deny, retry, pause, resume, cancel and label is stored with `by`, the time and the note, and shown in the report. `by` is the name the caller gave, not a checked identity. | A record of who read a run. |
 | Backups | Your own tools: see [Back up and restore](#back-up-and-restore). | A `keel` backup or restore command. |
