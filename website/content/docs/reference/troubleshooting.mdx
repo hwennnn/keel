@@ -420,9 +420,9 @@ You can also retry one tool call alone. If its new result differs, the next turn
 
 ### `StoreUnavailable: store <path> stayed locked for <n> seconds (database is locked)`
 
-**Cause.** Another connection held the SQLite file for longer than Keel waits: a `sqlite3` shell with an open transaction, a database browser, a backup or a long read. With the rollback journal Keel uses, one open reader stops every commit. Keel tries the write again for `KEEL_STORE_WAIT_SECONDS` (30 unset), so a lock of a few seconds costs a run nothing. Past that, the step fails with this error. If its tool had already run, the result was not stored and the step has no outcome on record, as after a crash at that point.
+**Cause.** Another connection held the SQLite file for longer than Keel waits: a `sqlite3` shell with an open transaction, a database browser, a backup, a long read, or a worker that was frozen inside a transaction (`SIGSTOP`, a paused container). With the rollback journal Keel uses, one open reader stops every commit. Keel tries the write again for `KEEL_STORE_WAIT_SECONDS` (30 unset), so a lock of a few seconds costs a run nothing. Past that, the step fails with this error. If its tool had already run, the result was not stored and the step has no outcome on record, as after a crash at that point.
 
-**Fix.** Close the other connection and start the run again. The next start asks the tool's [`reconcile`](/docs/add-keel/retries) first, and calls the function again only when the tool has none or it finds nothing. Until the step's lease runs out the start gets `LeaseHeld`. For a backup, use the command in [Production](/docs/guides/production#back-up-and-restore), which does not hold the file. Under many workers, use Postgres.
+**Fix.** Close the other connection, or wake or kill the frozen worker, and start the run again. The next start asks the tool's [`reconcile`](/docs/add-keel/retries) first, and calls the function again only when the tool has none or it finds nothing. Until the step's lease runs out the start gets `LeaseHeld`. For a backup, use the command in [Production](/docs/guides/production#back-up-and-restore), which does not hold the file. Under many workers, use Postgres.
 
 ### `StoreUnavailable: store <path> cannot be written` or `cannot be opened`
 
