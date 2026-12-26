@@ -99,7 +99,7 @@
   <dl class='facts'>{% for name, value in panel.facts if value %}<div><dt>{{ name }}</dt><dd>{{ value }}</dd></div>{% endfor %}</dl>
   {% if panel.type == "run" %}
     {% set given %}{% if panel.given %}{{ pre(panel.given) }}{% endif %}{% endset %}
-    {% set beside %}{% if panel.spend %}<p class='small'>Model calls that no step made, such as <code>live_complete</code> in the loop:</p>{{ spend_table(panel.spend) }}{% endif %}{% endset %}
+    {% set beside %}{% if panel.spend %}<p class='small'>Paid model calls that are on no step, such as <code>live_complete</code> in the loop, or a turn that a retry sent back:</p>{{ spend_table(panel.spend) }}{% endif %}{% endset %}
     {{ tabs([("in", "Input", given), ("spend", "Calls beside the steps", beside)]) }}
     {{ label_form("", panel.label) }}
   {% elif panel.type == "try" %}

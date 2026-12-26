@@ -5,6 +5,7 @@ run around it, never toward ``KEEL_LEDGER_PATH`` as if no run were there."""
 import asyncio
 import contextvars
 import itertools
+import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -23,6 +24,7 @@ from keel import (
     durable_tool,
     note_tool_cost,
     render_report,
+    retry_from,
     run,
     run_report,
     run_status,
@@ -32,7 +34,10 @@ from keel.llm.factory import live_complete
 from keel.llm.fake import FakeLLM
 from keel.llm.types import Completion, CompletionRequest, Message
 from keel.ops.cli import main as runs_main
+from keel.ops.holds import void_billed_charge
 from keel.spend.ledger import SpendLedger
+from keel.store.db import Store
+from keel.store.readonly import open_readonly
 
 pytestmark = pytest.mark.usefixtures("elsewhere")
 PAID = pytest.approx(0.3)
@@ -532,6 +537,249 @@ def test_the_steps_and_the_other_calls_of_a_loop_add_up_to_its_total(
     assert render_report(report).count("fake, charged $0.30.") == 2
     assert runs_main(["show", run_id, "--store", store]) == 0
     assert capsys.readouterr().out.count("  fake $0.30 at ") == 2
+
+
+class _Refused(Exception):
+    """The provider refuses the request, and bills nothing for it."""
+
+    status_code = 400
+
+
+class _Lost(_Live):
+    """The connection is lost after the first request was sent, so Keel charges its estimate and
+    sends it again. The next answer is a reply, or an error that costs nothing."""
+
+    def __init__(self, answers: bool = False) -> None:
+        super().__init__()
+        self.answers = answers
+
+    async def complete(self, request: Any) -> Completion:
+        reply = await super().complete(request)
+        if self.sent == 1:
+            raise ConnectionError("reset by peer")
+        if not self.answers:
+            raise _Refused("bad request")
+        return reply
+
+
+def _turn(model: Any, step: str = "turn-0") -> None:
+    asked = CompletionRequest([Message("user", "hi")], step=step, request_hash="hi")
+    asyncio.run(model.complete(asked))
+
+
+def _lost_call() -> None:
+    """A ``live_complete`` of the loop that fails, and that the loop goes on after."""
+
+    with pytest.raises(_Refused):
+        live_complete("safe?", client=_Lost())
+
+
+def _adds_up(store: str, run_id: str, others: list[float], total: float) -> Any:
+    """The report, once the tries and the other calls add up to ``total``."""
+
+    report = run_report(store, run_id)
+    tried = sum(one["charge_usd"] for step in report["steps"] for one in step["attempts"])
+    assert [call["charge_usd"] for call in report["other_calls"]] == [
+        pytest.approx(cost) for cost in others
+    ]
+    assert tried + sum(others) == pytest.approx(report["spend"]["settled_usd"])
+    assert report["spend"]["settled_usd"] == pytest.approx(total)
+    return report
+
+
+def _panel_rows(store: str, run_id: str, report: Any = None) -> list[tuple[str, str]]:
+    """The rows of the run's own tab on its page: each one's status and call."""
+
+    pytest.importorskip("jinja2")
+    from markupsafe import Markup
+
+    from keel.serve.ui import detail
+    from keel.serve.ui.reads import spend_rows
+    from keel.serve.ui.trace import build_trace
+
+    with open_readonly(store) as reader:
+        spend = spend_rows(reader, run_id)
+    report = report or run_report(store, run_id)
+    trace = build_trace(report, None, opened=None, now=datetime.now(UTC), spend=spend)
+    seen: list[Any] = []
+
+    def keep(_name: str, **values: Any) -> Markup:
+        seen.extend(values["panels"])
+        return Markup("")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(detail, "render", keep)
+        detail.render_panels(trace, report, spend)
+    return [(row["status"], row["call"]) for row in seen[0]["spend"]]
+
+
+def _everywhere(store: str, run_id: str) -> dict[str, str]:
+    """What each way out says of the run: the commands, the API and its page."""
+
+    pytest.importorskip("jinja2")
+    from tests.secret_cases import cli, page, serving
+
+    named = [run_id, "--store", store]
+    shown = {
+        "show": cli("show", *named),
+        "show --json": cli("show", *named, "--json"),
+        "report": cli("report", *named),
+        "report --json": cli("report", *named, "--json"),
+        "render_report": render_report(run_report(store, run_id)),
+    }
+    with serving(store) as base:
+        for path in ("/runs/{}", "/runs/{}/report", "/ui/runs/{}"):
+            shown[path] = page(base + path.format(run_id))
+    return shown
+
+
+def test_a_lost_call_of_a_loop_is_listed_at_what_it_was_charged(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "beside-lost")
+    with keel.wrap(_Live(), spend_cap=2.0, store=store, run_id=run_id).as_run():
+        _lost_call()
+    [(key, _, _)] = [row for row in _charges(store, run_id) if row[1] == "settled"]
+    assert key.startswith("loose:") and key.endswith("#est#billed")
+    _adds_up(store, run_id, [0.3], 0.3)
+    # Its reservation was given back: that row is no call of its own.
+    assert _panel_rows(store, run_id) == [("settled", "model fake")]
+
+
+def test_every_way_out_lists_an_answered_and_a_lost_call(tmp_path: Path) -> None:
+    store, run_id = str(tmp_path / "mixed.sqlite"), "r"
+    with keel.wrap(_Live(), spend_cap=2.0, store=store, run_id=run_id).as_run() as model:
+        live_complete("safe?", client=_Lost(answers=True))
+        _turn(model)
+    times = [call["at"] for call in _adds_up(store, run_id, [0.3, 0.3], 0.9)["other_calls"]]
+    assert times == sorted(times)
+    assert _panel_rows(store, run_id) == [("settled", "model fake")] * 2
+    shown = _everywhere(store, run_id)
+    assert shown["show"].count("  fake $0.30 at ") == 2
+    for name in ("report", "render_report"):
+        assert shown[name].count("fake, charged $0.30.") == 2
+    for name in ("show --json", "report --json", "/runs/{}", "/runs/{}/report"):
+        assert [call["charge_usd"] for call in json.loads(shown[name])["other_calls"]] == [
+            PAID,
+            PAID,
+        ], name
+    tab = shown["/ui/runs/{}"].split("Paid model calls that are on no step")[1].split("</table>")[0]
+    assert tab.count("$0.30") == 2 and "released" not in tab
+
+
+def test_a_voided_estimate_and_a_call_in_flight_are_not_listed(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "beside-void")
+    during: list[Any] = []
+
+    class Asking(_Live):
+        async def complete(self, request: Any) -> Completion:
+            during.append((run_report(store, run_id), _panel_rows(store, run_id)))
+            return await super().complete(request)
+
+    with keel.wrap(_Live(), spend_cap=2.0, store=store, run_id=run_id).as_run():
+        _lost_call()
+        with SpendLedger(store) as ledger:
+            [row] = [r.id for r in ledger.rows(run_id) if r.status == "settled"]
+        void_billed_charge(store, row, by="ops", note="the provider shows no such call")
+        live_complete("safe?", client=Asking())
+    [(report, rows)] = during
+    assert report["other_calls"] == rows == []
+    assert report["spend"]["reserved_usd"] == PAID and report["spend"]["settled_usd"] == 0
+    _adds_up(store, run_id, [0.3], 0.3)
+    assert _panel_rows(store, run_id) == [("settled", "model fake")]
+
+
+def test_a_failed_turn_and_the_calls_of_a_step_list_are_not_listed_twice(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "beside-twice")
+    with keel.wrap(_Lost(answers=True), spend_cap=5.0, store=store, run_id=run_id).as_run() as m:
+        _turn(m)
+    # The lost try of the turn has its own charge.
+    _adds_up(store, run_id, [], 0.6)
+    assert _panel_rows(store, run_id) == []
+
+    steps = f"{run_id}-steps"
+    given = _in_when(lambda: live_complete("needed?", client=_Live()))
+    run(name="t", goal="g", store=store, run_id=steps, spend_cap=1.0, **given)
+    _adds_up(store, steps, [], 0.3)
+    # A run of an old Keel that stored its tries and no list of its steps: a row of no step is
+    # on a try there.
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        conn.execute("DELETE FROM idempotency WHERE key = ?", (f"{steps}:task",))
+        conn.execute("UPDATE spend SET step_key = NULL WHERE run_id = ?", (steps,))
+    _adds_up(store, steps, [], 0.3)
+
+
+def test_a_turn_that_a_retry_sent_back_is_listed_until_it_runs_again(
+    tmp_path: Path, backend: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "beside-sent-back")
+
+    def start(fails: bool) -> None:
+        with keel.wrap(_Live(), spend_cap=5.0, store=store, run_id=run_id).as_run() as model:
+            _turn(model)
+            durable_tool(lambda: note_tool_cost(0.0), name="free", cost=0.1)()
+            if fails:
+                raise RuntimeError("after the turn")
+
+    with pytest.raises(RuntimeError, match="after the turn"):
+        start(True)
+    _adds_up(store, run_id, [], 0.3)
+    retry_from(store, run_id, "turn-0", by="ops", only=["turn-0", "tool:free:0"])
+    # The free tool's charge of $0 is no paid call.
+    _adds_up(store, run_id, [0.3], 0.3)
+    assert _panel_rows(store, run_id) == [("settled", "model fake")]
+    start(False)
+    report = run_report(store, run_id)
+    assert report["spend"]["settled_usd"] == pytest.approx(0.6)
+    listed = [call["charge_usd"] for call in report["other_calls"]]
+    tried = [one["charge_usd"] for step in report["steps"] for one in step["attempts"]]
+    assert sum(listed) + sum(tried) == pytest.approx(0.6)
+
+
+def test_a_report_of_an_older_keel_has_no_other_calls(tmp_path: Path) -> None:
+    store, run_id = str(tmp_path / "old.sqlite"), "r"
+    with keel.wrap(_Live(), spend_cap=2.0, store=store, run_id=run_id).as_run():
+        live_complete("safe?", client=_Live())
+    old: Any = run_report(store, run_id)
+    del old["other_calls"]
+    assert "beside the steps" not in render_report(old)
+    assert _panel_rows(store, run_id, old) == []
+
+
+def test_no_way_out_shows_a_secret_in_the_name_of_a_model(tmp_path: Path) -> None:
+    store, run_id = str(tmp_path / "masked.sqlite"), "r"
+    marks = [f"hunter2-{where}-91x7" for where in ("provider", "model", "turn", "hold")]
+    provider, model, turn, hold = marks
+    with keel.wrap(_Live(), spend_cap=2.0, store=store, run_id=run_id).as_run() as wrapped:
+        live_complete("safe?", client=_Live())
+        _turn(wrapped)
+    named = "UPDATE spend SET provider = ?, model = ? WHERE run_id = ? AND step_key IS "
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        conn.execute(named + "NULL", (f"password={provider}", f"password={model}", run_id))
+        conn.execute(named + "NOT NULL", (f"password={turn}", f"password={turn}", run_id))
+        # A reservation of a process that is gone, which the overview and the health list.
+        conn.execute(
+            "INSERT INTO spend(at, run_id, provider, model, input_tokens, output_tokens, "
+            "cost_usd, status) VALUES ('2026-01-01T00:00:00+00:00', 'gone', ?, ?, 0, 0, 0.3, "
+            "'reserved')",
+            (f"password={hold}", f"password={hold}"),
+        )
+    from tests.secret_cases import cli, page, serving
+
+    shown = _everywhere(store, run_id)
+    shown["run_report"] = json.dumps(run_report(store, run_id))
+    shown["panel"] = str(_panel_rows(store, run_id))
+    shown["health"] = cli("health", "--store", store) + cli("health", "--store", store, "--json")
+    with serving(store) as base:
+        shown["/ui"], shown["/health"] = page(base + "/ui"), page(base + "/health", status=503)
+    assert "Stuck holds" in shown["/ui"]
+    for name, text in shown.items():
+        assert not [mark for mark in marks if mark in text], name
+        assert "password=" in text, name
 
 
 def test_the_run_page_lists_the_calls_beside_the_steps(tmp_path: Path) -> None:

@@ -27,6 +27,7 @@ from keel.serve.ui.parts import (
     _clip,
     _cls,
     _plural,
+    _redact,
     _relative,
     _stamp,
     tokens,
@@ -66,6 +67,7 @@ _ENV.filters.update(
     cls=_cls,
     took=took,
     tokens=tokens,
+    masked=_redact,
     pc=lambda x: f"{x:.2f}%",
     q=lambda text: quote(text, safe=""),
 )

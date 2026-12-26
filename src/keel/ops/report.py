@@ -43,6 +43,7 @@ from keel.runtime.control import (
 from keel.runtime.keys import charged_name, check_run_id, is_tool_call, wait_name
 from keel.runtime.loop_tries import (
     call_tries,
+    calls_beside,
     is_model_turn,
     loop_tries,
     outside_call,
@@ -162,7 +163,7 @@ class ReportStep(TypedDict, total=False):
 
 
 class ReportCall(TypedDict):
-    """A model call of a wrapped loop that no step made: when it was charged, the model it
+    """A paid model call of a wrapped loop that is on no step: when it was charged, the model it
     called and what it cost."""
 
     at: str
@@ -214,9 +215,11 @@ class RunReport(TypedDict):
     ``stopped_by_provider_cap`` is True when
     that cap was a provider cap, which ``tick`` cannot continue. ``stopped_by_limit`` is True
     for a ``failed`` run that stopped at a loop limit, as ``RunStatus.stopped_by_limit`` says.
-    ``other_calls`` are the settled model calls of a wrapped loop that no step made, such as a
-    ``live_complete`` in the ``with`` block or in a ``durable_tool``: with the tries of the steps
-    they add up to the settled spend. It is empty for a ``run()``, where a step's try pays.
+    ``other_calls`` are the settled model calls of a wrapped loop that are on no step: a
+    ``live_complete`` in the ``with`` block or in a ``durable_tool``, Keel's estimate for one
+    that failed and may have been billed, and a turn that a retry sent back and that has not run
+    again. With the tries of the steps they add up to the settled spend. It is empty for a
+    ``run()``, where a step's try pays. A report that Keel 0.6.0 or earlier made has no such key.
     """
 
     run_id: str
@@ -401,7 +404,7 @@ def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
     _add_unfinished(steps, stored, held, prefix, loop=not order)
     place = {name: index for index, name in enumerate(order)}
     unplaced = [row for row in paid if int(row["id"]) not in calls]
-    _add_unlisted(steps, events, unplaced, prefix, place)
+    on_tries = _add_unlisted(steps, events, unplaced, prefix, place)
     for step in steps.values():
         named = [item["model"] for item in step.setdefault("attempts", []) if item.get("model")]
         if named:
@@ -428,6 +431,12 @@ def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
         # Every step has a status: one with no outcome yet has started, and no more is known.
         step.setdefault("status", "started")
     ordered = _in_order(steps.values(), place)
+    tried = {step["name"] for step in ordered if step["attempts"]}
+    beside = [] if on_tries else calls_beside(run, paid, tried)
+    other_calls: list[ReportCall] = [
+        {"at": str(row["at"]), "model": str(row["model"]), "charge_usd": float(row["cost_usd"])}
+        for row in beside
+    ]
     return {
         "run_id": run,
         "status": status,
@@ -448,7 +457,7 @@ def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
             "child_runs": totals.child_runs,
         },
         "steps": ordered,
-        "other_calls": [] if order else _other_calls(paid),
+        "other_calls": other_calls,
         "events": timeline,
         "labels": list(latest.values()),
         "cancel": cancel,
@@ -617,14 +626,6 @@ def _queued_view(run: str, task: str, tenant: str, given: Stored, held: bool) ->
     }
 
 
-def _other_calls(paid: Iterable[Row]) -> list[ReportCall]:
-    return [
-        {"at": str(row["at"]), "model": str(row["model"]), "charge_usd": float(row["cost_usd"])}
-        for row in paid
-        if not row["step_key"]
-    ]
-
-
 def _total_lines(spend: ReportSpend) -> list[str]:
     if not spend["child_runs"]:
         return []
@@ -666,10 +667,11 @@ def _add_unlisted(
     paid: list[Row],
     prefix: str,
     place: dict[str, int],
-) -> None:
+) -> bool:
     """Charge each settled row in ``paid`` that no try lists to a try, as ``ReportStep`` says.
 
-    A run with neither a step list nor a try, a wrapped loop's, has no tries to charge.
+    False for a run with neither a step list nor a try, a wrapped loop's: it has no tries to
+    charge, so ``other_calls`` lists the rows that are on no step.
     """
 
     listed: set[int] = set()
@@ -681,7 +683,7 @@ def _add_unlisted(
         listed.update(int(row_id) for row_id in body.get("spend_rows") or ())
         tried = True
     if not tried and not place:
-        return
+        return False
     for row in paid:
         cost = float(row["cost_usd"])
         if int(row["id"]) in listed or not cost:
@@ -723,6 +725,7 @@ def _add_unlisted(
                     "charge_usd": cost,
                 }
             )
+    return True
 
 
 def render_report(report: RunReport) -> str:
@@ -761,9 +764,10 @@ def render_report(report: RunReport) -> str:
         lines.append("No step has run.")
     for index, step in enumerate(report["steps"], 1):
         lines.extend(_step_lines(index, step))
-    if report["other_calls"]:
+    # A report that Keel 0.6.0 or earlier made has none.
+    if beside := report.get("other_calls"):
         lines += ["", "## Model calls beside the steps", ""]
-        for call in report["other_calls"]:
+        for call in beside:
             lines.append(
                 f"- {_when(call['at'])}: {call['model']}, charged {usd(call['charge_usd'])}."
             )
@@ -1382,7 +1386,7 @@ def _read(reader: ReadStore, run: str) -> _Read:
         ),
         paid=_rows(
             reader,
-            "SELECT id, step_key, cost_usd, at, model FROM spend "
+            "SELECT id, step_key, cost_usd, at, provider, model, status FROM spend "
             "WHERE run_id = ? AND status = 'settled' AND provider <> ? ORDER BY id",
             (run, HOLD_PROVIDER),
         ),

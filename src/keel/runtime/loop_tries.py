@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Mapping
-from typing import Any
+from collections.abc import Collection, Iterable, Mapping
+from typing import Any, TypeVar
 
 from keel._checks import as_utc
 from keel.runtime.keys import attempts_key, charged_name, is_tool_call
-from keel.spend.ledger import BILLED_TAIL, ESTIMATE_TAIL
+from keel.spend.ledger import BILLED_TAIL, ESTIMATE_TAIL, HOLD_PROVIDER
 from keel.store.types import Row
 
 # A turn ``wrap_openai`` stored: ``chat:{n}``, or ``responses:{the reply it continues}``. A
@@ -155,6 +155,36 @@ def call_tries(
         for name, tries in loop_tries(run_id, rows, charged).items()
         if name.startswith("tool:") and is_tool_call(name)
     }
+
+
+_Paid = TypeVar("_Paid", bound=Mapping[str, Any] | Row)
+
+
+def calls_beside(run_id: str, rows: Iterable[_Paid], tried: Collection[str]) -> list[_Paid]:
+    """The settled charges of a wrapped loop in ``rows`` that no step in ``tried`` has on a try:
+    the calls ``run_report`` lists as ``other_calls``, in the order they were charged.
+
+    ``tried`` names the steps that have a try. A ``live_complete`` of the loop has no step key,
+    and Keel's estimate for one that failed is under ``loose:{id}#est#billed``. The charge of a
+    turn that a retry sent back is here too, until the turn has a try again. A hold, a call in
+    flight, a charge that was given back or voided and a step's charge of $0 are not. ``rows``
+    have ``step_key``, ``status``, ``provider``, ``cost_usd`` and ``at``.
+    """
+
+    head = f"{run_id}:"
+
+    def of_a_step(row: _Paid) -> bool:
+        key = str(row["step_key"] or "")
+        if not key.startswith(head):
+            return False
+        return not row["cost_usd"] or charged_name(key[len(head) :]) in tried
+
+    beside = [
+        row
+        for row in rows
+        if row["status"] == "settled" and row["provider"] != HOLD_PROVIDER and not of_a_step(row)
+    ]
+    return sorted(beside, key=lambda row: str(row["at"]))
 
 
 def outside_call(run_id: str, step_key: object) -> str | None:
