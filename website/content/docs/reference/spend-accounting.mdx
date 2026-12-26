@@ -159,9 +159,16 @@ A router, a guard or a fallback is a client that calls a model itself. What it c
 
 - **A second wrapped model or a `run()`** is charged to its own run and held to its own cap, beside the turn. So is `live_complete`, to the run of the turn.
 - **A reply the client only hands on is charged once.** When the client returns the reply of a wrapped model that this turn already paid for on the same run, the turn itself is charged $0. Keel takes it for the same reply when it is the same object, or when its text, tool calls, token counts and price are all the same.
-- **With a run id of its own, the inner model charges its run, and the turn charges its own too.** Each run's cap holds what went through it. Under an account cap the call counts twice, so give both wrappers one run id if they share such a cap.
+  - **So a call of the client's own that gets the very same answer, counts and price is not charged.** For votes, or a second try at temperature 0, wrap every call. A reply of `live_complete` is never taken for one handed on.
+  - **Get the reply on the turn's own thread or with `asyncio.to_thread`.** One that was got on a plain thread or a thread pool is charged twice when it is handed on.
+  - **Give both wrappers the same `rates=`.** With other rates the two prices differ, so a reply handed on is charged twice.
+- **The cap needs room for both estimates.** The turn stays held at its estimate while the client asks.
+- **With a run id of its own, the inner model charges its run, and the turn charges its own too.** Each run's cap holds what went through it. Under an account cap the call counts twice, so in a wrapped loop give both wrappers one run id if they share such a cap.
+- **A guard that asks something new in each turn needs a run id per turn,** such as `f"{run_id}-guard-{turn}"`. Or let it use `live_complete`. Under one run id for all turns, a start after a stop can raise `StepMismatch` every time.
+- **Inside a step of `run()`, do not give the inner wrapper the run's own id.** After a stop, every start raises `TaskChanged`. Give it a run id per step.
 - **An adapter that changes the text and copies the usage is charged twice.** Report only what the client's own part used, as above: zeros in a `Completion`, 1 and 1 in a reply shaped as an SDK's.
-- **`wrap(wrap(client))` is one call.** The outer wrapper charges it and the inner one does not. The same holds for a wrapper that is asked for the same step of the same run.
+- **`wrap(wrap(client))` is one call.** The outer wrapper charges it and the inner one does not. So it is with `wrap_messages` or `wrap_openai` directly around another, and with a wrapper that is asked for the same step of the same run. With a class of your own between two wrappers, each run id is charged.
+- **None of these calls is a turn,** so `max_turns` of the loop does not count them.
 
 ## What a failed tool call costs
 

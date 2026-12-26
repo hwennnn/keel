@@ -90,7 +90,7 @@ The model asked for the same search a fourth time, so `max_repeats=3` stopped th
 
 | Limit | Counts |
 | --- | --- |
-| `max_turns` | Model calls through the wrapped client. `live_complete` is not counted: only the spend cap stops it. |
+| `max_turns` | The turns of the loop: model calls through the wrapped client. `live_complete`, and what a router or guard inside that client calls, is not counted: only the spend cap stops those. |
 | `max_tool_calls` | `durable_tool` calls in the run. |
 | `max_repeats` | Calls of one tool with the same arguments, defaults filled in: spelling a default out is the same call. |
 
@@ -130,7 +130,7 @@ The table has no price for the faster modes, which cost 1.7 to 6 times the stand
 
 ## How far a cap can be passed
 
-A cap is checked against the estimate, before the call. The bill comes after. So a cap can be passed in six cases:
+A cap is checked against the estimate, before the call. The bill comes after. So a cap can be passed in seven cases:
 
 | Case | By how much |
 | --- | --- |
@@ -138,6 +138,7 @@ A cap is checked against the estimate, before the call. The bill comes after. So
 | Several calls were in flight at once | One difference for each of them. |
 | The process died during a call, and the run was never started again | That call's bill. Keel never saw it. |
 | `live_complete` on a plain thread in a wrapped loop or in a model's client | All of it. The run is not charged: see [A model call inside a tool](/docs/reference/spend-accounting#a-model-call-inside-a-tool). |
+| A router or guard asks a wrapped model, then makes a call of its own in the same turn and gets the very same answer, token counts and price, as votes do | All of its own call. Keel takes it for the wrapped model's reply handed on. For votes, wrap every call: see [A model call inside a model's client](/docs/reference/spend-accounting#a-model-call-inside-a-models-client). |
 | `live_complete` inside a tool with `cost=` | All of it. The run is charged the tool's price or its note. The call goes to `KEEL_LEDGER_PATH`, and `KEEL_SPEND_CAP` holds it there. |
 | A paid tool noted more than its `cost=` | The difference, for each call in flight. The next call is refused. |
 

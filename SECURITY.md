@@ -371,12 +371,15 @@ child to cap it. A nested run for another tenant is held to that
 tenant's cap, or to none, not to the outer run's. A task's `spend_cap`
 defaults to $1.00.
 
-One kind of model call is not held by the run's caps. A
+Two kinds of model call are not held by the run's caps. A
 `live_complete` call on a plain thread or thread pool that a wrapped
 loop or a model's client starts can be charged to `KEEL_LEDGER_PATH`
-and held to `KEEL_SPEND_CAP` instead.
-[Spend accounting](https://hwennnn.github.io/keel/docs/reference/spend-accounting#a-model-call-inside-a-tool)
-says how to avoid it.
+and held to `KEEL_SPEND_CAP` instead. And when a model's client asks a
+wrapped model, then makes a call of its own that gets the very same
+answer, token counts and price, that call is taken for the first reply
+handed on and is not charged.
+[Spend accounting](https://hwennnn.github.io/keel/docs/reference/spend-accounting#a-model-call-inside-a-models-client)
+says how to avoid both.
 
 A tenant id must not contain `|` or a control character: `run()`, the
 wrappers and `durable_tool` refuse one. Whitespace around an id is

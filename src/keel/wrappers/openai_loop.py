@@ -47,7 +47,15 @@ from keel.wrappers.byo import (
 )
 from keel.wrappers.client_keys import remember_client_keys
 from keel.wrappers.sends import count_requests, sending
-from keel.wrappers.surface import FREE, OPENAI_GUARDED, CallOptions, OpenAIView, Resource, absent
+from keel.wrappers.surface import (
+    FREE,
+    OPENAI_GUARDED,
+    CallOptions,
+    OpenAIView,
+    Resource,
+    absent,
+    wrapped_behind,
+)
 
 _IGNORED = frozenset(
     {"extra_headers", "timeout", "extra_query", "idempotency_key", ADDED, ANSWER_KIND}
@@ -82,6 +90,9 @@ class OpenAIModel:
         self.model = model
         self._rates = rates
         self._kind = kind
+
+    def _behind(self) -> object:
+        return wrapped_behind(self._client, self._kind)
 
     async def complete(self, request: CompletionRequest) -> Completion:
         body = dict(call_kwargs_var.get() or {})
@@ -154,6 +165,8 @@ class DurableOpenAI(ToolRunScope):
         self._tool_run_id = run_id
         self._tool_token = None
         self._steps = [step for step in (chat, responses) if step is not None]
+        both = {"chat": chat, "responses": responses}
+        self._wrapped_models = {k: step._wrapped for k, step in both.items() if step is not None}
         self.chat = None
         name = "wrap_async_openai" if awaitable else "wrap_openai"
         self._wrapper = name

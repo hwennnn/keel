@@ -3,6 +3,7 @@ in flight. It is a call of its own, charged to its own run and held to its own c
 to nobody. A reply the client only hands on is still charged once."""
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -14,11 +15,13 @@ from tests.support import store_case
 
 import keel
 from keel import Policy, Step, durable_tool, run, run_status
-from keel.errors import BudgetExceeded, RunSuspended
+from keel.errors import BudgetExceeded, LoopLimit, RunSuspended
+from keel.llm.factory import live_complete
 from keel.llm.fake import FakeLLM
 from keel.llm.types import Completion, CompletionRequest, Message, ToolCall
 from keel.spend.ledger import SpendLedger
 from keel.store.db import Store
+from keel.wrappers.middleware import RetryPolicy
 
 QUESTION = CompletionRequest(messages=[Message(role="user", content="hi")])
 
@@ -306,38 +309,241 @@ def test_a_guard_inside_an_sdk_client_keeps_its_reply_apart(
     assert _charged(store, run_id) == (both[1:] if own_run else both)
 
 
-def test_an_adapter_over_a_wrapped_sdk_client_in_a_step_is_charged_once(
-    tmp_path: Path, backend: str
-) -> None:
+def test_an_sdk_wrapper_in_a_step_has_a_run_id_per_step(tmp_path: Path, backend: str) -> None:
+    # Under the run's own id the inner wrapper's turns are work of the run that no step has, and
+    # a start after a stop raised ``TaskChanged`` for good.
     store, run_id = store_case(tmp_path, backend, "inner-adapter")
-    inner = keel.wrap_messages(_sdk("done", 100_000), spend_cap=9.0, store=store, run_id=run_id)
+    sent: list[str] = []
 
     class Adapter:
         provider = "anthropic"
         model = "claude-haiku-4-5"
 
         async def complete(self, request: CompletionRequest) -> Completion:
-            asked: list[Any] = [{"role": "user", "content": "hi"}]
-            done = inner.messages.create(model=self.model, max_tokens=100, messages=asked)
-            usage = {
-                "input_tokens": done.usage.input_tokens,
-                "output_tokens": done.usage.output_tokens,
-            }
-            return Completion(content=done.content[0].text, **usage)
+            asked = str(request.messages[-1].content)
+            inner = f"{run_id}-{'first' if 'One' in asked else 'second'}"
+            sdk = _sdk("done", 100_000, before=lambda: sent.append(asked))
+            with keel.wrap_messages(sdk, spend_cap=9.0, store=store, run_id=inner) as model:
+                said = _create(model, asked)
+            if stops and "Two" in asked:
+                raise KeyboardInterrupt
+            return Completion(content=said, input_tokens=0, output_tokens=0)
 
-    steps = [Step("go", prompt="Write.")]
-    with inner:
-        run(
-            name="t",
-            goal="g",
-            store=store,
-            run_id=run_id,
-            spend_cap=9.0,
-            steps=steps,
-            model=Adapter(),
+    def start() -> Any:
+        steps = [Step("one", prompt="One."), Step("two", prompt="Two.")]
+        more: dict[str, Any] = {"spend_cap": 9.0, "steps": steps, "model": Adapter()}
+        return run(name="t", goal="g", store=store, run_id=run_id, lease_seconds=1.0, **more)
+
+    stops = True
+    with pytest.raises(KeyboardInterrupt):
+        start()
+    stops = False
+    time.sleep(1.1)
+    assert start()
+    assert run_status(store, run_id).status == "done"
+    assert len(sent) == 2
+    for inner in ("first", "second"):
+        assert _charged(store, f"{run_id}-{inner}") == [pytest.approx(0.1, abs=0.001)]
+
+
+@pytest.mark.parametrize("in_a_step", [False, True], ids=["loop", "step"])
+def test_a_live_complete_reply_never_covers_the_clients_own_call(
+    tmp_path: Path, backend: str, in_a_step: bool
+) -> None:
+    # Two votes that agree, with the same counts and price: both were sent, and both are paid.
+    store, run_id = store_case(tmp_path, backend, "inner-vote")
+    paid = _Paid(said="yes")
+
+    async def answer(request: CompletionRequest) -> Completion:
+        assert live_complete("Is it safe?", client=paid) == "yes"
+        return await paid.complete(request)
+
+    if in_a_step:
+        steps = [Step("go", prompt="Is it safe?")]
+        more: dict[str, Any] = {"spend_cap": 9.0, "steps": steps, "model": _Client(answer)}
+        run(name="t", goal="g", store=store, run_id=run_id, **more)
+    else:
+        _ask(_wrap(_Client(answer), store, run_id))
+    assert paid.sent == 2
+    assert _charged(store, run_id) == [0.3, 0.3]
+
+
+def _openai(said: str, tokens: int) -> Any:
+    """An OpenAI client that answers ``said`` on both of its resources."""
+
+    def chat(**asked: Any) -> SimpleNamespace:
+        message = SimpleNamespace(role="assistant", content=said, tool_calls=None, refusal=None)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(index=0, finish_reason="stop", message=message)],
+            model=asked["model"],
+            usage=SimpleNamespace(prompt_tokens=tokens, completion_tokens=10, total_tokens=0),
         )
+
+    def respond(**asked: Any) -> SimpleNamespace:
+        text = SimpleNamespace(type="output_text", text=said)
+        return SimpleNamespace(
+            id="resp_1",
+            status="completed",
+            model=asked["model"],
+            output=[SimpleNamespace(type="message", role="assistant", content=[text])],
+            usage=SimpleNamespace(input_tokens=tokens, output_tokens=10),
+        )
+
+    completions = SimpleNamespace(create=chat)
+    return SimpleNamespace(
+        chat=SimpleNamespace(completions=completions), responses=SimpleNamespace(create=respond)
+    )
+
+
+def _later(client: Any) -> Any:
+    """``client`` with each ``create`` as a coroutine, as an async SDK client has it."""
+
+    def awaited(create: Callable[..., Any]) -> SimpleNamespace:
+        async def later(**asked: Any) -> Any:
+            return create(**asked)
+
+        return SimpleNamespace(create=later)
+
+    if hasattr(client, "messages"):
+        return SimpleNamespace(messages=awaited(client.messages.create))
+    chat = SimpleNamespace(completions=awaited(client.chat.completions.create))
+    return SimpleNamespace(chat=chat, responses=awaited(client.responses.create))
+
+
+_SDK_CALLS: dict[str, tuple[Any, Any, Callable[[Any], Callable[..., Any]]]] = {
+    "messages": (keel.wrap_messages, keel.wrap_async_messages, lambda c: c.messages.create),
+    "chat": (keel.wrap_openai, keel.wrap_async_openai, lambda c: c.chat.completions.create),
+    "responses": (keel.wrap_openai, keel.wrap_async_openai, lambda c: c.responses.create),
+}
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("seen_through", ["itself", "with_options"])
+@pytest.mark.parametrize("kind", list(_SDK_CALLS))
+def test_an_sdk_wrapper_directly_around_another_is_one_charge(
+    tmp_path: Path, backend: str, kind: str, seen_through: str, later: bool
+) -> None:
+    store, run_id = store_case(tmp_path, backend, f"inner-{kind}")
+    plain, awaited, create = _SDK_CALLS[kind]
+    wrap = awaited if later else plain
+    name, tokens = ("claude-haiku-4-5", 100_000) if kind == "messages" else ("gpt-4o", 40_000)
+    client = _sdk("done", tokens) if kind == "messages" else _openai("done", tokens)
+    client = _later(client) if later else client
+    made = []
+    for one in ("a", "b", ""):
+        run_of = f"{run_id}-{one}" if one else run_id
+        made.append(wrap(client, spend_cap=9.0, store=store, run_id=run_of))
+        client = made[-1] if seen_through == "itself" else made[-1].with_options(timeout=5)
+    asked: Any = [{"role": "user", "content": "hi"}]
+    body = {"input": "hi"} if kind == "responses" else {"messages": asked, "max_tokens": 100}
+    done = create(made[-1])(model=name, **body)
+    if later:
+
+        async def wait() -> None:
+            await done
+
+        asyncio.run(wait())
+    for wrapped in reversed(made):
+        wrapped.close()
     assert _charged(store, run_id) == [pytest.approx(0.1, abs=0.001)]
-    assert run_status(store, run_id).charged_usd == pytest.approx(0.1, abs=0.001)
+    assert _charged(store, f"{run_id}-a") == _charged(store, f"{run_id}-b") == []
+
+
+class _Refusal(TimeoutError):
+    """A failed call that the provider bills."""
+
+    billed_usd = 0.01
+
+
+def _fails(request: CompletionRequest) -> Completion:
+    raise TimeoutError("no answer")
+
+
+def _bills(request: CompletionRequest) -> Completion:
+    raise _Refusal("no answer, and a bill")
+
+
+async def _guard(store: str, run_id: str, kind: str, turn: int) -> None:
+    """One guard call of ``kind`` under the run id of the loop."""
+
+    paid = _Paid(0.02)
+    if kind == "live_complete":
+        live_complete(f"safe {turn}?", client=paid)
+        return
+    if kind == "sdk":
+        limits = {"run_id": run_id, "max_turns": 1}
+        with keel.wrap_messages(_sdk("safe", 100), spend_cap=9.0, store=store, **limits) as sdk:
+            _create(sdk, "safe?")
+        return
+    if kind == "around another run":
+        with _wrap(paid, store, run_id) as deep:
+
+            async def ask(request: CompletionRequest) -> Completion:
+                await deep.complete(request)
+                return _free()
+
+            with _wrap(_Client(ask), store, f"{run_id}-mid") as mid:
+                await mid.complete(QUESTION)
+        return
+    step = {"step": f"guard-{turn}", "request_hash": f"g{turn}"} if kind.startswith("step") else {}
+    model: Any = {"fails": _fails, "bills": _bills}.get(kind.split()[-1], paid)
+    retry = RetryPolicy(max_attempts=1)
+    with _wrap(model, store, run_id, max_turns=1, retry_policy=retry) as guard:
+        try:
+            await guard.complete(replace(QUESTION, **step))
+        except TimeoutError:
+            assert model is not paid
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "live_complete",
+        "sdk",
+        "plain",
+        "step",
+        "plain fails",
+        "step fails",
+        "plain bills",
+        "step bills",
+        "around another run",
+    ],
+)
+def test_max_turns_counts_the_turns_of_the_loop_and_no_call_inside_one(
+    tmp_path: Path, backend: str, kind: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "inner-turns")
+    own = _Paid(0.01)
+
+    def loop(turns: int) -> None:
+        async def answer(request: CompletionRequest) -> Completion:
+            await _guard(store, run_id, kind, own.sent)
+            return await own.complete(request)
+
+        with _wrap(_Client(answer), store, run_id, max_turns=3) as model:
+            for turn in range(turns):
+                asked = replace(QUESTION, step=f"t{turn}", request_hash=f"h{turn}")
+                asyncio.run(model.complete(asked))
+
+    loop(2)
+    # The marks are in the store, so a new start counts the same.
+    loop(3)
+    with pytest.raises(LoopLimit) as refused:
+        loop(4)
+    assert (refused.value.count, own.sent) == (3, 3)
+
+
+def test_max_turns_does_not_count_live_complete_in_the_block(tmp_path: Path, backend: str) -> None:
+    store, run_id = store_case(tmp_path, backend, "inner-block")
+    own = _Paid(0.01)
+    with _wrap(own, store, run_id, max_turns=2).as_run() as model:
+        for _ in range(2):
+            live_complete("safe?", client=_Paid(0.02))
+            asyncio.run(model.complete(QUESTION))
+        with pytest.raises(LoopLimit):
+            asyncio.run(model.complete(QUESTION))
+    assert own.sent == 2
+    assert _charged(store, run_id) == [0.01, 0.01, 0.02, 0.02]
 
 
 def test_a_wait_in_a_tool_inside_the_client_still_reaches_the_loop(

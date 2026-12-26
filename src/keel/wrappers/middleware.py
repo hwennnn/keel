@@ -99,6 +99,8 @@ from keel.spend.guard import (
     max_output_tokens,
 )
 from keel.spend.ledger import (
+    BILLED_TAIL,
+    INSIDE,
     HoldLost,
     LateBill,
     ModelCall,
@@ -233,6 +235,9 @@ class CapLayer:
         # The account cap of the ``run()`` step this wraps for (``wrap_step(account_cap=)``),
         # held beside the policy's; a ``Cap`` keeps its window.
         self.account_cap: float | None = None
+        # A ``live_complete`` call: its caller gets a text and no ``Completion`` to hand on, and
+        # it is no turn.
+        self.live = False
         self._recorded: set[str] = set()
         self._model: _Adapted | None = None
         # The wrapped model this layer is the cap of.
@@ -343,7 +348,8 @@ class CapLayer:
         around = _in_flight.get()
         if around is not None and around.is_this_call(self, request):
             # Charged by the wrapper around this one, which reserves once for both.
-            token = _in_flight.set(replace(around, asks=getattr(self._model, "model", None)))
+            asks = None if self._model is None else _asked_next(self._model.model)
+            token = _in_flight.set(replace(around, asks=asks))
             try:
                 return await nxt(request)
             finally:
@@ -351,7 +357,7 @@ class CapLayer:
         try:
             with naming_caps(self.cap_names, outer_wins=True):
                 completion = await self._charge(request, nxt)
-            if around is not None and around.layer.charges_as(self):
+            if not self.live and around is not None and around.layer.charges_as(self):
                 around.hold.inner.append(completion)
             return completion
         except (BudgetExceeded, LeaseHeld) as refused:
@@ -387,7 +393,10 @@ class CapLayer:
         sends, watching = watch()
         made_in = (current(), *paying_place())
         digest = getattr(request, "request_hash", None)
-        in_flight = _in_flight.set(_InFlight(self, hold, opened.model.model, made_in, digest))
+        asks = _asked_next(opened.model.model)
+        in_flight = _in_flight.set(
+            _InFlight(self, hold, asks, made_in, digest, around=_in_flight.get())
+        )
         with _bound(opened.ledger, hold, self.lease_seconds) as turn:
             try:
                 if turn is None:
@@ -529,7 +538,9 @@ class CapLayer:
         }
         step_key = checkpoint_key(run_id, request)
         self._require_price(opened, model_name, step_key, getattr(request, "premium", ""))
-        if self.limits.max_turns is not None:
+        around = _in_flight.get()
+        inside = self.live or (around is not None and around.is_in_run_of(self))
+        if self.limits.max_turns is not None and not inside:
             # Before anything is recorded or reserved, as a cap refuses a call.
             stored = self._completions()
             check_turn(
@@ -544,14 +555,15 @@ class CapLayer:
         if step_key is None:
             self._record_cap(run_id, charge["spend_cap"])
             alive = LooseCall()
-            row_id = ledger.reserve_within(**charge, keep_alive=alive)
+            mark = INSIDE if inside else None
+            row_id = ledger.reserve_within(**charge, owner_token=mark, keep_alive=alive)
         else:
             if ledger.step_charged(run_id, step_key):
                 return _already_charged(
                     self._completions(), run_id, step_key, request, schema=self.schema
                 )
             self._record_cap(run_id, charge["spend_cap"])
-            token = uuid.uuid4().hex
+            token = (INSIDE if inside else "") + uuid.uuid4().hex
             try:
                 row_id = _reserve_or_reclaim(
                     ledger,
@@ -581,6 +593,7 @@ class CapLayer:
             charge["account_cap"],
             provider_cap,
             alive,
+            inside,
         )
 
     def _require_price(
@@ -769,6 +782,8 @@ class _Hold:
     provider_cap: float | None
     # What a loose call holds while it runs: its reservation is renewed only while this lives.
     alive: object = None
+    # Whether the call is no turn of its run: a ``live_complete``, or one a turn's client makes.
+    inside: bool = False
     # The replies the client got from wrapped models of its own, charged to the same run.
     inner: list[Completion] = field(default_factory=list, repr=False)
 
@@ -831,6 +846,8 @@ class _InFlight:
     # The ``run()`` step, the block and the tool the call was made in.
     made_in: tuple[object, ...]
     digest: str | None
+    # The charged call whose client made this one, if any.
+    around: _InFlight | None = None
 
     def is_this_call(self, layer: CapLayer, request: CompletionRequest) -> bool:
         """True when ``layer`` was reached by this call and not by one its client makes: it is
@@ -842,6 +859,23 @@ class _InFlight:
         return (
             step_key is not None and step_key == self.hold.step_key and self.layer.charges_as(layer)
         )
+
+    def is_in_run_of(self, layer: CapLayer) -> bool:
+        """True when ``layer`` charges the run of this call or of one around it: a call made
+        through it now is made inside a turn of that run, and is no turn itself."""
+
+        return self.layer.charges_as(layer) or (
+            self.around is not None and self.around.is_in_run_of(layer)
+        )
+
+
+def _asked_next(model: object) -> object:
+    """What a call to ``model`` reaches first: the wrapped model behind a client that
+    ``wrap_messages`` or ``wrap_openai`` made, for an adapter over one, else ``model``."""
+
+    # Of the type: a ``WrappedModel`` answers with the attributes of the model it wraps.
+    behind = getattr(type(model), "_behind", None)
+    return (behind(model) if callable(behind) else None) or model
 
 
 def turn_in_flight() -> tuple[ToolRun, float] | None:
@@ -1120,6 +1154,7 @@ def wrap_step(
     schema: str | None,
     db: Store | None = None,
     account_cap: float | None = None,
+    live: bool = False,
 ) -> WrappedModel:
     """The wrapper ``run()`` puts around a model client for one call of a model step.
 
@@ -1129,10 +1164,11 @@ def wrap_step(
     (``account_cap_for``); a ``Cap`` keeps its window, so a daily cap has room again the next
     day. The step passes its open ``SpendLedger`` as ``store`` and its open ``Store`` as
     ``db``, so the call opens no connection of its own, and closing the wrapper leaves both open. A
-    ``policy.ledger`` still moves spend to that database.
+    ``policy.ledger`` still moves spend to that database. ``live`` is for ``live_complete``.
     """
 
     layer = CapLayer(spend_cap)
+    layer.live = live
     layer.completions = db
     layer.records_cap = False
     layer.account_cap = account_cap
@@ -1951,6 +1987,10 @@ def _note_billed(cost: float | None, error: BaseException, *, estimate: bool = F
     # own estimate has a key of its own (``estimate_key``), so it can be voided and a
     # provider's reported bill cannot.
     key = estimate_key(row.step_key, row.id) if estimate else billed_key(row.step_key)
+    turn = _in_flight.get()
+    if key is None and turn is not None and turn.hold.inside:
+        # Named by its call, so ``max_turns`` leaves the bill out with it.
+        key = f"loose:{row.id}{BILLED_TAIL}"
     try:
         ledger.reserve_within(
             account_cap=_account.get(),

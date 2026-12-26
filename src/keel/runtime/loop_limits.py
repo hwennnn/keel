@@ -12,7 +12,8 @@ adds nothing:
   a late bill or a provider's bill for a failed try). A step's tries count once, and a call
   with no step counts each time it was charged. A released reservation is not a call. The
   reservation is written in the transaction that checks the caps, so calls made at once
-  each see the others.
+  each see the others. A ``live_complete`` call, and a call the client of a turn makes, is no
+  turn: its row says so (``INSIDE``).
 - a tool call is counted when it is admitted: the check and the write of the call's place
   share one transaction under the store's write lock, so calls made at once from threads,
   tasks, processes or workers each see the others, as spend reservations do. The count is
@@ -42,7 +43,14 @@ from typing import Protocol
 from keel.errors import LoopLimit
 from keel.runtime.control import ConnReader
 from keel.runtime.keys import RESERVED_RUN_HEAD, attempts_key, body, is_tool_call
-from keel.spend.ledger import BILLED_TAIL, ESTIMATE_TAIL, HOLD_PROVIDER, SpendLedger, SpendRow
+from keel.spend.ledger import (
+    BILLED_TAIL,
+    ESTIMATE_TAIL,
+    HOLD_PROVIDER,
+    SpendLedger,
+    SpendRow,
+    estimate_key,
+)
 from keel.store.db import Store
 from keel.store.dialect import KEY_STARTS, prefix_range
 from keel.store.patience import rerun
@@ -100,9 +108,14 @@ def _turn_of(step_key: str) -> str:
     return step_key
 
 
-def model_turns(rows: Iterable[SpendRow]) -> tuple[set[str], int]:
-    """The steps a run's model calls were charged under, and how many calls had no step."""
+def model_turns(
+    rows: Iterable[SpendRow], inside: Iterable[tuple[int, str | None]]
+) -> tuple[set[str], int]:
+    """The steps a run's model calls were charged under, and how many calls had no step, without
+    the calls ``inside`` a turn."""
 
+    left_out = dict(inside)
+    apart = {_turn_of(key or estimate_key(None, row)) for row, key in left_out.items()}
     steps: set[str] = set()
     loose = 0
     for row in rows:
@@ -113,9 +126,9 @@ def model_turns(rows: Iterable[SpendRow]) -> tuple[set[str], int]:
             continue
         if row.step_key:
             steps.add(_turn_of(row.step_key))
-        else:
+        elif row.id not in left_out:
             loose += 1
-    return steps, loose
+    return steps - apart, loose
 
 
 def check_turn(
@@ -128,12 +141,13 @@ def check_turn(
     """Raise ``LoopLimit`` when a new model call would pass ``max_turns``.
 
     A call for a step that is charged already, or whose reply is stored (``stored``), is a
-    replay or a retry of a counted turn, and passes.
+    replay or a retry of a counted turn, and passes. The caller asks only for a turn, not for a
+    call inside one.
     """
 
     if limits.max_turns is None:
         return
-    steps, loose = model_turns(ledger.rows(run_id))
+    steps, loose = model_turns(ledger.rows(run_id), ledger.calls_inside(run_id))
     if step_key and (step_key in steps or stored()):
         return
     count = len(steps) + loose
