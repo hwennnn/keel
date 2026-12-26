@@ -1070,8 +1070,9 @@ _OPENAI_TURN = re.compile(r"(?:chat:\d+(?:~[0-9a-f]+)?|responses:[^:]+)\Z")
 
 
 # What a wrapped turn's checkpoint holds for Keel's own use: the hash a replay is matched by,
-# and the token of the hold that paid for the call. Neither is part of what the model said.
-_TURN_INTERNALS = frozenset({"request_hash", "owner_token", "started_at"})
+# the kind of answer it was asked for, and the token of the hold that paid for the call. None is
+# part of what the model said.
+_TURN_INTERNALS = frozenset({"request_hash", "answer_kind", "owner_token", "started_at"})
 
 
 def _turn_result(body: object) -> object:

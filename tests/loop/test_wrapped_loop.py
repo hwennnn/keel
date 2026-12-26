@@ -2133,6 +2133,33 @@ def test_a_run_keel_0_1_stored_with_sdk_objects_in_its_transcript_still_replays(
     assert len(seen) == 2
 
 
+def test_a_second_turn_keel_0_1_stored_at_the_same_place_still_replays(
+    store: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    anthropic = pytest.importorskip("anthropic")
+    import keel.wrappers.byo as byo
+    import keel.wrappers.messages as messages_module
+
+    def as_0_1(kwargs: Any, sent: Any, model: str, *, ignored: Any) -> dict[str, Any]:
+        return {"request_hash": byo.hash_call(kwargs, model, ignored=ignored, nulls=True)}
+
+    def start(*asks: str) -> int:
+        client = FakeMessages([ScriptedTurn(content="done")])
+        with wrap_messages(client, store=store, spend_cap=1.0, run_id="r") as guarded:
+            for ask in asks:
+                block = anthropic.types.TextBlock(type="text", text=ask)
+                _create("messages", guarded, [{"role": "user", "content": [block]}])
+        return len(client.calls)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(messages_module, "request_fields", as_0_1)
+        assert start("page", "title") == 2
+    names = [name for name, _kind, _status in _steps(store, "r")]
+    assert start("page", "title") == 0
+    assert start("title", "page") == 0
+    assert [name for name, _kind, _status in _steps(store, "r")] == names
+
+
 def test_openai_chat_loop_gets_the_sdk_objects_live_and_on_replay(tmp_path: Path) -> None:
     pytest.importorskip("openai")
     from openai.types.chat import ChatCompletion

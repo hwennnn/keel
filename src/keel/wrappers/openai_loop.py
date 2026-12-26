@@ -29,6 +29,7 @@ from keel.runtime.tool_run import NO_SCOPE, RunScope, ToolRunScope, run_scope
 from keel.spend.pricing import GPT5_MINI
 from keel.wrappers.byo import (
     ADDED,
+    ANSWER_KIND,
     DurableStep,
     SdkValue,
     call_kwargs_var,
@@ -48,7 +49,9 @@ from keel.wrappers.client_keys import remember_client_keys
 from keel.wrappers.sends import count_requests, sending
 from keel.wrappers.surface import FREE, OPENAI_GUARDED, CallOptions, OpenAIView, Resource, absent
 
-_IGNORED = frozenset({"extra_headers", "timeout", "extra_query", "idempotency_key", ADDED})
+_IGNORED = frozenset(
+    {"extra_headers", "timeout", "extra_query", "idempotency_key", ADDED, ANSWER_KIND}
+)
 
 
 class OpenAIModel:
@@ -486,6 +489,7 @@ def _chat_request(kwargs: Mapping[str, SdkValue], model: str) -> CompletionReque
         tools=tools,
         model=named_model(sent, model),
         step=f"chat:{assistants}",
+        answer_kind=kwargs.get(ANSWER_KIND),
         **cost_fields(sent, "max_completion_tokens", "max_tokens"),
         # Its estimate counts ``instructions=``, tool schemas, files and pictures, which are
         # not in the messages.

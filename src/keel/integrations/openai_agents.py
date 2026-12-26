@@ -25,6 +25,7 @@ import copy
 import json
 import os
 from collections.abc import Callable, Mapping
+from dataclasses import asdict
 from types import SimpleNamespace, TracebackType
 from typing import Any, Literal
 
@@ -34,6 +35,7 @@ try:
     from agents import Agent, Runner, RunResult, Usage, function_tool
     from agents.exceptions import UserError
     from agents.items import ModelResponse
+    from agents.model_settings import MCPToolChoice
     from agents.models.chatcmpl_converter import Converter
     from agents.models.fake_id import FAKE_RESPONSES_ID
     from agents.models.interface import Model
@@ -49,7 +51,7 @@ except ModuleNotFoundError as error:
 from keel.errors import KeelError
 from keel.policy import Policy
 from keel.spend.pricing import PRICED_AS_HINT, require_price
-from keel.wrappers.byo import ADDED, quiet_copy, retry_count
+from keel.wrappers.byo import ADDED, ANSWER_KIND, is_unset, quiet_copy, request_digest, retry_count
 from keel.wrappers.openai_loop import wrap_async_openai
 
 __all__ = ["KeelModel", "guarded_model", "guarded_tool", "run_agent"]
@@ -156,6 +158,13 @@ class KeelModel(Model):
             request["max_tokens"] = model_settings.max_tokens
         extra_body = getattr(model_settings, "extra_body", None)
         added = {"extra_body": extra_body, **(getattr(model_settings, "extra_args", None) or {})}
+        schema = Converter.convert_response_format(output_schema)
+        if not is_unset(schema):
+            added["response_format"] = schema
+        choice = model_settings.tool_choice
+        choice = asdict(choice) if isinstance(choice, MCPToolChoice) else choice
+        asked = {"output": added.get("response_format"), "tool_choice": choice}
+        request[ANSWER_KIND] = request_digest(asked)
         if any(value is not None for value in added.values()):
             # The SDK sends these too, so the estimate counts them.
             request[ADDED] = added

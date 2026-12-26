@@ -99,6 +99,9 @@ def check_no_stream(wrapper: str, kwargs: Mapping[str, SdkValue]) -> None:
 # Settings an adapter's own SDK adds to the request, handed to ``create`` beside the arguments
 # Keel hashes. They count as sent, as ``extra_body`` does, and are no part of the hash.
 ADDED = "keel_added"
+# ``CompletionRequest.answer_kind`` from an adapter. Not sent, and no part of the hash.
+ANSWER_KIND = "keel_answer_kind"
+_KEELS_OWN = frozenset({"extra_body", ADDED, ANSWER_KIND})
 
 
 def sent_request(kwargs: Mapping[str, SdkValue]) -> dict[str, SdkValue]:
@@ -109,7 +112,7 @@ def sent_request(kwargs: Mapping[str, SdkValue]) -> dict[str, SdkValue]:
     here. The request hash and the step are not: a stored turn keeps the ones it has.
     """
 
-    sent = {key: value for key, value in kwargs.items() if key not in ("extra_body", ADDED)}
+    sent = {key: value for key, value in kwargs.items() if key not in _KEELS_OWN}
     for name in (ADDED, "extra_body"):
         more = kwargs.get(name)
         if isinstance(more, Mapping):

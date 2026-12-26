@@ -8,12 +8,17 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- **The reservation of a turn under an agent SDK counts the output schema.** The schema is sent and billed, but Keel reserved nothing for it, so a turn could go past the cap. A turn with a large schema is now refused with `BudgetExceeded` before it is sent when it does not fit, so a run close to its cap can stop there sooner. What a turn is charged does not change.
 - **A model turn of a wrapped loop can be retried.** `keel runs retry` and `retry_from` dropped the paid reply and left its charge in the way, so every later start stopped with `WrapError: ... already charged and has no stored completion`. This hit `wrap_openai`, `wrap_messages`, `wrap` and the agent SDK adapters. The turn is now sent again as a new call, and both calls count toward every cap and in every report.
   - A turn that has later calls is refused, and nothing changes. The later turns answered the old reply, and a tool could act a second time. The message names those calls and prints the command that makes them all again, with `--only`. A tool call that was killed, raised or waits for an approval is one of them, because it may have acted.
   - A tool that runs again in a loop asks for its approval again. That now holds for a call without an id too, which kept its old approval.
   - A run that a retry of 0.5.0 or earlier left stuck goes on after one more retry of the same step.
   - A priced `durable_tool` call that you retry in a loop counts both times. The first charge was missing from the run.
   - With spend in a second database (`Policy.ledger`) the retry is refused and the run stays as it was, also under `run()`. It used to leave the run stuck.
+
+### Added
+
+- **A warning when a stored reply goes to a request with another output type.** That Keel does not compare the output type or `tool_choice` under an agent SDK stays so, because a new reply could call a tool that already ran. Keel's log now names the run and the step, once for each start. A turn that 0.5.0 or earlier stored gives no warning. [The guide](https://hwennnn.github.io/keel/docs/guides/integrations#another-output-type-for-a-run-that-has-already-acted) says what to do when the run has already acted.
 
 ## 0.5.0 - 2026-12-26
 

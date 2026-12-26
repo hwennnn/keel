@@ -38,7 +38,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 _SCENARIO = Path(__file__).with_name("scenario.py")
 
 # Every version on PyPI. The release checklist adds each one here once it is released.
-RELEASED = ("0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2")
+RELEASED = ("0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2", "0.5.0")
 
 
 def _from_0_1(version: str) -> bool:
@@ -778,7 +778,7 @@ def _retried_loop(store: str, run_id: str):
 
 
 @_needs_pypi
-@pytest.mark.parametrize("version", ["0.4.2"])
+@pytest.mark.parametrize("version", ["0.4.2", "0.5.0"])
 def test_a_wrapped_run_that_version_left_stuck_with_a_retry_goes_on(
     version: str, tmp_path: Path, backend: str, released
 ) -> None:
@@ -801,7 +801,7 @@ def test_a_wrapped_run_that_version_left_stuck_with_a_retry_goes_on(
 
 
 @_needs_pypi
-@pytest.mark.parametrize("version", ["0.4.2"])
+@pytest.mark.parametrize("version", ["0.4.2", "0.5.0"])
 def test_after_a_rollback_that_version_goes_on_with_a_wrapped_run_this_one_retried(
     version: str, tmp_path: Path, backend: str, released
 ) -> None:

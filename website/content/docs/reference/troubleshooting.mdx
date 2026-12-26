@@ -241,6 +241,18 @@ See [Permissions](/docs/add-keel/permissions).
 
 **Fix.** Give new work a new run id. To continue the run, start it with the input and prompt it was first started with.
 
+### `the stored reply goes to a request with another output type or tool_choice than it was stored for`
+
+A warning in Keel's log, under Pydantic AI, LangGraph and the OpenAI Agents SDK. The SDK can then raise an error of its own because the reply does not parse: `OutputRetriesExceeded` in Pydantic AI, `ModelBehaviorError` in the Agents SDK, a validation error in LangGraph.
+
+**Cause.** One run asked the same question for two output types, or the output type changed between two starts. Keel does not compare the output type, so the request got the reply stored for the first one. Nothing was asked or charged again. A turn that Keel 0.5.0 or earlier stored gives no warning.
+
+**Fix.** It depends on what the run has done:
+
+- **Only the description of the output type changed.** The stored reply still parses, and there is nothing to do.
+- **No tool has written anything yet.** Give each output type a run id of its own.
+- **A tool already sent or wrote something.** Do not start the work under a new run id, because its tools would run again. See [a run that has already acted](/docs/guides/integrations#another-output-type-for-a-run-that-has-already-acted).
+
 ### `RetryRefused: run <run>: every step after approval <step> is finished and this retry keeps it`
 
 **Cause.** `retry_from` with `only=` named an approval step that stands approved, and every step after it is finished and kept. A decision there could stop nothing, so the approval is not asked again. One that was denied, timed out or never decided is asked.
