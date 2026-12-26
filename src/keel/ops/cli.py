@@ -71,6 +71,7 @@ from keel.runtime.keys import check_run_id
 from keel.runtime.pause_marks import pause_words
 from keel.runtime.secret_names import mask_secrets
 from keel.runtime.status import child_runs_words, run_status
+from keel.runtime.stored_refusal import to_go_on
 from keel.runtime.tasks import check_app_stores, check_tasks, load_tasks, result_body
 from keel.runtime.waits import due_waits, signal
 from keel.store.dialect import (
@@ -665,7 +666,8 @@ def _show(args: argparse.Namespace) -> Reply:
         said = f": {failed['message']}" if failed["message"] else ""
         out.append(f"failed {failed['step'] or 'run'}: {failed['error']}{said}")
     if body["stopped_by_cap"]:
-        out.append(_CAP_HINT)
+        stored = to_go_on(failed["message"]) if failed is not None else ""
+        out.append(f"to go on: {stored}" if stored else _CAP_HINT)
     wait = body["wait"]
     if wait is None:
         out.append("wait none")
