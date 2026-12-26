@@ -588,7 +588,7 @@ def _not_of_a_turn(conn: Conn, run: str, redone: set[str], calls: LoopCalls) -> 
     for one in redone & calls.turns.keys():
         wait = _wait_state(conn, run, one)
         if wait.get("approval") and not (
-            _stands_approved(conn, run, one) and _decided_before(conn, run, wait, redone, calls)
+            _stands_approved(conn, run, one) and _decided_before(wait, redone, calls)
         ):
             continue
         head = (f"{run}:wait:{one}:", f"{run}:signal:{one}:")
@@ -596,9 +596,7 @@ def _not_of_a_turn(conn: Conn, run: str, redone: set[str], calls: LoopCalls) -> 
     return [key[len(run) + 1 :] for key in kept]
 
 
-def _decided_before(
-    conn: Conn, run: str, wait: Mapping[str, Any], redone: set[str], calls: LoopCalls
-) -> bool:
+def _decided_before(wait: Mapping[str, Any], redone: set[str], calls: LoopCalls) -> bool:
     """True when the run took the decision on ``wait`` before anything in ``redone`` was paid.
 
     By the ids of the spend rows, not by a clock: two machines' clocks may not agree, and one can
@@ -612,13 +610,7 @@ def _decided_before(
         return False
 
     def paid_later(one: str) -> bool:
-        key = f"{run}:{one}"
-        row = conn.execute(
-            "SELECT MIN(id) AS id FROM spend WHERE run_id = ? "
-            "AND (step_key = ? OR substr(step_key, 1, ?) = ?)",
-            (run, key, len(key) + 1, f"{key}#"),
-        ).fetchone()
-        return row is not None and row["id"] is not None and int(row["id"]) > decided
+        return calls.first_rows.get(one, decided) > decided
 
     def later(one: str) -> bool:
         turns = calls.asked.get(one) if one not in calls.turns else None

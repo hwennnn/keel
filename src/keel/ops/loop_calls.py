@@ -38,9 +38,10 @@ class LoopCalls:
 
     ``approvals`` are the approvals the loop asked for outside a tool. ``rows`` holds the number
     of the last spend row of a turn or a tool: the database gives them out in order, so they say
-    which came first when two machines' clocks do not agree. ``paid_before`` holds the number of
-    the newest one when an approval was asked or decided, by the approval or by the tool that
-    asked it. An approval of Keel 0.6.0 or earlier has none.
+    which came first when two machines' clocks do not agree. ``first_rows`` holds the number of
+    the first one, whatever became of it: given back, billed late, or set aside by a retry.
+    ``paid_before`` holds the number of the newest one when an approval was asked or decided, by
+    the approval or by the tool that asked it. An approval of Keel 0.6.0 or earlier has none.
     """
 
     turns: dict[str, str] = field(default_factory=dict)
@@ -49,6 +50,7 @@ class LoopCalls:
     asked: defaultdict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     approvals: dict[str, str] = field(default_factory=dict)
     rows: dict[str, int] = field(default_factory=dict)
+    first_rows: dict[str, int] = field(default_factory=dict)
     paid_before: dict[str, int] = field(default_factory=dict)
 
     def all(self) -> dict[str, str]:
@@ -100,10 +102,13 @@ def loop_calls(conn: Conn, run: str) -> LoopCalls:
     ).fetchall():
         key = str(row["step_key"] or "")
         tail = key[len(run) + 1 :]
-        # ``#retried-``: a charge an earlier retry set aside.
-        if not key.startswith(f"{run}:") or "#retried-" in tail.rpartition(":")[2]:
+        if not key.startswith(f"{run}:"):
             continue
         name = charged_name(tail)
+        found.first_rows.setdefault(name, int(row["id"]))
+        # A charge an earlier retry set aside.
+        if "#retried-" in tail.rpartition(":")[2]:
+            continue
         if name.startswith("tool:") and is_tool_call(name) and name not in found.turns:
             tool(name, str(row["at"]))
             found.rows[name] = int(row["id"])
