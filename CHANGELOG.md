@@ -4,6 +4,14 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **A run posted again to another queue server is started once more.** This concerns you if two or more `keel serve --queue` servers share a store, for example behind a load balancer. When one server ran the run and the same `POST /runs` came to another, the answer was `queued`, but no start followed: a run that then failed stayed `failed`. The answer is now `running`, and the run is started once more after that start, as on the server that runs it.
+  - A client that sends its request again after a timeout can cause that second start too. Finished steps are not run or paid for again, but a task function's own code outside `run()` runs again. Put every effect in a step or a `durable_tool`.
+  - Upgrade every queue server on the store. An older one still answers `queued` for a run that another server runs, and starts nothing.
+
 ## 0.6.0 - 2026-12-26
 
 A run now pays for two more kinds of model call, and its spend cap holds them: `live_complete` on a thread or a pool job of a wrapped loop, and a second wrapped model or a `run()` inside a model's own client. It is 0.6.0 and not 0.5.2 because some runs now reach their cap sooner, and some threads that outlive their block get an error. The store does not change: catalog 19, no new table, nothing to migrate.

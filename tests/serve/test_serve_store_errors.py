@@ -121,8 +121,9 @@ def _started(store: str, run_id: str, ran: list[Any]) -> None:
     ran.clear()
 
 
-def _accept(store: str, run_id: str) -> None:
-    assert enqueue(store, task="t", run_id=run_id, data={}, limit=10_000) == "accepted"
+def _accept(store: str, run_id: str, token: str = "") -> None:
+    said = enqueue(store, task="t", run_id=run_id, data={}, limit=10_000, token=token)
+    assert said == "accepted"
 
 
 def _work(service: Service, run_id: str) -> None:
@@ -1125,8 +1126,10 @@ def test_a_post_sent_again_after_a_waiting_run_refused_its_start_is_a_new_job(
         raise ValueError("bad task")
 
     monkeypatch.setattr(serve, "drop_job", _no_drop)
-    _work(Service(store, queue=True, tasks={"t": broken}), run_id)
-    _accept(store, run_id)
+    service = Service(store, queue=True, tasks={"t": broken})
+    _work(service, run_id)
+    # As a POST to that server: its own claim, which is running out, says nothing.
+    _accept(store, run_id, service._claims.token)
     assert job_view(store, run_id) != first
 
 
