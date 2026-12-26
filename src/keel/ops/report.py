@@ -267,6 +267,18 @@ def run_report(
     ``UnknownStore`` for a missing SQLite file.
     """
 
+    return page_report(store, run_id, schema=schema)[0]
+
+
+def page_report(
+    store: str | os.PathLike[str], run_id: str, *, schema: str | None = None
+) -> tuple[RunReport, list[dict[str, Any]]]:
+    """``run_report``, and for the run page the spend row of each of its ``other_calls``.
+
+    The rows are chosen here, by the keys as stored: a masked name matches no key. They go out
+    masked as the report is, and without their key. ``id`` tells the page which rows they are.
+    """
+
     run = check_run_id(run_id)
     # One moment: a retry that drops a step, or a try recorded meanwhile, would otherwise
     # leave the spans, the stored rows, the tries and the spend from different moments.
@@ -277,12 +289,15 @@ def run_report(
     # Every secret is masked before anything shows it, by name whatever its shape and by
     # pattern in every text (``mask_secrets``), the whole report at once: a tool's output is
     # stored as it returned it, and a pause reason or a refusal is free text.
-    shown: RunReport = mask_secrets(_report(run, read, read.outcome.status))
+    report, beside = _report(run, read, read.outcome.status)
+    rows = [{name: row[name] for name in _PAGE_COLUMNS} for row in beside]
+    shown: tuple[RunReport, list[dict[str, Any]]] = (mask_secrets(report), mask_secrets(rows))
     return shown
 
 
-def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
-    """The report of a run that started, from the rows ``read``. Nothing in it is masked."""
+def _report(run: str, read: _Read, status: OperatorState) -> tuple[RunReport, list[Row]]:
+    """The report of a run that started, from the rows ``read``, and the spend rows of its
+    ``other_calls``. Nothing in them is masked."""
 
     spans, rows, events, held, paid, outcome, money, _spent, totals, refusal = read
     _status, failed, _ready, paused = outcome
@@ -437,7 +452,7 @@ def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
         {"at": str(row["at"]), "model": str(row["model"]), "charge_usd": float(row["cost_usd"])}
         for row in beside
     ]
-    return {
+    report: RunReport = {
         "run_id": run,
         "status": status,
         "input": task["input"],
@@ -469,6 +484,7 @@ def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
         "stopped_by_provider_cap": stopped_by_provider_cap(failed),
         "stopped_by_limit": stopped_by_limit(failed),
     }
+    return report, beside
 
 
 class RunView(TypedDict):
@@ -553,7 +569,7 @@ def run_view(
             _queued_view(job.run_id, job.task, job.tenant, job.payload, held)
         )
         return accepted
-    report = _report(run, read, status)
+    report, _beside = _report(run, read, status)
     word: str = status
     if jobs and not held and word not in ("running", "cancelled", "denied"):
         word = "queued"
@@ -1330,6 +1346,13 @@ def _ns(span: Row) -> str | None:
     return datetime.fromtimestamp(int(started) / 1e9, UTC).isoformat()
 
 
+# What the run page shows of a charge. Not its ``step_key``, which has the raw names.
+_PAGE_COLUMNS = (
+    "id", "at", "provider", "model", "input_tokens", "output_tokens", "cost_usd", "status",
+    "late_billed", "claims", "fence",
+)  # fmt: skip
+
+
 class _Read(NamedTuple):
     spans: list[Row]
     rows: list[Row]
@@ -1386,7 +1409,7 @@ def _read(reader: ReadStore, run: str) -> _Read:
         ),
         paid=_rows(
             reader,
-            "SELECT id, step_key, cost_usd, at, provider, model, status FROM spend "
+            f"SELECT step_key, {', '.join(_PAGE_COLUMNS)} FROM spend "
             "WHERE run_id = ? AND status = 'settled' AND provider <> ? ORDER BY id",
             (run, HOLD_PROVIDER),
         ),

@@ -20,7 +20,6 @@ from keel.ops.approval import ASKED_AGAIN, cut_note, hidden_note
 from keel.ops.approval_view import masked_note
 from keel.ops.report import RunReport, full_stop
 from keel.runtime.keys import is_tool_call
-from keel.runtime.loop_tries import calls_beside
 from keel.runtime.secret_names import ApprovalView
 from keel.serve.ui.layout import render
 from keel.serve.ui.parts import _clip, _parse, _plural, _redact, _stamp, tokens, took
@@ -64,10 +63,14 @@ def render_panels(
     report: RunReport,
     spend: Sequence[Mapping[str, Any]],
     *,
+    beside: Sequence[Mapping[str, Any]] = (),
     input_value: Mapping[str, Any] | None = None,
     approvals: Mapping[str, Any] | None = None,
 ) -> Markup:
     """One panel per node of ``trace``. The page shows the one selected.
+
+    ``beside`` are the rows of ``spend`` that no step paid for, as ``page_report`` chose them
+    from the names as stored: ``report`` has them masked. The run's own panel lists them.
 
     ``approvals`` holds each approval request's call as the approver sees it
     (``keel.ops.readmodel.approval_calls``): an approval's Input tab shows those arguments and
@@ -91,13 +94,10 @@ def render_panels(
         if name not in own_calls:
             seen.append(name)
     ids = {str(node["key"]): str(node["id"]) for node in now}
-    tried = {name for name, step in steps.items() if step.get("attempts")}
-    # A report that an earlier Keel made lists no such call.
-    beside = calls_beside(run, spend, tried) if report.get("other_calls") else []
-    apart = [id(row) for row in beside]
+    apart = {row["id"] for row in beside}
     paid: dict[str, list[Mapping[str, Any]]] = {}
     for row in spend:
-        if id(row) in apart:
+        if row.get("id") in apart:
             continue
         owner = spend_owner(str(row.get("step_key") or ""), run, names)
         if owner is not None:

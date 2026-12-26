@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Collection, Iterable, Mapping
-from typing import Any, TypeVar
+from typing import Any
 
 from keel._checks import as_utc
 from keel.runtime.keys import attempts_key, charged_name, is_tool_call
@@ -157,10 +157,7 @@ def call_tries(
     }
 
 
-_Paid = TypeVar("_Paid", bound=Mapping[str, Any] | Row)
-
-
-def calls_beside(run_id: str, rows: Iterable[_Paid], tried: Collection[str]) -> list[_Paid]:
+def calls_beside(run_id: str, rows: Iterable[Row], tried: Collection[str]) -> list[Row]:
     """The settled charges of a wrapped loop in ``rows`` that no step in ``tried`` has on a try:
     the calls ``run_report`` lists as ``other_calls``, in the order they were charged.
 
@@ -173,7 +170,7 @@ def calls_beside(run_id: str, rows: Iterable[_Paid], tried: Collection[str]) -> 
 
     head = f"{run_id}:"
 
-    def of_a_step(row: _Paid) -> bool:
+    def of_a_step(row: Row) -> bool:
         key = str(row["step_key"] or "")
         if not key.startswith(head):
             return False

@@ -35,6 +35,7 @@ from keel.llm.fake import FakeLLM
 from keel.llm.types import Completion, CompletionRequest, Message
 from keel.ops.cli import main as runs_main
 from keel.ops.holds import void_billed_charge
+from keel.ops.report import page_report
 from keel.spend.ledger import SpendLedger
 from keel.store.db import Store
 from keel.store.readonly import open_readonly
@@ -587,7 +588,7 @@ def _adds_up(store: str, run_id: str, others: list[float], total: float) -> Any:
     return report
 
 
-def _panel_rows(store: str, run_id: str, report: Any = None) -> list[tuple[str, str]]:
+def _panel_rows(store: str, run_id: str) -> list[tuple[str, str]]:
     """The rows of the run's own tab on its page: each one's status and call."""
 
     pytest.importorskip("jinja2")
@@ -599,7 +600,8 @@ def _panel_rows(store: str, run_id: str, report: Any = None) -> list[tuple[str, 
 
     with open_readonly(store) as reader:
         spend = spend_rows(reader, run_id)
-    report = report or run_report(store, run_id)
+    report, beside = page_report(store, run_id)
+    assert report == run_report(store, run_id)
     trace = build_trace(report, None, opened=None, now=datetime.now(UTC), spend=spend)
     seen: list[Any] = []
 
@@ -609,7 +611,7 @@ def _panel_rows(store: str, run_id: str, report: Any = None) -> list[tuple[str, 
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(detail, "render", keep)
-        detail.render_panels(trace, report, spend)
+        detail.render_panels(trace, report, spend, beside=beside)
     return [(row["status"], row["call"]) for row in seen[0]["spend"]]
 
 
@@ -747,7 +749,42 @@ def test_a_report_of_an_older_keel_has_no_other_calls(tmp_path: Path) -> None:
     old: Any = run_report(store, run_id)
     del old["other_calls"]
     assert "beside the steps" not in render_report(old)
-    assert _panel_rows(store, run_id, old) == []
+    pytest.importorskip("jinja2")
+    from keel.serve.ui.detail import render_panels
+    from keel.serve.ui.trace import build_trace
+
+    assert "beside the steps" not in render_panels(build_trace(old, None), old, [])
+
+
+@pytest.mark.parametrize("step", ["turn-0", "password=fictionalstep"])
+@pytest.mark.parametrize("run_id", ["plain", "password=fictionalrun"])
+def test_the_page_lists_the_same_calls_when_a_name_is_masked(
+    tmp_path: Path, run_id: str, step: str
+) -> None:
+    # The report masks both names, and every charge is the same amount: only the names as they
+    # are stored say which charge is the turn's.
+    pytest.importorskip("jinja2")
+    from urllib.parse import quote
+
+    from tests.secret_cases import page, serving
+
+    store = str(tmp_path / "names.sqlite")
+    with keel.wrap(_Live(), spend_cap=2.0, store=store, run_id=run_id).as_run() as model:
+        live_complete("safe?", client=_Lost(answers=True))
+        _turn(model, step)
+        durable_tool(lambda: live_complete("look", client=_Live()), name="look")()
+    with serving(store) as base:
+        shown = page(f"{base}/ui/runs/{quote(run_id, safe='')}")
+        raw = page(f"{base}/runs/{quote(run_id, safe='')}/report")
+    report = json.loads(raw)
+    others = [call["charge_usd"] for call in report["other_calls"]]
+    tried = [one["charge_usd"] for each in report["steps"] for one in each["attempts"]]
+    assert others == [PAID] * 3 and sum(tried) == PAID
+    assert report["spend"]["settled_usd"] == pytest.approx(1.2)
+    _, _, panel = shown.partition("Paid model calls that are on no step")
+    table = panel.partition("</table>")[0]
+    assert table.count("$0.30") == table.count("<tr>") - 1 == 3
+    assert "fictional" not in raw + table and "fictionalstep" not in shown
 
 
 def test_no_way_out_shows_a_secret_in_the_name_of_a_model(tmp_path: Path) -> None:

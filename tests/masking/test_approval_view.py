@@ -121,7 +121,7 @@ BROAD = {
     "ops/readmodel.py:_check_view",
     "ops/readmodel.py:_scrub",
     "ops/readmodel.py:load_graph",
-    "ops/report.py:run_report",
+    "ops/report.py:page_report",
     "ops/report.py:run_view",
     "serve/ui/parts.py:_redact",
     "runtime/credentials.py:scrub_patterns",
