@@ -209,7 +209,10 @@ class CompletionRequest:
 
 
 class WholeHash(str):
-    """A stored digest that leaves out nothing Keel compares: what 0.5.0 and later store."""
+    """A stored digest that leaves out nothing Keel compares: what 0.5.0 and later store.
+    ``partial`` is the ``partial_hash`` of the request it was stored for."""
+
+    partial: str | None = None
 
 
 def same_request(stored_hash: str | None, request: CompletionRequest) -> bool:

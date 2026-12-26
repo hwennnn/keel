@@ -87,10 +87,10 @@ class KeelModel(WrapperModel):
     The step is ``turn-{n}``, where ``n`` counts the model responses already in the message
     history, so the same ``store`` and ``run_id`` replay a finished turn and do not call the
     model. The whole ``ModelResponse`` is stored and handed back on a replay. One guarded
-    model is one run. The first call a start makes at a step must be the one the run stored
-    there, or it raises ``StepMismatch``; a later call at the step with other messages,
-    another output type or ``tool_choice``, such as a second agent that shares the model, is a
-    turn of its own, stored beside the first.
+    model is one run. The first call a start makes at a step must have the messages and
+    tools the run stored there, or it raises ``StepMismatch``. A later call at the step with
+    other messages, such as a second agent that shares the model, and any call with another
+    output type or ``tool_choice``, is a turn of its own, stored beside the first.
 
     Streaming is refused: ``agent.run_stream`` raises ``StreamRefused`` (a ``KeelError`` and
     a ``NotImplementedError``) before the model is called. So are history compaction and

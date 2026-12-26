@@ -1558,10 +1558,28 @@ def test_the_same_question_for_another_kind_of_answer_is_a_turn_of_its_own(
 
 
 @pytest.mark.parametrize("sdk", SDKS)
-def test_a_start_with_another_output_type_does_not_get_the_stored_reply(ask: _Ask) -> None:
-    assert ask("r", ["city"])["hash"] != _PLAIN_HASH[ask.sdk]
+@pytest.mark.parametrize("stored", ["city", "none"])
+@pytest.mark.parametrize("failed", [("age", "text"), ("text", "age")], ids="-".join)
+def test_a_start_that_asks_first_for_another_kind_of_answer_goes_on(
+    ask: _Ask, stored: str, failed: tuple[str, str]
+) -> None:
+    """As when an app asked for ``failed``, got no answer, and asked for ``stored``."""
+
+    made = ask("r", [stored])
+    assert made["hash"] != _PLAIN_HASH[ask.sdk]
+    kinds = (*failed, stored)
+    found = ask("r", kinds)
+    assert (found["sent"], found["hash"]) == (2, made["hash"])
+    said = dict(zip(kinds, found["replies"], strict=True))
+    assert (said["age"], said[stored]) == ({"age": 7}, made["replies"][0])
+    assert said["text"].startswith("text ")
+    assert found["charged_usd"] == pytest.approx(3 * made["charged_usd"])
+    for again in (kinds, kinds[::-1]):
+        assert ask("r", again)["sent"] == 0
+    # Another prompt is not the question the run stored.
     with pytest.raises(StepMismatch):
-        ask("r", ["age"])
+        ask("r", ["other"])
+    assert run_status(*ask.run("r")).charged_usd == found["charged_usd"]
 
 
 @pytest.mark.parametrize("sdk", SDKS)

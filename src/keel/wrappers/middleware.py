@@ -58,6 +58,7 @@ from keel.llm.types import (
     Middleware,
     Model,
     Next,
+    WholeHash,
     call_model,
     same_request,
 )
@@ -1248,7 +1249,8 @@ class WrappedModel:
         A step names a position in the conversation, and the first request this wrapper
         sends at a position is held to what an earlier start stored there: another request
         raises ``StepMismatch``, so a restart with a changed prompt replays nothing and calls
-        nothing. Once a turn has been made at the position, a different request there is not
+        nothing. The same question for another kind of answer (``partial_hash``) is a turn of
+        its own. Once a turn has been made at the position, a different request there is not
         a replay gone wrong. It is another turn of the same run: a history the loop trimmed,
         or a helper call with a conversation of its own. It is stored as
         ``{step}~{start of its request hash}``, and a later start replays it for the same
@@ -1321,10 +1323,12 @@ class WrappedModel:
             return request
         if turn is not None:
             return replace(request, step=turn)
-        # Another request than the first here is a turn of its own. So is one that asks what is
-        # stored here for another kind of answer, such as an output type. Any other first request
-        # is a new turn, or one held to what is stored.
-        if first != digest or (was is not None and was == partial):
+        # Another request than the first here is a turn of its own. So is the question stored here
+        # when it asks for another kind of answer, such as an output type: the first kind may have
+        # failed in an earlier start, and the app gone on with the next. Any other first request is
+        # a new turn, or one held to what is stored.
+        question = was.partial or was if isinstance(was, WholeHash) else was
+        if first != digest or question == (partial or digest):
             return replace(request, step=own)
         return request
 

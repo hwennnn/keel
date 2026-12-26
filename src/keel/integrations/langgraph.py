@@ -149,10 +149,10 @@ class KeelModel(BaseChatModel):
     holds, so a restart asks for the same step whether the graph starts from the top or
     from a LangGraph checkpoint. A stored turn is replayed only for the transcript, tools,
     output schema and ``tool_choice`` it was stored for. The first call a start makes at a
-    step must be the one the run stored there, or it raises ``StepMismatch``. A later call at
-    the step with other messages (a node that trims the history, a second agent that shares
-    the model) is a turn of its own, stored beside the first and replayed for the same
-    messages.
+    step must have the messages and tools the run stored there, or it raises
+    ``StepMismatch``. A later call at the step with other messages (a node that trims the
+    history, a second agent that shares the model), and any call with another output schema,
+    is a turn of its own, stored beside the first and replayed for the same request.
 
     A stored turn keeps the reply's text, tool calls and token counts. Other content blocks
     are dropped. Tokens are not streamed: ``stream`` makes the one capped call and yields

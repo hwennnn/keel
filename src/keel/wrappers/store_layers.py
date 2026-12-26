@@ -221,6 +221,7 @@ class CheckpointLayer(_StoreLayer):
             key,
             completion,
             request_hash=getattr(request, "request_hash", None),
+            partial_hash=getattr(request, "partial_hash", None),
             started_at=started,
         )
         hold = turn_hold.get()
@@ -351,7 +352,11 @@ def _stored_hash(payload: Mapping[str, object]) -> str | None:
     stored = payload.get("request_hash")
     if not isinstance(stored, str) or not stored:
         return None
-    return WholeHash(stored) if payload.get("hash_version") else stored
+    if not payload.get("hash_version"):
+        return stored
+    whole, partial = WholeHash(stored), payload.get("partial_hash")
+    whole.partial = partial if isinstance(partial, str) else None
+    return whole
 
 
 def stored_hashes(store: Store, keys: Sequence[str]) -> dict[str, str | None]:
@@ -547,6 +552,7 @@ def _save_checkpoint(
     completion: Completion,
     *,
     request_hash: str | None = None,
+    partial_hash: str | None = None,
     started_at: str | None = None,
 ) -> bool:
     """Store ``completion`` as ``key``'s checkpoint; False when an earlier one stands, or when
@@ -580,6 +586,8 @@ def _save_checkpoint(
     if isinstance(request_hash, str) and request_hash:
         payload_dict["request_hash"] = request_hash
         payload_dict["hash_version"] = _HASH_VERSION
+        if partial_hash:
+            payload_dict["partial_hash"] = partial_hash
     if started_at:
         payload_dict["started_at"] = started_at
     raw = getattr(completion, "raw", None)

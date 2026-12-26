@@ -81,11 +81,11 @@ def test_a_stored_turn_replays_and_a_question_that_shared_it_is_asked_once(
 @_needs_pypi
 @_SDK
 @_VERSIONS
-def test_going_back_replays_a_plain_turn_and_refuses_a_typed_one_unpaid(
+def test_going_back_replays_a_plain_turn_and_does_not_find_a_typed_one(
     older: Keel, tmp_path: Path, backend: str, sdk: str
 ) -> None:
-    """The older version does not know a typed turn's hash. The run goes on once this one is
-    back."""
+    """The older version does not know a typed turn's hash: it refuses the first at its place, and
+    asks one stored beside it again. The compatibility page says so."""
 
     pytest.importorskip(_PACKAGES[sdk])
     plain = store_case(tmp_path, backend, "plain")
@@ -96,3 +96,8 @@ def test_going_back_replays_a_plain_turn_and_refuses_a_typed_one_unpaid(
     refused = {"raised": "StepMismatch", "charged_usd": made["charged_usd"]}
     assert _ask(older, sdk, typed, "city") == refused
     assert _ask(CHECKOUT, sdk, typed, "city") == {**made, "sent": 0}
+    beside = store_case(tmp_path, backend, "beside")
+    made = _ask(CHECKOUT, sdk, beside, "text", "other")
+    back = _ask(older, sdk, beside, "text", "other")
+    assert (back["sent"], back["replies"]) == (1, made["replies"])
+    assert back["charged_usd"] == pytest.approx(made["charged_usd"] * 1.5)

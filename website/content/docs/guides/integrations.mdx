@@ -290,12 +290,12 @@ The email is sent once because `reconcile` asks the mail system whether this cal
 
 Four more rules hold under every SDK:
 
-- **A stored reply answers one request.** Keel compares the messages, the tools, the output type and `tool_choice`, and under the OpenAI Agents SDK the `prompt`. Ask the same question for another output type in one run, and the model is called again. If the first request of a restart at a turn differs from the stored one, it raises `StepMismatch`.
+- **A stored reply answers one request.** Keel compares the messages, the tools, the output type and `tool_choice`, and under the OpenAI Agents SDK the `prompt`. Ask the same question for another output type in one run, and the model is called again. If the messages or the tools of a restart differ from the stored ones at its first request of a turn, it raises `StepMismatch`.
   - Other settings, such as `temperature`, are not compared: change one, and the stored reply is still used.
   - Pydantic AI compares tools by name only.
-  - If you add an output type or a `tool_choice` between two starts, the question is asked, and charged, as a new one. Change or drop one, and the start raises `StepMismatch`.
+  - If you change, add or drop an output type or a `tool_choice` between two starts, the question is asked, and charged, as a new one. The run keeps the old reply too, and replays it if you ask that way again.
   - A turn stored by Keel 0.4.2 or earlier does not say which output type it was asked with, so its reply goes to the first such question of a start.
-  - Finish open runs before you upgrade the SDK. If its new version writes the output schema in another way, a turn stored with one raises `StepMismatch`.
+  - Finish open runs before you upgrade the SDK. If its new version writes the output schema in another way, a turn stored with one is asked and charged again.
 - **Tool-call ids must be unique in a run.** Two calls with one id are one step: the second returns the first's result, or raises `StepMismatch` when its arguments differ.
 - **A restart waits out a dead process.** A step a killed process was running raises `LeaseHeld` for 30 seconds (`lease_seconds`), the time a process's claim on a step lasts. Until then `keel runs show` reads `running`: the store cannot tell a dead holder from a slow one before the claim runs out.
 - **A tool call that raised is stored, and raised again on every restart.** The function is not called a second time, so a restart cannot repeat a write. For a call that is safe to make again, pass `retry=True` to `guarded_tool`: the next start then calls the function again.
