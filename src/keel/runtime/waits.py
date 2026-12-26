@@ -358,9 +358,9 @@ def _wait(
                 return _unwrap(saved.get("payload"), decode)
             if _no_approval(saved) and saved.get("status") == "timed_out":
                 raise WaitTimedOut(state.run_id, key, label)
-            action, payload = _decide(db, key, state.run_id, label, index, timeout)
+            action, kept = _decide(db, key, state.run_id, label, index, timeout)
         if action == "return":
-            return _unwrap(payload, decode)
+            return _unwrap(kept.get("payload"), decode)
         if action == "timeout":
             raise WaitTimedOut(state.run_id, key, label)
         if action == "cancelled":
@@ -385,8 +385,11 @@ def _decide(
     *,
     carry: dict[str, Any] | None = None,
     due: str | None = None,
-) -> tuple[str, Any]:
+) -> tuple[str, dict[str, Any]]:
     """Store one outcome under the write lock ``signal`` also takes, so it cannot commit between.
+
+    Returns ``return``, ``timeout``, ``suspend`` or ``cancelled``, and with the first two the row
+    that holds the outcome, as stored or found.
 
     ``due`` is the deadline a wait opened here gets, in place of one counted from ``timeout``;
     a wait that is already open keeps the deadline on its row.
@@ -397,8 +400,6 @@ def _decide(
     (``fence_done_run``).
     """
 
-    action = "suspend"
-    payload = None
     with db.transaction() as conn:
         saved = _load_conn(conn, key)
         if saved is None or saved.get("status") == "pending":
@@ -413,14 +414,14 @@ def _decide(
         arrived = _signal_record(conn, run_id, name, index)
         if not approval and ((saved or {}).get("approval") or (arrived or {}).get("decision")):
             if _cancel_row(conn, run_id):
-                return "cancelled", None
+                return "cancelled", {}
             raise _no_signal(run_id, name)
         if saved is not None and saved.get("status") == "signaled":
-            return "return", saved.get("payload")
+            return "return", saved
         if saved is not None and saved.get("status") == "timed_out":
-            return "timeout", None
+            return "timeout", saved
         if _cancel_row(conn, run_id):
-            return "cancelled", None
+            return "cancelled", {}
         # Each write below opens the wait, takes its signal or times it out. A start that a
         # later one overtook and finished makes none of them.
         fence_done_run(conn, run_id)
@@ -443,18 +444,15 @@ def _decide(
             )
             _drop_old_stop(conn, run_id)
             put_completed(conn, key, body, token=_TOKEN, at=db.clock().isoformat())
-            return "return", arrived.get("payload")
+            return "return", body
         deadline = None if saved is None else saved.get("deadline")
         if saved is not None and expired(deadline, db.clock()):
             _drop_old_stop(conn, run_id)
-            put_completed(
-                conn,
-                key,
-                _body(name, "timed_out", deadline=deadline, payload=None, signal_seq=None, **kept),
-                token=_TOKEN,
-                at=db.clock().isoformat(),
+            body = _body(
+                name, "timed_out", deadline=deadline, payload=None, signal_seq=None, **kept
             )
-            return "timeout", None
+            put_completed(conn, key, body, token=_TOKEN, at=db.clock().isoformat())
+            return "timeout", body
         if saved is None:
             if other:
                 for row in [key, *signal_rows(conn, run_id, name)]:
@@ -478,7 +476,7 @@ def _decide(
                 token=_TOKEN,
                 at=db.clock().isoformat(),
             )
-    return action, payload
+    return "suspend", {}
 
 
 def _no_signal(run_id: str, name: str) -> SignalConflict:
@@ -528,7 +526,8 @@ def step_wait(
     another call is not returned, unless ``stands`` (``decision_stands``).
 
     The row is read again once the outcome is stored, as another start may have opened the wait
-    again by then. Only the outcome this start stored is returned; anything else suspends.
+    again by then. The outcome is returned only when that row is still the one this start stored,
+    or found, in all it says; anything else suspends.
     """
 
     key = wait_key(run_id, name, 0)
@@ -558,17 +557,17 @@ def step_wait(
         due = None
         if until is not None and saved is None:
             due = until_deadline(name, until())
-        action, payload = _decide(db, key, run_id, name, 0, timeout, carry=carry, due=due)
+        action, kept = _decide(db, key, run_id, name, 0, timeout, carry=carry, due=due)
         if action == "suspend":
             parked = load_row(db, key)
             if parked is not None and expired(parked.get("deadline"), db.clock()):
-                action, payload = _decide(db, key, run_id, name, 0, timeout, carry=carry)
+                action, kept = _decide(db, key, run_id, name, 0, timeout, carry=carry)
         if action == "cancelled":
             raise RunCancelled(run_id)
         saved = load_row(db, key)
         if saved is not None and saved.get("approval") and not approval:
             raise _no_signal(run_id, name)
-        if action == "suspend" or not _holds(saved, approval, action, payload):
+        if action == "suspend" or not _same(saved, kept):
             # ``retry_from`` can drop the row after the outcome was stored, once this attempt's
             # lease has lapsed. The wait is open again, and the next start decides.
             raise RunSuspended(run_id, key, name, approval=approval)
@@ -765,14 +764,11 @@ def _no_approval(saved: dict[str, Any] | None) -> TypeGuard[dict[str, Any]]:
     return saved is not None and not saved.get("approval")
 
 
-def _holds(saved: dict[str, Any] | None, approval: bool, action: str, payload: object) -> bool:
-    """True when the row still holds the outcome that ``_decide`` stored or found."""
+def _same(saved: dict[str, Any] | None, kept: dict[str, Any]) -> bool:
+    """True when the row read again is ``kept``: the same kind, outcome, payload, deadline and
+    ``on_timeout``. As JSON text, since Python takes ``true`` and ``1`` for equal."""
 
-    if saved is None or bool(saved.get("approval")) != approval:
-        return False
-    if action == "timeout":
-        return saved.get("status") == "timed_out"
-    return saved.get("status") == "signaled" and saved.get("payload") == payload
+    return _canonical(saved) == _canonical(kept)
 
 
 def _last_charge(conn: Conn) -> int:

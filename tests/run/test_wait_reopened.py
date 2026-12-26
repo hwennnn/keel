@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import json
 import traceback
 from collections.abc import Callable
 from pathlib import Path
@@ -33,7 +34,7 @@ from keel import (
 )
 from keel.runtime import steps as step_loop
 from keel.runtime import waits
-from keel.runtime.waits import signal_rows
+from keel.runtime.waits import signal_rows, step_wait
 from keel.store.db import Store
 
 WHO, NOTE = "ana-the-approver", "a-private-note"
@@ -60,12 +61,12 @@ def _approval(store: str, run_id: str, kind: str) -> None:
         ask()
 
 
-def _drop(store: str, run_id: str) -> None:
+def _drop(store: str, run_id: str, *, signals: bool = True) -> None:
     """Open the wait again, as ``retry_from`` does once the first start's lease has lapsed."""
 
     key = f"{run_id}:wait:ship:0"
     with Store(store) as db, db.transaction() as conn:
-        for row in [key, *signal_rows(conn, run_id, "ship")]:
+        for row in [key, *(signal_rows(conn, run_id, "ship") if signals else ())]:
             conn.execute("DELETE FROM idempotency WHERE key = ?", (row,))
 
 
@@ -212,6 +213,78 @@ def test_a_wait_opened_again_since_is_neither_a_signal_nor_a_timeout(
         signal(store, run_id, "ship", {"to": "cy"})
     status, said = _start(store, run_id, step)
     assert status == "done" and "cy" in said and "'bo'" not in said
+
+
+def _again(store: str, run_id: str, on_timeout: str, timeout: float | None) -> None:
+    """Another start of the run opens the wait step ``ship`` again and takes its outcome."""
+
+    _drop(store, run_id, signals=False)
+    with Store(store) as db, contextlib.suppress(WaitTimedOut):
+        step_wait(db, run_id, "ship", timeout=timeout, on_timeout=on_timeout)
+
+
+@pytest.mark.parametrize("since", ["kept", "stop", "continue"])
+@pytest.mark.parametrize("got", ["stop", "continue"])
+def test_a_timeout_goes_on_only_as_its_own_wait_says(
+    tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch, got: str, since: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "policy")
+    step = Step("ship", wait=True, timeout=0, on_timeout=got)
+
+    def again() -> None:
+        if since != "kept":
+            _again(store, run_id, since, 0)
+
+    _once(monkeypatch, "timeout", again)
+    ends = {"stop": ("failed", "ship timed out"), "continue": ("done", "'timed_out': True")}
+    status, said = _start(store, run_id, step)
+    if since != "kept":
+        assert status == "waiting" and "timed out" not in said and "timed_out" not in said
+        status, said = _start(store, run_id, step)
+    # The wait that is stored says how the run goes on, now and on a replay.
+    for _ in range(2):
+        want, why = ends[got if since == "kept" else since]
+        assert status == want and why in said
+        status, said = _start(store, run_id, step)
+
+
+_VALUES = [
+    (True, 1),
+    (0, False),
+    (1, 1.0),
+    ({"ok": [True, {"n": 1}]}, {"ok": [1, {"n": 1}]}),
+    ({"ok": [True, {"n": 1}]}, {"ok": [True, {"n": True}]}),
+]
+
+
+@pytest.mark.parametrize("since", ["kept", "other"])
+@pytest.mark.parametrize("pair", [*_VALUES, *(pair[::-1] for pair in _VALUES)], ids=json.dumps)
+def test_a_signal_that_python_calls_equal_is_another_signal(
+    tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch, pair: Any, since: str
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "typed")
+    first, second = pair
+    assert first == second
+    step = Step("ship", wait=True)
+    signal(store, run_id, "ship", first)
+
+    def again() -> None:
+        if since == "other":
+            _drop(store, run_id)
+            signal(store, run_id, "ship", second)
+            _again(store, run_id, "stop", None)
+
+    def shown(value: Any) -> str:
+        return f"outputs={{'ship': {value if isinstance(value, dict) else {'value': value}}"
+
+    _once(monkeypatch, "return", again)
+    status, said = _start(store, run_id, step)
+    if since == "other":
+        assert status == "waiting" and "'ship'" not in said.partition("outputs=")[2][:20]
+        status, said = _start(store, run_id, step)
+    for _ in range(2):
+        assert status == "done" and shown(second if since == "other" else first) in said
+        status, said = _start(store, run_id, step)
 
 
 @pytest.mark.parametrize("since", ["dropped", "open", "approved", "denied"])
