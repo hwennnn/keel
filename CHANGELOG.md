@@ -61,6 +61,7 @@ All notable changes to this project are recorded here. The format follows
   - A wrapped loop opened inside a tool of `run()`, or inside one of those functions, pays for its own calls and is held to its own cap. In a model step nothing changes: the step pays for every call made inside it, also in a loop or a tool, and a later start replays the stored replies.
   - A refused call stops the block, as a refused turn does. It is not a turn: `max_turns` does not count it, and a restart makes it again.
   - A lone `durable_tool` with `store=` and `run_id=` charges its run only if the run has a cap. With none, `KEEL_SPEND_CAP` still holds the call.
+- **`live_complete` closes the client it builds.** This concerns you if you call it without `client=`. Each call built an SDK client and left it open. It held no connection, but the SDK closes such a client when Python collects it, in a task on whichever event loop runs at that moment. A Temporal worker that was evicting a workflow then refused the task and logged an error. The client is now closed when the call returns or raises. A client you pass stays open.
 
 ### Changed
 

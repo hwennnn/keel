@@ -2361,7 +2361,8 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[_Fake]]:
 
 
 class _KeepsAlive(BaseHTTPRequestHandler):
-    """Both APIs over HTTP/1.1, which leaves the connection open after a reply."""
+    """Both APIs over HTTP/1.1, which leaves the connection open after a reply. A path with
+    ``/no/`` in it is refused."""
 
     protocol_version = "HTTP/1.1"
     asked: list[str]
@@ -2372,7 +2373,7 @@ class _KeepsAlive(BaseHTTPRequestHandler):
         reply = messages_reply if self.path.endswith("/messages") else chat_reply
         said = Completion(content="hi", input_tokens=5, output_tokens=1)
         sent = json.dumps(plain(reply(said, "m"))).encode()
-        self.send_response(200)
+        self.send_response(400 if "/no/" in self.path else 200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(sent)))
         self.end_headers()
@@ -2416,6 +2417,153 @@ def test_one_client_sends_each_model_step_once(provider: str, tmp_path: Path) ->
     assert done.status == "done"
     assert len(asked) == 5
     assert len(_charged(store, "r")) == 5
+
+
+def _outside(ask: Callable[[], str], store: str) -> str:
+    return ask()
+
+
+def _on_a_loop(ask: Callable[[], str], store: str) -> str:
+    async def main() -> str:
+        return ask()
+
+    return asyncio.run(main())
+
+
+def _in_a_model_step(ask: Callable[[], str], store: str) -> str:
+    said: list[str] = []
+
+    def reply(step: Any) -> str:
+        said.append(ask())
+        return said[0]
+
+    keel.run(
+        name="t", goal="g", steps=[Step("s")], model=reply, store=store, run_id="r", spend_cap=1.0
+    )
+    return said[0]
+
+
+def _in_a_tool_step(ask: Callable[[], str], store: str) -> str:
+    step = Step("s", tool="look", system="crm")
+    given = {"tools": [keel.Tool("look", lambda: {"said": ask()})], "tool_allow": "crm"}
+    done = keel.run(
+        name="t", goal="g", steps=[step], store=store, run_id="r", spend_cap=1.0, **given
+    )
+    return str(done.outputs["s"]["said"])
+
+
+def _in_a_loop(ask: Callable[[], str], store: str) -> str:
+    with keel.wrap(FakeLLM([]), spend_cap=1.0, store=store, run_id="r").as_run():
+        return ask()
+
+
+def _in_a_tool_of_a_loop(ask: Callable[[], str], store: str) -> str:
+    with keel.wrap(FakeLLM([]), spend_cap=1.0, store=store, run_id="r").as_run():
+        return str(keel.durable_tool(ask, name="look")())
+
+
+@pytest.fixture
+def built(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The clients Keel builds in the test."""
+
+    from keel.llm import factory
+
+    build, made = factory.build_provider_client, []
+
+    def noted(*args: Any) -> Any:
+        made.append(build(*args))
+        return made[-1]
+
+    monkeypatch.setattr(factory, "build_provider_client", noted)
+    return made
+
+
+@pytest.fixture
+def both_apis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, str]]:
+    """The environment of a local server that answers both SDKs and keeps its connections."""
+
+    handler = type("Server", (_KeepsAlive,), {"asked": []})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    ledger = str(tmp_path / "ledger.sqlite")
+    monkeypatch.setenv("KEEL_LEDGER_PATH", ledger)
+    env = {"ANTHROPIC_API_KEY": "x", "ANTHROPIC_BASE_URL": url, "KEEL_LEDGER_PATH": ledger}
+    try:
+        yield {"KEEL_ALLOW_NETWORK": "1", "OPENAI_API_KEY": "x", "OPENAI_BASE_URL": url, **env}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+@pytest.mark.parametrize("ending", ["replies", "refused", "cancelled"])
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+@pytest.mark.parametrize(
+    "where",
+    [_outside, _on_a_loop, _in_a_model_step, _in_a_tool_step, _in_a_loop, _in_a_tool_of_a_loop],
+)
+def test_live_complete_closes_the_client_it_built(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    built: list[Any],
+    both_apis: dict[str, str],
+    where: Callable[..., str],
+    provider: str,
+    ending: str,
+) -> None:
+    env = {**both_apis, "KEEL_PROVIDER": provider}
+    store = str(tmp_path / "s.sqlite")
+    if ending == "refused":
+        env |= {name: f"{env[name]}/no" for name in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL")}
+    elif ending == "cancelled":
+
+        async def cancelled(self: object, request: object) -> None:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr("keel.llm.provider.SdkClient.complete", cancelled)
+
+    def ask() -> str:
+        return live_complete("hi", env=env)
+
+    if ending == "replies":
+        assert where(ask, store) == "hi"
+    else:
+        refused = (anthropic.BadRequestError, openai.BadRequestError)
+        with pytest.raises(refused if ending == "refused" else asyncio.CancelledError):
+            where(ask, store)
+    assert built and all(_sdk_of(client).is_closed() for client in built)
+
+
+def test_live_complete_closes_a_client_that_the_cap_never_let_send(
+    built: list[Any], both_apis: dict[str, str]
+) -> None:
+    with pytest.raises(BudgetExceeded):
+        live_complete("hi", env={**both_apis, "KEEL_SPEND_CAP": "0.0000001"})
+    assert [_sdk_of(client).is_closed() for client in built] == [True]
+
+
+def test_live_complete_leaves_your_client_open(
+    tmp_path: Path, built: list[Any], both_apis: dict[str, str]
+) -> None:
+    yours = provider_client(env=both_apis)
+    store = str(tmp_path / "s.sqlite")
+    for where in (_outside, _in_a_model_step, _in_a_loop):
+        assert where(lambda: live_complete("hi", client=yours), store + where.__name__) == "hi"
+    assert built == [yours] and not _sdk_of(yours).is_closed()
+
+
+def test_a_client_that_fails_to_close_does_not_cost_the_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, both_apis: dict[str, str]
+) -> None:
+    async def close(self: object) -> None:
+        raise OSError("close failed")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("keel.llm.provider.SdkClient.close", close)
+        assert live_complete("hi", env=both_apis) == "hi"
 
 
 def _open(conn: sqlite3.Connection) -> bool:

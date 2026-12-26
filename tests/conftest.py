@@ -202,27 +202,25 @@ def pytest_runtest_teardown(item: pytest.Item) -> None:
 
 @pytest.fixture(autouse=True)
 def _provider_clients_closed(monkeypatch: pytest.MonkeyPatch):
-    """Close the SDK clients Keel built in the test. The SDK closes one that was dropped open
-    when it is collected, which fails whichever later test runs then: Temporal, for one, refuses
-    it while it evicts a workflow."""
+    """Close the SDK clients the test built with ``provider_client()`` and dropped. The SDK closes
+    one that was dropped open when it is collected, which fails whichever later test runs then:
+    Temporal, for one, refuses it while it evicts a workflow."""
 
     from keel.llm import factory
 
     build, made = factory.build_provider_client, []
 
     def noted(*args, **kwargs):
-        client = build(*args, **kwargs)
-        model = client._model
-        made.append(model.client if hasattr(model, "client") else model._client)
-        return client
+        made.append(build(*args, **kwargs))
+        return made[-1]
 
     monkeypatch.setattr(factory, "build_provider_client", noted)
     yield
     if made:
 
         async def close() -> None:
-            for sdk_client in made:
-                await sdk_client.close()
+            for client in made:
+                await client.close()
 
         asyncio.run(close())
 

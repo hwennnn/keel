@@ -123,6 +123,9 @@ working directory) under `KEEL_RUN_ID` or `live`. So is a call inside a `durable
 with `cost=`: the run is charged that tool's price, or what it notes with
 `note_tool_cost`. `keel.llm.step_bind` says which step a call on another thread charges.
 
+With no `client=` the call builds the client that `env` names, and closes it when it
+returns or raises. A client you pass stays open.
+
 Raises:
     BudgetExceeded: Recorded usage is over `KEEL_SPEND_CAP`.
 
