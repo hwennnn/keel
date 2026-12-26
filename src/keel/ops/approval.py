@@ -29,6 +29,7 @@ from keel.api import JSON, Stored, ToolArgs
 from keel.errors import (
     ApprovalDenied,
     ApprovalRefused,
+    RunSuspended,
     SignalConflict,
     StaleApproval,
     not_undone,
@@ -441,11 +442,15 @@ def ask_again(db: Store, run_id: str, name: str, old_hash: str | None, reason: s
     The wait, its signal and a denial mark are deleted in one transaction, and
     an ``approval_asked_again`` event records the hash the old request was bound to and why.
     A decision sent meanwhile for the old request is refused (``store_signal``), since its
-    approver saw something else.
+    approver saw something else. A request that another start asked since ``old_hash`` was read is
+    left as it is, with its decision.
     """
 
     keys = [wait_key(run_id, name, 0), denial_key(run_id, name)]
     with db.transaction() as conn:
+        row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (keys[0],)).fetchone()
+        if row is None or (body(row["result"]) or {}).get("call_hash") != old_hash:
+            return
         for key in [*keys, *signal_rows(conn, run_id, name)]:
             conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
         now = db.clock()
@@ -678,7 +683,9 @@ def record_decision(
     ``step`` is the approval's name: a ``Step(approval=True)``, or a ``wait_for_approval``.
     ``ran_before`` names the steps behind it that had already run, which a denial stores and
     says: it stops the steps left and undoes none. A start that a later start overtook and
-    finished records no decision (``fence_done_run``).
+    finished records no decision (``fence_done_run``). When the approval was opened again since
+    ``payload`` was read, nothing is recorded and ``RunSuspended`` is raised: the decision is on
+    a request that is gone, and must not count for the new one.
     """
 
     if not is_decision(payload):
@@ -688,19 +695,21 @@ def record_decision(
     # One event per decision: a replay keeps the id, and a new decision after retry_from gets a
     # new signal_id.
     event_id = f"{run_id}:{step}:approval"
-    row = store.fetchone(
-        "SELECT result FROM idempotency WHERE key = ?", (wait_key(run_id, step, 0),)
-    )
-    wait_row = json.loads(row["result"]) if row is not None and row["result"] else {}
-    if isinstance(wait_row, dict) and isinstance(wait_row.get("signal_id"), str):
-        event_id += f":{wait_row['signal_id']}"
-    # The tool call this approval was asked for (``durable_tool(approval=)``), if any: what
-    # the approver was shown, and the hash the decision is bound to.
-    asked = wait_row.get("call") if isinstance(wait_row, dict) else None
-    call: dict[str, object] = {"call": asked} if isinstance(asked, dict) else {}
-    if call and isinstance(wait_row.get("call_hash"), str):
-        call["call_hash"] = wait_row["call_hash"]
+    key = wait_key(run_id, step, 0)
     with store.transaction() as conn:
+        row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
+        saved = (body(row["result"]) if row is not None else None) or {}
+        if not saved.get("approval") or saved.get("payload") != payload:
+            fence_done_run(conn, run_id)
+            raise RunSuspended(run_id, key, step, approval=True)
+        if isinstance(saved.get("signal_id"), str):
+            event_id += f":{saved['signal_id']}"
+        # The tool call this approval was asked for (``durable_tool(approval=)``), if any: what
+        # the approver was shown, and the hash the decision is bound to.
+        asked = saved.get("call")
+        call: dict[str, object] = {"call": asked} if isinstance(asked, dict) else {}
+        if call and isinstance(saved.get("call_hash"), str):
+            call["call_hash"] = saved["call_hash"]
         recorded = EventLog(store).append(
             Event(
                 event_id=event_id,

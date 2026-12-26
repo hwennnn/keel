@@ -162,8 +162,8 @@ def approvals_asked_by(waits: Iterable[Any], run: str, calls: set[str]) -> dict[
 def unplaced(calls: LoopCalls, redone: set[str]) -> set[str]:
     """The approvals that no spend row says came before the replies ``redone`` replaces.
 
-    One of Keel 0.6.0 or earlier keeps no number, and a reply that was charged to another store
-    has none. Only a clock is left then, and it can have been set back. The approval of a tool
+    One of Keel 0.6.0 or earlier keeps no number, and a reply with no charge in this store has
+    none. Only a clock is left then, and it can have been set back. The approval of a tool
     call that finished is not one: the call replays its result, so it allows nothing more.
     """
 

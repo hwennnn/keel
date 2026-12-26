@@ -414,13 +414,7 @@ def _decide(
         if not approval and ((saved or {}).get("approval") or (arrived or {}).get("decision")):
             if _cancel_row(conn, run_id):
                 return "cancelled", None
-            raise SignalConflict(
-                run_id,
-                name,
-                f"run {run_id} {name} is an approval, and its decision is no signal. The wait "
-                "read nothing, and the approval stays as it is. Give the wait_for or the wait "
-                "step a name of its own, and start the run again.",
-            )
+            raise _no_signal(run_id, name)
         if saved is not None and saved.get("status") == "signaled":
             return "return", saved.get("payload")
         if saved is not None and saved.get("status") == "timed_out":
@@ -487,6 +481,18 @@ def _decide(
     return action, payload
 
 
+def _no_signal(run_id: str, name: str) -> SignalConflict:
+    """What a wait for a signal raises where its name is an approval's."""
+
+    return SignalConflict(
+        run_id,
+        name,
+        f"run {run_id} {name} is an approval, and its decision is no signal. The wait "
+        "read nothing, and the approval stays as it is. Give the wait_for or the wait "
+        "step a name of its own, and start the run again.",
+    )
+
+
 def step_wait(
     db: Store,
     run_id: str,
@@ -497,6 +503,7 @@ def step_wait(
     approval: bool = False,
     until: Callable[[], object] | None = None,
     call: dict[str, Any] | None = None,
+    stands: bool = False,
 ) -> tuple[str, Any, bool]:
     """The single-occurrence wait for one ``run()`` step named ``name``.
 
@@ -517,7 +524,11 @@ def step_wait(
 
     ``call`` is ``{tool, arguments, args_hash}`` for the approval of one tool call
     (``durable_tool(approval=)``). The tool and arguments are stored on the wait's row, for
-    whoever decides, and the hash as ``call_hash``, which the decision is bound to.
+    whoever decides, and the hash as ``call_hash``, which the decision is bound to. A decision on
+    another call is not returned, unless ``stands`` (``decision_stands``).
+
+    The row is read again once the outcome is stored, as another start may have opened the wait
+    again by then. Only the outcome this start stored is returned; anything else suspends.
     """
 
     key = wait_key(run_id, name, 0)
@@ -552,14 +563,20 @@ def step_wait(
             parked = load_row(db, key)
             if parked is not None and expired(parked.get("deadline"), db.clock()):
                 action, payload = _decide(db, key, run_id, name, 0, timeout, carry=carry)
-        saved = load_row(db, key)
         if action == "cancelled":
             raise RunCancelled(run_id)
-        if action == "suspend":
+        saved = load_row(db, key)
+        if saved is not None and saved.get("approval") and not approval:
+            raise _no_signal(run_id, name)
+        if action == "suspend" or not _holds(saved, approval, action, payload):
+            # ``retry_from`` can drop the row after the outcome was stored, once this attempt's
+            # lease has lapsed. The wait is open again, and the next start decides.
             raise RunSuspended(run_id, key, name, approval=approval)
-    if saved is None:
-        # ``retry_from`` dropped the row after the outcome was stored, which it can do once
-        # this attempt's lease has lapsed. The wait is open again, and the next start decides.
+    assert saved is not None
+    bound = saved.get("call_hash")
+    if call is not None and not stands and isinstance(bound, str) and bound != call["args_hash"]:
+        # Another start asked for another call since ``check_asked_arguments`` looked. The next
+        # start looks again.
         raise RunSuspended(run_id, key, name, approval=approval)
     if saved.get("status") == "signaled":
         return "signaled", saved.get("payload"), settled
@@ -746,6 +763,16 @@ def _no_approval(saved: dict[str, Any] | None) -> TypeGuard[dict[str, Any]]:
     """True for the row of a wait that a signal answers, not ``approve`` or ``deny``."""
 
     return saved is not None and not saved.get("approval")
+
+
+def _holds(saved: dict[str, Any] | None, approval: bool, action: str, payload: object) -> bool:
+    """True when the row still holds the outcome that ``_decide`` stored or found."""
+
+    if saved is None or bool(saved.get("approval")) != approval:
+        return False
+    if action == "timeout":
+        return saved.get("status") == "timed_out"
+    return saved.get("status") == "signaled" and saved.get("payload") == payload
 
 
 def _last_charge(conn: Conn) -> int:
