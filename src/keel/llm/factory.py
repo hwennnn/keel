@@ -97,7 +97,11 @@ def live_complete(
     returns or raises. A client you pass stays open.
 
     Raises:
-        BudgetExceeded: Recorded usage is over ``KEEL_SPEND_CAP``.
+        BudgetExceeded: The call does not fit a cap: inside a run the run's ``spend_cap`` or
+            its tenant, account or provider cap, else ``KEEL_SPEND_CAP``.
+        RuntimeError: The call was not made: it came from a process forked inside a step, from
+            a thread that outlived its step or did not inherit it, or from inside a transaction
+            of yours on the ``connection=`` you gave Keel.
     """
 
     source = os.environ if env is None else env

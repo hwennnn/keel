@@ -36,7 +36,7 @@ Everything else is internal and can change in any release. That includes:
 To take fixes and nothing else, pin the minor:
 
 ```bash
-pip install "keel-runtime>=0.4,<0.5"
+pip install "keel-runtime>=0.5,<0.6"
 ```
 
 Fixes go to the newest minor only. There are no back-ports.
@@ -44,8 +44,8 @@ Fixes go to the newest minor only. There are no back-ports.
 ## Your store
 
 - **A new 0.x release opens a store written by a released 0.x, from 0.1.0 on, and its runs go on.** Finished steps are not run or paid for again, approvals and waits still hold, and caps count what was already spent. There are exceptions for a few 0.1.x runs, below.
-- **All of them use the same catalog so far, catalog 19.** 0.2.0 adds the table `spend_total` to it, and on SQLite a helper table, `spend_total_replaced`. No older table changes, and 0.3.0, 0.4.0, 0.4.1 and 0.4.2 add none. SQLite adds both on open; on Postgres run [two commands](/docs/guides/upgrade#upgrade). A release that changes the catalog must convert the older store, or it is not released.
-- **Going back works while the catalog is the same.** 0.4.1 continues a store 0.4.2 wrote. 0.4.0 continues a store 0.4.1 wrote, but refuses [approvals of calls with a hidden field](/docs/guides/upgrade#from-040-to-041). 0.3.0 continues a store 0.4.0 wrote, and 0.2.0 one 0.3.0 wrote. 0.1.0 and 0.1.1 continue a store 0.2.0 wrote or upgraded, with the same exceptions. The database keeps the totals itself, so what an older Keel spends there still counts when you come back.
+- **All of them use the same catalog so far, catalog 19.** 0.2.0 adds the table `spend_total` to it, and on SQLite a helper table, `spend_total_replaced`. No older table changes, and 0.3.0, 0.4.0, 0.4.1, 0.4.2 and 0.5.0 add none. SQLite adds both on open; on Postgres run [two commands](/docs/guides/upgrade#upgrade). A release that changes the catalog must convert the older store, or it is not released.
+- **Going back works while the catalog is the same.** 0.4.2 continues a store 0.5.0 wrote. 0.4.1 continues a store 0.4.2 wrote. 0.4.0 continues a store 0.4.1 wrote, but refuses [approvals of calls with a hidden field](/docs/guides/upgrade#from-040-to-041). 0.3.0 continues a store 0.4.0 wrote, and 0.2.0 one 0.3.0 wrote. 0.1.0 and 0.1.1 continue a store 0.2.0 wrote or upgraded, with the same exceptions. The database keeps the totals itself, so what an older Keel spends there still counts when you come back.
 - **An older Keel refuses a newer catalog.** It says so in one line and changes nothing in the store.
 
 `tests/upgrade/test_store_upgrade.py` checks this on SQLite and Postgres: it installs each earlier release from PyPI, writes stores with it, and continues those stores.
@@ -82,5 +82,5 @@ Keel is tested on Python 3.11, 3.12, 3.13 and 3.14. The tests run on macOS and L
 
 ## Next
 
-- [Upgrade](/docs/guides/upgrade): what 0.4.2, 0.4.1, 0.4.0, 0.3.0 and 0.2.0 change and what to do.
+- [Upgrade](/docs/guides/upgrade): what 0.5.0, 0.4.2, 0.4.1, 0.4.0, 0.3.0 and 0.2.0 change and what to do.
 - [Project](/docs/project): status and where to ask.

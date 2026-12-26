@@ -103,7 +103,7 @@ Until then every cap is still right. A check adds up the whole ledger, as 0.1 di
 
 A hold is a reservation whose call has not settled. Until the call settles, the hold takes room under the cap.
 
-This section is about a hold with no lease: `SpendGuard`'s, and that of a wrapped model call made with no step. A call in a run holds a lease instead, and [stops counting when the lease runs out](#how-far-a-cap-can-be-passed).
+This section is about a hold with no lease: `SpendGuard`'s, that of a wrapped model call made with no step, and that of `live_complete` in a wrapped loop. A call in a run holds a lease instead, and [stops counting when the lease runs out](#how-far-a-cap-can-be-passed).
 
 - **While the call runs,** its process renews the hold every 10 minutes, so a slow call keeps counting and is not listed as stuck. Renewal stops when the call returns or raises. For a call that hangs it stops after 4 hours; the hold still counts in that process until it is settled or released.
 - **If the process dies** before the call settles, the hold counts in every window for one hour. After that it counts only in the window it was made in and in caps with no window, and `keel runs health` lists it as a stuck hold.
@@ -139,7 +139,7 @@ The three SDK adapters do the same for the inner model's client. Pydantic AI's p
 
 `live_complete` in the function of a `Tool` of `run()` is charged to that run and held to its `spend_cap`, as in a model step. So is one in the tool's `reconcile`, in a `durable_tool` without `cost=` that the function calls, and on a thread the function starts.
 
-- **A function that runs again calls the model again,** after a retry or a crash, and each call is charged. In a model step the stored reply comes back instead, for a question the step asked before.
+- **A function that runs again calls the model again,** after a retry or a crash, and each call is charged. In a model step the stored reply comes back instead, for a question the step asked before. So when a cap stopped the run inside such a tool, raise it by enough for the whole tool: raised by less each time, the run never ends.
 - **Inside a `durable_tool` with `cost=`** the run is charged that tool's price, or what it notes with `note_tool_cost`. The model call itself goes to `KEEL_LEDGER_PATH`, so the run does not pay for it twice.
 - **On a thread started before the process first imported `keel.llm.factory`** the call goes to `KEEL_LEDGER_PATH`. Import `live_complete` at the top of the module, or before you start the threads.
 - **In `when=`, `until=`, `shows=` and `approval_when=`** the call is charged to the run too, under the step. `when=` and `until=` are asked until their answer is stored. `shows=` and `approval_when=` are asked at every start while the run waits, and each start pays again.
@@ -148,6 +148,7 @@ The three SDK adapters do the same for the inner model's client. Pydantic AI's p
   - **Wait for it inside the block.** After the block has ended, or a lone tool has returned, `live_complete` raises `RuntimeError` there and makes no call.
   - **Read its result.** A cap that stops the call raises on that thread. A tool that does not look returns without the reply, and its short answer is stored.
   - **Start a worker that takes jobs from a queue before the block,** `multiprocessing.pool.ThreadPool` too. Started inside, it belongs to that block for every job it takes. A job of a `ThreadPoolExecutor` belongs to the block that submitted it.
+- **If the process is killed during a call in a wrapped loop,** the call's estimate [stays on the run as a hold](#holds-a-crash-leaves), because the provider may have billed it. A run with a tight cap can then stop before it spent the money. Raise the cap, or free the hold after its hour.
 - **In a model step** the step pays for every call made inside it, also in a wrapped loop or a `durable_tool`: the run's cap and its tenant's hold them, and a later start gets each stored reply back for the same question.
 - **Inside a model's own client,** such as a router's or a guard's, the call is charged to the run of the turn that is in flight, beside the turn, and held to its cap. A step, a loop or a `durable_tool` that the client opens pays as above instead.
   - **Report only what the client's own part used,** without its `live_complete` calls, or they count twice. A reply with no usage settles at its estimate. If the client only passes on a reply of `live_complete`, return `input_tokens=0` and `output_tokens=0` in a `Completion`. In a reply shaped as an SDK's, as `wrap_messages` and `wrap_openai` get, report 1 and 1: Keel takes zeros there for a wrong count and charges the estimate.
