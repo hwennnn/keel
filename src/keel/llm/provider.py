@@ -67,9 +67,11 @@ class SdkClient:
         model: Any,
         body: Callable[[CompletionRequest], dict[str, Any]],
         max_output_tokens: int,
+        sdk: Any = None,
     ) -> None:
         self._model = model
         self._body = body
+        self._sdk = sdk
         # What a call that sets no limit of its own reserves (``CapLayer``).
         self.max_output_tokens = max_output_tokens
         self.provider: str = model.provider
@@ -84,6 +86,13 @@ class SdkClient:
         finally:
             call_kwargs_var.reset(token)
         return completion
+
+    async def close(self) -> None:
+        """Close the SDK's client. One that is dropped open closes itself when Python collects
+        it, in a task on whichever event loop runs then."""
+
+        if self._sdk is not None:
+            await self._sdk.close()
 
 
 def build_provider_client(source: Mapping[str, str], max_output_tokens: int) -> SdkClient:
@@ -164,6 +173,7 @@ def build_provider_client(source: Mapping[str, str], max_output_tokens: int) -> 
             request, named, positive_int(request.max_output_tokens) or max_output_tokens
         ),
         max_output_tokens,
+        client,
     )
 
 
@@ -199,7 +209,7 @@ def _chat(
         made[name] = positive_int(request.max_output_tokens) or max_output_tokens
         return made
 
-    return SdkClient(chat, body, max_output_tokens)
+    return SdkClient(chat, body, max_output_tokens, client)
 
 
 def _sdk(name: str, what: str) -> Any:
