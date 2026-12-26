@@ -332,7 +332,9 @@ def check_store(store: object) -> str:
         return store
     refuse_keyword_dsn(store)
     path = Path(store)
-    if not has_file(store) and path.exists():
+    # First: another start may be making the file at this moment.
+    there = os.path.exists(store)
+    if there and not has_file(store):
         raise ValueError(f"store path is not a file: {store}")
     parent = path.parent
     if str(parent) not in {"", "."} and not parent.is_dir():

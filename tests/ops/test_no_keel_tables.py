@@ -6,6 +6,7 @@ That is a wrong ``schema=`` on Postgres, and an empty file on SQLite.
 from __future__ import annotations
 
 import contextlib
+import os
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
@@ -30,6 +31,7 @@ from keel import (
     signal,
 )
 from keel.ops.cli import main as keel_main
+from keel.runtime.run import check_store
 
 
 def _tables(store: str, schema: str | None) -> list:
@@ -103,3 +105,35 @@ def test_an_action_on_a_store_with_no_keel_tables_makes_none(
     with pytest.raises(UnknownStore, match=schema or "bare"):
         act(store, run_id, by="ana", schema=schema)
     assert _tables(store, schema) == []
+
+
+@pytest.mark.parametrize("act", [cancel_run, _retry, _label])
+def test_an_action_on_a_store_whose_list_of_versions_is_empty_makes_no_tables(
+    tmp_path: Path, act: Callable[..., Any]
+) -> None:
+    store = str(tmp_path / "bare.sqlite")
+    with contextlib.closing(sqlite3.connect(store)) as db:
+        db.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT)")
+    with pytest.raises(UnknownStore, match="bare"):
+        act(store, "r", by="ana", schema=None)
+    assert [row[0] for row in _tables(store, None)] == ["schema_migrations"]
+
+
+def test_a_store_that_another_start_makes_at_this_moment_is_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file comes between any two looks at it."""
+
+    store = tmp_path / "new.sqlite"
+    real = os.stat
+
+    def then_made(path: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return real(path, *args, **kwargs)
+        finally:
+            if str(path) == str(store):
+                store.touch()
+
+    monkeypatch.setattr(os, "stat", then_made)
+    assert check_store(str(store)) == str(store)
+    assert store.exists()

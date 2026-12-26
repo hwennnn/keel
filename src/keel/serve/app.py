@@ -518,13 +518,14 @@ class Service:
         finally:
             if os.getpid() == parent:
                 if done:
+                    # Marked first, so a read of the run says how it ended (``dropping``).
+                    with self._skip_guard:
+                        self._ended[job.run_id] = _Ended(job, None, 0)
                     try:
                         drop_job(self.store, job, schema=self.schema, token=self._claims.token)
                     except Exception as exc:
                         # The job stays, and its next turn here only drops it: the task may
                         # have acted before its ``run()``.
-                        with self._skip_guard:
-                            self._ended[job.run_id] = _Ended(job, None, 0)
                         store_failed = True
                         self._wait_for_store(job, exc)
                 if claimed and (done or store_failed):
@@ -573,6 +574,13 @@ class Service:
 
         with self._skip_guard:
             return run_id in self._ended
+
+    def dropping(self, run_id: str) -> Job | None:
+        """The job of ``run_id`` whose start ended here, with its end on record."""
+
+        with self._skip_guard:
+            ended = self._ended.get(run_id)
+        return ended.job if ended is not None and ended.error is None else None
 
     def store_wait(self, run_id: str) -> tuple[BaseException, datetime] | None:
         """The store error a queued run waits for on this server, and when it is tried next."""

@@ -491,6 +491,7 @@ def run_view(
     *,
     schema: str | None = None,
     held: bool = False,
+    over: Job | None = None,
     token: str = "",
 ) -> RunView:
     """One run's status, spend, open wait and steps: the body of ``GET /runs/<id>`` and of
@@ -502,8 +503,9 @@ def run_view(
     ``running``, ``cancelled`` or ``denied`` keeps that word. A job that a server has claimed
     reads ``running`` too: the server may be in the task's own code before ``run()``. ``held``
     and ``token`` are for the server that asks. ``held`` is True when one of its own workers
-    holds the run. ``token`` is its ``Claims.token``: it keeps the claim for a while on a job
-    that waits for the store.
+    holds the run, and ``over`` the job whose start has ended there: the run reads as it ended
+    while the worker drops that job. ``token`` is its ``Claims.token``: it keeps the claim for
+    a while on a job that waits for the store.
 
     Masked as the report is (``mask_secrets``), but ``waiting_on.call``, the approver's view
     (``keel.ops.approval_view``). Raises ``UnknownRun`` and ``UnknownStore`` as
@@ -536,8 +538,8 @@ def run_view(
         return accepted
     report = _report(run, read, status)
     word: str = status
-    if jobs and not held and word not in ("running", "cancelled", "denied"):
-        word = "running" if claimed else "queued"
+    if any(job != over for job in jobs) and word not in ("running", "cancelled", "denied"):
+        word = "running" if held or claimed else "queued"
     spend = report["spend"]
     view: RunView = {
         "run_id": run,

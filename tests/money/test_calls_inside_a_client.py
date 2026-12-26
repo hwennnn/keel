@@ -465,6 +465,20 @@ def test_a_call_inside_a_client_is_charged_to_the_ledger_in_memory_of_its_wrappe
         ledger.close()
 
 
+def test_a_call_inside_a_client_is_charged_with_the_store_in_memory() -> None:
+    """``store=":memory:"`` names no ledger that a second open would find."""
+
+    paid = _Paid()
+    asks = _Client(lambda: live_complete("safe?", client=paid))
+    with wrap_model(
+        asks, middleware=[middleware.cap(0.4)], store=":memory:", run_id="r"
+    ) as wrapped:
+        assert asyncio.run(wrapped.complete(QUESTION)).content == "reply 1"
+        with pytest.raises(BudgetExceeded):
+            asyncio.run(wrapped.complete(QUESTION))
+    assert paid.sent == 1
+
+
 def test_live_complete_refuses_a_ledger_in_memory_before_the_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

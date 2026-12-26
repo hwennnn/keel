@@ -399,6 +399,10 @@ def _decide(
             if before_outcome is not None:
                 before_outcome(conn)
             saved = _load_conn(conn, key)
+        # What a wait for a signal took is no decision, whatever it looks like.
+        other = bool(carry and carry.get("approval")) and _no_approval(saved)
+        if other:
+            saved = None
         if saved is not None and saved.get("status") == "signaled":
             return "return", saved.get("payload")
         if saved is not None and saved.get("status") == "timed_out":
@@ -410,8 +414,10 @@ def _decide(
         fence_done_run(conn, run_id)
         arrived = _signal_record(conn, run_id, name, index)
         kept = _carried(saved, carry)
-        if kept.get("approval") and arrived is not None and not arrived.get("decision"):
-            arrived = None
+        if kept.get("approval"):
+            if other or (arrived is not None and not arrived.get("decision")):
+                arrived = None
+            kept["last_charge"] = _last_charge(conn)
         if arrived is not None:
             if kept.get("approval") and arrived.get("signal_id"):
                 # Names this decision, so its approval event is its own.
@@ -439,6 +445,9 @@ def _decide(
             )
             return "timeout", None
         if saved is None:
+            if other:
+                for row in [key, *signal_rows(conn, run_id, name)]:
+                    conn.execute("DELETE FROM idempotency WHERE key = ?", (row,))
             if kept.get("approval"):
                 # A new id for each request a person is asked: a decision names the one it
                 # was made on, so it never lands on a request asked again since.
@@ -479,6 +488,9 @@ def step_wait(
     that finds the wait open reads the stored deadline. When it raises or returns anything
     else, nothing is stored and the next start asks again.
 
+    With ``approval`` a stored wait of this name that was for a signal is dropped with its
+    signals, open or not, and the approval is asked.
+
     Returns ``("signaled", payload, replayed)`` once a signal is stored, or ``("elapsed", None,
     replayed)`` past the deadline with ``on_timeout="continue"``; ``replayed`` means an earlier
     start settled it. Raises ``RunSuspended`` while pending, ``WaitTimedOut`` on timeout with
@@ -492,6 +504,8 @@ def step_wait(
 
     key = wait_key(run_id, name, 0)
     saved = load_row(db, key)
+    if approval and _no_approval(saved):
+        saved = None
     settled = saved is not None and saved.get("status") in {"signaled", "timed_out"}
     if not settled:
         carry: dict[str, Any] = {"on_timeout": on_timeout, "approval": approval}
@@ -703,6 +717,30 @@ def _body(
         "signal_seq": signal_seq,
         **extra,
     }
+
+
+def _no_approval(saved: dict[str, Any] | None) -> bool:
+    """True for the row of a wait that a signal answers, not ``approve`` or ``deny``."""
+
+    return saved is not None and not saved.get("approval")
+
+
+def _last_charge(conn: Conn) -> int:
+    """The id of the newest spend row in the store. An approval keeps it, from when it was asked
+    and then from when the run took the decision: the database gives the ids out in order, so
+    they say what came first when two machines' clocks do not agree (``loop_calls``)."""
+
+    row = conn.execute("SELECT MAX(id) AS id FROM spend").fetchone()
+    return int(row["id"] or 0) if row is not None else 0
+
+
+def signal_rows(conn: Conn, run: str, name: str) -> list[str]:
+    """The keys of the signals stored for wait ``name``."""
+
+    rows = conn.execute(
+        f"SELECT key FROM idempotency WHERE {KEY_STARTS}", prefix_range(f"{run}:signal:{name}:")
+    ).fetchall()
+    return [str(row["key"]) for row in rows]
 
 
 def _carried(saved: dict[str, Any] | None, carry: dict[str, Any] | None) -> dict[str, Any]:

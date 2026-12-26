@@ -28,7 +28,7 @@ import json
 import os
 import shlex
 import uuid
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from typing import Any, Final, Literal, TypedDict
 
 from keel._checks import require_text
@@ -281,15 +281,15 @@ def _mark_retry(
             _refuse_kept_after_a_turn(run, name, who, redone, calls, where)
         # Read before anything is dropped: these rows are what said why the run stopped.
         was = _stopped_as(conn, run, name, word or "")
+        # In a loop, ``news:live:1`` is no call inside ``news`` but another turn: it is kept.
+        spared = {*(calls.turns.keys() - redone), *_not_of_a_turn(conn, run, redone, calls)}
         for approval in asked_now:
-            _drop_step_rows(conn, run, approval)
+            _drop_step_rows(conn, run, approval, spared)
         # ``consume_retry`` drops the other steps of a ``run()``. No start drops a tool call, or
         # a turn of a wrapped loop.
         now = (name, *(one for one in others or () if loop or is_tool_call(one)))
         for key in (f"{run}:failed", f"{run}:done", *(f"{run}:{one}" for one in now)):
             conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
-        # In a loop, ``news:live:1`` is no call inside ``news`` but another turn: it is kept.
-        spared = {*(calls.turns.keys() - redone), *_not_of_a_turn(conn, run, redone, calls)}
         for one in now:
             _drop_step_rows(conn, run, one, spared)
             if loop:
@@ -413,7 +413,8 @@ def _stands_approved(source: Conn | Store, run: str, name: str) -> bool:
     wait = _wait_state(source, run, name)
     decision = wait.get("payload")
     return (
-        wait.get("status") == "signaled"
+        bool(wait.get("approval"))
+        and wait.get("status") == "signaled"
         and isinstance(decision, dict)
         and decision.get("decision") == "approve"
     )
@@ -581,15 +582,51 @@ def _retire_charge(conn: Conn, run: str, name: str, *, inside: bool = True) -> N
 
 def _not_of_a_turn(conn: Conn, run: str, redone: set[str], calls: LoopCalls) -> list[str]:
     """The wait and signal rows a loop's retry keeps, though a turn it asks again has the wait's
-    name: an approval given before the turn, and any wait for a signal or a timer."""
+    name: any wait for a signal or a timer, and an approval given before all that runs again."""
 
     kept = []
     for one in redone & calls.turns.keys():
-        asked = calls.approvals.get(one)
-        if asked is None or (asked < calls.turns[one] and _stands_approved(conn, run, one)):
-            head = (f"{run}:wait:{one}:", f"{run}:signal:{one}:")
-            kept += [key for key in step_rows(conn, run, one) if key.startswith(head)]
+        wait = _wait_state(conn, run, one)
+        if wait.get("approval") and not (
+            _stands_approved(conn, run, one) and _decided_before(conn, run, wait, redone, calls)
+        ):
+            continue
+        head = (f"{run}:wait:{one}:", f"{run}:signal:{one}:")
+        kept += [key for key in step_rows(conn, run, one) if key.startswith(head)]
     return [key[len(run) + 1 :] for key in kept]
+
+
+def _decided_before(
+    conn: Conn, run: str, wait: Mapping[str, Any], redone: set[str], calls: LoopCalls
+) -> bool:
+    """True when the run took the decision on ``wait`` before anything in ``redone`` was paid.
+
+    By the ids of the spend rows, not by a clock: two machines' clocks may not agree, and one can
+    be set back. False when they cannot say: an approval of Keel 0.6.0 or earlier, or a call with
+    no spend row in this store. A tool call that only a turn after the decision asked for came
+    after it too.
+    """
+
+    decided = wait.get("last_charge")
+    if not isinstance(decided, int):
+        return False
+
+    def paid_later(one: str) -> bool:
+        key = f"{run}:{one}"
+        row = conn.execute(
+            "SELECT MIN(id) AS id FROM spend WHERE run_id = ? "
+            "AND (step_key = ? OR substr(step_key, 1, ?) = ?)",
+            (run, key, len(key) + 1, f"{key}#"),
+        ).fetchone()
+        return row is not None and row["id"] is not None and int(row["id"]) > decided
+
+    def later(one: str) -> bool:
+        turns = calls.asked.get(one) if one not in calls.turns else None
+        return all(map(paid_later, turns)) if turns else paid_later(one)
+
+    # Another approval that is asked again is nothing this decision was made on.
+    others = calls.approvals.keys() - calls.turns.keys()
+    return all(later(one) for one in redone - others)
 
 
 def _drop_step_rows(conn: Conn, run: str, name: str, spared: Collection[str] = ()) -> None:

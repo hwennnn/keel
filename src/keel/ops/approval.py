@@ -65,6 +65,7 @@ from keel.runtime.waits import (
     load_row,
     request_id,
     resolve_run,
+    signal_rows,
     step_wait,
     store_signal,
 )
@@ -445,12 +446,7 @@ def ask_again(db: Store, run_id: str, name: str, old_hash: str | None, reason: s
 
     keys = [wait_key(run_id, name, 0), denial_key(run_id, name)]
     with db.transaction() as conn:
-        rows = conn.execute(
-            f"SELECT key FROM idempotency WHERE {KEY_STARTS}",
-            prefix_range(f"{run_id}:signal:{name}:"),
-        ).fetchall()
-        keys.extend(str(found["key"]) for found in rows)
-        for key in keys:
+        for key in [*keys, *signal_rows(conn, run_id, name)]:
             conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
         now = db.clock()
         EventLog(db).append(

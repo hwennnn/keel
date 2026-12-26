@@ -20,6 +20,7 @@ from keel._clock import override_clock
 from keel.errors import BudgetExceeded
 from keel.ops.actions import cancel_run
 from keel.ops.cli import main as runs_main
+from keel.ops.overview import brief_lines, run_lines
 from keel.ops.report import run_view
 from keel.ops.tick import tick
 from keel.runtime.control import mark_failed, open_attempt
@@ -28,6 +29,7 @@ from keel.runtime.tasks import Call
 from keel.serve.app import Service
 from keel.store.db import Store
 from keel.store.idempotency import Idempotency
+from keel.store.readonly import open_readonly
 
 Layout = tuple[str, str | None]
 _Make = Callable[..., Claims]
@@ -432,10 +434,17 @@ def test_every_server_reads_running_while_one_runs_the_tasks_own_code(
         _accept(layout)
         assert _until(lambda: called, 20)
         with _served(store, **options) as (_second, two):
-            assert read(two) == "running" and (older or read(one) == "running")
+            assert (read(one), read(two)) == ("running", "running")
             named = ["--store", store, *(["--schema", schema] if schema else [])]
             assert runs_main(["show", "r", *named]) == 0
             assert "status running" in capsys.readouterr().out
+            for command in (["list"], ["list", "--status", "running"], ["list", "--json"]):
+                assert runs_main([*command, *named]) == 0
+                said = capsys.readouterr().out
+                assert "running" in said and "queued" not in said
+            with open_readonly(store, schema=schema) as reader:
+                words = [lines(reader)[0].status for lines in (brief_lines, run_lines)]
+            assert words == ["running", "running"]
             go_on.set()
             assert _until(lambda: not queued(store, schema=schema), 20)
             assert (read(one), read(two)) == ("done", "done")

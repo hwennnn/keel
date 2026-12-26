@@ -38,7 +38,9 @@ class LoopCalls:
 
     ``approvals`` are the approvals the loop asked for outside a tool. ``rows`` holds the number
     of the last spend row of a turn or a tool: the database gives them out in order, so they say
-    which came first when two machines' clocks do not agree.
+    which came first when two machines' clocks do not agree. ``paid_before`` holds the number of
+    the newest one when an approval was asked or decided, by the approval or by the tool that
+    asked it. An approval of Keel 0.6.0 or earlier has none.
     """
 
     turns: dict[str, str] = field(default_factory=dict)
@@ -47,6 +49,7 @@ class LoopCalls:
     asked: defaultdict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     approvals: dict[str, str] = field(default_factory=dict)
     rows: dict[str, int] = field(default_factory=dict)
+    paid_before: dict[str, int] = field(default_factory=dict)
 
     def all(self) -> dict[str, str]:
         """Each call with its time. One that only a reply asks for has that of the last reply."""
@@ -89,6 +92,8 @@ def loop_calls(conn: Conn, run: str) -> LoopCalls:
                 tool(call, at)
             elif kept.get("approval"):
                 found.approvals[label] = at
+            if kept.get("approval") and isinstance(kept.get("last_charge"), int):
+                found.paid_before[call or label] = kept["last_charge"]
     for row in conn.execute(
         "SELECT id, step_key, status, at FROM spend WHERE run_id = ? ORDER BY id",
         (run,),
@@ -166,8 +171,11 @@ def calls_after(calls: LoopCalls, redone: set[str]) -> list[str]:
     def later(one: str) -> bool:
         if one in calls.asked and one not in calls.tools:
             return False
-        row = calls.rows.get(one)
-        return everything[one] >= since or (first is not None and row is not None and row > first)
+        row, before = calls.rows.get(one), calls.paid_before.get(one)
+        return everything[one] >= since or (
+            first is not None
+            and ((row is not None and row > first) or (before is not None and before >= first))
+        )
 
     after = {one for one in everything if later(one)}
     gone = after | redone

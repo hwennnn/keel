@@ -8,6 +8,7 @@ import json
 import shlex
 import threading
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,11 +20,13 @@ from tests.support import store_case
 
 import keel
 from keel import (
+    ApprovalRefused,
     BudgetExceeded,
     LeaseHeld,
     Policy,
     RetryRefused,
     RunSuspended,
+    SignalConflict,
     Step,
     StepMismatch,
     approve,
@@ -38,6 +41,7 @@ from keel import (
     wait_for_approval,
     wrap,
 )
+from keel._clock import override_clock
 from keel.llm.factory import live_complete
 from keel.llm.fake import FakeLLM, ScriptedTurn
 from keel.llm.types import Completion, CompletionRequest, Message, ToolCall
@@ -599,47 +603,170 @@ def test_a_retry_can_name_a_tool_whose_name_holds_half_a_surrogate_pair(
     assert marked["only"] == list(refused.value.only)
 
 
-@pytest.mark.parametrize("first", ["approval", "turn"])
-def test_a_retried_turn_with_the_name_of_an_approval(
-    tmp_path: Path, backend: str, first: str
-) -> None:
-    """A yes given before the turn stands. One given on the turn's reply is asked again."""
+class _Ship:
+    """A loop whose code is ``work``: each start calls it with ``ask``, a model turn by name."""
 
-    store, run_id = store_case(tmp_path, backend, f"named-{first}")
-    asked: list[str] = []
+    def __init__(self, store: str, run_id: str, work: Callable[[Callable[[str], str]], Any]):
+        self.store, self.run_id, self.work = store, run_id, work
+        self.sent: list[str] = []
+        self.requests: list[str] = []
 
-    class _Client:
-        model = GPT6_LUNA
+    def start(self) -> Any:
+        ship = self
 
-        async def complete(self, request: CompletionRequest) -> Completion:
-            asked.append("ship")
-            return Completion(f"a{len(asked)}", [], 10, 5)
+        class _Client:
+            model = GPT6_LUNA
 
-    def start() -> None:
-        with wrap(_Client(), store=store, run_id=run_id, spend_cap=1.0).as_run() as model:
-            request = CompletionRequest([Message("user", "hi")], step="ship", request_hash="hi")
-            if first == "turn":
-                asyncio.run(model.complete(request))
-            wait_for_approval("ship")
-            wait_for("address")
-            if first == "approval":
-                asyncio.run(model.complete(request))
+            async def complete(self, request: CompletionRequest) -> Completion:
+                ship.sent.append(str(request.step))
+                return Completion(f"reply {len(ship.sent)}", [], 10, 5)
 
-    def approve_it() -> None:
+        with wrap(_Client(), store=self.store, run_id=self.run_id, spend_cap=1.0).as_run() as model:
+
+            def ask(step: str) -> str:
+                said = CompletionRequest([Message("user", step)], step=step, request_hash=step)
+                return asyncio.run(model.complete(said)).content
+
+            return self.work(ask)
+
+    def approve(self) -> None:
+        """Start, find the approval asked with an id no request had before, and approve it."""
+
         with pytest.raises(RunSuspended):
-            start()
-        (pending,) = pending_approvals(store, run_id)
-        approve(store, run_id, "ship", by="ana", request=pending["request"])
+            self.start()
+        (pending,) = pending_approvals(self.store, self.run_id)
+        for old in self.requests:
+            with pytest.raises(ApprovalRefused):
+                approve(self.store, self.run_id, "ship", by="ana", request=old)
+        self.requests.append(pending["request"])
+        assert len(set(self.requests)) == len(self.requests)
+        approve(self.store, self.run_id, "ship", by="ana", request=pending["request"])
+        self.start()
+        assert run_status(self.store, self.run_id).status == "done"
 
-    signal(store, run_id, "address", {})
-    approve_it()
-    start()
-    assert run_status(store, run_id).status == "done" and len(asked) == 1
-    retry_from(store, run_id, "ship", by="sam")
-    if first == "turn":
-        approve_it()
-    start()
-    assert run_status(store, run_id).status == "done" and len(asked) == 2
+    @staticmethod
+    def asks(seconds: float) -> None:
+        """The loop's approval, asked by a process whose clock is ``seconds`` off."""
+
+        with override_clock(lambda: datetime.now(UTC) + timedelta(seconds=seconds)):
+            wait_for_approval("ship")
+
+    def retry(self, step: str = "ship", only: list[str] | None = None) -> None:
+        retry_from(self.store, self.run_id, step, by="sam", only=only)
+
+
+@pytest.mark.parametrize("only", [None, []], ids=["no-only", "only"])
+@pytest.mark.parametrize("seconds", [0, -5])
+def test_an_approval_given_on_a_reply_is_asked_again_with_the_next_reply(
+    tmp_path: Path, backend: str, only: list[str] | None, seconds: float
+) -> None:
+    """Whatever the clock of the process that asked said, and after each retry."""
+
+    def work(ask: Callable[[str], str]) -> None:
+        ask("ship")
+        _Ship.asks(seconds)
+
+    ship = _Ship(*store_case(tmp_path, backend, "after"), work)
+    ship.approve()
+    for _ in range(2):
+        ship.retry(only=only)
+        ship.approve()
+    assert len(ship.sent) == len(ship.requests) == 3
+
+
+@pytest.mark.parametrize("only", [None, []], ids=["no-only", "only"])
+@pytest.mark.parametrize("seconds", [0, -5])
+def test_an_approval_given_before_a_turn_of_its_name_stands(
+    tmp_path: Path, backend: str, only: list[str] | None, seconds: float
+) -> None:
+    def work(ask: Callable[[str], str]) -> str:
+        _Ship.asks(seconds)
+        return ask("ship")
+
+    ship = _Ship(*store_case(tmp_path, backend, "before"), work)
+    ship.approve()
+    for _ in range(2):
+        ship.retry(only=only)
+        ship.start()
+        assert run_status(ship.store, ship.run_id).status == "done"
+    assert len(ship.sent) == 3 and len(ship.requests) == 1
+
+
+@pytest.mark.parametrize("why", ["an earlier turn", "an older Keel"])
+def test_an_approval_that_may_rest_on_a_replaced_reply_is_asked_again(
+    tmp_path: Path, backend: str, why: str
+) -> None:
+    def work(ask: Callable[[str], str]) -> str:
+        ask("plan")
+        wait_for_approval("ship")
+        return ask("ship")
+
+    ship = _Ship(*store_case(tmp_path, backend, "unsure"), work)
+    ship.approve()
+    if why == "an earlier turn":
+        ship.retry("plan", ["ship"])
+    else:
+        key = f"{ship.run_id}:wait:ship:0"
+        with Store(ship.store) as db, db.transaction() as conn:
+            row = conn.execute("SELECT result FROM idempotency WHERE key = ?", (key,)).fetchone()
+            kept = json.loads(row["result"])
+            # What Keel 0.6.0 and earlier stored.
+            assert kept.pop("last_charge") >= 1
+            sql = "UPDATE idempotency SET result = ? WHERE key = ?"
+            conn.execute(sql, (json.dumps(kept), key))
+        ship.retry()
+    ship.approve()
+    assert len(ship.requests) == 2
+
+
+@pytest.mark.parametrize("seconds", [0, -5])
+def test_a_retry_names_an_approval_asked_after_the_reply_whatever_the_clock_said(
+    tmp_path: Path, backend: str, seconds: float
+) -> None:
+    def work(ask: Callable[[str], str]) -> None:
+        ask("plan")
+        _Ship.asks(seconds)
+
+    ship = _Ship(*store_case(tmp_path, backend, "other"), work)
+    ship.approve()
+    with pytest.raises(RetryRefused, match="1 approval came after") as refused:
+        ship.retry("plan")
+    assert refused.value.only == ("ship",)
+    ship.retry("plan", ["ship"])
+    ship.approve()
+
+
+_YES = {"decision": "approve", "by": "ana", "at": "2026-01-01T00:00:00+00:00", "note": None}
+
+
+@pytest.mark.parametrize("retried", [True, False], ids=["retried", "new-code"])
+@pytest.mark.parametrize("payload", [{"to": "ana"}, _YES, None], ids=["plain", "decision", "none"])
+def test_a_signal_is_never_an_approval(
+    tmp_path: Path, backend: str, payload: dict[str, Any] | None, retried: bool
+) -> None:
+    """The next reply, or new code, asks for an approval with the name of an earlier wait."""
+
+    approval = False
+
+    def work(ask: Callable[[str], str]) -> Any:
+        ask("ship")
+        return wait_for_approval("ship") if approval else wait_for("ship")
+
+    ship = _Ship(*store_case(tmp_path, backend, "crossed"), work)
+    if payload is None:
+        with pytest.raises(RunSuspended):
+            ship.start()
+    else:
+        signal(ship.store, ship.run_id, "ship", payload)
+        assert ship.start() == payload
+        if retried:
+            ship.retry()
+    approval = True
+    ship.approve()
+    with pytest.raises(SignalConflict, match="is an approval"):
+        signal(ship.store, ship.run_id, "ship", _YES)
+    ship.retry()
+    ship.approve()
 
 
 def test_a_retried_turn_keeps_the_signal_of_its_own_name(tmp_path: Path, backend: str) -> None:

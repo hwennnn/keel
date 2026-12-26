@@ -323,7 +323,9 @@ class CapLayer:
         given = self.store
         if given is None or not self.run_id or self.amount is None:
             return None
-        ledger = given if isinstance(given, SpendLedger) else None
+        # For ``store=":memory:"`` the ledger this layer opened: no path opens it a second time.
+        mine = self.ledger if str(given) == ":memory:" else None
+        ledger = given if isinstance(given, SpendLedger) else mine
         run = ToolRun(
             str(given if ledger is None else ledger.path),
             self.run_id,
