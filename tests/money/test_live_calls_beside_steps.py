@@ -22,13 +22,16 @@ from keel import (
     approve,
     durable_tool,
     note_tool_cost,
+    render_report,
     run,
+    run_report,
     run_status,
 )
 from keel.errors import BudgetExceeded
 from keel.llm.factory import live_complete
 from keel.llm.fake import FakeLLM
-from keel.llm.types import Completion
+from keel.llm.types import Completion, CompletionRequest, Message
+from keel.ops.cli import main as runs_main
 from keel.spend.ledger import SpendLedger
 
 pytestmark = pytest.mark.usefixtures("elsewhere")
@@ -508,3 +511,39 @@ def test_an_approval_that_waits_asks_the_model_again_at_each_start(
     assert start().status == "done"
     assert sent == [1]
     assert run_status(store, run_id).charged_usd == pytest.approx(0.3 * client.sent)
+
+
+def test_the_steps_and_the_other_calls_of_a_loop_add_up_to_its_total(
+    tmp_path: Path, backend: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store, run_id = store_case(tmp_path, backend, "beside-listed")
+    look = durable_tool(lambda: live_complete("look", client=_Live()), name="look")
+    with keel.wrap(_Live(), spend_cap=2.0, store=store, run_id=run_id).as_run() as model:
+        asked = CompletionRequest([Message("user", "hi")], step="turn-0", request_hash="hi")
+        asyncio.run(model.complete(asked))
+        live_complete("safe?", client=_Live())
+        look()
+    report = run_report(store, run_id)
+    tried = sum(one["charge_usd"] for step in report["steps"] for one in step["attempts"])
+    assert [step["name"] for step in report["steps"]] == ["turn-0", "tool:look:0"]
+    assert [call["charge_usd"] for call in report["other_calls"]] == [PAID, PAID]
+    others = sum(call["charge_usd"] for call in report["other_calls"])
+    assert tried + others == pytest.approx(report["spend"]["settled_usd"]) == pytest.approx(0.9)
+    assert render_report(report).count("fake, charged $0.30.") == 2
+    assert runs_main(["show", run_id, "--store", store]) == 0
+    assert capsys.readouterr().out.count("  fake $0.30 at ") == 2
+
+
+def test_the_run_page_lists_the_calls_beside_the_steps(tmp_path: Path) -> None:
+    pytest.importorskip("jinja2")
+    from tests.serve_support import _call, _served
+
+    store = str(tmp_path / "page.sqlite")
+    with keel.wrap(_Live(), spend_cap=2.0, store=store, run_id="r").as_run():
+        live_complete("safe?", client=_Live())
+    run(name="t", goal="g", steps=[Step("a")], model=_Live(), store=store, run_id="steps")
+    with _served(Path(store)) as (_service, base):
+        title = "Calls beside the steps"
+        assert title in str(_call(base + "/ui/runs/r")[1])
+        assert title not in str(_call(base + "/ui/runs/steps")[1])
+    assert run_report(store, "steps")["other_calls"] == []

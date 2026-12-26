@@ -101,6 +101,8 @@ def render_panels(
     for node in nodes:
         if node["depth"] == 0:
             panel = _run_panel(trace, report, labels.get(None))
+            beside = spend if report["other_calls"] else ()
+            panel["spend"] = [_spend_row(row) for row in beside if not row.get("step_key")]
         elif node["kind"] == "try":
             panel = _try_panel(node, steps.get(str(node["key"]), {}))
         else:

@@ -190,6 +190,7 @@ class RunReport(TypedDict):
     task: str
     spend: ReportSpend
     steps: list[ReportStep]
+    other_calls: list[ReportCall]
     events: list[ReportEvent]
     labels: list[Stored]
     cancel: Stored | None
@@ -215,6 +216,9 @@ tenant (`pause_run`), `""` when neither is.
 `stopped_by_provider_cap` is True when
 that cap was a provider cap, which `tick` cannot continue. `stopped_by_limit` is True
 for a `failed` run that stopped at a loop limit, as `RunStatus.stopped_by_limit` says.
+`other_calls` are the settled model calls of a wrapped loop that no step made, such as a
+`live_complete` in the `with` block or in a `durable_tool`: with the tries of the steps
+they add up to the settled spend. It is empty for a `run()`, where a step's try pays.
 
 ## Next
 

@@ -23,7 +23,7 @@ The record needs no extra code: a loop wrapped as in [Add Keel to your agent](/d
 
 The first line is the run's status and its spend against the cap. Then each step in order: the contact was read, the model drafted, and `send` was denied. The last line is why.
 
-A `live_complete` call in a wrapped loop or its `durable_tool` is in the run's spend, but no step shows it. So the steps can add up to less than the total.
+A `live_complete` call in a wrapped loop or its `durable_tool` is no step. The report, `keel runs show` and the run page list such calls beside the steps, so steps and calls add up to the total.
 
 From a shell, `keel runs show` prints the same run:
 

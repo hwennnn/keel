@@ -161,6 +161,15 @@ class ReportStep(TypedDict, total=False):
     attempts: list[Stored]
 
 
+class ReportCall(TypedDict):
+    """A model call of a wrapped loop that no step made: when it was charged, the model it
+    called and what it cost."""
+
+    at: str
+    model: str
+    charge_usd: float
+
+
 class ReportEvent(TypedDict):
     """One event the run recorded; ``value`` is the event's stored JSON."""
 
@@ -205,6 +214,9 @@ class RunReport(TypedDict):
     ``stopped_by_provider_cap`` is True when
     that cap was a provider cap, which ``tick`` cannot continue. ``stopped_by_limit`` is True
     for a ``failed`` run that stopped at a loop limit, as ``RunStatus.stopped_by_limit`` says.
+    ``other_calls`` are the settled model calls of a wrapped loop that no step made, such as a
+    ``live_complete`` in the ``with`` block or in a ``durable_tool``: with the tries of the steps
+    they add up to the settled spend. It is empty for a ``run()``, where a step's try pays.
     """
 
     run_id: str
@@ -213,6 +225,7 @@ class RunReport(TypedDict):
     task: str
     spend: ReportSpend
     steps: list[ReportStep]
+    other_calls: list[ReportCall]
     events: list[ReportEvent]
     labels: list[Stored]
     cancel: Stored | None
@@ -435,6 +448,7 @@ def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
             "child_runs": totals.child_runs,
         },
         "steps": ordered,
+        "other_calls": [] if order else _other_calls(paid),
         "events": timeline,
         "labels": list(latest.values()),
         "cancel": cancel,
@@ -451,10 +465,10 @@ def _report(run: str, read: _Read, status: OperatorState) -> RunReport:
 class RunView(TypedDict):
     """One run as ``keel runs show --json`` and ``GET /runs/<id>`` give it: ``run_view``.
 
-    ``steps``, ``failed``, ``input``, the spend and ``last_refusal`` are the report's
-    (``run_report``). ``settled`` counts settled spend rows and ``charged_usd`` is what the run
-    counts against its cap (``RunStatus``). ``waiting_on`` is what a ``waiting`` run waits on,
-    as the person who decides it sees it, and ``wait`` the open wait as stored, with the row
+    ``steps``, ``other_calls``, ``failed``, ``input``, the spend and ``last_refusal`` are the
+    report's (``run_report``). ``settled`` counts settled spend rows and ``charged_usd`` is what
+    the run counts against its cap (``RunStatus``). ``waiting_on`` is what a ``waiting`` run waits
+    on, as the person who decides it sees it, and ``wait`` the open wait as stored, with the row
     key ``keel runs signal --step`` takes. ``reopened`` is each start that reopened a ``done``
     run, and the step it ran anew. ``task`` is the task name the run started under and
     ``tenant`` the tenant it runs for, each ``""`` when it has none.
@@ -483,6 +497,7 @@ class RunView(TypedDict):
     last_refusal: dict[str, str] | None
     reopened: list[dict[str, str]]
     steps: list[ReportStep]
+    other_calls: list[ReportCall]
 
 
 def run_view(
@@ -562,6 +577,7 @@ def run_view(
             if event["field"] == RUN_REOPENED and isinstance(event["value"], dict)
         ],
         "steps": report["steps"],
+        "other_calls": report["other_calls"],
     }
     # Masked at once, as ``run_report`` is. What waits for a decision is the approver's view,
     # which ``mask_secrets`` leaves as it is.
@@ -597,7 +613,16 @@ def _queued_view(run: str, task: str, tenant: str, given: Stored, held: bool) ->
         "last_refusal": None,
         "reopened": [],
         "steps": [],
+        "other_calls": [],
     }
+
+
+def _other_calls(paid: Iterable[Row]) -> list[ReportCall]:
+    return [
+        {"at": str(row["at"]), "model": str(row["model"]), "charge_usd": float(row["cost_usd"])}
+        for row in paid
+        if not row["step_key"]
+    ]
 
 
 def _total_lines(spend: ReportSpend) -> list[str]:
@@ -736,6 +761,12 @@ def render_report(report: RunReport) -> str:
         lines.append("No step has run.")
     for index, step in enumerate(report["steps"], 1):
         lines.extend(_step_lines(index, step))
+    if report["other_calls"]:
+        lines += ["", "## Model calls beside the steps", ""]
+        for call in report["other_calls"]:
+            lines.append(
+                f"- {_when(call['at'])}: {call['model']}, charged {usd(call['charge_usd'])}."
+            )
     if report.get("labels"):
         lines += ["", "## Labels", ""]
         for item in report["labels"]:

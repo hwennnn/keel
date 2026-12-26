@@ -89,7 +89,7 @@
   {% for row in rows %}
     <tr><td>{{ p.badge(row.status) }}</td><td>{{ row.call }}<div class='small'>{{ row.notes }}</div></td><td class='num'>{{ row.cost|usd }}</td><td class='num small'>{{ row.at|stamp }}</td></tr>
   {% endfor %}
-  </tbody></table><p class='small'>Each row is charged to one try, once.</p>
+  </tbody></table>
 {% endmacro %}
 
 {% for panel in panels %}
@@ -99,7 +99,8 @@
   <dl class='facts'>{% for name, value in panel.facts if value %}<div><dt>{{ name }}</dt><dd>{{ value }}</dd></div>{% endfor %}</dl>
   {% if panel.type == "run" %}
     {% set given %}{% if panel.given %}{{ pre(panel.given) }}{% endif %}{% endset %}
-    {{ tabs([("in", "Input", given)]) }}
+    {% set beside %}{% if panel.spend %}<p class='small'>Model calls that no step made, such as <code>live_complete</code> in the loop:</p>{{ spend_table(panel.spend) }}{% endif %}{% endset %}
+    {{ tabs([("in", "Input", given), ("spend", "Calls beside the steps", beside)]) }}
     {{ label_form("", panel.label) }}
   {% elif panel.type == "try" %}
     {{ said(panel.error) }}
@@ -111,7 +112,7 @@
     {% set out %}{{ output(panel.output) }}{% endset %}
     {% set given %}{{ input(panel.input) }}{% endset %}
     {% set tries %}{% if panel.tries %}{{ tries_table(panel.tries) }}{% endif %}{% endset %}
-    {% set spend %}{% if panel.spend %}{{ spend_table(panel.spend) }}{% endif %}{% endset %}
+    {% set spend %}{% if panel.spend %}{{ spend_table(panel.spend) }}<p class='small'>Each row is charged to one try, once.</p>{% endif %}{% endset %}
     {{ tabs([("out", "Output", out), ("in", "Input", given), ("tries", panel.tries_title, tries), ("spend", "Spend", spend), ("raw", "Raw", pre(panel.raw))]) }}
     {% if panel.labels %}{{ label_form(panel.key, panel.label) }}{% endif %}
   {% endif %}
