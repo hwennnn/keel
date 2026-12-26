@@ -217,7 +217,7 @@ class KeelModel(BaseChatModel):
                 _request_hash(messages, self.tool_specs, stop, asked) if asked else digest
             ),
             # What 0.4 and earlier stored for this request.
-            earlier_hashes=(digest,) if asked else (),
+            partial_hash=digest if asked else None,
         )
         return as_sent(request, settings)
 

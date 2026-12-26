@@ -100,7 +100,7 @@ def check_no_stream(wrapper: str, kwargs: Mapping[str, SdkValue]) -> None:
 # Keel hashes. They count as sent, as ``extra_body`` does, and are no part of the hash.
 ADDED = "keel_added"
 # The names of the arguments an adapter hands ``create`` that Keel 0.4 left out of the hash.
-# ``request_fields`` lists the digest without them as an earlier one.
+# ``request_fields`` gives the digest without them as the partial one.
 LEFT_OUT = "keel_left_out"
 _LAID_OVER = frozenset({"extra_body", ADDED, LEFT_OUT})
 
@@ -441,16 +441,16 @@ def request_fields(
     *,
     ignored: frozenset[str],
 ) -> dict[str, Any]:
-    """``request_hash``, ``earlier_hashes`` and ``input_estimate`` of one ``create`` call.
+    """The hashes and ``input_estimate`` of one ``create`` call.
 
     ``sent`` is ``sent_request(kwargs)``. A transcript grows with every turn, so it is read
-    once here for all three. ``kwargs`` is the call's own copy (``own_containers``): another
+    once here for all of them. ``kwargs`` is the call's own copy (``own_containers``): another
     thread that changed its lists meanwhile would mix up what is read.
 
     The earlier hash is what Keel 0.1 stored: the same digest with each SDK object's None
     fields kept. It is listed only when it differs, which is when the transcript holds an SDK
-    object, so a run stored by 0.1 replays under the SDK version it was stored with. A call
-    with ``LEFT_OUT`` arguments lists the digest without them instead: Keel 0.1 had no adapters.
+    object, so a run stored by 0.1 replays under the SDK version it was stored with.
+    ``partial_hash`` is the digest without the ``LEFT_OUT`` arguments.
     """
 
     given = _hashed(kwargs, model, ignored)
@@ -462,11 +462,13 @@ def request_fields(
     else:
         now = _hash(read)
         was = _hash(given, lambda each: reading.dumps[id(each)]) if reading.dumps else now
-    if left_out := kwargs.get(LEFT_OUT):
-        was = hash_call(kwargs, model, ignored=ignored | set(left_out))
+    left_out = kwargs.get(LEFT_OUT)
     return {
         "request_hash": now,
         "earlier_hashes": () if was == now else (was,),
+        "partial_hash": (
+            hash_call(kwargs, model, ignored=ignored | set(left_out)) if left_out else None
+        ),
         "input_estimate": _payload_tokens(kwargs, sent, ignored, given, read),
     }
 

@@ -3644,6 +3644,7 @@ def test_reading_a_request_once_gives_the_hashes_and_the_estimate_of_reading_it_
         assert request_fields(kwargs, sent_request(kwargs), "m", ignored=ignored) == {
             "request_hash": now,
             "earlier_hashes": () if was == now else (was,),
+            "partial_hash": None,
             "input_estimate": payload_tokens(kwargs, ignored=ignored),
         }
     assert len(seen) == 4

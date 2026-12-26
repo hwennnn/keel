@@ -1060,9 +1060,10 @@ _ACTION_WORDS = {
 _OPENAI_TURN = re.compile(r"(?:chat:\d+(?:~[0-9a-f]+)?|responses:[^:]+)\Z")
 
 
-# What a wrapped turn's checkpoint holds for Keel's own use: the hash a replay is matched by,
-# and the token of the hold that paid for the call. Neither is part of what the model said.
-_TURN_INTERNALS = frozenset({"request_hash", "owner_token", "started_at"})
+# What a wrapped turn's checkpoint holds for Keel's own use: the hash a replay is matched by and
+# its version, and the token of the hold that paid for the call. None is part of what the model
+# said.
+_TURN_INTERNALS = frozenset({"request_hash", "hash_version", "owner_token", "started_at"})
 
 
 def _turn_result(body: object) -> object:

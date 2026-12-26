@@ -10,13 +10,13 @@ from __future__ import annotations
 import copy
 import json
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from keel.api import JSON
 from keel.errors import StepMismatch, WrapError
-from keel.llm.types import Completion, CompletionRequest, Next, ToolCall, same_request
+from keel.llm.types import Completion, CompletionRequest, Next, ToolCall, WholeHash, same_request
 from keel.policy import Policy
 from keel.runtime.credentials import (
     REDACTED,
@@ -339,9 +339,30 @@ def read_checkpoint(store: Store, key: str) -> tuple[Completion, str | None] | N
     problem = payload.get("usage_problem")
     if isinstance(problem, str) and problem:
         completion.usage_problem = problem
+    return completion, _stored_hash(payload)
+
+
+# The ``hash_version`` a turn is stored with beside its hash. 0.4 and earlier stored none, and
+# their hash can leave out what a request asks for (``CompletionRequest.partial_hash``).
+_HASH_VERSION = 2
+
+
+def _stored_hash(payload: Mapping[str, object]) -> str | None:
     stored = payload.get("request_hash")
-    request_hash = stored if isinstance(stored, str) and stored else None
-    return completion, request_hash
+    if not isinstance(stored, str) or not stored:
+        return None
+    return WholeHash(stored) if payload.get("hash_version") else stored
+
+
+def stored_hashes(store: Store, keys: Sequence[str]) -> dict[str, str | None]:
+    """The request hash of each of ``keys`` that has a stored turn, in one read."""
+
+    marks = ", ".join("?" * len(keys))
+    rows = store.fetchall(
+        f"SELECT key, status, result FROM idempotency WHERE key IN ({marks})", tuple(keys)
+    )
+    found = ((row["key"], completed_result(row)) for row in rows)
+    return {key: _stored_hash(payload) for key, payload in found if payload is not None}
 
 
 # A wrapped model turn's failed tries: ``{turn key}:tries``, beside the turn's checkpoint.
@@ -558,6 +579,7 @@ def _save_checkpoint(
         payload_dict["usage_problem"] = problem.strip()
     if isinstance(request_hash, str) and request_hash:
         payload_dict["request_hash"] = request_hash
+        payload_dict["hash_version"] = _HASH_VERSION
     if started_at:
         payload_dict["started_at"] = started_at
     raw = getattr(completion, "raw", None)

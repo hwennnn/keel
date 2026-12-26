@@ -202,18 +202,31 @@ class CompletionRequest:
     # The setting that makes the call cost more than the price table's standard rates, such as
     # ``service_tier='fast'``. It is refused unless the caller gave a price of their own.
     premium: str = ""
+    # The digest Keel 0.4 and earlier gave this request, when they left something out of it
+    # (``output_type``). Another request can have it too, so it matches only a checkpoint one
+    # of them stored, which has no ``WholeHash``.
+    partial_hash: str | None = None
+
+
+class WholeHash(str):
+    """A stored digest that leaves out nothing Keel compares: what 0.5.0 and later store."""
 
 
 def same_request(stored_hash: str | None, request: CompletionRequest) -> bool:
     """Whether a checkpoint stored under ``stored_hash`` is ``request``'s.
 
     True for the request's own digest, and for one an earlier Keel version stored for the
-    same request (``earlier_hashes``).
+    same request (``earlier_hashes``, ``partial_hash``).
     """
 
     if stored_hash == getattr(request, "request_hash", None):
         return True
-    return stored_hash is not None and stored_hash in getattr(request, "earlier_hashes", ())
+    if stored_hash is None:
+        return False
+    if stored_hash in getattr(request, "earlier_hashes", ()):
+        return True
+    partial = getattr(request, "partial_hash", None)
+    return stored_hash == partial and not isinstance(stored_hash, WholeHash)
 
 
 def call_model(request: CompletionRequest, fallback: str) -> str:

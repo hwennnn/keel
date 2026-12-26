@@ -1564,29 +1564,76 @@ def test_a_start_with_another_output_type_does_not_get_the_stored_reply(ask: _As
         ask("r", ["age"])
 
 
+@pytest.mark.parametrize("sdk", SDKS)
+def test_a_typed_question_that_failed_is_asked_again_and_never_gets_the_plain_reply(
+    ask: _Ask,
+) -> None:
+    """The run stored ``text`` alone, as when ``age`` or ``city`` failed or was cut off."""
+
+    once = ask("first", ["text"])["charged_usd"]
+    ask("later", ["none", "text"])
+    for name, kinds, paid in (
+        ("first", ("age", "text"), 2),
+        ("later", ("none", "city", "text"), 3),
+    ):
+        found = ask(name, kinds)
+        assert found["sent"] == 1
+        wanted = {"age": {"age": 7}, "city": {"city": "Oslo"}}
+        assert [found["replies"][kinds.index(kind)] for kind in wanted if kind in kinds] == [
+            wanted[kind] for kind in wanted if kind in kinds
+        ]
+        assert found["replies"][-1].startswith("text ")
+        assert found["charged_usd"] == pytest.approx(paid * once)
+        assert ask(name, kinds) == {**found, "sent": 0}
+        assert ask(name, kinds[::-1])["sent"] == 0
+
+
 @pytest.mark.parametrize("sdk", ["langgraph"])
-def test_known_limit_an_output_type_added_on_a_restart_gets_the_plain_reply(ask: _Ask) -> None:
-    """0.2.0 to 0.4.2 stored a turn with an output type under the hash of the plain question, so
-    the store cannot say which it holds. Keel replays it: refusing or asking again would stop or
-    bill a run that was upgraded half way. The integrations guide says so."""
+def test_known_limit_a_plain_turn_an_older_version_stored_answers_a_typed_question(
+    ask: _Ask,
+) -> None:
+    """0.4.2 and earlier stored a turn with an output type under the hash of the plain question,
+    so the store cannot say which it holds. The integrations guide says so."""
 
     from pydantic import ValidationError
 
     asked = ask("r", ["text"])
+    _as_older_versions_stored(ask, "r", asked)
     with pytest.raises(ValidationError, match="text 1"):
         ask("r", ["age"])
     assert run_status(*ask.run("r")).charged_usd == asked["charged_usd"]
 
 
+@pytest.mark.parametrize("kinds", [("city", "age"), ("text", "other")], ids="-".join)
+@pytest.mark.parametrize("sdk", SDKS)
+def test_a_turn_stored_before_the_first_at_its_place_is_not_paid_for_again(
+    ask: _Ask, kinds: tuple[str, str]
+) -> None:
+    """Two questions asked at once: the process died with the second stored and not the first."""
+
+    whole = ask("r", kinds)
+    store, run_id = ask.run("r")
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        key = f"{run_id}:{agent_sdks.STEP[ask.sdk]}"
+        conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
+        conn.execute("DELETE FROM spend WHERE step_key = ?", (key,))
+    found = ask("r", kinds[::-1])
+    assert (found["sent"], found["charged_usd"]) == (1, whole["charged_usd"])
+    # The first question is back in its own place, where its cut-off call is held.
+    assert found["hash"] == whole["hash"]
+    assert ask("r", kinds)["sent"] == 0
+
+
 def _as_older_versions_stored(ask: _Ask, name: str, found: dict[str, Any]) -> None:
-    """The run's first turn under the hash 0.2.0 to 0.4.2 gave it, whatever was asked."""
+    """The run's first turn as 0.2.0 to 0.4.2 stored it: one hash, whatever was asked, and no
+    mark that the hash is whole."""
 
     store, run_id = ask.run(name)
     key = f"{run_id}:{agent_sdks.STEP[ask.sdk]}"
     with Store(store, policy=None) as db, db.transaction() as conn:
         conn.execute(
-            "UPDATE idempotency SET result = replace(result, ?, ?) WHERE key = ?",
-            (found["hash"], _PLAIN_HASH[ask.sdk], key),
+            "UPDATE idempotency SET result = replace(replace(result, ?, ?), ?, '') WHERE key = ?",
+            (found["hash"], _PLAIN_HASH[ask.sdk], ', "hash_version": 2', key),
         )
 
 

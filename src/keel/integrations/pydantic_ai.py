@@ -184,7 +184,7 @@ class KeelModel(WrapperModel):
             step=f"turn-{turn}",
             request_hash=_digest(transcript, tools, asked) if asked else digest,
             # What 0.4 and earlier stored for this request.
-            earlier_hashes=(digest,) if asked else (),
+            partial_hash=digest if asked else None,
         )
         request = as_sent(request, _as_named_by_the_api(settings, self.wrapped.system))
         token = _live.set((messages, model_settings, model_request_parameters))

@@ -293,7 +293,8 @@ Four more rules hold under every SDK:
 - **A stored reply answers one request.** Keel compares the messages, the tools, the output type and `tool_choice`, and under the OpenAI Agents SDK the `prompt`. Ask the same question for another output type in one run, and the model is called again. If the first request of a restart at a turn differs from the stored one, it raises `StepMismatch`.
   - Other settings, such as `temperature`, are not compared: change one, and the stored reply is still used.
   - Pydantic AI compares tools by name only.
-  - If you add an output type or a `tool_choice` between two starts, a turn that was stored without one still gives its old reply. Keel 0.4.2 and earlier stored both the same way, and Keel does not pay for a stored turn twice. Use a new run id when you change the output type.
+  - If you add an output type or a `tool_choice` between two starts, the question is asked, and charged, as a new one. Change or drop one, and the start raises `StepMismatch`.
+  - A turn stored by Keel 0.4.2 or earlier does not say which output type it was asked with, so its reply goes to the first such question of a start.
   - Finish open runs before you upgrade the SDK. If its new version writes the output schema in another way, a turn stored with one raises `StepMismatch`.
 - **Tool-call ids must be unique in a run.** Two calls with one id are one step: the second returns the first's result, or raises `StepMismatch` when its arguments differ.
 - **A restart waits out a dead process.** A step a killed process was running raises `LeaseHeld` for 30 seconds (`lease_seconds`), the time a process's claim on a step lasts. Until then `keel runs show` reads `running`: the store cannot tell a dead holder from a slow one before the claim runs out.

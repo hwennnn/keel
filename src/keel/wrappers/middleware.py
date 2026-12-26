@@ -123,6 +123,7 @@ from keel.wrappers.store_layers import (
     note_failed_try,
     read_checkpoint,
     replayed,
+    stored_hashes,
     superseded,
     trace,
     turn_hold,
@@ -1182,7 +1183,7 @@ class WrappedModel:
         # the steps a turn has finished under.
         self._claimed: dict[str, str] = {}
         self._turned: set[str] = set()
-        # (step, a stored hash) -> the hash of the one request that turn answers here (``_owns``).
+        # (step, a hash) -> the hash of the one request a turn 0.4 stored under it answers here.
         self._owners: dict[tuple[str, str], str] = {}
         self._places = threading.Lock()
         for layer in layers:
@@ -1280,44 +1281,52 @@ class WrappedModel:
             or _OWN_TURN in str(request.step)
         ):
             return request
+        partial = request.partial_hash
+
+        def beside(was: str) -> str:
+            """The step of a turn stored under ``was`` beside the first at this position."""
+
+            return f"{step}{_OWN_TURN}{was[:12]}"
+
+        own, *older = map(beside, (digest, *request.earlier_hashes, *filter(None, [partial])))
+        names = {f"{self.run_id}:{name}": name for name in (step, own, *older)}
+        stored = {names[key]: found for key, found in stored_hashes(db, list(names)).items()}
+
+        def owns() -> bool:
+            """Whether the turn stored under ``partial`` is this request's. Requests that differ
+            in what Keel 0.4 left out share that digest, so its turn answers one of them: the
+            first to ask for it here, and none that has a turn of its own."""
+
+            if own in stored:
+                return False
+            with self._places:
+                return self._owners.setdefault((step, str(partial)), digest) == digest
+
+        with self._places:
+            self._owners.setdefault((step, digest), digest)
+        # This request's own turn, stored beside the first at this position.
+        turn = own if own in stored else None
+        for name in older if turn is None else ():
+            if same_request(stored.get(name), request) and (stored[name] != partial or owns()):
+                turn = name
+                break
+        if turn is not None and step not in stored:
+            # Paid for by an earlier start, which ended before the first turn here was stored.
+            # The position is still that turn's to take.
+            return replace(request, step=turn)
         with self._places:
             first = self._claimed.setdefault(step, digest)
-            self._owners.setdefault((step, digest), digest)
-        stored = read_checkpoint(db, f"{self.run_id}:{step}")
-        own = replace(request, step=f"{step}{_OWN_TURN}{digest[:12]}")
-        if stored is not None and same_request(stored[1], request):
-            if stored[1] == digest or self._owns(db, step, stored[1], own):
-                return request
-        for was in request.earlier_hashes if stored is not None else ():
-            # A turn of its own that an earlier Keel stored under the digest it gave this request.
-            older = f"{step}{_OWN_TURN}{was[:12]}"
-            if read_checkpoint(db, f"{self.run_id}:{older}") is None:
-                continue
-            if self._owns(db, step, was, own):
-                own = replace(request, step=older)
-                break
-        if first != digest:
-            return own
-        if stored is None or read_checkpoint(db, f"{self.run_id}:{own.step}") is None:
-            # The first request at this position: a new turn, or one held to what is stored.
+        was = stored.get(step)
+        if same_request(was, request) and (was != partial or owns()):
             return request
-        return own
-
-    def _owns(self, db: Store, step: str, was: str | None, own: CompletionRequest) -> bool:
-        """Whether the turn stored under ``was``, an earlier digest of this request, is its own.
-
-        Keel 0.4 gave one digest to requests that differ only in what it left out, such as an
-        output schema, and a request without such a setting still has that digest. So the turn
-        answers one request: the first to ask for it here, and none that has a turn of its own.
-        """
-
-        digest = own.request_hash
-        if was is None or digest is None:
-            return False
-        if read_checkpoint(db, f"{self.run_id}:{own.step}") is not None:
-            return False
-        with self._places:
-            return self._owners.setdefault((step, was), digest) == digest
+        if turn is not None:
+            return replace(request, step=turn)
+        # Another request than the first here is a turn of its own. So is one that asks what is
+        # stored here for another kind of answer, such as an output type. Any other first request
+        # is a new turn, or one held to what is stored.
+        if first != digest or (was is not None and was == partial):
+            return replace(request, step=own)
+        return request
 
     async def complete(self, request: CompletionRequest) -> Completion:
         if self._closed:
