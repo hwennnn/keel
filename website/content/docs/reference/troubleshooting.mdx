@@ -225,7 +225,7 @@ See [Permissions](/docs/add-keel/permissions).
 
 **Cause.** A tool call reached its approval with arguments other than the ones the approver saw. The call was not run. A changed default, or a changed earlier output that the tool reads, does not raise this: the approval is asked again instead.
 
-**Fix.** Keep the call's arguments the same from one start to the next, by reading them from a stored step, or start a new run. A start with the arguments the approver saw goes on. If Keel 0.4.2 or earlier refused a call whose approval is asked inside the tool's function, it stored the refusal as the tool's result: that run cannot go on, so start a new one. Catch the error as `StepMismatch`: the subclass is not exported from `keel`.
+**Fix.** Keep the call's arguments the same from one start to the next, by reading them from a stored step, or start a new run. A start with the arguments the approver saw goes on. If Keel 0.4.2 or earlier refused a call whose approval is asked inside the tool's function, it stored the refusal as the tool's result: that run cannot go on, so start a new one. The error is an `ApprovedForOtherArguments`, a kind of `StepMismatch`. Both are exported from `keel`.
 
 ### A run you retried waits on an approval it had
 
@@ -237,7 +237,7 @@ See [Permissions](/docs/add-keel/permissions).
 
 ### `StepMismatch: run <run> step <step> was saved for a different request.`
 
-**Cause.** A start sent the model something other than what the run stored at that place. Either the run id was used again for other work (another input, prompt, model or tool list), or the loop's code changed between starts. Nothing was replayed and the model was not called. A run that had finished stays `done`, and its report lists the refused start.
+**Cause.** A start sent the model something other than what the run stored at that place. Either the run id was used again for other work (another input, prompt, model or tool list), or the loop's code changed between starts. A `durable_tool` call raises it too, when the run stored that call with other arguments. Nothing was replayed and the model was not called. A run that had finished stays `done`, and its report lists the refused start.
 
 **Fix.** Give new work a new run id. To continue the run, start it with the input and prompt it was first started with.
 
@@ -245,13 +245,13 @@ See [Permissions](/docs/add-keel/permissions).
 
 A warning in Keel's log, under Pydantic AI, LangGraph and the OpenAI Agents SDK. The SDK can then raise an error of its own because the reply does not parse: `OutputRetriesExceeded` in Pydantic AI, `ModelBehaviorError` in the Agents SDK, a validation error in LangGraph.
 
-**Cause.** One run asked the same question for two output types, or the output type changed between two starts. Keel does not compare the output type, so the request got the reply stored for the first one. Nothing was asked or charged again.
+**Cause.** One run asked the same question for two output types, or the output type changed between two starts. Keel does not compare the output type, so the request got the reply stored for the first one. Nothing was asked or charged again. A turn that Keel 0.5.0 or earlier stored gives no warning.
 
 **Fix.** It depends on what the run has done:
 
 - **Only the description of the output type changed.** The stored reply still parses, and there is nothing to do.
 - **No tool has written anything yet.** Give each output type a run id of its own.
-- **A tool already sent or wrote something.** Do not start the work under a new run id: that is a new run, and its tools run again. Keep the run id and go back to the output type the run began with. To get the answer in another type too, ask for it under a new run id, with an agent that has no such tools.
+- **A tool already sent or wrote something.** Do not start the work under a new run id, because its tools would run again. See [a run that has already acted](/docs/guides/integrations#another-output-type-for-a-run-that-has-already-acted).
 
 ### `RetryRefused: run <run>: every step after approval <step> is finished and this retry keeps it`
 
@@ -366,6 +366,12 @@ A warning in Keel's log, under Pydantic AI, LangGraph and the OpenAI Agents SDK.
 **Cause.** The server refused the connection, did not answer, or rejected the user or database.
 
 **Fix.** Check the host, the port and that the server is up. A code after `OperationalError` is the SQLSTATE.
+
+### `RuntimeError: the connection you gave Keel is in a transaction of yours`
+
+**Cause.** You passed `connection=`, and a Keel call that writes, `live_complete` included, came inside a transaction you had open. Keel wrote nothing. A tool that returns with its transaction open fails its step the same way.
+
+**Fix.** Commit or roll back before the call and before your tool returns, or give Keel a connection of its own. See [the rules](/docs/reference/lower-level#policy-store-and-roles).
 
 ### `StoreUnavailable: store <path> stayed locked for <n> seconds (database is locked)`
 

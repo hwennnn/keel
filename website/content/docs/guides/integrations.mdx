@@ -286,18 +286,22 @@ The email is sent once because `reconcile` asks the mail system whether this cal
 | A real provider in the tests | The adapters are tested offline with fake models. A live model, several agents sharing one guarded model, and the SDKs' own session resume are not covered, so not promised. |
 | Streaming | `agent.run_stream` and `Runner.run_streamed` raise `StreamRefused` before the model is called: a `KeelError` and a `NotImplementedError`, the error a wrapped client raises for `stream=True`. The run then reads `failed`. |
 | An `async def` task function | A function in a [task table](/docs/guides/production#a-task-table) is called, not awaited. Make it a plain `def` and run the agent inside it, such as `asyncio.run(run_agent(agent, prompt))`. |
+| The same question for two output types in one run | Keel compares the messages and the tools of a turn, not its output type, `tool_choice` or other settings such as `temperature`. If a run asks one question for `City` and then for `Age`, the model is called once and the second gets the first one's reply, on every restart too. That reply fails to parse, or passes when it happens to fit. Keel's log [warns once for each start](/docs/reference/troubleshooting#the-stored-reply-goes-to-a-request-with-another-output-type-or-tool_choice-than-it-was-stored-for). Keel does not ask again, because a new reply could call a tool that already ran, and an email would go out twice. **Give each output type a run id of its own;** each then has its own `spend_cap`. A new run id starts from the beginning, so its tools run again: see [a run that has already acted](#another-output-type-for-a-run-that-has-already-acted). LangChain's `ToolStrategy` is not affected: it makes a tool named after the type. |
+| Another output type when a run starts again | The stored reply to the old type comes back; with `ToolStrategy` the start raises `StepMismatch`. Another prompt under the old run id raises `StepMismatch` too. Start a new run id, unless the run [has already acted](#another-output-type-for-a-run-that-has-already-acted). |
 | `when` rules and check steps | Step lists only. See [Or let Keel run the steps](/docs/add-keel/steps). |
 
-Four more rules hold under every SDK:
+Three more rules hold under every SDK:
 
-- **Give each output type a run id of its own.** Keel compares the messages and the tools of a request with the stored ones. It does not compare the output type or `tool_choice`. Ask the same question for another output type in one run, and it gets the stored reply, which can fail to parse, on every start.
-  - A new run id is a new run: its tools run again. If a run already sent or wrote something, keep its run id and go back to the output type it began with. To get its answer in another type too, ask for that under a new run id, with an agent that has no such tools.
-  - Keel's log then warns once for each start and names the run and the step. A turn stored by Keel 0.4.2 or earlier gives no warning.
-  - This is on purpose. A new reply could call a tool that already ran, under a new tool-call id, and an email would go out twice.
-  - Other settings, such as `temperature`, are not compared either.
 - **Tool-call ids must be unique in a run.** Two calls with one id are one step: the second returns the first's result, or raises `StepMismatch` when its arguments differ.
 - **A restart waits out a dead process.** A step a killed process was running raises `LeaseHeld` for 30 seconds (`lease_seconds`), the time a process's claim on a step lasts. Until then `keel runs show` reads `running`: the store cannot tell a dead holder from a slow one before the claim runs out.
-- **A tool call that raised is stored, and raised again on every restart.** The function is not called a second time, so a restart cannot repeat a write. For a call that is safe to make again, pass `retry=True` to `guarded_tool`: the next start then calls the function again.
+- **A tool call that raised is stored, and raised again on every restart.** The function is not called a second time, so a restart cannot repeat a write. For a call that is safe to make again, pass `retry=True` to `guarded_tool`: the next start then calls the function again. A tool that Keel stopped is not stored this way: after a spend cap refused a call inside it, or while such a call is held by another process, the next start calls the function again from its first line.
+
+### Another output type for a run that has already acted
+
+A new run id does everything again. If the old run sent an email, the same agent under a new run id sends it a second time. `reconcile` does not prevent that when it looks for the key of the call, because the key names the run. Instead:
+
+1. Keep the old run id, with its prompt, tools and output type. Its answer and its tool calls come from the store, and nothing is sent.
+2. Ask the question for the new type in a `guarded_model` block of its own, with a second run id such as `email-ana-age`. Give that agent no tool that writes. If the question needs the first answer, put it in the prompt.
 
 ## Test offline with a fake model
 

@@ -178,7 +178,7 @@ A run that a spend cap stopped fails its workflow with `BudgetExceeded`, and the
 2. Deploy the workers.
 3. Call `start_task` again with the same task and run id.
 
-The finished steps replay from the store and bill nothing, and the run goes on from the call that was refused. A cap is checked before each call, so the steps before the refused one have already run and their writes stand.
+The finished steps replay from the store and bill nothing, and the run goes on from the call that was refused. If that call was inside a tool, the tool runs again from its first line: the `durable_tool` calls in it that finished replay, and its `live_complete` calls are made and paid again. Raise the cap by enough for the whole tool. A cap is checked before each call, so the steps before the refused one have already run and their writes stand.
 
 ## Read the outputs from the store
 

@@ -39,8 +39,9 @@ python -m examples.email_agent
 
 Add `--dir PATH` to keep the store.
 
-`python -m examples.email_agent.demo --store demo.sqlite` fills a store with 16 runs in every
-state, and keeps its fake systems in `demo.sqlite.systems/` beside it, for [the dashboard](https://hwennnn.github.io/keel/docs/guides/dashboard), which shows
+`python -m examples.email_agent.demo --store demo.sqlite` fills a store with 16 runs: done,
+waiting, paused, failed, denied, cancelled and interrupted. It keeps its fake systems in
+`demo.sqlite.systems/` beside it, for [the dashboard](https://hwennnn.github.io/keel/docs/guides/dashboard), which shows
 how to serve it.
 
 ## A run that lasts days: onboard a new hire

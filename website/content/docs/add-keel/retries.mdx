@@ -46,7 +46,7 @@ Keel does not make a write happen once by itself. `reconcile`, or a key the syst
 
 ## When a cap stops a tool
 
-A spend cap can refuse a call that your tool makes inside itself. Nothing is stored for your tool then. When you start the run again, or `keel runs tick` does because there is room, your tool runs again from its first line. The calls inside it that finished replay.
+A spend cap can refuse a call that your tool makes inside itself. Nothing is stored for your tool then. When you start the run again, or `keel runs tick` does because there is room, your tool runs again from its first line. The `durable_tool` calls inside it that finished replay. A `live_complete` call inside it is asked and paid again, so raise the cap by enough for the whole tool: raised by less each time, the run never ends.
 
 - **Give the outer tool a `reconcile` if it writes something itself.** Keel asks it first. If it finds the write, your function is not called.
 - **Or put the write in a `durable_tool` of its own.** It then replays.

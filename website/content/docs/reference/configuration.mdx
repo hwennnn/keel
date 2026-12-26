@@ -137,11 +137,11 @@ Each table lists a variable, what an unset one means, and what it sets.
 
 | Name | Unset | Meaning |
 | --- | --- | --- |
-| `KEEL_SPEND_CAP` | 1 | The run cap for a live call made outside a run. `Policy.from_env()` reads it as `spend_cap`. |
+| `KEEL_SPEND_CAP` | 1 | The cap for a `live_complete` call that no run is charged for: [which calls these are](/docs/reference/spend-accounting#a-model-call-inside-a-tool). `Policy.from_env()` reads it as `spend_cap`. |
 | `KEEL_ACCOUNT_CAP` | 10 a day | The account cap, in dollars across every run in the store. It holds every wrapped model call, every `run()` and every priced tool. It counts all spend, unless the `KEEL_POLICY` file sets `account_cap_per`. When no account cap is given anywhere, a built-in $10 per UTC day holds, so a new store cannot spend much by accident. When several are given, the smallest refuses. This variable replaces the amount in the `KEEL_POLICY` file and keeps its window. See [Which account cap holds](/docs/reference/spend-accounting#which-account-cap-holds). A value that is not a finite number of dollars raises `PolicyError`. `Policy.from_env()` reads it as `account_cap`. |
 | `KEEL_OPENAI_CAP` | 10 | The cap on calls to `openai`, in dollars. The policy's `provider_caps.openai`. |
-| `KEEL_LEDGER_PATH` | `keel_spend.sqlite` in the current directory | The spend database for a live call made outside a run. |
-| `KEEL_RUN_ID` | `live` | The run id for a live call made outside a run. Give concurrent workers distinct run ids. |
+| `KEEL_LEDGER_PATH` | `keel_spend.sqlite` in the current directory | The spend database for a `live_complete` call that no run is charged for: [which calls these are](/docs/reference/spend-accounting#a-model-call-inside-a-tool). |
+| `KEEL_RUN_ID` | `live` | The run id for such a call, one that [no run is charged for](/docs/reference/spend-accounting#a-model-call-inside-a-tool). Give concurrent workers distinct run ids. |
 
 **Serving and operating**
 
@@ -159,7 +159,7 @@ Each table lists a variable, what an unset one means, and what it sets.
 
 | Name | Unset | Meaning |
 | --- | --- | --- |
-| `KEEL_STORE_WAIT_SECONDS` | 30 | How long a write waits for a SQLite file another connection keeps locked, or for a Postgres server that cannot be reached, asking again with a growing pause. Past it the call raises `StoreUnavailable`. Zero tries once; on SQLite one try waits up to a second for the lock. The reply of a paid model call is waited for as long as the step's lease, if that is longer. On Postgres it is one limit for the whole recovery: every connection attempt and lock wait in it counts. A lease renewal gives up within its lease instead. In `async` code a lost Postgres connection is waited for on the event loop, since giving up would lose the reply of a call you paid for, so other tasks may stand still for up to this long. |
+| `KEEL_STORE_WAIT_SECONDS` | 30 | How long a write waits for a SQLite file another connection keeps locked, or for a Postgres server that cannot be reached, asking again with a growing pause. Past it the call raises `StoreUnavailable`. A Postgres server this process has not reached yet is not waited for: the call raises the driver's `OperationalError`. Zero tries once; on SQLite one try waits up to a second for the lock. The reply of a paid model call is waited for as long as the step's lease, if that is longer. On Postgres it is one limit for the whole recovery: every connection attempt and lock wait in it counts. A lease renewal gives up within its lease instead. In `async` code a lost Postgres connection is waited for on the event loop, since giving up would lose the reply of a call you paid for, so other tasks may stand still for up to this long. |
 
 **Postgres timeouts**, in seconds. Zero waits without end, or turns the limit off.
 

@@ -1504,7 +1504,7 @@ def test_a_langgraph_turn_pays_for_the_openai_cache_it_asked_for(
 
 # --- one question for several kinds of answer ---------------------------------------------------
 
-# The hash 0.2.0 to 0.4.2 stored for the one-message question of ``tests/agent_sdks.py``,
+# The hash 0.2.0 to 0.5.0 stored for the one-message question of ``tests/agent_sdks.py``,
 # whatever kind of answer it asked for.
 _PLAIN_HASH = {
     "pydantic_ai": "e86df8f582707f5d8500fc9eee4074224a87fd29cbfab54414347215a95c19cb",
@@ -1574,7 +1574,7 @@ def test_a_stored_reply_that_goes_to_another_kind_of_request_is_logged_once_a_st
     assert found == {**made, "replies": made["replies"] * 4, "sent": 0}
     (line,) = said()
     assert line.startswith(f"run {ask.run('r')[1]} step {agent_sdks.STEP[ask.sdk]}: ")
-    # A turn that does not say its kind, as 0.4.2 and earlier stored it, is replayed in silence.
+    # A turn that does not say its kind, as 0.5.0 and earlier stored it, is replayed in silence.
     store, run_id = ask.run("r")
     with Store(store, policy=None) as db, db.transaction() as conn:
         key = f"{run_id}:{agent_sdks.STEP[ask.sdk]}"

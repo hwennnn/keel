@@ -88,6 +88,19 @@ def _count_is(service, count: int, within: float = 30.0) -> bool:
     return False
 
 
+def _slow_are(service, share: int, over: int, within: float = 30.0) -> bool:
+    """True once ``share`` connections use the unsent half and ``over`` are over it. Each says so
+    from its own thread, after it is counted as served, so a full count does not mean this."""
+
+    table = service._requests
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        if (len(table._unsent), len(table._over)) == (share, over):
+            return True
+        time.sleep(0.02)
+    return False
+
+
 def _connect(base: str, head: bytes) -> socket.socket:
     sock = socket.create_connection(("127.0.0.1", _port(base)), timeout=5)
     sock.sendall(head)
@@ -354,14 +367,19 @@ def test_an_env_token_with_a_trailing_newline_authenticates(tmp_path: Path) -> N
         assert code == 200 and _TOKEN.encode() not in page
 
 
-def test_unsent_requests_use_at_most_half_the_cap(tmp_path: Path) -> None:
+def test_unsent_requests_use_at_most_half_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import keel.serve.handler as handler
+
+    # Long waits: on a stalled machine a held connection must not time out mid-test.
+    monkeypatch.setattr(handler, "_IDLE_TIMEOUT", 60)
     store = tmp_path / "serve.sqlite"
     held: list[socket.socket] = []
-    # A long deadline: on a stalled machine a held connection must not time out mid-test.
     with _served(store, workers=2, max_requests=6, request_seconds=60) as (service, base):
         try:
             held += [_connect(base, _HEAD) for _ in range(3)]
-            assert _count_is(service, 3)
+            assert _slow_are(service, 3, 0)
             # A fourth slow client gets 503 at once, though the cap has room.
             extra = _connect(base, _HEAD)
             held.append(extra)
@@ -386,6 +404,7 @@ def test_sockets_that_never_finish_a_request_cannot_fill_the_cap(
 
     # The moment is made long, so the sockets over the half stay and no reopening is needed.
     monkeypatch.setattr(handler, "_OVER_SHARE_SECONDS", 120.0)
+    monkeypatch.setattr(handler, "_IDLE_TIMEOUT", 120)
     store = tmp_path / "serve.sqlite"
     held: list[socket.socket] = []
     with _served(store, workers=2, max_requests=6, request_seconds=120, token=_TOKEN) as (
@@ -394,16 +413,15 @@ def test_sockets_that_never_finish_a_request_cannot_fill_the_cap(
     ):
         try:
             held += [_connect(base, _HEAD) for _ in range(6)]
-            assert _count_is(service, 6)
+            assert _slow_are(service, 3, 3)
             # The operator gets in each time: a socket over the half gives up its place.
             for _ in range(5):
                 assert _call(base + "/pool", headers=_bearer(), timeout=30)[0] == 200
-            # A socket that was dropped was told why. (How many were depends on timing: one
-            # that stalls for two seconds is answered 408 by its own thread first.)
+            # A socket that was dropped was told why.
             for sock in held:
                 sock.settimeout(0.5)
                 try:
-                    assert sock.recv(64)[:12] in (b"HTTP/1.1 503", b"HTTP/1.1 408", b"")
+                    assert sock.recv(64)[:12] in (b"HTTP/1.1 503", b"")
                 except TimeoutError:
                     pass
         finally:

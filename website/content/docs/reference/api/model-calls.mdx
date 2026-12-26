@@ -118,7 +118,8 @@ step's store against `Task.spend_cap` and settled at the provider's usage, not t
 So is each call in a step's `when=`, `until=` or `shows=`, in `approval_when=`, and in
 the `with` block of a wrapped loop and its tools, which holds it to the block's cap. A
 loop opened inside a tool, or one of those functions, pays for its own calls. A model step
-pays for every call made inside it, also in a loop or a tool.
+pays for every call made inside it, also in a loop or a tool. A call that a model's client
+makes while its own turn is in flight is charged to the run of that turn, beside the turn.
 Outside a run it is reserved on `KEEL_LEDGER_PATH` (default `keel_spend.sqlite` in the
 working directory) under `KEEL_RUN_ID` or `live`. So is a call inside a `durable_tool`
 with `cost=`: the run is charged that tool's price, or what it notes with
@@ -128,7 +129,11 @@ With no `client=` the call builds the client that `env` names, and closes it whe
 returns or raises. A client you pass stays open.
 
 Raises:
-    BudgetExceeded: Recorded usage is over `KEEL_SPEND_CAP`.
+    BudgetExceeded: The call does not fit a cap: inside a run the run's `spend_cap` or
+        its tenant, account or provider cap, else `KEEL_SPEND_CAP`.
+    RuntimeError: The call was not made: it came from a process forked inside a step, from
+        a thread that outlived its step or did not inherit it, or from inside a transaction
+        of yours on the `connection=` you gave Keel.
 
 ### `Message`
 
