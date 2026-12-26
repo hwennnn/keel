@@ -340,7 +340,7 @@ def test_an_adapter_over_a_wrapped_sdk_client_in_a_step_is_charged_once(
     assert run_status(store, run_id).charged_usd == pytest.approx(0.1, abs=0.001)
 
 
-def test_a_wait_in_a_run_inside_the_client_still_reaches_the_loop(
+def test_a_wait_in_a_tool_inside_the_client_still_reaches_the_loop(
     tmp_path: Path, backend: str
 ) -> None:
     store, run_id = store_case(tmp_path, backend, "inner-wait")
