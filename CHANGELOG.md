@@ -21,6 +21,11 @@ All notable changes to this project are recorded here. The format follows
   - With `KEEL_THREAD_HOOK=0`, `live_complete` on such a thread raises `RuntimeError`, as it does in a step. It was charged to `KEEL_LEDGER_PATH` before.
   - When a cap stops the block while a tool of it still runs, for example beside others in `asyncio.gather`, a `live_complete` in that tool raises the same stop and makes no call. The next start runs the tool again. If the block ended without a stop, the call is charged to the run.
   - To do this, a wrapped loop or a `durable_tool` now wraps `threading.Thread` and `ThreadPoolExecutor.submit`, as a tool step does, and only in a process that imports `keel.llm.factory`.
+- **The reservation of a turn under an agent SDK counts the output schema.** The schema is sent and billed, but Keel reserved nothing for it, so a turn could go past the cap. A turn with a large schema is now refused with `BudgetExceeded` before it is sent when it does not fit, so a run close to its cap can stop there sooner. What a turn is charged does not change.
+
+### Added
+
+- **A warning when a stored reply goes to a request with another output type.** That Keel does not compare the output type or `tool_choice` under an agent SDK stays so, because a new reply could call a tool that already ran. Keel's log now names the run and the step, once for each start. A turn that 0.5.0 or earlier stored gives no warning. [The guide](https://hwennnn.github.io/keel/docs/guides/integrations#another-output-type-for-a-run-that-has-already-acted) says what to do when the run has already acted.
 
 ## 0.5.0 - 2026-12-26
 
