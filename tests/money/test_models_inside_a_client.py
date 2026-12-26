@@ -558,9 +558,9 @@ _DOWN: dict[str, Any] = {"429": _limited, "timeout": _fails, "bill": _bills}
 
 
 @pytest.mark.parametrize("down", list(_DOWN))
-@pytest.mark.parametrize("own_down", [False, True], ids=["turn-answers", "turn-times-out"])
+@pytest.mark.parametrize("own_down", [None, "timeout", "bill"])
 def test_a_guard_that_fails_at_the_position_of_the_next_turn_hides_no_turn(
-    tmp_path: Path, backend: str, down: str, own_down: bool
+    tmp_path: Path, backend: str, down: str, own_down: str | None
 ) -> None:
     # The guard asks about the transcript with the reply in it, which is where the next turn
     # stands. Its provider is down, and the client goes on without it. The guard's mark took the
@@ -575,9 +575,7 @@ def test_a_guard_that_fails_at_the_position_of_the_next_turn_hides_no_turn(
         with _wrap(_DOWN[down], store, run_id, retry_policy=once) as guard:
             with pytest.raises((TimeoutError, _Limited)):
                 await guard.complete(replace(QUESTION, step=str(turn), request_hash=f"g{turn}"))
-        if own_down:
-            raise TimeoutError("no answer")
-        return done
+        return _DOWN[own_down](request) if own_down else done
 
     with _wrap(_Client(answer), store, run_id, max_turns=3, retry_policy=once) as model:
         with pytest.raises(LoopLimit) as refused:
