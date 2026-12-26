@@ -55,12 +55,13 @@ class Ticked:
     ``outcome`` is the word the start returned (``done``, ``waiting``, ``denied``, ``failed``,
     ``cancelled`` or ``interrupted``), ``skipped`` when the run was not started or another
     process holds, owns or has finished it, or ``error`` when the start raised anything else.
-    ``detail`` says why for the last two. A run a spend cap stopped is ``skipped`` while the
-    cap still has no room for its next call, and ``detail`` names the cap. A wrapped or SDK
-    run's cap is the one its code passes on this start: when that cap was raised, the run
-    goes on and ``detail`` says from which cap; when the start passes the cap again, it is
-    ``failed`` and ``detail`` says it was stopped again. A run ``keel serve --queue`` accepted
-    that no queue server is serving is started too, with the input it was queued with.
+    ``detail`` says why for the last two, and for a run a cap stopped. A run a spend cap
+    stopped is ``skipped`` while the cap still has no room for its next call, and ``detail``
+    names the cap. A wrapped or SDK run's cap is the one its code passes on this start: when
+    that cap was raised, the run goes on and ``detail`` says from which cap. When a cap stops
+    the start, also of a run no cap had stopped before, it is ``failed`` and ``detail`` names
+    the cap. A run ``keel serve --queue`` accepted that no queue server is serving is started
+    too, with the input it was queued with.
     """
 
     run_id: str
@@ -205,8 +206,9 @@ def tick(
     gets ``spend_cap`` and ``lease_seconds`` in its ``Call``.
 
     Safe to call from cron and from two places at once. A run another process holds, owns
-    or has finished (``LeaseHeld`` or ``Fenced``) is ``skipped``, and a run that raises
-    anything else is ``error`` and does not stop the others. A run a Temporal workflow
+    or has finished (``LeaseHeld`` or ``Fenced``) is ``skipped``, a run that a spend cap
+    stops is ``failed``, and a run that raises anything else is ``error``. None of them stops
+    the others. A run a Temporal workflow
     drives is ``skipped`` too, and ``detail`` says to send the workflow its ``resume``
     signal: its worker starts every attempt, and a start here would leave the workflow
     ``RUNNING``. A child process that a task forks and that leaves the task gets its own

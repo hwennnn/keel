@@ -237,7 +237,7 @@ See [Permissions](/docs/add-keel/permissions).
 
 ### `StepMismatch: run <run> step <step> was saved for a different request.`
 
-**Cause.** A start sent the model something other than what the run stored at that place. Either the run id was used again for other work (another input, prompt, model or tool list), or the loop's code changed between starts. Nothing was replayed and the model was not called. A run that had finished stays `done`, and its report lists the refused start.
+**Cause.** A start sent the model something other than what the run stored at that place. Either the run id was used again for other work (another input, prompt, model or tool list), or the loop's code changed between starts. A `durable_tool` call raises it too, when the run stored that call with other arguments. Nothing was replayed and the model was not called. A run that had finished stays `done`, and its report lists the refused start.
 
 **Fix.** Give new work a new run id. To continue the run, start it with the input and prompt it was first started with.
 
@@ -354,6 +354,12 @@ See [Permissions](/docs/add-keel/permissions).
 **Cause.** The server refused the connection, did not answer, or rejected the user or database.
 
 **Fix.** Check the host, the port and that the server is up. A code after `OperationalError` is the SQLSTATE.
+
+### `RuntimeError: the connection you gave Keel is in a transaction of yours`
+
+**Cause.** You passed `connection=`, and a Keel call that writes, `live_complete` included, came inside a transaction you had open. Keel wrote nothing. A tool that returns with its transaction open fails its step the same way.
+
+**Fix.** Commit or roll back before the call and before your tool returns, or give Keel a connection of its own. See [the rules](/docs/reference/lower-level#policy-store-and-roles).
 
 ### `StoreUnavailable: store <path> stayed locked for <n> seconds (database is locked)`
 
