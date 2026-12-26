@@ -25,7 +25,7 @@ from keel.llm.types import CompletionRequest, LLMClient, Message
 from keel.policy import Policy
 from keel.runtime.permissions import resolve_tenant_cap
 from keel.runtime.status import run_status
-from keel.runtime.tool_run import ToolRun, paying_run, paying_since, stopping
+from keel.runtime.tool_run import ToolRun, context_to_join, paying_run, paying_since, stopping
 from keel.spend.caps import (
     APP_CAP_NAMES,
     ENV_CAP_NAMES,
@@ -83,7 +83,8 @@ def live_complete(
     step's store against ``Task.spend_cap`` and settled at the provider's usage, not the flat
     ``call_cost``. A tool's function that runs again makes its calls again, and each is charged.
     So is each call in a step's ``when=``, ``until=`` or ``shows=``, in ``approval_when=``, and in
-    the ``with`` block of a wrapped loop and its tools, which holds it to the block's cap. A
+    the ``with`` block of a wrapped loop and its tools, which holds it to the block's cap, also
+    on a thread started there. A
     loop opened inside a tool, or one of those functions, pays for its own calls. A model step
     pays for every call made inside it, also in a loop or a tool. A call that a model's client
     makes while its own turn is in flight is charged to the run of that turn, beside the turn.
@@ -141,6 +142,10 @@ def _charged(
     wrapped loop or tool around it, or to the ledger ``source`` names."""
 
     turn = turn_in_flight()
+    if turn is None and step is None:
+        joined = context_to_join()
+        if joined is not None:
+            return joined.run(_charged, model, prompt, source, None)
     if turn is not None and (step is None or step.tool):
         paying: tuple[ToolRun, float] | None = turn
     elif step is None:

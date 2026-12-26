@@ -371,15 +371,17 @@ child to cap it. A nested run for another tenant is held to that
 tenant's cap, or to none, not to the outer run's. A task's `spend_cap`
 defaults to $1.00.
 
-Two kinds of model call are not held by the run's caps. A
-`live_complete` call on a plain thread or thread pool that a wrapped
-loop or a model's client starts can be charged to `KEEL_LEDGER_PATH`
-and held to `KEEL_SPEND_CAP` instead. And when a model's client asks a
-wrapped model, then makes a call of its own that gets the very same
-answer, token counts and price, that call is taken for the first reply
-handed on and is not charged.
+Three kinds of model call are not held by the run's caps. A
+`live_complete` call on a plain thread or thread pool that a model's
+client starts, for a turn with no `with` block around it, is charged to
+`KEEL_LEDGER_PATH` and held to `KEEL_SPEND_CAP` instead. So is one on a
+worker thread that was started before the block and takes the block's
+jobs from a queue, as `multiprocessing.pool.ThreadPool` does. And when a
+model's client asks a wrapped model, then makes a call of its own that
+gets the very same answer, token counts and price, that call is taken
+for the first reply handed on and is not charged.
 [Spend accounting](https://hwennnn.github.io/keel/docs/reference/spend-accounting#a-model-call-inside-a-models-client)
-says how to avoid both.
+says how to avoid all three.
 
 A tenant id must not contain `|` or a control character: `run()`, the
 wrappers and `durable_tool` refuse one. Whitespace around an id is
@@ -399,22 +401,24 @@ How far a cap can be passed, and by what, is in
 A model step whose `model=` is a function of the caller's wraps
 `threading.Thread.__init__`, `threading.Thread._bootstrap_inner` and
 `concurrent.futures.ThreadPoolExecutor.submit` (`src/keel/llm/step_bind.py`),
-once, for the rest of the process. So does a tool step, in a process
-that has imported `keel.llm.factory` or imports it later. A run with
-neither wraps nothing, and neither does `import keel`.
+once, for the rest of the process. So does a tool step, a wrapped loop
+or a `durable_tool`, in a process that has imported `keel.llm.factory`
+or imports it later. A run with none of them wraps nothing, and neither
+does `import keel`.
 
-The wrappers record which model or tool step a thread was started in, so that a
-`live_complete` call on that thread is charged to that step and its
-caps, or refused. Each wrapper calls the function it replaced. A
+The wrappers record which step or wrapped loop a thread was started in,
+so that a `live_complete` call on that thread is charged to its run and
+its caps, or refused. Each wrapper calls the function it replaced. A
 `_bootstrap_inner` that is not a plain function, such as one another
 library already replaced with a builtin, is left alone, and threads
 started inside a step are then refused, not billed elsewhere.
 
 `thread_hook=False` on `run()` or `App`, or `KEEL_THREAD_HOOK=0`, stops
-threads from inheriting the step. The wrappers stay installed. With
+threads from inheriting the step; the variable also stops it for a
+wrapped loop. The wrappers stay installed. With
 inheriting off:
 
-- a `live_complete` call from a thread the step started is refused with
+- a `live_complete` call from a thread the step or loop started is refused with
   `RuntimeError` and is not sent;
 - a job handed to a thread pool that existed before the step is not tied
   to the step. Its `live_complete` call is charged to the process ledger

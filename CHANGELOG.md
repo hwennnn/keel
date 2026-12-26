@@ -6,6 +6,8 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+You have nothing to do if no thread or pool job of a wrapped loop or a `durable_tool` calls `live_complete`, no model client of your own calls a wrapped model or `run()`, and no loop with `max_turns` calls `live_complete`. Otherwise read [Upgrade](https://hwennnn.github.io/keel/docs/guides/upgrade#from-05-to-06) first: it lists what to change before you install.
+
 ### Fixed
 
 - **Breaking. A second wrapped model, or a `run()`, inside a model's own client is charged to its own run, and held to that run's cap.** This concerns you if the client you pass to `keel.wrap` or `run(model=)` calls another wrapped model or `run()`, as a router, a guard or a fallback does. Those calls were charged to nobody, and no cap held them: a `run()` with a cap of $0.10 made a $0.30 call and ended `done` at $0. Keel 0.4.2 has the same fault. [Spend accounting](https://hwennnn.github.io/keel/docs/reference/spend-accounting#a-model-call-inside-a-models-client) has every case.
@@ -13,9 +15,17 @@ All notable changes to this project are recorded here. The format follows
   - The cap needs room for both estimates, as the turn stays held at its own while the client asks. A tight cap can refuse a call that costs far less.
   - A reply that your client only hands on is charged once, when both wrappers have the same run id. With two run ids it counts on each run, and twice under an account cap.
   - An adapter that changes the text of a reply and copies its usage is charged twice. Report only what the client's own part used: `input_tokens=0` and `output_tokens=0` in a `Completion`.
-  - These calls are no turns, so `max_turns` does not count them.
+  - These calls are no turns, so `max_turns` does not count them. One case is counted: when one asyncio task of the client asks a guard with the run id of the loop for every turn, each call after the first turn counts as a turn. A program that 0.5.1 finished can then stop with `LoopLimit`. Give that guard a run id of its own.
   - A guard with the run id of the turn around it no longer has its reply stored as the turn's. A restart that made that turn again raised `StepMismatch`. A guard that asks something new in each turn still needs a run id per turn.
-- **`max_turns` no longer counts `live_complete`.** The changelog and the pages of 0.5 said so, but a wrapped loop with `live_complete` in its block, a tool or its client reached `max_turns` too soon. Calls that 0.5 stored are still counted.
+- **Breaking. `live_complete` on a thread of a wrapped loop counts toward the loop.** This concerns you if the `with` block of a wrapped loop, or a `durable_tool`, starts a `threading.Thread` or gives a job to a `ThreadPoolExecutor`, and that work calls `live_complete`. The call was charged to `KEEL_LEDGER_PATH`, so the run could pass its cap. In a pool it was charged to the run only if the process had run a tool step of `run()` before. It is now charged to the run and held to its cap, and to the caps of its tenant and account. So is a call on a thread that a model's own client starts while it answers a turn of the loop.
+  - Such a run reaches its cap sooner. Check that its cap has room for these calls.
+  - A thread or a pool job that is still running after its block has ended, or after a `durable_tool` outside a block has returned, gets a `RuntimeError` from `live_complete`, and the call is not made. Wait for your threads inside the block.
+  - A worker thread that you start in a block and that takes jobs from a queue belongs to that block, also for the jobs of others: `multiprocessing.pool.ThreadPool` is one. Use `ThreadPoolExecutor`, where each job belongs to the block that submitted it. You can also start the worker before the block, but its calls then go to `KEEL_LEDGER_PATH`, and the run's cap does not hold them.
+  - A cap that stops a call on a plain thread raises there, not in the tool that started the thread. Read the thread's result, or the tool returns without that reply and its short answer is stored.
+  - With `KEEL_THREAD_HOOK=0`, `live_complete` on such a thread raises `RuntimeError`, as it does in a step. It was charged to `KEEL_LEDGER_PATH` before. A worker or event loop thread first started in a block then refuses the calls of other work too.
+  - When a cap stops the block while a tool of it still runs, for example beside others in `asyncio.gather`, a `live_complete` in that tool raises the same stop and makes no call. The next start runs the tool again. If the block ended without a stop, the call is charged to the run.
+  - To do this, a wrapped loop or a `durable_tool` now wraps `threading.Thread` and `ThreadPoolExecutor.submit`, as a tool step does, and only in a process that imports `keel.llm.factory`.
+- **`max_turns` no longer counts `live_complete`.** The changelog and the pages of 0.5 said so, but a wrapped loop with `live_complete` in its block, a tool or its client reached `max_turns` too soon. Such a loop can now make more turns: set a lower `max_turns` if you raised it for this. Calls that 0.5 stored are still counted.
 
 ## 0.5.1 - 2026-12-26
 

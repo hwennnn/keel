@@ -5,7 +5,9 @@ to nobody. A reply the client only hands on is still charged once."""
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -347,24 +349,31 @@ def test_an_sdk_wrapper_in_a_step_has_a_run_id_per_step(tmp_path: Path, backend:
         assert _charged(store, f"{run_id}-{inner}") == [pytest.approx(0.1, abs=0.001)]
 
 
-@pytest.mark.parametrize("in_a_step", [False, True], ids=["loop", "step"])
+def _on_a_thread(call: Callable[[], str]) -> str:
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(call).result()
+
+
+@pytest.mark.parametrize("where", ["loop", "thread of a loop", "step"])
 def test_a_live_complete_reply_never_covers_the_clients_own_call(
-    tmp_path: Path, backend: str, in_a_step: bool
+    tmp_path: Path, backend: str, where: str
 ) -> None:
     # Two votes that agree, with the same counts and price: both were sent, and both are paid.
     store, run_id = store_case(tmp_path, backend, "inner-vote")
     paid = _Paid(said="yes")
 
     async def answer(request: CompletionRequest) -> Completion:
-        assert live_complete("Is it safe?", client=paid) == "yes"
+        ask = partial(live_complete, "Is it safe?", client=paid)
+        assert (_on_a_thread(ask) if "thread" in where else ask()) == "yes"
         return await paid.complete(request)
 
-    if in_a_step:
+    if where == "step":
         steps = [Step("go", prompt="Is it safe?")]
         more: dict[str, Any] = {"spend_cap": 9.0, "steps": steps, "model": _Client(answer)}
         run(name="t", goal="g", store=store, run_id=run_id, **more)
     else:
-        _ask(_wrap(_Client(answer), store, run_id))
+        with _wrap(_Client(answer), store, run_id).as_run() as model:
+            asyncio.run(model.complete(QUESTION))
     assert paid.sent == 2
     assert _charged(store, run_id) == [0.3, 0.3]
 
@@ -709,12 +718,16 @@ def test_a_task_that_outlives_the_turn_it_was_started_in_makes_turns(
     assert own.sent == 3
 
 
-def test_max_turns_does_not_count_live_complete_in_the_block(tmp_path: Path, backend: str) -> None:
+@pytest.mark.parametrize("on_a_thread", [False, True], ids=["itself", "thread"])
+def test_max_turns_does_not_count_live_complete_in_the_block(
+    tmp_path: Path, backend: str, on_a_thread: bool
+) -> None:
     store, run_id = store_case(tmp_path, backend, "inner-block")
     own = _Paid(0.01)
     with _wrap(own, store, run_id, max_turns=2).as_run() as model:
         for _ in range(2):
-            live_complete("safe?", client=_Paid(0.02))
+            ask = partial(live_complete, "safe?", client=_Paid(0.02))
+            assert _on_a_thread(ask) if on_a_thread else ask()
             asyncio.run(model.complete(QUESTION))
         with pytest.raises(LoopLimit):
             asyncio.run(model.complete(QUESTION))

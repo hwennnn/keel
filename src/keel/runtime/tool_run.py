@@ -15,7 +15,7 @@ import os
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import TracebackType
 from typing import Any, Literal, Self
 
@@ -31,6 +31,7 @@ from keel.errors import (
     StepMismatch,
     StoreUnavailable,
 )
+from keel.llm import step_bind
 from keel.policy import Policy, unsafe_tenant_id
 from keel.runtime.control import (
     close_block,
@@ -286,11 +287,45 @@ class ToolRun:
                 self._pending[name] = index
 
 
-# The ``durable_tool`` call whose function runs here: the block it was made in, and its run, None
-# when its ``cost=`` pays for what it calls.
-_calling: contextvars.ContextVar[tuple[ToolRun | None, ToolRun | None] | None] = (
-    contextvars.ContextVar("keel_paying_call", default=None)
+@dataclass(eq=False)
+class _Call:
+    """A ``durable_tool`` call: the block it was made in, its run, None when its ``cost=`` pays
+    for what it calls, and whether its function has ended."""
+
+    block: ToolRun | None
+    run: ToolRun | None
+    over: bool = False
+
+
+# The ``durable_tool`` call whose function runs here.
+_calling: contextvars.ContextVar[_Call | None] = contextvars.ContextVar(
+    "keel_paying_call", default=None
 )
+
+
+@dataclass(frozen=True)
+class Place:
+    """The wrapped loop and the ``durable_tool`` around a piece of code. A thread started in it is
+    stamped with it, and with Keel's variables there, which hold every cap and the turn in flight
+    (``context_to_join``)."""
+
+    block: ToolRun | None
+    call: _Call | None
+    variables: step_bind.Variables | None = None
+
+    def payer(self) -> ToolRun | None:
+        """The run charged for a call made here, whether or not the place is still open."""
+
+        call = self.call
+        run = call.run if call is not None and call.block is self.block else self.block
+        return None if run is None or run.parent else run
+
+    def over(self) -> bool:
+        """True once the block has ended and no tool of it still runs here, or with nothing open."""
+
+        if self.call is not None and self.call.block is self.block and not self.call.over:
+            return False
+        return self.block is None or self.block.ended
 
 
 @contextmanager
@@ -299,11 +334,14 @@ def paying(state: ToolRun, *, priced: bool) -> Iterator[None]:
 
     block, outer = tool_run.get(), _calling.get()
     # A tool that a priced one calls is part of what that price covers.
-    covered = outer is not None and outer[0] is block and outer[1] is None
-    token = _calling.set((block, None if priced or covered else state))
+    covered = outer is not None and outer.block is block and outer.run is None
+    call = _Call(block, None if priced or covered else state)
+    token = _calling.set(call)
+    carry_to_threads()
     try:
         yield
     finally:
+        call.over = True
         _calling.reset(token)
 
 
@@ -311,16 +349,83 @@ def paying_run() -> tuple[ToolRun, float] | None:
     """The run of the open ``with`` block or the ``durable_tool`` around this call, and its cap.
 
     None inside a priced tool, once the block has ended, for a run with no cap, and in a
-    ``run()`` step, which charges its calls itself (``LiveStep``).
+    ``run()`` step, which charges its calls itself (``LiveStep``). A tool that still runs when
+    its block ends goes on charging the run, unless a call stopped the block: then that error is
+    raised again, as for every later call of the block.
     """
 
-    block, call = tool_run.get(), _calling.get()
-    run = call[1] if call is not None and call[0] is block else block
-    if run is None or run.parent or run.ended:
+    place = _here()
+    run = place.payer()
+    if run is None or (run.ended and place.over()):
         return None
+    if run.ended and run.stopped is not None:
+        raise run.stopped
+    cap = _cap_of(run)
+    return None if cap is None else (run, cap)
+
+
+def _cap_of(run: ToolRun) -> float | None:
     held = open_block_of(run.store, run.run_id)
     cap = held.cap if held is not None else stored_cap(run.store, run.run_id)
-    return None if cap is None else (run, float(cap))
+    return None if cap is None else float(cap)
+
+
+def _here() -> Place:
+    return Place(tool_run.get(), _calling.get())
+
+
+def carry_to_threads() -> None:
+    """From here on a thread started in a loop or a tool is stamped with its place, once this
+    process has loaded ``live_complete`` (``step_bind.live_calls_loaded``)."""
+
+    if step_bind.live_calls_loaded(step=False):
+        step_bind.install_thread_hook(copies=False)
+
+
+def _place_to_carry() -> Place | None:
+    """The place a thread started here belongs to: this code's own, else that of its thread."""
+
+    here = _here()
+    if here.block is None and here.call is None:
+        place, _inherited = step_bind.started_in()
+        return place if isinstance(place, Place) else None
+    return replace(here, variables=step_bind.keel_variables())
+
+
+step_bind.place_here = _place_to_carry
+
+
+def context_to_join() -> contextvars.Context | None:
+    """The context a ``live_complete`` that no step pays for is made in, None for its own.
+
+    It has Keel's variables from the loop or tool this thread was started in, and the thread's
+    own for all else, such as a trace span. A thread that has its own loop or tool open, or a
+    copy of the context (``asyncio.to_thread``), is in that one already. One that outlived its
+    place, or was started with the hook off, is refused before a call is made, as a thread of a
+    ``run()`` step is. The error names no run: a worker can serve another tenant by then.
+    """
+
+    place, inherited = step_bind.started_in()
+    if not isinstance(place, Place) or place.variables is None or not _here().over():
+        return None
+    run = place.payer()
+    if run is None or _cap_of(run) is None:
+        # A priced tool's price covers the call, or the run has no cap: as on the first thread.
+        return None
+    if place.over():
+        raise RuntimeError(
+            "live_complete() was called from a thread or a pool job after the wrapped loop or "
+            "the durable_tool that started it had ended. The call was not made. Wait for the "
+            "thread inside the block or the tool (join it, or read the job's result), or start "
+            "it outside."
+        )
+    if not inherited:
+        raise RuntimeError(
+            "live_complete() was called from a thread started inside a wrapped loop or a "
+            "durable_tool, but that thread did not inherit the run. The call was not made. Leave "
+            "KEEL_THREAD_HOOK unset, or start the thread with contextvars.copy_context().run."
+        )
+    return step_bind.context_with(place.variables)
 
 
 def paying_place() -> tuple[object, object]:
@@ -438,6 +543,7 @@ class ToolRunScope:
         self._tool_held.lease = self._tool_lease_given
         self._tool_pid = os.getpid()
         self._tool_token = tool_run.set(self._tool_held)
+        carry_to_threads()
         begin_work()
         try:
             cap = self._tool_held.cap = getattr(self, "_tool_spend_cap", None)

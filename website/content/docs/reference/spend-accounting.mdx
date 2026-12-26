@@ -141,9 +141,14 @@ The three SDK adapters do the same for the inner model's client. Pydantic AI's p
 
 - **A function that runs again calls the model again,** after a retry or a crash, and each call is charged. In a model step the stored reply comes back instead, for a question the step asked before. So when a cap stopped the run inside such a tool, raise it by enough for the whole tool: raised by less each time, the run never ends.
 - **Inside a `durable_tool` with `cost=`** the run is charged that tool's price, or what it notes with `note_tool_cost`. The model call itself goes to `KEEL_LEDGER_PATH`, so the run does not pay for it twice.
-- **On a thread the tool started before the process first imported `keel.llm.factory`** the call goes to `KEEL_LEDGER_PATH`. Import `live_complete` at the top of the module, or before the tool starts its threads.
+- **On a thread started before the process first imported `keel.llm.factory`** the call goes to `KEEL_LEDGER_PATH`. Import `live_complete` at the top of the module, or before you start the threads.
 - **In `when=`, `until=`, `shows=` and `approval_when=`** the call is charged to the run too, under the step. `when=` and `until=` are asked until their answer is stored. `shows=` and `approval_when=` are asked at every start while the run waits, and each start pays again.
 - **In a wrapped loop,** inside its `with` block or a `durable_tool` without `cost=`, the call is charged to that run and held to the block's cap. A loop opened inside a tool of `run()`, or inside `when=`, `until=`, `shows=` or `approval_when=`, pays for its own calls too, and the cap of the outer run does not hold them. It is not a turn, so `max_turns` does not count it and a restart makes it again.
+- **On a thread or a pool job of a loop,** made inside its `with` block or its tool, the call is charged to that run too, also when a model's client starts it.
+  - **Wait for it inside the block.** After the block has ended, or a lone tool has returned, `live_complete` raises `RuntimeError` there and makes no call.
+  - **Read its result.** A cap that stops the call raises on that thread. A tool that does not look returns without the reply, and its short answer is stored.
+  - **Use `ThreadPoolExecutor` if the run must pay.** Each job belongs to the block that submitted it.
+  - **A worker that takes jobs from a queue belongs to the block it was started in,** for every job it takes, `multiprocessing.pool.ThreadPool` too. Start one that serves several blocks before them. Its calls then go to `KEEL_LEDGER_PATH`, and the run's cap does not hold them.
 - **If the process is killed during a call in a wrapped loop,** the call's estimate [stays on the run as a hold](#holds-a-crash-leaves), because the provider may have billed it. A run with a tight cap can then stop before it spent the money. Raise the cap, or free the hold after its hour.
 - **In a model step** the step pays for every call made inside it, also in a wrapped loop or a `durable_tool`: the run's cap and its tenant's hold them, and a later start gets each stored reply back for the same question.
 - **Inside a model's own client,** such as a router's or a guard's, the call is charged to the run of the turn that is in flight, beside the turn, and held to its cap. A step, a loop or a `durable_tool` that the client opens pays as above instead.
@@ -151,7 +156,7 @@ The three SDK adapters do the same for the inner model's client. Pydantic AI's p
   - **Give the client a `model` name.** The turn is held at its estimate while the client asks, and without a name that is a high one, about $0.08. It can then refuse a run that would fit its cap.
   - **An asyncio task that outlives its turn stays with the run of that turn,** and so does every later `live_complete` it makes. Start a long-lived worker outside the client.
 - **In a `durable_tool` with `store=` and `run_id=` and no block around it,** the call is charged to that run if the run has a cap.
-- **Everywhere else** it is charged to `KEEL_LEDGER_PATH` and held to `KEEL_SPEND_CAP`: outside a run, in a lone tool of a run with no cap, and on a thread started in a loop without a copy of its context (`asyncio.to_thread` copies it), also a thread that a model's client starts. In a loop inside a step of `run()`, such a thread is charged to the outer run.
+- **Everywhere else** it is charged to `KEEL_LEDGER_PATH` and held to `KEEL_SPEND_CAP`: outside a run, in a lone tool of a run with no cap, in a job for a worker that was started before the block, in an asyncio task, `asyncio.to_thread` or `contextvars.copy_context().run` that goes on after the block has ended, and on a thread that a model's client starts for a turn with no `with` block around it. In a loop inside a step of `run()`, a plain thread is charged to the outer run.
 
 ## A model call inside a model's client
 

@@ -1,9 +1,34 @@
 ---
 title: Upgrade
-description: What to check before you move Keel to a new release, how to upgrade, and every change you may have to act on. From 0.5.0 to 0.5.1, from 0.4 to 0.5, from 0.4.1 to 0.4.2, from 0.4.0 to 0.4.1, from 0.3 to 0.4, from 0.2 to 0.3, and from 0.1 to 0.2.
+description: What to check before you move Keel to a new release, how to upgrade, and every change you may have to act on. From 0.5 to 0.6, from 0.5.0 to 0.5.1, from 0.4 to 0.5, from 0.4.1 to 0.4.2, from 0.4.0 to 0.4.1, from 0.3 to 0.4, from 0.2 to 0.3, and from 0.1 to 0.2.
 ---
 
 After this page your agent runs on the new release, with its store and its runs. Read the section for the release you leave, then each one above it. From 0.1.x, do [0.1 to 0.2](#from-01-to-02) first.
+
+## From 0.5 to 0.6
+
+A run now pays for two more kinds of model call: `live_complete` on a thread or a pool job of a wrapped loop, and a second wrapped model or a `run()` inside a model's own client. So some runs reach their cap sooner, and some threads that outlive their block now get an error. The store does not change: catalog 19, no new table, nothing to migrate. The [changelog](https://github.com/hwennnn/keel/blob/main/CHANGELOG.md) has every change.
+
+**You have nothing to do** if no thread or pool job of a wrapped loop or a `durable_tool` calls `live_complete`, no model client of your own calls a wrapped model or `run()`, and no loop with `max_turns` calls `live_complete`. A step list of `run()` with your own functions as tools already worked this way.
+
+1. Go through the table below and change your code first.
+2. Run `pip install --upgrade "keel-runtime>=0.6,<0.7"` for every worker and server, and restart them.
+
+| If you have | What changes, and what to do |
+| --- | --- |
+| A thread or a `ThreadPoolExecutor` job, in the `with` block of a wrapped loop or in a `durable_tool`, that calls `live_complete` | The run pays for the call, and `KEEL_SPEND_CAP` no longer holds it. The run reaches its cap sooner: raise `spend_cap` by what these calls cost. |
+| Such a thread, pool job, queued job or `threading.Timer` that is still running when its block ends or its lone tool returns | `live_complete` raises `RuntimeError` there and makes no call. Wait for the work inside the block or the tool. |
+| A queue worker or a `multiprocessing.pool.ThreadPool` that you start inside a block and keep for later jobs | Its later `live_complete` calls raise `RuntimeError`, for good. Use `ThreadPoolExecutor`, where each job belongs to the block that submitted it. You can also start the worker before the block: its calls then go to `KEEL_LEDGER_PATH`, and the run's cap does not hold them. |
+| `KEEL_THREAD_HOOK=0` and any of the threads above | `live_complete` raises `RuntimeError` on them, also inside the block. Take the variable out, or start the thread with `contextvars.copy_context().run`. |
+| A tool that starts a thread and does not read its result | A cap that stops the call raises on that thread. The tool returns without the reply, and that short answer is stored. Read the thread's result in the tool. |
+| A model client of your own, such as a router, a guard or a fallback, that calls a second wrapped model or `run()` | These calls were charged to nobody. Each is charged to its own run now and held to that run's cap. Raise that `spend_cap` by what they cost, and leave room for both estimates at once: the turn stays held at its own while the client asks. |
+| Such a client, and an account cap | A reply that it only hands on counts on each run it went through. In a wrapped loop, give both wrappers one run id: it is then charged once. |
+| Such a client that changes the reply's text and copies its usage | It is charged twice. Report only the client's own part: see [A model call inside a model's client](/docs/reference/spend-accounting#a-model-call-inside-a-models-client). |
+| `max_turns`, and one asyncio task of the client that asks a guard with the run id of the loop for every turn | Each of its calls after the first turn counts as a turn, so a program that 0.5.1 finished can stop with `LoopLimit`. Give the guard a run id of its own. |
+| `max_turns` in a loop that calls `live_complete` | Such a loop can make more turns than before: 0.5 counted these calls as turns. Lower `max_turns` if you raised it for this. Only the spend cap stops these calls now. |
+| Such a loop that is half done when you upgrade | The `live_complete` calls that 0.5 stored still count as turns, so this run stops at `max_turns` sooner than a new one. Raise `max_turns` for it. |
+
+To go back, install 0.5 again: it continues the same store, and has the gaps above again. It counts the calls that 0.6 left out of `max_turns`, so a loop with a guard or `live_complete` can stop with `LoopLimit`: raise `max_turns` for it.
 
 ## From 0.5.0 to 0.5.1
 
@@ -39,7 +64,7 @@ A run's cap now holds the `live_complete` calls in its tools, conditions, wrappe
 
 | If you have | What changes, and what to do |
 | --- | --- |
-| `live_complete` in a tool of `run()`, in `when=`, `until=`, `shows=` or `approval_when=`, or in a wrapped loop | The run pays for it, and `KEEL_SPEND_CAP` no longer holds it. Raise `spend_cap` by what these calls cost. A tool that starts again asks its questions again, so leave room for the whole tool more than once. A plain thread or thread pool in a wrapped loop is still not covered: use `asyncio.to_thread`, or start the work with `contextvars.copy_context().run`. |
+| `live_complete` in a tool of `run()`, in `when=`, `until=`, `shows=` or `approval_when=`, or in a wrapped loop | The run pays for it, and `KEEL_SPEND_CAP` no longer holds it. Raise `spend_cap` by what these calls cost. A tool that starts again asks its questions again, so leave room for the whole tool more than once. A plain thread or thread pool in a wrapped loop is still not covered before 0.6: use `asyncio.to_thread`, or start the work with `contextvars.copy_context().run`. |
 | A model client of your own that calls `live_complete`, such as a router, a guard or a fallback | These calls were charged to nobody. The run pays for them now, so it shows more spend and stops sooner: raise `spend_cap` by what they cost. If the client adds their tokens or price to its own usage, stop adding them, or they count twice. If it only passes on their reply, [report that its own part cost nothing](/docs/reference/spend-accounting#a-model-call-inside-a-tool). A second wrapped model or a `run()` inside the client is still charged to nobody before 0.6. |
 | `live_complete` in a wrapped loop, and processes that get killed | The estimate of the killed call stays on the run, because it may have been billed. A run with a tight cap can stop before it spent the money: raise the cap, or free the hold after an hour with `keel runs release-hold`. |
 | An alarm on the exit code or the output of `keel runs tick` | A ready run that meets a spend cap prints `failed`, not `error`, and `tick` exits 0 for it. Look for `failed` in the output, or for `capped_runs` in `keel runs health --json`. |
