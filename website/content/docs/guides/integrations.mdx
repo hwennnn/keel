@@ -288,8 +288,12 @@ The email is sent once because `reconcile` asks the mail system whether this cal
 | An `async def` task function | A function in a [task table](/docs/guides/production#a-task-table) is called, not awaited. Make it a plain `def` and run the agent inside it, such as `asyncio.run(run_agent(agent, prompt))`. |
 | `when` rules and check steps | Step lists only. See [Or let Keel run the steps](/docs/add-keel/steps). |
 
-Three more rules hold under every SDK:
+Four more rules hold under every SDK:
 
+- **Give each output type a run id of its own.** Keel compares the messages and the tools of a request with the stored ones. It does not compare the output type or `tool_choice`. Ask the same question for another output type in one run, and it gets the stored reply, which can fail to parse, on every start.
+  - Keel's log then warns once for each start and names the run and the step. A turn stored by Keel 0.4.2 or earlier gives no warning.
+  - This is on purpose. A new reply could call a tool that already ran, under a new tool-call id, and an email would go out twice.
+  - Other settings, such as `temperature`, are not compared either.
 - **Tool-call ids must be unique in a run.** Two calls with one id are one step: the second returns the first's result, or raises `StepMismatch` when its arguments differ.
 - **A restart waits out a dead process.** A step a killed process was running raises `LeaseHeld` for 30 seconds (`lease_seconds`), the time a process's claim on a step lasts. Until then `keel runs show` reads `running`: the store cannot tell a dead holder from a slow one before the claim runs out.
 - **A tool call that raised is stored, and raised again on every restart.** The function is not called a second time, so a restart cannot repeat a write. For a call that is safe to make again, pass `retry=True` to `guarded_tool`: the next start then calls the function again.

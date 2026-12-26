@@ -62,6 +62,12 @@ All notable changes to this project are recorded here. The format follows
   - A refused call stops the block, as a refused turn does. It is not a turn: `max_turns` does not count it, and a restart makes it again.
   - A lone `durable_tool` with `store=` and `run_id=` charges its run only if the run has a cap. With none, `KEEL_SPEND_CAP` still holds the call.
 - **`live_complete` closes the client it builds.** This concerns you if you call it without `client=`. Each call built an SDK client and left it open. It held no connection, but the SDK closes such a client when Python collects it, in a task on whichever event loop runs at that moment. A Temporal worker that was evicting a workflow then refused the task and logged an error. The client is now closed when the call returns or raises. A client you pass stays open.
+- **The reservation of a turn under an agent SDK counts the output schema.** The schema is sent and billed, but Keel reserved nothing for it, so a turn could go past the cap. A turn with a large schema is now refused with `BudgetExceeded` before it is sent when it does not fit, so a run close to its cap can stop there sooner. What a turn is charged does not change.
+- **A model turn stored before the first one at its place in the run is not paid for twice.** When a loop asked several questions at once and the process died with a later one stored and the first not, a restart where the stored question came first asked and charged it again. This held for the agent SDKs and for a wrapped client.
+
+### Added
+
+- **A warning when a stored reply goes to a request with another output type.** Under an agent SDK, Keel does not compare the output type or `tool_choice`: the same question asked for another output type in one run gets the stored reply, which can fail to parse. That stays so, because a new reply could call a tool that already ran. Keel's log now names the run and the step, once for each start. Give each output type a run id of its own. A turn that 0.4.2 or earlier stored gives no warning.
 
 ### Changed
 

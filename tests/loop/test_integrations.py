@@ -15,13 +15,16 @@ import sys
 import threading
 import time
 import tomllib
+import uuid
 import warnings
 from collections import Counter
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 from scripts.gen_api_mdx import API_DIR, INTEGRATIONS, INTEGRATIONS_GUIDE, INTEGRATIONS_PAGE
+from tests import agent_sdks
 from tests.chaos_run import expire_leases
 from tests.support import request_of, store_case, wait_until
 
@@ -43,6 +46,7 @@ from keel import (
 )
 from keel.ops.report import _flat, _turn_result
 from keel.spend.pricing import UnknownPrice
+from keel.store.db import Store
 
 _ROOT = Path(__file__).resolve().parents[2]
 SDKS = ["pydantic_ai", "langgraph", "openai_agents"]
@@ -1496,6 +1500,254 @@ def test_a_langgraph_turn_pays_for_the_openai_cache_it_asked_for(
         later = [HumanMessage(content), reply, HumanMessage("more")]
         asyncio.run(model.ainvoke(later, **options))
     assert run_status(d.store, "r").settled_usd == pytest.approx(2 * owed)
+
+
+# --- one question for several kinds of answer ---------------------------------------------------
+
+# The hash 0.2.0 to 0.4.2 stored for the one-message question of ``tests/agent_sdks.py``,
+# whatever kind of answer it asked for.
+_PLAIN_HASH = {
+    "pydantic_ai": "e86df8f582707f5d8500fc9eee4074224a87fd29cbfab54414347215a95c19cb",
+    "langgraph": "292c83a1adb442889dceb6e2943316293c592a135c72638a9ad7bd8f7e3a8a3e",
+    "openai_agents": "e3da9da37886e9d9f226123668c01ac37a0e8a75f7349e43736f6dc17708ff45",
+}
+_OTHER_KIND = "another output type or tool_choice"
+
+
+class _Ask:
+    """``ask(name, kinds)`` starts the run ``name`` again, under one SDK and on one backend."""
+
+    def __init__(self, sdk: str, backend: str, folder: Path) -> None:
+        self.sdk, self.backend, self.folder = sdk, backend, folder
+        self.runs: dict[str, tuple[str, str]] = {}
+
+    def run(self, name: str) -> tuple[str, str]:
+        if name not in self.runs:
+            self.runs[name] = store_case(self.folder, self.backend, name)
+        return self.runs[name]
+
+    def __call__(self, name: str, kinds: Sequence[Any], **options: Any) -> dict[str, Any]:
+        store, run_id = self.run(name)
+        return agent_sdks.ask(self.sdk, store, list(kinds), run_id=run_id, **options)
+
+
+@pytest.fixture
+def ask(sdk: str, backend: str, tmp_path: Path) -> _Ask:
+    pytest.importorskip(_PACKAGES[sdk])
+    return _Ask(sdk, backend, tmp_path)
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_the_reservation_counts_the_output_schema(ask: _Ask) -> None:
+    large = agent_sdks.output_type("city", **{f"field_{i}": (str, "") for i in range(2_000)})
+    with pytest.raises(BudgetExceeded):
+        ask("large", [large], cap=0.02)
+    assert run_status(*ask.run("large")).charged_usd == 0
+    assert ask("small", ["city"], cap=0.02)["sent"] == 1
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_a_turn_keeps_the_hash_older_versions_gave_it_and_replays_in_silence(
+    ask: _Ask, caplog: pytest.LogCaptureFixture
+) -> None:
+    for kind in ("text", "none", "city"):
+        made = ask(kind, [kind])
+        assert made["hash"] == _PLAIN_HASH[ask.sdk], kind
+        assert ask(kind, [kind, kind]) == {**made, "replies": made["replies"] * 2, "sent": 0}
+    assert _OTHER_KIND not in caplog.text
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+@pytest.mark.parametrize("kinds", [("text", "none"), ("none", "text")], ids="-".join)
+def test_a_stored_reply_that_goes_to_another_kind_of_request_is_logged_once_a_start(
+    ask: _Ask, kinds: tuple[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    def said() -> list[str]:
+        found = [r.getMessage() for r in caplog.records if _OTHER_KIND in r.getMessage()]
+        caplog.clear()
+        return found
+
+    made = ask("r", [kinds[0]])
+    assert said() == []
+    # Only the log changes: the reply is the stored one, and nothing is asked or billed.
+    found = ask("r", [kinds[1], *kinds, kinds[1]])
+    assert found == {**made, "replies": made["replies"] * 4, "sent": 0}
+    (line,) = said()
+    assert line.startswith(f"run {ask.run('r')[1]} step {agent_sdks.STEP[ask.sdk]}: ")
+    # A turn that does not say its kind, as 0.4.2 and earlier stored it, is replayed in silence.
+    store, run_id = ask.run("r")
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        key = f"{run_id}:{agent_sdks.STEP[ask.sdk]}"
+        conn.execute(
+            "UPDATE idempotency SET result = replace(result, 'answer_kind', 'x') WHERE key = ?",
+            (key,),
+        )
+    assert ask("r", kinds)["sent"] == 0
+    assert said() == []
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_known_limit_the_second_output_type_of_a_question_gets_the_first_ones_reply(
+    ask: _Ask, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The integrations guide and the troubleshooting page say so, and to use a run id for each."""
+
+    made = ask("r", ["city"])
+    for kinds in (["city", "age"], ["age"]):
+        with pytest.raises(Exception, match=r"(?i)age|retries|json"):
+            ask("r", kinds)
+        assert _OTHER_KIND in caplog.text
+        caplog.clear()
+    assert run_status(*ask.run("r")).charged_usd == made["charged_usd"]
+    assert ask("another", ["age"])["replies"] == [{"age": 7}]
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_a_turn_stored_before_the_first_at_its_place_is_not_paid_for_again(ask: _Ask) -> None:
+    """Two questions asked at once: the process died with the second stored and not the first."""
+
+    whole = ask("r", ["text", "other"])
+    store, run_id = ask.run("r")
+    with Store(store, policy=None) as db, db.transaction() as conn:
+        key = f"{run_id}:{agent_sdks.STEP[ask.sdk]}"
+        conn.execute("DELETE FROM idempotency WHERE key = ?", (key,))
+        conn.execute("DELETE FROM spend WHERE step_key = ?", (key,))
+    found = ask("r", ["other", "text"])
+    assert (found["sent"], found["charged_usd"]) == (1, whole["charged_usd"])
+    # The first question is back in its own place, where its cut-off call is held.
+    assert found["hash"] == whole["hash"]
+    assert ask("r", ["text", "other"])["sent"] == 0
+
+
+class _Refused(Exception):
+    """The provider's answer to a request it does not take."""
+
+
+class _Mailer:
+    """An agent under LangGraph that mails once it is told to. Every reply has a tool-call id and
+    a text of its own, as a real provider's."""
+
+    def __init__(self, store: str, run_id: str) -> None:
+        self.store, self.run_id = store, run_id
+        self.mails: list[str] = []
+
+    def start(self, app: Callable[[Any], None], refused: int = 0) -> int:
+        """Start the run; the provider refuses request number ``refused``. The requests made."""
+
+        from langchain_core.language_models.chat_models import BaseChatModel
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+
+        from keel.integrations.langgraph import guarded_model
+
+        sent: list[Any] = []
+
+        class Chat(BaseChatModel):
+            model_name: str = "gpt-5.4-mini"
+
+            @property
+            def _llm_type(self) -> str:
+                return "openai"
+
+            def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+                return self.bind(tools=tools, **kwargs)
+
+            def _generate(
+                self, messages: Any, stop: Any = None, run_manager: Any = None, **bound: Any
+            ) -> ChatResult:
+                sent.append(bound)
+                if len(sent) == refused:
+                    raise _Refused
+                new = uuid.uuid4().hex
+                call = {"name": "mail", "args": {"to": "ann"}, "id": f"call_{new}"}
+                said = AIMessage(
+                    content=new,
+                    tool_calls=[call] if messages[-1].content == "mail" else [],
+                    usage_metadata={"input_tokens": 9, "output_tokens": 9, "total_tokens": 18},
+                )
+                return ChatResult(generations=[ChatGeneration(message=said)])
+
+        with guarded_model(Chat(), store=self.store, run_id=self.run_id, spend_cap=1.0) as model:
+            app(model)
+        return len(sent)
+
+    def talk(self, model: Any, kind: str, prompts: Sequence[str], planner: bool = False) -> None:
+        """One conversation. Without ``planner`` every prompt offers the tool, else ``mail``."""
+
+        from langchain_core.messages import HumanMessage
+
+        from keel.integrations.langgraph import guarded_tool
+
+        def mail(to: str) -> str:
+            """Send the mail."""
+
+            self.mails.append(to)
+            return "sent"
+
+        tool = guarded_tool(mail)
+        history: list[Any] = []
+        for prompt in prompts:
+            history.append(HumanMessage(prompt))
+            offered = model if planner and prompt != "mail" else model.bind_tools([tool])
+            schema = {"type": "json_schema", "json_schema": {"name": "Out", "description": kind}}
+            asked = offered.bind(response_format=schema)
+            while (said := asked.invoke(history)).tool_calls:
+                history.append(said)
+                history += [tool.invoke({**call, "type": "tool_call"}) for call in said.tool_calls]
+            history.append(said)
+
+
+@pytest.fixture
+def mailer(backend: str, tmp_path: Path) -> _Mailer:
+    pytest.importorskip("langchain")
+    return _Mailer(*store_case(tmp_path, backend, "mailer"))
+
+
+@pytest.mark.parametrize(
+    ("prompts", "planner", "refused"),
+    [(["mail"], False, 2), (["plan", "mail"], False, 2), (["plan", "mail"], True, 2)],
+    ids=["after the mail", "before the mail", "before the mail, planned without tools"],
+)
+def test_an_app_that_falls_back_to_a_looser_output_type_mails_once(
+    mailer: _Mailer, prompts: list[str], planner: bool, refused: int
+) -> None:
+    """The strict type is refused in the middle of the conversation, and the app has the looser
+    one go through it again. An output type in the request hash would open a second conversation
+    here, with a new tool call: the mail would go out twice, on the first start or a later one."""
+
+    def app(model: Any) -> None:
+        try:
+            mailer.talk(model, "strict", prompts, planner)
+        except _Refused:
+            mailer.talk(model, "looser", prompts, planner)
+
+    assert mailer.start(app, refused) == len(prompts) + 2
+    for _ in range(2):
+        assert mailer.start(app) == 0
+    assert mailer.mails == ["ann"]
+
+
+def test_two_output_types_that_change_at_every_start_mail_once(mailer: _Mailer) -> None:
+    for start in range(3):
+
+        def app(model: Any, start: int = start) -> None:
+            for kind in ("a", "b"):
+                mailer.talk(model, f"{kind}, start {start}", ["mail"])
+
+        assert mailer.start(app) == (0 if start else 2)
+    assert mailer.mails == ["ann"]
+
+
+def test_an_output_type_that_changes_and_changes_back_mails_once(mailer: _Mailer) -> None:
+    def app(kind: str) -> Callable[[Any], None]:
+        return lambda model: mailer.talk(model, kind, ["plan", "mail"])
+
+    with pytest.raises(_Refused):
+        mailer.start(app("a"), refused=2)
+    assert mailer.start(app("b")) == 2
+    for kind in ("a", "b"):
+        assert mailer.start(app(kind)) == 0
+    assert mailer.mails == ["ann"]
 
 
 def test_the_guide_shows_the_offline_fake_the_example_and_its_crash_tests_use(
