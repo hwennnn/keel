@@ -1050,6 +1050,8 @@ def test_a_queued_resume_of_a_failure_can_be_cancelled(layout, tmp_path: Path) -
     with _queue(store, schema) as (_service, base):
         assert _post(base, {"task": "boom", "run_id": "bad", "input": {}})[0] == 202
         assert _until(lambda: _post_status(base, "/runs/bad")[1].get("status") == "failed", 8)
+        # Until the worker has dropped the job, a POST for its run answers "running".
+        assert _until(lambda: _pool(base)[1].get("busy") == 0, 8)
         settled = _post_status(base, "/runs/bad")[1].get("settled")
         hold = tmp_path / "hold"
         _hold_claims(str(hold))
