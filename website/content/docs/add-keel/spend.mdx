@@ -64,6 +64,8 @@ A call must fit every cap that applies to it. Every account cap you give holds, 
 
 All of them take the same arguments and hold the same caps.
 
+`live_complete` needs no wrapper. In the `with` block, in a `durable_tool` without `cost=`, in a tool or condition of `run()` and in a model's own client, it is charged to the run and held to its cap. Outside a run it is charged to `KEEL_LEDGER_PATH` and held to `KEEL_SPEND_CAP`. [Spend accounting](/docs/reference/spend-accounting#a-model-call-inside-a-tool) has every place.
+
 ## Cap a tenant per day or month
 
 A tenant or account cap counts everything ever spent, unless you give it a window. `Cap(usd, per="day")` counts since midnight UTC, and `per="month"` since the first of the month:
@@ -88,7 +90,7 @@ The model asked for the same search a fourth time, so `max_repeats=3` stopped th
 
 | Limit | Counts |
 | --- | --- |
-| `max_turns` | Model calls in the run. |
+| `max_turns` | Model calls through the wrapped client. `live_complete` is not counted: only the spend cap stops it. |
 | `max_tool_calls` | `durable_tool` calls in the run. |
 | `max_repeats` | Calls of one tool with the same arguments, defaults filled in: spelling a default out is the same call. |
 
@@ -128,7 +130,7 @@ The table has no price for the faster modes, which cost 1.7 to 6 times the stand
 
 ## How far a cap can be passed
 
-A cap is checked against the estimate, before the call. The bill comes after. So a cap can be passed in four cases:
+A cap is checked against the estimate, before the call. The bill comes after. So a cap can be passed in six cases:
 
 | Case | By how much |
 | --- | --- |
@@ -136,6 +138,8 @@ A cap is checked against the estimate, before the call. The bill comes after. So
 | Several calls were in flight at once | One difference for each of them. |
 | The process died during a call, and the run was never started again | That call's bill. Keel never saw it. |
 | `live_complete` on a plain thread in a wrapped loop or in a model's client, or a second wrapped model or `run()` inside a model's client | All of it. The run is not charged: see [A model call inside a tool](/docs/reference/spend-accounting#a-model-call-inside-a-tool). |
+| `live_complete` inside a tool with `cost=` | All of it. The run is charged the tool's price or its note. The call goes to `KEEL_LEDGER_PATH`, and `KEEL_SPEND_CAP` holds it there. |
+| A paid tool noted more than its `cost=` | The difference, for each call in flight. The next call is refused. |
 
 Two habits keep this small. Set `max_tokens` on every call. And set a spend limit at your provider as the hard stop.
 
@@ -148,12 +152,13 @@ Keel makes the estimate from the request that is sent: `extra_body` is laid over
 | **Cache writes,** which cost 1.25 to 2.5 times the input price. | Leave room for the first call that writes a large cache. |
 | **Text with more than one token for every two characters,** such as Chinese or Japanese, and the text a provider adds for tools. | Leave room under the cap. |
 
-**Some fees are never charged to a run, so no cap counts them.** They are on the provider's invoice only:
+**Some fees are never charged to a run, so no cap counts them.** They are only on the invoice of the provider or the vendor:
 
 - **Fees for the provider's own tools.** A web search costs $0.01 on Claude and $0.01 to $0.025 on OpenAI, on top of its tokens. File search calls, code containers and generated images have fees too. To hold them to the cap, run the search yourself as a [paid tool](#charge-a-paid-tool) with `cost=`. Otherwise limit the uses, and set a spend limit at the provider.
 - **Regional processing,** 10% more: `inference_geo="us"` on Claude, a regional host on OpenAI. Give the higher price with `rates=`.
 - **A faster mode set in your OpenAI project** and not in the request. Send `service_tier="default"`, or give the price with `rates=`.
 - **Work Claude reports apart from the reply:** context compaction and the advisor tool.
+- **A paid tool that raised.** Its `cost=` is given back, also when the vendor did the work. Call `note_tool_cost(amount)` as soon as the vendor has the request.
 
 [Spend accounting](/docs/reference/spend-accounting) has every case with its numbers: late bills, what a failed try is charged, and the holds a crash leaves.
 
