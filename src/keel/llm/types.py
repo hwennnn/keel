@@ -202,6 +202,10 @@ class CompletionRequest:
     # The setting that makes the call cost more than the price table's standard rates, such as
     # ``service_tier='fast'``. It is refused unless the caller gave a price of their own.
     premium: str = ""
+    # A digest of the kind of answer an agent SDK asked for: its output type and ``tool_choice``.
+    # ``request_hash`` leaves them out, so a stored turn can go to a request for another kind.
+    # This only says so in the log. Unset means the caller did not say.
+    answer_kind: str | None = None
 
 
 def same_request(stored_hash: str | None, request: CompletionRequest) -> bool:

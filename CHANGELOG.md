@@ -4,6 +4,16 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **The reservation of a turn under an agent SDK counts the output schema.** The schema is sent and billed, but Keel reserved nothing for it, so a turn could go past the cap. A turn with a large schema is now refused with `BudgetExceeded` before it is sent when it does not fit, so a run close to its cap can stop there sooner. What a turn is charged does not change.
+
+### Added
+
+- **A warning when a stored reply goes to a request with another output type.** That Keel does not compare the output type or `tool_choice` under an agent SDK stays so, because a new reply could call a tool that already ran. Keel's log now names the run and the step, once for each start. A turn that 0.5.0 or earlier stored gives no warning. [The guide](https://hwennnn.github.io/keel/docs/guides/integrations#another-output-type-for-a-run-that-has-already-acted) says what to do when the run has already acted.
+
 ## 0.5.0 - 2026-12-26
 
 A run's spend cap now holds the `live_complete` calls in its tools, conditions, wrapped loops and model clients, two queue servers no longer call one task twice, and the dashboard and Postgres stores are faster. It is 0.5.0 and not 0.4.3 because some runs now reach their cap sooner. The store does not change: catalog 19, no new table, nothing to migrate.
