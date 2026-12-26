@@ -684,8 +684,8 @@ def run(
     without it ``policy.tools`` is the list, and with neither ``tool_allow`` is the whole list,
     so omitting it denies every declared system.
 
-    ``thread_hook=False`` stops a thread that a model function starts from
-    inheriting the model step, as ``KEEL_THREAD_HOOK=0`` does for the whole process.
+    ``thread_hook=False`` stops a thread that a model function or a tool starts from
+    inheriting the step, as ``KEEL_THREAD_HOOK=0`` does for the whole process.
     """
 
     app = App(

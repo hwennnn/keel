@@ -1205,9 +1205,15 @@ kind, store = sys.argv[1], sys.argv[2]
 common = dict(name="t", goal="g", store=store, run_id="r-1", tool_allow={"crm"})
 if kind == "client":
     run(steps=(Step("draft"),), model=FakeLLM([ScriptedTurn("text")]), **common)
-elif kind == "tools":
+elif kind in ("tools", "live-tools", "tools-then-live"):
+    if kind == "live-tools":
+        import keel.llm.factory
     read = Step("read", tool="read", system="crm")
     run(steps=(read,), tools=(Tool("read", lambda: 1),), **common)
+    if kind == "tools-then-live":
+        import keel.llm.factory
+elif kind == "live":
+    import keel.llm.factory
 elif kind == "function":
     run(steps=(Step("draft"),), model=lambda step: "text", **common)
 print(",".join(
@@ -1228,6 +1234,17 @@ print(",".join(
         pytest.param("import", "", id="import"),
         pytest.param("client", "", id="client"),
         pytest.param("tools", "", id="tools"),
+        pytest.param("live", "", id="live-complete-loaded"),
+        pytest.param(
+            "live-tools",
+            "Thread.__init__,Thread._bootstrap_inner,ThreadPoolExecutor.submit",
+            id="tools-with-live-complete-loaded",
+        ),
+        pytest.param(
+            "tools-then-live",
+            "Thread.__init__,Thread._bootstrap_inner,ThreadPoolExecutor.submit",
+            id="live-complete-loaded-after-a-tool",
+        ),
         pytest.param(
             "function",
             "Thread.__init__,Thread._bootstrap_inner,ThreadPoolExecutor.submit",
