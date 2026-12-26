@@ -98,7 +98,7 @@ This runs an email agent three times and prints what Keel did each time. It is o
 ## Status and limits
 
 - Beta, version 0.5.0, Python only. A 0.x minor release can still change the API: see [Compatibility](https://hwennnn.github.io/keel/docs/reference/compatibility).
-- No streaming: a streamed call is refused before anything is sent. That is `stream=True` and `messages.stream()` on `wrap_messages`, `stream=True` on `wrap_openai`, and the agent SDK adapters' stream methods.
+- No streaming: a streamed call is refused before anything is sent. That is `stream=True` and the `stream()` methods on `wrap_messages` and `wrap_openai`, and the agent SDK adapters' stream methods.
 - A wrapped loop has no `when` rules (run a step only if a condition holds) and no check steps (a last step that reads the real system, so the run is done only if it passes). Both need a [step list](https://hwennnn.github.io/keel/docs/add-keel/steps), where Keel runs the steps.
 - A tool whose write cannot be read back can still write twice after a crash.
 - `keel serve` has one shared token, not per-user access control.
