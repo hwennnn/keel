@@ -8,7 +8,9 @@ on that thread is charged to the step, or refused, and is never charged to anoth
 A step whose model is a client object makes its calls on the step's own thread and wraps
 nothing. ``KEEL_THREAD_HOOK`` set to ``0``, ``false``, ``no`` or ``off``, or
 ``thread_hook=False`` on the run, stops the inheriting: the thread is still stamped, and a
-live call from it is refused. This module imports no provider client, because importing
+live call from it is refused. A thread started in a wrapped loop or a lone ``durable_tool``
+outside a step is stamped with that place by the same rules (``keel.runtime.tool_run.Place``).
+This module imports no provider client, because importing
 ``keel`` must not pull one in.
 """
 
@@ -30,6 +32,8 @@ if TYPE_CHECKING:
     from keel.store.db import Store
 
 _HOOK_MARK = "_keel_thread_hook"
+# What a pool job sets on its worker thread, in place of the worker's own birth stamp.
+_JOB_MARKS = ("_keel_from_submit", "_keel_started_in")
 # Set on the reply function Keel builds around a ``model=`` client.
 CLIENT_REPLY = "_keel_client_reply"
 
@@ -111,10 +115,19 @@ _CURRENT: ContextVar[LiveStep | None] = ContextVar("keel_live_step", default=Non
 _TRY: ContextVar[LateTry | None] = ContextVar("keel_late_try", default=None)
 # The tool step whose function called a ``durable_tool`` with ``cost=`` that now runs.
 _PRICED_IN: ContextVar[LiveStep | None] = ContextVar("keel_priced_in", default=None)
+# Where outside a step this thread or pool job was started (``place_here``), and whether it runs
+# as part of it, which it does not with the hook off.
+_STARTED: ContextVar[tuple[object | None, bool] | None] = ContextVar(
+    "keel_started_in", default=None
+)
 _HOOK = threading.Lock()
 _INHERIT = False
-# A tool step has run, so loading ``live_complete`` from here on wraps ``threading``.
-_WRAP_ON_LOAD = False
+# Loading ``live_complete`` from here on wraps ``threading``: True once a tool step has run, False
+# once only a wrapped loop or a ``durable_tool`` has, None before either.
+_WRAP_ON_LOAD: bool | None = None
+# A step has wrapped ``submit``: from then on every pool job gets a copy of its submitter's
+# context. A loop alone only stamps the job, so its tools in a pool keep the step names they had.
+_COPIES = False
 
 
 def current() -> LiveStep | None:
@@ -212,6 +225,22 @@ def born_step() -> LiveStep | None:
     return None
 
 
+def _no_place() -> object | None:
+    return None
+
+
+# What a thread started here is stamped with when no step is on the stack: the open wrapped loop
+# or ``durable_tool``, or None. ``keel.runtime.tool_run`` sets it; this module imports no other.
+place_here: Callable[[], object | None] = _no_place
+
+
+def started_in() -> tuple[object | None, bool]:
+    """The place this thread or pool job was started in, and whether it runs as part of it."""
+
+    stamp = getattr(threading.current_thread(), "_keel_started_in", None)
+    return _STARTED.get() or (stamp, False)
+
+
 def bind(step: LiveStep, *, install: bool = True) -> Token[LiveStep | None]:
     """Make ``step`` current; ``install=False`` leaves ``threading`` as it is."""
 
@@ -220,23 +249,24 @@ def bind(step: LiveStep, *, install: bool = True) -> Token[LiveStep | None]:
     return _CURRENT.set(step)
 
 
-def live_calls_loaded() -> bool:
+def live_calls_loaded(*, step: bool = True) -> bool:
     """True when this process has loaded ``live_complete``.
 
     When it has not, it keeps its own ``threading`` until it does: a tool's function is often
     the first to import it, and starts its threads after that (``live_calls_load``).
+    ``step=False`` asks for a wrapped loop or a ``durable_tool``.
     """
 
     global _WRAP_ON_LOAD
-    _WRAP_ON_LOAD = True
+    _WRAP_ON_LOAD = _WRAP_ON_LOAD or step
     return "keel.llm.factory" in sys.modules
 
 
 def live_calls_load() -> None:
     """``keel.llm.factory`` calls this as it loads."""
 
-    if _WRAP_ON_LOAD:
-        install_thread_hook()
+    if _WRAP_ON_LOAD is not None:
+        install_thread_hook(copies=_WRAP_ON_LOAD)
 
 
 def _passes_on(step: LiveStep | None) -> bool:
@@ -252,14 +282,17 @@ def reset(token: Token[LiveStep | None]) -> None:
     _CURRENT.reset(token)
 
 
-def install_thread_hook() -> None:
+def install_thread_hook(*, copies: bool = True) -> None:
     """Wrap ``Thread`` once, so a thread created inside a step remembers that step.
 
     ``__init__`` is always wrapped, ``_bootstrap_inner`` only when it is a plain function. Each
     wrapper calls what was there before, and a hook that is already ours is left in place.
+    ``copies=False`` is a loop's: pool jobs outside a step keep the context they had.
     """
 
+    global _COPIES
     with _HOOK:
+        _COPIES = _COPIES or copies
         init = threading.Thread.__init__
         if getattr(init, _HOOK_MARK, False):
             _install_submit_hook()
@@ -274,6 +307,8 @@ def install_thread_hook() -> None:
             step = current()
             if step is not None:
                 setattr(self, "_keel_live_step", step)  # noqa: B010
+            elif (place := place_here()) is not None:
+                setattr(self, "_keel_started_in", place)  # noqa: B010
 
         setattr(init_wrapper, _HOOK_MARK, True)
         setattr(threading.Thread, "__init__", init_wrapper)  # noqa: B010
@@ -284,7 +319,16 @@ def install_thread_hook() -> None:
                 step = getattr(self, "_keel_live_step", None)
                 ctx = getattr(self, "_context", None)
                 if not isinstance(step, LiveStep):
-                    return bootstrap(self)
+                    place = getattr(self, "_keel_started_in", None)
+                    if place is None or not thread_hook_enabled():
+                        return bootstrap(self)
+                    holder = ctx if isinstance(ctx, contextvars.Context) else None
+                    run_in = holder.run if holder is not None else _call
+                    started = run_in(_STARTED.set, (place, True))
+                    try:
+                        return bootstrap(self)
+                    finally:
+                        run_in(_STARTED.reset, started)
                 # 3.14 runs the target in ``self._context``, which is the
                 # context the caller passed. Set the step there for the
                 # run, then put the variable back, so the child's own
@@ -312,6 +356,10 @@ def install_thread_hook() -> None:
         _INHERIT = can_inherit
 
 
+def _call(fn: Callable[[Any], Any], value: Any) -> Any:
+    return fn(value)
+
+
 def _install_submit_hook() -> None:
     """Give each pool work item the context of the thread that submitted it.
 
@@ -328,20 +376,29 @@ def _install_submit_hook() -> None:
     def submit_wrapper(
         self: ThreadPoolExecutor, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
     ) -> Future[Any]:
-        if not _passes_on(current()):
+        step = current()
+        passes = _passes_on(step)
+        if step is not None and not passes:
             return submit(self, fn, *args, **kwargs)
+        started = (place_here() if step is None else None, passes)
         ctx = contextvars.copy_context()
 
         def runner() -> Any:
             thread = threading.current_thread()
-            previous = getattr(thread, "_keel_from_submit", False)
-            setattr(thread, "_keel_from_submit", True)  # noqa: B010
+            before = {name: getattr(thread, name, None) for name in _JOB_MARKS}
+            setattr(thread, "_keel_from_submit", passes or from_submit())  # noqa: B010
+            setattr(thread, "_keel_started_in", None)  # noqa: B010
+            # Not seen by ``asyncio.to_thread``, whose function runs in a context of its own.
+            token = _STARTED.set(started)
             try:
                 return fn(*args, **kwargs)
             finally:
-                setattr(thread, "_keel_from_submit", previous)  # noqa: B010
+                _STARTED.reset(token)
+                for name, value in before.items():
+                    setattr(thread, name, value)
 
-        return submit(self, lambda: ctx.run(runner))
+        copied = passes and (step is not None or _COPIES)
+        return submit(self, (lambda: ctx.run(runner)) if copied else runner)
 
     setattr(submit_wrapper, _HOOK_MARK, True)
     setattr(ThreadPoolExecutor, "submit", submit_wrapper)  # noqa: B010

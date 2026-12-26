@@ -62,6 +62,12 @@ All notable changes to this project are recorded here. The format follows
   - A refused call stops the block, as a refused turn does. It is not a turn: `max_turns` does not count it, and a restart makes it again.
   - A lone `durable_tool` with `store=` and `run_id=` charges its run only if the run has a cap. With none, `KEEL_SPEND_CAP` still holds the call.
 - **`live_complete` closes the client it builds.** This concerns you if you call it without `client=`. Each call built an SDK client and left it open. It held no connection, but the SDK closes such a client when Python collects it, in a task on whichever event loop runs at that moment. A Temporal worker that was evicting a workflow then refused the task and logged an error. The client is now closed when the call returns or raises. A client you pass stays open.
+- **`live_complete` on a thread of a wrapped loop counts toward the loop.** This concerns you if the `with` block of a wrapped loop, or a `durable_tool`, starts a `threading.Thread` or gives a job to a `ThreadPoolExecutor`, and that work calls `live_complete`. The call was charged to `KEEL_LEDGER_PATH`, so the run could pass its cap. In a pool it was charged to the run only if the process had run a tool step of `run()` before. It is now charged to the run and held to its cap, and to the caps of its tenant and account.
+  - Such a run reaches its cap sooner. Check that its cap has room for these calls.
+  - A thread or a pool job that is still running after its block has ended, or after a `durable_tool` outside a block has returned, gets a `RuntimeError` from `live_complete`, and the call is not made. Wait for your threads inside the block.
+  - With `KEEL_THREAD_HOOK=0`, `live_complete` on such a thread raises `RuntimeError`, as it does in a step. It was charged to `KEEL_LEDGER_PATH` before.
+  - When a cap stops the block while a tool of it still runs, for example beside others in `asyncio.gather`, a `live_complete` in that tool raises the same stop and makes no call. The next start runs the tool again. If the block ended without a stop, the call is charged to the run.
+  - To do this, a wrapped loop or a `durable_tool` now wraps `threading.Thread` and `ThreadPoolExecutor.submit`, as a tool step does, and only in a process that imports `keel.llm.factory`.
 
 ### Changed
 

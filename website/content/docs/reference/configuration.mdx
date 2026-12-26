@@ -152,7 +152,7 @@ Each table lists a variable, what an unset one means, and what it sets.
 | `KEEL_DRAIN_SECONDS` | 25 | How long a worker may finish its in-flight step after `SIGTERM` or `SIGINT`. |
 | `KEEL_TICK_STALE_MINUTES` | 10 | How old the last `keel runs tick` may be, in minutes, before `keel runs health`, `GET /health` and the dashboard call it stale. For a value that is not a number above 0, `keel runs health` exits 2 and `keel serve` uses 10. |
 | `KEEL_TELEMETRY` | off | Any value but an empty one, `0`, `false`, `off`, `no` or `none` reports every run through OpenTelemetry, as `keel.telemetry.instrument()` does. Needs the `otel` extra. See [Telemetry](/docs/guides/telemetry). |
-| `KEEL_THREAD_HOOK` | on | `0`, `false`, `no` or `off` stops threads started inside a model step or a tool step from inheriting the step. See [Lower-level API](/docs/reference/lower-level). |
+| `KEEL_THREAD_HOOK` | on | `0`, `false`, `no` or `off` stops threads started inside a model step, a tool step or a wrapped loop from inheriting it: `live_complete` on such a thread raises `RuntimeError`. See [Lower-level API](/docs/reference/lower-level). |
 | `KEEL_DEBUG` | off | `1` prints the traceback, with the store password hidden, after the one-line message for a store error. |
 
 **A store that is away.**
