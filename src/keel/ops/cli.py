@@ -38,7 +38,7 @@ from keel.errors import (
     UnknownRun,
     UnknownStore,
 )
-from keel.ops.actions import cancel_run, retry_from
+from keel.ops.actions import ask_retry, cancel_run
 from keel.ops.approval import (
     PendingApproval,
     approve,
@@ -321,6 +321,7 @@ def _parser() -> argparse.ArgumentParser:
     retry.add_argument("step", metavar="STEP", help="The step to run again from.")
     retry.add_argument(
         "--only",
+        action="extend",
         nargs="*",
         metavar="STEP",
         help="Run again only STEP given first, these steps, and the checks and approval steps "
@@ -877,8 +878,13 @@ def _temporal_hint(args: argparse.Namespace, does: str) -> list[str]:
 
 
 def _retry(args: argparse.Namespace) -> Reply:
+    where = _where(args)
+    flags = ""
+    if where is not None:
+        schema = f" --schema {shlex.quote(str(where.schema))}" if where.schema else ""
+        flags = f"--store {where.given}{schema}"
     try:
-        retry_from(
+        ask_retry(
             args.store,
             args.run_id,
             args.step,
@@ -886,17 +892,12 @@ def _retry(args: argparse.Namespace) -> Reply:
             note=args.note,
             only=args.only,
             schema=args.schema,
+            where=flags,
         )
     except RetryRefused as refused:
-        where = _where(args)
-        if not refused.only or where is None:
+        if not refused.only or where is None or not where.note:
             raise
-        # The command in the message, with this command's store, ready to copy.
-        flags = f" --store {where.given}"
-        if where.schema:
-            flags += f" --schema {shlex.quote(str(where.schema))}"
-        said = str(refused).replace(" --only ", f"{flags} --only ", 1)
-        raise RetryRefused("\n".join(filter(None, (said, where.note)))) from None
+        raise RetryRefused(f"{refused}\n{where.note}") from None
     return Reply(
         [
             f"queued {args.run_id} from {args.step} by {args.by.strip()}",

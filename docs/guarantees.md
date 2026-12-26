@@ -429,6 +429,8 @@ Limits:
   A turn that has later calls is refused until `only=` names them all, so no tool acts again
   unasked
   (`tests/loop/test_retry_wrapped_turn.py::test_no_tool_acts_again_unless_the_retry_names_it`).
+  That holds for a tool call that was killed or that raised too
+  (`tests/loop/test_retry_lost_calls.py::test_a_tool_that_may_have_acted_is_named`).
 - A pause stops a run at a step boundary without ending it. Signals and decisions sent while
   paused are taken on resume, and a tenant pause stops its runs and new starts.
 - `keel serve --queue` never drops an accepted job without a word: a job refused before its run

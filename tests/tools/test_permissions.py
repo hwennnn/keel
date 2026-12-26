@@ -1000,6 +1000,7 @@ _PAIR_BUILDERS = frozenset(
     store/idempotency.py::_token wrappers/byo.py::_turn runtime/control.py::renew_open_in
     wrappers/middleware.py::_place
     wrappers/store_layers.py::checkpoint_key ops/actions.py::_retire_charge
+    ops/actions.py::_settle_lost_hold
     ops/actions.py::_step_seen ops/actions.py::send_back ops/actions.py::_mark_retry
     ops/actions.py::_finished ops/actions.py::_refuse_charged_elsewhere
     ops/actions.py::_charged_at

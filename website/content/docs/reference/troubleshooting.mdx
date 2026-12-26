@@ -259,6 +259,14 @@ See [Permissions](/docs/add-keel/permissions).
 
 **Fix.** Retry the last turn, or start the work under a new run id. To go on in this run, copy the command in the message: it names every later call in `--only`. Each turn is paid again and each tool runs again, so check first that they can.
 
+The list holds every tool call that may have acted: one that finished, one whose process was killed, one that waits for an approval, and one the model's reply asked for that left nothing in the store, such as a `retry=True` tool that raised. If your loop picks its tools without tool calls in the model's reply, Keel cannot see that last kind. Look in the other system before you retry the turn.
+
+### `RetryRefused: run <run>: <turn> was made by a wrapped loop that shares its run id with run()`
+
+**Cause.** The loop was opened inside a step of `run()`, or beside it, with the same run id. A retry of its turn could not free it.
+
+**Fix.** Start the work under a new run id, and give the loop one of its own.
+
 ### `RetryRefused: run <run> still has a call in flight`
 
 **Cause.** The run reads `failed` or `done`, but another thread or process is still in a call of it.

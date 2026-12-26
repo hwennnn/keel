@@ -145,7 +145,10 @@ In a wrapped loop (`wrap_openai`, `wrap_messages`, `wrap`, an agent SDK adapter)
 the first one cost still counts toward every cap. The other calls keep their results, but a
 new reply replaces what every later call was made from. So a model turn that has later calls
 is refused until `only` names them all: their turns are then sent and paid again, and their
-tools run again.
+tools run again and ask for their approval again. A tool call counts as made when it left any
+trace, also when its process was killed, and when the stored reply asked for it: it may have
+acted. One call cannot be named, as nothing says it was made: a `retry=True` tool that
+raised, in a loop whose model replies hold no tool calls.
 
 The `operator_action` event this appends keeps why the run had stopped, as `was`:
 `{status, step, error, message, at}`. The rows that said so are dropped here, so the event
@@ -156,7 +159,8 @@ out the step whose denial or timeout stopped it, or `only` names an approval ste
 stands approved while keeping every finished step after it: a no could then stop nothing.
 Also when a call of a wrapped run is still in flight, when calls came after a model turn and
 `only` does not name them (the error's `only` does), and when a model call to make again
-was charged in a second database (`Policy.ledger`), where a retry cannot free it.
+was charged in a second database (`Policy.ledger`), where a retry cannot free it, or is
+a turn of a wrapped loop that shares its run id with a `run()`.
 
 ### `RetryMark`
 
